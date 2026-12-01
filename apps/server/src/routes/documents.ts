@@ -48,7 +48,7 @@ router.get('/', async (req, res) => {
     const partition = asString(req.query.partition);
 
     if (projectId && !isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (partition && !PARTITIONS.has(partition)) {
       return res.status(400).json({ success: false, error: '分区无效' });
@@ -62,6 +62,7 @@ router.get('/', async (req, res) => {
       JOIN teams t ON p.team_id = t.id
       JOIN team_members tm ON t.id = tm.team_id
       WHERE tm.user_id = $1
+        AND d.author_id IS NULL
     `;
     const params: any[] = [userId];
 
@@ -104,8 +105,8 @@ router.get('/:id', async (req, res) => {
       return sendPermission(res, permission);
     }
 
-    const result = await query('SELECT * FROM documents WHERE id = $1', [documentId]);
-    if (result.rows.length === 0) {
+    const result = await query('SELECT * FROM documents d WHERE d.id = $1', [documentId]);
+    if (result.rows.length === 0 || result.rows[0].author_id) {
       return res.status(404).json({ success: false, error: '文档不存在' });
     }
 
@@ -130,7 +131,7 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (!PARTITIONS.has(String(partition))) {
       return res.status(400).json({ success: false, error: '分区无效' });
@@ -168,6 +169,15 @@ router.put('/:id', async (req, res) => {
     });
     if (!permission.allowed) {
       return sendPermission(res, permission);
+    }
+
+    const existing = await query('SELECT * FROM documents d WHERE d.id = $1', [documentId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '文档不存在' });
+    }
+    // 带 author_id 的是发布模型。旧接口只改 content，不能把它写成已完成版本。
+    if (existing.rows[0].author_id) {
+      return res.status(404).json({ success: false, error: '文档不存在' });
     }
 
     const title = field(req.body, 'title');
@@ -227,6 +237,11 @@ router.delete('/:id', async (req, res) => {
     });
     if (!permission.allowed) {
       return sendPermission(res, permission);
+    }
+
+    const existing = await query('SELECT * FROM documents d WHERE d.id = $1', [documentId]);
+    if (existing.rows.length === 0 || existing.rows[0].author_id) {
+      return res.status(404).json({ success: false, error: '文档不存在' });
     }
 
     const result = await query('DELETE FROM documents WHERE id = $1 RETURNING project_id', [documentId]);

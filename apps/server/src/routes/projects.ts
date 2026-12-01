@@ -40,7 +40,7 @@ router.get('/', async (req, res) => {
     res.json({ success: true, data: result.rows.map(mapProject) });
   } catch (error) {
     console.error('获取项目列表错误:', error);
-    res.status(500).json({ success: false, error: '获取项目列表失败' });
+    res.status(500).json({ success: false, error: '获取项目组列表失败' });
   }
 });
 
@@ -50,7 +50,7 @@ router.get('/:id', async (req, res) => {
     const userId = (req as any).user.userId;
     const projectId = req.params.id;
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
 
     const permission = await PermissionChecker.check({
@@ -66,13 +66,13 @@ router.get('/:id', async (req, res) => {
 
     const result = await query('SELECT * FROM projects WHERE id = $1', [projectId]);
     if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, error: '项目不存在' });
+      return res.status(404).json({ success: false, error: '项目组不存在' });
     }
 
     res.json({ success: true, data: mapProject(result.rows[0]) });
   } catch (error) {
     console.error('获取项目详情错误:', error);
-    res.status(500).json({ success: false, error: '获取项目详情失败' });
+    res.status(500).json({ success: false, error: '获取项目组详情失败' });
   }
 });
 
@@ -111,7 +111,7 @@ router.post('/', async (req, res) => {
     res.json({ success: true, data: project });
   } catch (error) {
     console.error('创建项目错误:', error);
-    res.status(500).json({ success: false, error: '创建项目失败' });
+    res.status(500).json({ success: false, error: '创建项目组失败' });
   }
 });
 
@@ -121,7 +121,7 @@ router.put('/:id', async (req, res) => {
     const userId = (req as any).user.userId;
     const projectId = req.params.id;
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
 
     const permission = await PermissionChecker.check({
@@ -138,7 +138,7 @@ router.put('/:id', async (req, res) => {
     const description = field(req.body, 'description');
     const gitRepoUrl = field(req.body, 'gitRepoUrl', 'git_repo_url');
     if (name !== undefined && !String(name).trim()) {
-      return res.status(400).json({ success: false, error: '项目名称不能为空' });
+      return res.status(400).json({ success: false, error: '项目组名称不能为空' });
     }
 
     const patch: Record<string, unknown> = {};
@@ -153,7 +153,7 @@ router.put('/:id', async (req, res) => {
 
     const result = await query(built.text, built.params);
     if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, error: '项目不存在' });
+      return res.status(404).json({ success: false, error: '项目组不存在' });
     }
 
     const project = mapProject(result.rows[0]);
@@ -161,7 +161,7 @@ router.put('/:id', async (req, res) => {
     res.json({ success: true, data: project });
   } catch (error) {
     console.error('更新项目错误:', error);
-    res.status(500).json({ success: false, error: '更新项目失败' });
+    res.status(500).json({ success: false, error: '更新项目组失败' });
   }
 });
 
@@ -171,7 +171,7 @@ router.delete('/:id', async (req, res) => {
     const userId = (req as any).user.userId;
     const projectId = req.params.id;
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
 
     const permission = await PermissionChecker.check({
@@ -186,15 +186,15 @@ router.delete('/:id', async (req, res) => {
 
     const result = await query('DELETE FROM projects WHERE id = $1 RETURNING *', [projectId]);
     if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, error: '项目不存在' });
+      return res.status(404).json({ success: false, error: '项目组不存在' });
     }
 
     const row = result.rows[0];
     emitProject(row.team_id, row.id, WSEventType.ProjectDeleted, { id: row.id, name: row.name }, userId);
-    res.json({ success: true, message: '项目已删除' });
+    res.json({ success: true, message: '项目组已删除' });
   } catch (error) {
     console.error('删除项目错误:', error);
-    res.status(500).json({ success: false, error: '删除项目失败' });
+    res.status(500).json({ success: false, error: '删除项目组失败' });
   }
 });
 

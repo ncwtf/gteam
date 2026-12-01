@@ -90,6 +90,27 @@ export interface Project {
   updatedAt: Date;
 }
 
+/** 项目组下登记的 Git 仓库。只保存名称和地址，不托管源码。 */
+export interface ProjectRepo {
+  id: string;
+  projectId: string;
+  name: string;
+  gitUrl: string;
+  createdAt: Date | string;
+}
+
+export interface RequirementStage {
+  name: string;
+  role: string;
+}
+
+export const DEFAULT_REQUIREMENT_STAGES: RequirementStage[] = [
+  { name: '产品原型', role: '产品' },
+  { name: 'UI设计', role: 'UI' },
+  { name: '后端接口', role: '后端' },
+  { name: '前端开发', role: '前端' }
+];
+
 // ============ 文档 ============
 
 export enum DocumentPartition {
@@ -130,9 +151,41 @@ export interface Requirement {
   gitRepoUrl?: string;
   assigneeId?: string;
   status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+  stages: RequirementStage[];
   createdBy: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** 发布状态。和旧文档正文的就地修改不是同一套记录。 */
+export type PublishStatus = 'drafting' | 'completed' | 'abandoned' | 'superseded';
+
+export interface DocumentVersion {
+  id: string;
+  documentId: string;
+  version: number;
+  status: PublishStatus;
+  summary: string | null;
+  body: string | null;
+  unverified: string | null;
+  needsConfirmation: string | null;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+}
+
+/** 带发布版本的文档。version 是默认阅读用的最新已完成版本。 */
+export interface VersionedDocument {
+  id: string;
+  projectId: string;
+  requirementId: string | null;
+  stage: string | null;
+  authorId: string;
+  role: string | null;
+  title: string;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+  version: DocumentVersion | null;
+  draft?: DocumentVersion | null;
 }
 
 // ============ Git 进度 ============
