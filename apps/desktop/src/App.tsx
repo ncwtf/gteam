@@ -2,11 +2,7 @@ import { useEffect, useState } from 'react';
 import { WSEventType } from '@gteam/shared';
 import Login from './components/Login';
 import TeamSidebar from './components/TeamSidebar';
-import Sidebar from './components/Sidebar';
-import ProjectsView from './components/ProjectsView';
-import IssuesView from './components/IssuesView';
-import MessagesView from './components/MessagesView';
-import SettingsView from './components/SettingsView';
+import FileManagerApp from './components/FileManagerApp';
 import FloatingWindow from './components/FloatingWindow';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
@@ -16,8 +12,6 @@ import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { legacyTokenSnapshot, useStore } from './store';
 import ReconnectPrompt from './components/ReconnectPrompt';
-
-type View = 'projects' | 'messages' | 'issues' | 'settings';
 
 function App() {
   useGitProgressSync();
@@ -32,7 +26,6 @@ function App() {
     disconnectAllWebSockets,
     tokenRestore
   } = useStore();
-  const [currentView, setCurrentView] = useState<View>('projects');
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
 
@@ -130,8 +123,7 @@ function App() {
     <div className="container">
       <UpdateBanner />
       <TeamSidebar onAddTeam={() => setShowAddTeam(true)} />
-      <Sidebar currentView={currentView} onViewChange={setCurrentView} />
-      <main className="main-content">
+      <div className="file-manager-main">
         <ErrorBanner message={sessionNotice} onRetry={() => setSessionNotice(null)} retryLabel="知道了" />
         <ErrorBanner message={activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null} />
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
@@ -140,11 +132,8 @@ function App() {
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing' && (
           <ReconnectPrompt connection={activeConnection} />
         )}
-        {activeConnection?.token && currentView === 'projects' && <ProjectsView />}
-        {activeConnection?.token && currentView === 'messages' && <MessagesView />}
-        {activeConnection?.token && currentView === 'issues' && <IssuesView />}
-        {activeConnection?.token && currentView === 'settings' && <SettingsView />}
-      </main>
+        {activeConnection?.token && <FileManagerApp connection={activeConnection} />}
+      </div>
       <FloatingWindow />
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
     </div>
