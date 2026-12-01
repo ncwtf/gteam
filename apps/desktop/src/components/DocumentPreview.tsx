@@ -24,6 +24,7 @@ interface DocumentPreviewProps {
   file: FileItem;
   connection: TeamConnection;
   todos: StageTodo[];
+  canPublish?: boolean;
   onCopyAIPrompt: () => void;
   onReload: () => void;
 }
@@ -68,7 +69,7 @@ function isOfficeUrl(content: string): boolean {
   return trimmed.startsWith('http://') || trimmed.startsWith('https://');
 }
 
-function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState('');
   const [editSummary, setEditSummary] = useState('');
@@ -226,9 +227,16 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
                 <button type="button" className="btn btn-sm" onClick={() => void handleSave()} disabled={saving || publishing}>
                   {saving ? '保存中...' : '保存草稿'}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => void handlePublish()} disabled={saving || publishing}>
-                  {publishing ? '发布中...' : '发布为已完成'}
-                </button>
+                {canPublish && (
+                  <button type="button" className="btn btn-sm" onClick={() => void handlePublish()} disabled={saving || publishing}>
+                    {publishing ? '发布中...' : '发布为已完成'}
+                  </button>
+                )}
+                {!canPublish && editing && (
+                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)', padding: '6px 12px' }}>
+                    只有作者或项目组管理员可以发布
+                  </div>
+                )}
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(false)} disabled={saving || publishing}>
                   取消
                 </button>

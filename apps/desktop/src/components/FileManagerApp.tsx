@@ -6,7 +6,8 @@ import {
   StageTodo,
   TeamConnection,
   VersionedDocument,
-  AppNotification
+  AppNotification,
+  publishFieldsRejected
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
@@ -781,6 +782,58 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
     }
   };
 
+  const handlePublishDraft = async (file: FileItem) => {
+    const doc = file.data as VersionedDocument;
+    const draft = doc.draft;
+    
+    if (!draft) {
+      setError('草稿不存在');
+      return;
+    }
+    
+    // Check if fields would pass the gate
+    if (publishFieldsRejected(draft.unverified, draft.needsConfirmation)) {
+      // Fields are missing or invalid - select the draft and let user edit in preview
+      setSelectedFile(file);
+      setError('请在预览面板中填写「没验证什么」和「需要确认的点」后再发布');
+      return;
+    }
+    
+    try {
+      const api = createApiClient(connection);
+      
+      // Save first
+      await api.patch(`/api/docs/${doc.id}`, {
+        title: doc.title,
+        summary: draft.summary,
+        body: draft.body,
+        unverified: draft.unverified,
+        needsConfirmation: draft.needsConfirmation
+      });
+      
+      // Then publish
+      const response = await api.post(`/api/docs/${doc.id}/publish`, {
+        summary: draft.summary,
+        body: draft.body,
+        unverified: draft.unverified,
+        needsConfirmation: draft.needsConfirmation
+      });
+      
+      if (response.data?.success === false) throw new Error(response.data.error || '发布失败');
+      
+      if (currentLocation) {
+        await loadLocation(currentLocation);
+      }
+    } catch (err) {
+      setError(getApiErrorMessage(err, '发布失败'));
+    }
+  };
+
+  const canPublish = (doc: VersionedDocument): boolean => {
+    // Check if user is author or admin
+    return doc.authorId === connection.userId || connection.isAdmin === true;
+  };
+
   const copyAIPrompt = (file: FileItem) => {
     const path = getDocumentPath(currentLocation!, file.name);
     let content = `文档路径: 「${path}」\n\n`;
@@ -1041,6 +1094,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
               file={selectedFile}
               connection={connection}
               todos={todos}
+              canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
               onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
               onReload={() => currentLocation && loadLocation(currentLocation)}
             />
@@ -1090,6 +1144,14 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
                         setContextMenu(null);
                       }
                     },
+                    ...(contextMenu.item.itemType === 'draft' ? [{
+                      label: '发布为已完成',
+                      onClick: () => {
+                        if (contextMenu.item) void handlePublishDraft(contextMenu.item);
+                        setContextMenu(null);
+                      },
+                      disabled: contextMenu.item.data && !canPublish(contextMenu.item.data as VersionedDocument)
+                    }] : []),
                     {
                       label: '重命名',
                       onClick: () => {
