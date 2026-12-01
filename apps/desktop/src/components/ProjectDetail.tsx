@@ -2,9 +2,9 @@ import { useEffect, useState } from 'react';
 import { Project, TeamConnection } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { formatDate, normalizeProject } from '../lib/normalize';
+import { normalizeProject } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
-import ProjectGroupWorkspace from './ProjectGroupWorkspace';
+import FinderView from './FinderView';
 
 interface ProjectDetailProps {
   project: Project;
@@ -96,49 +96,47 @@ function ProjectDetail({ project, connection, onClose, onChanged }: ProjectDetai
   };
 
   return (
-    <div className="card selected">
-      <div className="detail-actions" style={{ justifyContent: 'space-between' }}>
-        <strong>{project.name}</strong>
+    <div style={{ position: 'fixed', inset: 0, zIndex: 100, background: 'white', display: 'flex', flexDirection: 'column' }}>
+      <div className="detail-actions" style={{ justifyContent: 'space-between', padding: '16px 24px', borderBottom: '1px solid var(--border-color)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          <strong>{project.name}</strong>
+          <button type="button" className="btn btn-secondary" onClick={() => setEditing(!editing)}>
+            {editing ? '完成编辑' : '编辑资料'}
+          </button>
+          {editing && confirmDelete && (
+            <>
+              <button type="button" className="btn btn-danger" onClick={remove} disabled={saving}>确认删除</button>
+              <button type="button" className="btn btn-secondary" onClick={() => setConfirmDelete(false)}>取消</button>
+            </>
+          )}
+          {editing && !confirmDelete && (
+            <button type="button" className="btn btn-danger" onClick={() => setConfirmDelete(true)}>删除项目组</button>
+          )}
+        </div>
         <button type="button" className="btn btn-secondary" onClick={onClose}>关闭</button>
       </div>
-      <ErrorBanner message={error} />
-      <ProjectGroupWorkspace projectId={project.id} connection={connection} />
-      <div className="card">
-        <div className="card-title">项目组资料</div>
-        {editing ? (
-          <div>
-            <div className="form-group">
+      {editing && (
+        <div style={{ padding: '16px 24px', background: 'var(--bg-secondary)', borderBottom: '1px solid var(--border-color)' }}>
+          <ErrorBanner message={error} />
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>名称 *</label>
               <input value={name} onChange={(event) => setName(event.target.value)} />
             </div>
-            <div className="form-group">
+            <div className="form-group" style={{ marginBottom: 0 }}>
               <label>描述</label>
-              <textarea value={description} onChange={(event) => setDescription(event.target.value)} />
-            </div>
-            <div className="detail-actions">
-              <button type="button" className="btn" onClick={save} disabled={saving || !name.trim()}>
-                {saving ? '保存中...' : '保存'}
-              </button>
-              <button type="button" className="btn btn-secondary" onClick={() => setEditing(false)}>取消</button>
+              <input value={description} onChange={(event) => setDescription(event.target.value)} />
             </div>
           </div>
-        ) : (
-          <div>
-            <div className="card-content">{project.description || '暂无描述'}</div>
-            <div className="card-content">更新：{formatDate(project.updatedAt)}</div>
-            <div className="detail-actions">
-              <button type="button" className="btn" onClick={() => setEditing(true)}>编辑资料</button>
-              {confirmDelete ? (
-                <>
-                  <button type="button" className="btn btn-danger" onClick={remove} disabled={saving}>确认删除</button>
-                  <button type="button" className="btn btn-secondary" onClick={() => setConfirmDelete(false)}>取消</button>
-                </>
-              ) : (
-                <button type="button" className="btn btn-danger" onClick={() => setConfirmDelete(true)}>删除项目组</button>
-              )}
-            </div>
+          <div style={{ marginTop: '12px' }}>
+            <button type="button" className="btn" onClick={save} disabled={saving || !name.trim()}>
+              {saving ? '保存中...' : '保存'}
+            </button>
           </div>
-        )}
+        </div>
+      )}
+      <div style={{ flex: 1, overflow: 'hidden' }}>
+        <FinderView projectId={project.id} connection={connection} />
       </div>
     </div>
   );
