@@ -9,6 +9,7 @@ import { currentDraft, isPublicStatus, latestCompleted, maySeeUnpublished } from
 import { mapDocumentVersion, mapVersionedDocument } from '../serialize';
 import { recordStageTodosOnPublish } from '../stageTodos';
 import { emitPublishNotice, recordPublishMessage } from '../inbox';
+import { abandonStaleDrafts } from '../drafts';
 
 const router = Router();
 
@@ -51,6 +52,7 @@ async function loadVersions(
 
 router.post('/', async (req, res) => {
   try {
+    await abandonStaleDrafts();
     const userId = userIdOf(req);
     const documentId = field(req.body, 'documentId', 'document_id');
     const projectIdRaw = field(req.body, 'projectId', 'project_id');
@@ -157,6 +159,7 @@ router.post('/', async (req, res) => {
 
 router.get('/:documentId', async (req, res) => {
   try {
+    await abandonStaleDrafts();
     const userId = userIdOf(req);
     const documentId = req.params.documentId;
     if (!isUuid(documentId)) return res.status(400).json({ success: false, error: '文档 ID 无效' });
@@ -272,6 +275,7 @@ router.post('/:documentId/publish', async (req, res) => {
     }
 
     await client.query('BEGIN');
+    await abandonStaleDrafts(client);
     await client.query(
       'SELECT id FROM documents WHERE id = $1 AND author_id IS NOT NULL FOR UPDATE',
       [document.id]

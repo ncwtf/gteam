@@ -26,6 +26,8 @@ pub struct AddGitMonitorRequest {
     #[serde(default)]
     pub requirement_id: Option<String>,
     #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
     pub access_token: Option<String>,
 }
 
@@ -38,6 +40,8 @@ pub struct UpdateGitMonitorRequest {
     pub branch: Option<String>,
     #[serde(default)]
     pub requirement_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub access_token: Option<String>,
     #[serde(default)]
@@ -157,6 +161,7 @@ pub fn add_git_monitor(
         validate_branch_name(branch.as_deref().unwrap_or(""))?;
     }
     let requirement_id = normalize_requirement_id(request.requirement_id.clone());
+    let project_id = normalize_requirement_id(request.project_id.clone());
     let token = pick_token(
         request.access_token.clone(),
         classified.embedded_token.clone(),
@@ -196,6 +201,7 @@ pub fn add_git_monitor(
         branch: branch.clone(),
         current_branch: None,
         requirement_id,
+        project_id,
         status: MonitorStatus::Watching,
         status_message: None,
         ownership_note: None,
@@ -291,6 +297,7 @@ pub fn update_git_monitor(
         validate_branch_name(branch.as_deref().unwrap_or(""))?;
     }
     let requirement_id = normalize_requirement_id(request.requirement_id.clone());
+    let project_id = normalize_requirement_id(request.project_id.clone());
     let existing = {
         let inner = lock(&state);
         inner
@@ -322,14 +329,10 @@ pub fn update_git_monitor(
             let monitor = &mut inner.monitors[index];
             monitor.follow_branch = follow;
             monitor.branch = branch;
-            let requirement_changed = monitor.requirement_id != requirement_id;
+            let target_changed = monitor.requirement_id != requirement_id || monitor.project_id != project_id;
             monitor.requirement_id = requirement_id;
-            if monitor.requirement_id.is_none() {
-                if let Some(seen) = &monitor.last_seen {
-                    monitor.last_acked_hash = Some(seen.hash.clone());
-                }
-                monitor.sync_error = None;
-            } else if requirement_changed {
+            monitor.project_id = project_id;
+            if target_changed {
                 monitor.last_acked_hash = None;
                 monitor.sync_error = None;
                 if let Some(commit) = monitor.last_seen.clone() {
@@ -664,15 +667,7 @@ fn apply_result(inner: &mut Inner, id: &str, result: Result<ReadOutcome, String>
                     monitor.last_seen = Some(commit.clone());
                     monitor.sync_error = None;
                     changed = true;
-                    if monitor
-                        .requirement_id
-                        .as_ref()
-                        .is_some_and(|value| !value.trim().is_empty())
-                    {
-                        progress = progress_event(monitor, &commit);
-                    } else {
-                        monitor.last_acked_hash = Some(commit.hash.clone());
-                    }
+                    progress = progress_event(monitor, &commit);
                 }
                 if monitor.status_message.is_some() {
                     monitor.status_message = None;
@@ -865,9 +860,6 @@ fn remember_outcome(monitor: &mut Monitor, outcome: &ReadOutcome) {
             monitor.current_branch = Some(commit.branch.clone());
         } else if monitor.current_branch.is_none() {
             monitor.current_branch = outcome.current_branch.clone();
-        }
-        if monitor.requirement_id.is_none() {
-            monitor.last_acked_hash = Some(commit.hash.clone());
         }
         monitor.status_message = None;
     } else {

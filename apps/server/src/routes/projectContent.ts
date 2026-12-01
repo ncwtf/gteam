@@ -7,6 +7,7 @@ import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument } from '../serialize';
 import { parseStageInputs, planStageChange } from '../stages';
 import { syncStageTodoLabels } from '../stageTodos';
+import { abandonStaleDrafts } from '../drafts';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
 
 const router = Router();
@@ -222,6 +223,7 @@ router.get('/:projectId/docs', async (req, res) => {
   try {
     const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
     if (!access.ok) return sendAccessError(res, access);
+    await abandonStaleDrafts();
     const scope = asString(req.query.scope);
     const requirementId = asString(req.query.requirementId);
     const stage = asString(req.query.stage);

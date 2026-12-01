@@ -404,6 +404,16 @@ async function interpret(sql: string, params: any[] = []) {
   if (text.startsWith('INSERT INTO document_versions')) {
     return { rows: [insertVersion(text, params)] };
   }
+  if (text.startsWith('UPDATE document_versions') && text.includes("status = 'abandoned'")) {
+    const cutoff = new Date(String(params[0]));
+    for (const row of db.versions) {
+      if (row.status === 'drafting' && new Date(row.updated_at).getTime() < cutoff.getTime()) {
+        row.status = 'abandoned';
+        row.updated_at = new Date();
+      }
+    }
+    return { rows: [] };
+  }
   if (text.startsWith('UPDATE document_versions') && text.includes("status = 'drafting'")) {
     const row = db.versions.find((item) => item.id === params[4] && item.status === 'drafting');
     if (!row) return { rows: [] };
@@ -1007,5 +1017,29 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(removed.status).toBe(200);
     const missing = await call('DELETE', `/api/subscriptions/${subscribed.body.data.id}`, undefined, otherToken);
     expect(missing.status).toBe(404);
+  });
+
+  it('超过 24 小时没更新的草稿会作废，之后可以再写一份', async () => {
+    const created = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      title: '术语表'
+    }, token);
+    expect(created.status).toBe(200);
+    const documentId = created.body.data.id as string;
+    const draft = db.versions.find((row) => row.document_id === documentId && row.status === 'drafting');
+    expect(draft).toBeTruthy();
+    draft!.updated_at = new Date(Date.now() - 25 * 60 * 60 * 1000);
+
+    const read = await call('GET', `/api/docs/${documentId}`, undefined, token);
+    expect(read.status).toBe(404);
+    expect(db.versions.find((row) => row.id === draft!.id)?.status).toBe('abandoned');
+
+    const again = await call('POST', '/api/docs', {
+      documentId,
+      title: '术语表'
+    }, token);
+    expect(again.status).toBe(200);
+    expect(again.body.data.draft.status).toBe('drafting');
+    expect(db.versions.filter((row) => row.document_id === documentId && row.status === 'drafting')).toHaveLength(1);
   });
 });
