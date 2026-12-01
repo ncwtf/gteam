@@ -14,6 +14,7 @@ import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } 
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
+import SettingsView from './SettingsView';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -34,8 +35,8 @@ interface FileItem {
   kind: string;
   modified: string;
   author: string;
-  data: VersionedDocument | Issue | AppNotification | any;
-  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'setting';
+  data: VersionedDocument | Issue | AppNotification | Requirement | RequirementStage | any;
+  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder';
 }
 
 interface ContextMenuState {
@@ -247,7 +248,18 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           itemType: 'issue'
         });
       });
-    } else if (location.type === 'project') {
+    } else     if (location.type === 'project') {
+      // Show 全局文档 folder
+      files.push({
+        id: 'global',
+        name: '全局文档',
+        kind: '文件夹',
+        modified: '-',
+        author: '-',
+        data: { type: 'global' },
+        itemType: 'folder'
+      });
+      
       // Show requirements as folders
       requirements.forEach((req) => {
         files.push({
@@ -257,7 +269,7 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           modified: formatTime(req.updatedAt),
           author: '-',
           data: req,
-          itemType: 'completed' as any
+          itemType: 'folder'
         });
       });
     } else if (location.type === 'global') {
@@ -300,7 +312,7 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           modified: '-',
           author: stage.role,
           data: stage,
-          itemType: 'completed' as any
+          itemType: 'folder'
         });
       });
       
@@ -373,35 +385,46 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   const handleFileDoubleClick = (file: FileItem) => {
     if (!currentLocation) return;
     
-    // Handle folder-like items
-    if (file.kind === '需求' && currentLocation.type === 'project') {
-      const req = file.data as Requirement;
-      setCurrentLocation({
-        type: 'requirement',
-        projectId: currentLocation.projectId,
-        projectName: currentLocation.projectName,
-        requirement: req
-      });
-      return;
-    }
-    
-    if (file.kind === '阶段' && currentLocation.type === 'requirement') {
-      const stage = file.data as RequirementStage;
-      setCurrentLocation({
-        type: 'stage',
-        projectId: currentLocation.projectId,
-        projectName: currentLocation.projectName,
-        requirement: currentLocation.requirement,
-        stageName: stage.name
-      });
-      return;
+    // Handle folder items
+    if (file.itemType === 'folder') {
+      if (file.id === 'global' && currentLocation.type === 'project') {
+        setCurrentLocation({
+          type: 'global',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName
+        });
+        return;
+      }
+      
+      if (file.kind === '需求' && currentLocation.type === 'project') {
+        const req = file.data as Requirement;
+        setCurrentLocation({
+          type: 'requirement',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName,
+          requirement: req
+        });
+        return;
+      }
+      
+      if (file.kind === '阶段' && currentLocation.type === 'requirement') {
+        const stage = file.data as RequirementStage;
+        setCurrentLocation({
+          type: 'stage',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName,
+          requirement: currentLocation.requirement,
+          stageName: stage.name
+        });
+        return;
+      }
     }
     
     // For documents, just select them (single-click already did this)
     setSelectedFile(file);
   };
 
-  const handleContextMenu = (e: React.MouseEvent, file: FileItem) => {
+  const handleContextMenu = (e: React.MouseEvent, file: FileItem | null) => {
     e.preventDefault();
     setContextMenu({
       x: e.clientX,
@@ -412,6 +435,12 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   };
 
   const handleDelete = async (file: FileItem) => {
+    // Don't allow deleting folders
+    if (file.itemType === 'folder') {
+      setError('不支持删除文件夹');
+      return;
+    }
+    
     if (!confirm(`确认删除「${file.name}」？`)) return;
     
     try {
@@ -434,12 +463,23 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   };
 
   const handleRename = (file: FileItem) => {
+    // Don't allow renaming folders
+    if (file.itemType === 'folder') {
+      setError('不支持重命名文件夹');
+      return;
+    }
+    
     setRenaming(file.id);
     setNewName(file.name);
   };
 
   const saveRename = async (file: FileItem) => {
     if (!newName.trim()) {
+      setRenaming(null);
+      return;
+    }
+    
+    if (file.itemType === 'folder') {
       setRenaming(null);
       return;
     }
@@ -464,46 +504,102 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     }
   };
 
+  const handleNew = async () => {
+    if (!currentLocation) return;
+    
+    const title = prompt('输入新文档名称:');
+    if (!title?.trim()) return;
+    
+    try {
+      const api = createApiClient(connection);
+      
+      if (currentLocation.type === 'global') {
+        await api.post('/api/docs', {
+          projectId: currentLocation.projectId,
+          title: title.trim()
+        });
+      } else if (currentLocation.type === 'stage') {
+        await api.post('/api/docs', {
+          projectId: currentLocation.projectId,
+          title: title.trim(),
+          requirementId: currentLocation.requirement.id,
+          stage: currentLocation.stageName
+        });
+      } else if (currentLocation.type === 'requirement') {
+        await api.post('/api/docs', {
+          projectId: currentLocation.projectId,
+          title: title.trim(),
+          requirementId: currentLocation.requirement.id
+        });
+      }
+      
+      await loadLocation(currentLocation);
+    } catch (err) {
+      setError(getApiErrorMessage(err, '创建失败'));
+    }
+  };
+
   const copyAIPrompt = (file: FileItem) => {
     const path = getDocumentPath(currentLocation!, file.name);
     let content = `文档路径: ${path}\n\n`;
     
     if (file.itemType === 'completed') {
       const doc = file.data as VersionedDocument;
-      content += `类型: 已完成文档\n`;
+      const body = doc.version?.body || '';
+      const format = detectFormat(doc.title, body);
+      content += `如何读取: 已完成文档，格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
       if (doc.role) content += `角色: ${doc.role}\n`;
       if (doc.stage) content += `阶段: ${doc.stage}\n`;
       if (doc.version) {
         content += `版本: ${doc.version.version}\n`;
         if (doc.version.summary) content += `摘要: ${doc.version.summary}\n`;
-        content += `\n正文:\n${doc.version.body || ''}`;
+        content += `\n正文:\n${body}`;
       }
     } else if (file.itemType === 'draft') {
       const doc = file.data as VersionedDocument;
-      content += `类型: 草稿（未发布）\n`;
+      const body = doc.draft?.body || '';
+      const format = detectFormat(doc.title, body);
+      content += `如何读取: 草稿（未发布），格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
       if (doc.role) content += `角色: ${doc.role}\n`;
       if (doc.stage) content += `阶段: ${doc.stage}\n`;
       if (doc.draft) {
         content += `草稿版本: ${doc.draft.version}\n`;
         if (doc.draft.summary) content += `摘要: ${doc.draft.summary}\n`;
-        content += `\n正文:\n${doc.draft.body || ''}`;
+        content += `\n正文:\n${body}`;
       }
     } else if (file.itemType === 'issue') {
       const issue = file.data as Issue;
-      content += `类型: 问题\n`;
+      content += `如何读取: 问题，纯文本\n`;
       content += `优先级: ${issue.priority}\n`;
       content += `状态: ${issue.status}\n`;
       content += `\n描述:\n${issue.description}`;
     } else if (file.itemType === 'message') {
       const msg = file.data as AppNotification;
-      content += `类型: ${msg.kind === 'publish' ? '发布' : '提醒'}\n`;
+      content += `如何读取: ${msg.kind === 'publish' ? '发布' : '提醒'}消息\n`;
       content += `作者: ${msg.authorName}\n`;
       content += `\n内容:\n${msg.summary}`;
     }
     
     navigator.clipboard.writeText(content);
-    alert('已复制 AI 提示词');
   };
+
+  function detectFormat(title: string, content: string): 'markdown' | 'text' | 'image' | 'office' {
+    const ext = title.split('.').pop()?.toLowerCase();
+    
+    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp'].includes(ext || '')) {
+      return 'image';
+    }
+    
+    if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext || '')) {
+      return 'office';
+    }
+    
+    if (ext === 'md' || content.includes('# ') || content.includes('## ')) {
+      return 'markdown';
+    }
+    
+    return 'text';
+  }
 
   const allFiles = getFilesForLocation(currentLocation);
   const files = searchQuery
@@ -537,21 +633,18 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
               className={`sidebar-item ${currentLocation?.type === 'messages' ? 'active' : ''}`}
               onClick={() => setCurrentLocation({ type: 'messages' })}
             >
-              <span className="sidebar-icon">💬</span>
               消息
             </div>
             <div
               className={`sidebar-item ${currentLocation?.type === 'issues' ? 'active' : ''}`}
               onClick={() => setCurrentLocation({ type: 'issues' })}
             >
-              <span className="sidebar-icon">🔔</span>
               问题
             </div>
             <div
               className={`sidebar-item ${currentLocation?.type === 'settings' ? 'active' : ''}`}
               onClick={() => setCurrentLocation({ type: 'settings' })}
             >
-              <span className="sidebar-icon">⚙️</span>
               设置
             </div>
           </div>
@@ -564,7 +657,6 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
                 className={`sidebar-item ${currentLocation?.type === 'project' && currentLocation.projectId === project.id ? 'active' : ''}`}
                 onClick={() => setCurrentLocation({ type: 'project', projectId: project.id, projectName: project.name })}
               >
-                <span className="sidebar-icon">📁</span>
                 {project.name}
               </div>
             ))}
@@ -578,9 +670,17 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
             <div className="file-manager-file-col-modified">修改时间</div>
             <div className="file-manager-file-col-author">作者</div>
           </div>
-          <div className="file-manager-file-list-body">
+          <div
+            className="file-manager-file-list-body"
+            onContextMenu={(e) => {
+              const target = e.target as HTMLElement;
+              if (target.classList.contains('file-manager-file-list-body') || target.classList.contains('file-manager-empty')) {
+                handleContextMenu(e, null);
+              }
+            }}
+          >
             {loading && <div className="loading">加载中...</div>}
-            {!loading && files.length === 0 && (
+            {!loading && files.length === 0 && currentLocation?.type !== 'settings' && (
               <div className="file-manager-empty">此位置为空</div>
             )}
             {!loading && files.map((file) => (
@@ -621,10 +721,13 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
         </div>
 
         <div className="file-manager-preview">
-          {selectedFile && currentLocation ? (
+          {currentLocation?.type === 'settings' ? (
+            <div className="settings-container">
+              <SettingsView />
+            </div>
+          ) : selectedFile && currentLocation ? (
             <DocumentPreview
               file={selectedFile}
-              location={currentLocation}
               connection={connection}
               todos={todos}
               onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
@@ -643,29 +746,49 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          items={[
-            {
-              label: '复制 AI 提示词',
-              onClick: () => {
-                if (contextMenu.item) copyAIPrompt(contextMenu.item);
-                setContextMenu(null);
-              }
-            },
-            {
-              label: '重命名',
-              onClick: () => {
-                if (contextMenu.item) handleRename(contextMenu.item);
-                setContextMenu(null);
-              }
-            },
-            {
-              label: '删除',
-              onClick: () => {
-                if (contextMenu.item) void handleDelete(contextMenu.item);
-                setContextMenu(null);
-              }
-            }
-          ]}
+          items={
+            contextMenu.item
+              ? [
+                  {
+                    label: '复制 AI 提示词',
+                    onClick: () => {
+                      if (contextMenu.item) copyAIPrompt(contextMenu.item);
+                      setContextMenu(null);
+                    },
+                    disabled: contextMenu.item.itemType === 'folder'
+                  },
+                  {
+                    label: '重命名',
+                    onClick: () => {
+                      if (contextMenu.item) handleRename(contextMenu.item);
+                      setContextMenu(null);
+                    },
+                    disabled: contextMenu.item.itemType === 'folder'
+                  },
+                  {
+                    label: '删除',
+                    onClick: () => {
+                      if (contextMenu.item) void handleDelete(contextMenu.item);
+                      setContextMenu(null);
+                    },
+                    disabled: contextMenu.item.itemType === 'folder'
+                  }
+                ]
+              : [
+                  {
+                    label: '新建文档',
+                    onClick: () => {
+                      setContextMenu(null);
+                      void handleNew();
+                    },
+                    disabled: !contextMenu.location || (
+                      contextMenu.location.type !== 'global' &&
+                      contextMenu.location.type !== 'requirement' &&
+                      contextMenu.location.type !== 'stage'
+                    )
+                  }
+                ]
+          }
         />
       )}
     </div>

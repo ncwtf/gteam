@@ -966,3 +966,55 @@ body {
   font-size: 13px;
   outline: none;
 }
+
+.settings-container {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+}
+
+.preview-image {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 12px 0;
+}
+
+.preview-image-container {
+  padding: 12px 0;
+}
+
+.preview-office-frame {
+  width: 100%;
+  height: 500px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  margin: 12px 0;
+}
+
+.preview-office-container {
+  padding: 12px 0;
+}
+
+.sidebar-item {
+  padding: 6px 16px;
+  cursor: pointer;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background-color 0.1s;
+}
+
+.sidebar-item:hover {
+  background-color: var(--bg-hover);
+}
+
+.sidebar-item.active {
+  background-color: var(--accent);
+  color: white;
+}
+
+.sidebar-icon {
+  display: none;
+}

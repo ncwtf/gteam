@@ -3,9 +3,15 @@ interface SimpleMarkdownProps {
 }
 
 function SimpleMarkdown({ children }: SimpleMarkdownProps) {
+  const escapeHtml = (text: string): string => {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  };
+
   const renderMarkdown = (text: string) => {
-    // Convert markdown to HTML (basic support)
-    let html = text;
+    // Escape HTML first to prevent XSS
+    let html = escapeHtml(text);
     
     // Headers
     html = html.replace(/^### (.*$)/gim, '<h3>$1</h3>');
@@ -26,8 +32,11 @@ function SimpleMarkdown({ children }: SimpleMarkdownProps) {
     // Inline code
     html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
     
-    // Links
-    html = html.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    // Links (re-escape the href part)
+    html = html.replace(/\[(.*?)\]\((.*?)\)/g, (_, linkText, url) => {
+      const safeUrl = url.replace(/"/g, '&quot;');
+      return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${linkText}</a>`;
+    });
     
     // Line breaks
     html = html.replace(/\n\n/g, '</p><p>');

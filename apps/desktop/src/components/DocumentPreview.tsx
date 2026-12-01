@@ -17,14 +17,11 @@ interface FileItem {
   modified: string;
   author: string;
   data: VersionedDocument | Issue | AppNotification | any;
-  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'setting';
+  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder';
 }
-
-type Location = any;
 
 interface DocumentPreviewProps {
   file: FileItem;
-  location: Location;
   connection: TeamConnection;
   todos: StageTodo[];
   onCopyAIPrompt: () => void;
@@ -53,6 +50,22 @@ function detectFormat(title: string, content: string): 'markdown' | 'text' | 'im
   }
   
   return 'text';
+}
+
+function isImageUrl(content: string): boolean {
+  if (!content) return false;
+  const trimmed = content.trim();
+  return (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('data:image/')
+  );
+}
+
+function isOfficeUrl(content: string): boolean {
+  if (!content) return false;
+  const trimmed = content.trim();
+  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
 }
 
 function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: DocumentPreviewProps) {
@@ -227,18 +240,35 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
                 <SimpleMarkdown>{content}</SimpleMarkdown>
               </div>
             ) : format === 'image' ? (
-              <div className="preview-image-container">
-                <div className="preview-placeholder">图片预览功能即将推出</div>
-              </div>
-            ) : format === 'office' ? (
-              <div className="preview-office-container">
+              isImageUrl(content) ? (
+                <div className="preview-image-container">
+                  <img src={content.trim()} alt={doc.title} className="preview-image" />
+                </div>
+              ) : (
                 <div className="preview-placeholder">
-                  Office 文档预览功能即将推出
+                  此文档没有可预览的图片内容。
                   <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                    支持格式: .doc, .docx, .xls, .xlsx, .ppt, .pptx
+                    当前数据模型存储文本内容，未来版本将支持文件上传。
                   </div>
                 </div>
-              </div>
+              )
+            ) : format === 'office' ? (
+              isOfficeUrl(content) ? (
+                <div className="preview-office-container">
+                  <iframe
+                    src={`https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(content.trim())}`}
+                    className="preview-office-frame"
+                    title={doc.title}
+                  />
+                </div>
+              ) : (
+                <div className="preview-placeholder">
+                  此文档没有可预览的 Office 文件内容。
+                  <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
+                    当前数据模型存储文本内容，未来版本将支持文件上传和预览。
+                  </div>
+                </div>
+              )
             ) : (
               <div className="preview-body">{content || '（正文为空）'}</div>
             )}
@@ -312,18 +342,35 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
               <SimpleMarkdown>{content}</SimpleMarkdown>
             </div>
           ) : format === 'image' ? (
-            <div className="preview-image-container">
-              <div className="preview-placeholder">图片预览功能即将推出</div>
-            </div>
-          ) : format === 'office' ? (
-            <div className="preview-office-container">
+            isImageUrl(content) ? (
+              <div className="preview-image-container">
+                <img src={content.trim()} alt={doc.title} className="preview-image" />
+              </div>
+            ) : (
               <div className="preview-placeholder">
-                Office 文档预览功能即将推出
+                此文档没有可预览的图片内容。
                 <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                  支持格式: .doc, .docx, .xls, .xlsx, .ppt, .pptx
+                  当前数据模型存储文本内容，未来版本将支持文件上传。
                 </div>
               </div>
-            </div>
+            )
+          ) : format === 'office' ? (
+            isOfficeUrl(content) ? (
+              <div className="preview-office-container">
+                <iframe
+                  src={`https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(content.trim())}`}
+                  className="preview-office-frame"
+                  title={doc.title}
+                />
+              </div>
+            ) : (
+              <div className="preview-placeholder">
+                此文档没有可预览的 Office 文件内容。
+                <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
+                  当前数据模型存储文本内容，未来版本将支持文件上传和预览。
+                </div>
+              </div>
+            )
           ) : (
             <div className="preview-body">{content || '（正文为空）'}</div>
           )}
