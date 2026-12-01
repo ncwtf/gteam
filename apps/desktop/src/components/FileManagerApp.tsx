@@ -10,7 +10,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
+import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
@@ -44,6 +44,18 @@ interface ContextMenuState {
   y: number;
   item: FileItem | null;
   location: Location | null;
+}
+
+interface TreeNode {
+  id: string;
+  label: string;
+  type: 'project' | 'global' | 'requirement' | 'stage';
+  expanded: boolean;
+  children: TreeNode[];
+  projectId: string;
+  projectName: string;
+  requirementData?: Requirement;
+  stageName?: string;
 }
 
 function formatTime(dateStr: Date | string | null): string {
@@ -95,7 +107,7 @@ function getDocumentPath(location: Location, fileName?: string): string {
 }
 
 function FileManagerApp({ connection }: FileManagerAppProps) {
-  const { teamData } = useStore();
+  const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
   const projects = bucket?.projects || [];
   
@@ -103,8 +115,11 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings'>('files');
   
-  const [requirements, setRequirements] = useState<Requirement[]>([]);
+  const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
+  const [projectRequirements, setProjectRequirements] = useState<Record<string, Requirement[]>>({});
+  
   const [allDocs, setAllDocs] = useState<VersionedDocument[]>([]);
   const [allDrafts, setAllDrafts] = useState<VersionedDocument[]>([]);
   const [allIssues, setAllIssues] = useState<Issue[]>([]);
@@ -117,10 +132,147 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   const [renaming, setRenaming] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
 
+  // Initialize tree from projects
+  useEffect(() => {
+    const nodes: TreeNode[] = projects.map(project => ({
+      id: `project-${project.id}`,
+      label: project.name,
+      type: 'project',
+      expanded: false,
+      children: [],
+      projectId: project.id,
+      projectName: project.name
+    }));
+    setTreeNodes(nodes);
+  }, [projects]);
+
+  // Load location data when it changes
   useEffect(() => {
     if (!currentLocation) return;
     void loadLocation(currentLocation);
   }, [currentLocation, connection.id]);
+
+  // Handle top view changes
+  useEffect(() => {
+    if (topView === 'messages') {
+      setCurrentLocation({ type: 'messages' });
+    } else if (topView === 'issues') {
+      setCurrentLocation({ type: 'issues' });
+    } else if (topView === 'settings') {
+      setCurrentLocation({ type: 'settings' });
+    }
+  }, [topView]);
+
+  const toggleNode = async (nodeId: string) => {
+    const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
+      return nodes.map(node => {
+        if (node.id === nodeId) {
+          const newExpanded = !node.expanded;
+          if (newExpanded && node.children.length === 0 && node.type === 'project') {
+            // Load requirements for this project
+            void loadRequirementsForNode(node);
+          }
+          return { ...node, expanded: newExpanded };
+        }
+        if (node.children.length > 0) {
+          return { ...node, children: updateNodes(node.children) };
+        }
+        return node;
+      });
+    };
+    
+    setTreeNodes(updateNodes(treeNodes));
+  };
+
+  const loadRequirementsForNode = async (node: TreeNode) => {
+    try {
+      const api = createApiClient(connection);
+      const res = await api.get(`/api/projects/${node.projectId}/requirements`);
+      const reqs = (res.data?.data || []).map(normalizeRequirement);
+      setProjectRequirements(prev => ({ ...prev, [node.projectId]: reqs }));
+      
+      // Update tree with requirements
+      const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
+        return nodes.map(n => {
+          if (n.id === node.id) {
+            const children: TreeNode[] = [
+              {
+                id: `global-${node.projectId}`,
+                label: '全局文档',
+                type: 'global',
+                expanded: false,
+                children: [],
+                projectId: node.projectId,
+                projectName: node.projectName
+              },
+              ...reqs.map((req: Requirement) => ({
+                id: `req-${node.projectId}-${req.id}`,
+                label: req.title,
+                type: 'requirement' as const,
+                expanded: false,
+                children: req.stages.map((stage: RequirementStage) => ({
+                  id: `stage-${node.projectId}-${req.id}-${stage.name}`,
+                  label: stage.name,
+                  type: 'stage' as const,
+                  expanded: false,
+                  children: [],
+                  projectId: node.projectId,
+                  projectName: node.projectName,
+                  requirementData: req,
+                  stageName: stage.name
+                })),
+                projectId: node.projectId,
+                projectName: node.projectName,
+                requirementData: req
+              }))
+            ];
+            return { ...n, children };
+          }
+          if (n.children.length > 0) {
+            return { ...n, children: updateNodes(n.children) };
+          }
+          return n;
+        });
+      };
+      
+      setTreeNodes(updateNodes(treeNodes));
+    } catch (err) {
+      console.error('Failed to load requirements:', err);
+    }
+  };
+
+  const selectNode = (node: TreeNode) => {
+    setTopView('files');
+    
+    if (node.type === 'project') {
+      setCurrentLocation({
+        type: 'project',
+        projectId: node.projectId,
+        projectName: node.projectName
+      });
+    } else if (node.type === 'global') {
+      setCurrentLocation({
+        type: 'global',
+        projectId: node.projectId,
+        projectName: node.projectName
+      });
+    } else if (node.type === 'requirement') {
+      setCurrentLocation({
+        type: 'requirement',
+        projectId: node.projectId,
+        projectName: node.projectName,
+        requirement: node.requirementData!
+      });
+    } else if (node.type === 'stage') {
+      setCurrentLocation({
+        type: 'stage',
+        projectId: node.projectId,
+        projectName: node.projectName,
+        requirement: node.requirementData!,
+        stageName: node.stageName!
+      });
+    }
+  };
 
   const loadLocation = async (location: Location) => {
     setLoading(true);
@@ -147,25 +299,20 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   const loadProjectLocation = async (location: Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>) => {
     const api = createApiClient(connection);
     
-    const [requirementRes, todoRes, issueRes] = await Promise.all([
+    const [requirementRes, todoRes] = await Promise.all([
       api.get(`/api/projects/${location.projectId}/requirements`),
-      api.get(`/api/projects/${location.projectId}/todos`),
-      api.get(`/api/issues?projectId=${location.projectId}`)
+      api.get(`/api/projects/${location.projectId}/todos`)
     ]);
     
     if (requirementRes.data?.success === false) throw new Error(requirementRes.data.error);
     if (todoRes.data?.success === false) throw new Error(todoRes.data.error);
-    if (issueRes.data?.success === false) throw new Error(issueRes.data.error);
     
-    const reqs = (requirementRes.data?.data || []).map(normalizeRequirement);
-    setRequirements(reqs);
     setTodos((todoRes.data?.data || []).map(normalizeStageTodo));
-    setAllIssues(issueRes.data?.data || []);
     
-    await loadDocs(location.projectId, reqs, location);
+    await loadDocs(location.projectId, location);
   };
 
-  const loadDocs = async (projectId: string, _reqs: Requirement[], location: Location) => {
+  const loadDocs = async (projectId: string, location: Location) => {
     const api = createApiClient(connection);
     
     if (location.type === 'global' || location.type === 'project') {
@@ -198,9 +345,10 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
 
   const loadMessages = async () => {
     const api = createApiClient(connection);
-    const res = await api.get('/api/messages');
+    const res = await api.get('/api/notifications');
     if (res.data?.success === false) throw new Error(res.data.error);
-    setMessages(res.data?.data || []);
+    const rawMessages = res.data?.data || [];
+    setMessages(rawMessages.map((raw: any) => normalizeAppNotification(raw)));
   };
 
   const loadAllIssues = async () => {
@@ -248,8 +396,8 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           itemType: 'issue'
         });
       });
-    } else     if (location.type === 'project') {
-      // Show 全局文档 folder
+    } else if (location.type === 'project') {
+      // Show folders: 全局文档 and requirements
       files.push({
         id: 'global',
         name: '全局文档',
@@ -260,8 +408,8 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
         itemType: 'folder'
       });
       
-      // Show requirements as folders
-      requirements.forEach((req) => {
+      const reqs = projectRequirements[location.projectId] || [];
+      reqs.forEach((req) => {
         files.push({
           id: `req-${req.id}`,
           name: req.title,
@@ -273,40 +421,35 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
         });
       });
     } else if (location.type === 'global') {
-      const globalCompleted = allDocs.filter(
-        (doc) => !doc.requirementId && doc.version && doc.version.status === 'completed'
-      );
-      globalCompleted.forEach((doc) => {
+      // Show global docs
+      allDocs.filter(doc => !doc.requirementId).forEach((doc) => {
         files.push({
-          id: `completed-${doc.id}`,
+          id: `doc-${doc.id}`,
           name: doc.title,
           kind: '已完成',
-          modified: formatTime(doc.version?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.version?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'completed'
         });
       });
       
-      const globalDrafts = allDrafts.filter((doc) => !doc.requirementId);
-      globalDrafts.forEach((doc) => {
+      allDrafts.filter(doc => !doc.requirementId).forEach((doc) => {
         files.push({
           id: `draft-${doc.id}`,
           name: doc.title,
           kind: '草稿',
-          modified: formatTime(doc.draft?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.draft?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'draft'
         });
       });
     } else if (location.type === 'requirement') {
-      const reqId = location.requirement.id;
-      
       // Show stages as folders
       location.requirement.stages.forEach((stage) => {
         files.push({
-          id: `stage-${reqId}-${stage.name}`,
+          id: `stage-${location.requirement.id}-${stage.name}`,
           name: stage.name,
           kind: '阶段',
           modified: '-',
@@ -316,63 +459,57 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
         });
       });
       
-      // Show docs not assigned to stages
-      const reqCompleted = allDocs.filter(
-        (doc) => doc.requirementId === reqId && !doc.stage && doc.version && doc.version.status === 'completed'
-      );
-      reqCompleted.forEach((doc) => {
+      // Show requirement docs not specific to a stage
+      allDocs.filter(doc => doc.requirementId === location.requirement.id && !doc.stage).forEach((doc) => {
         files.push({
-          id: `completed-${doc.id}`,
+          id: `doc-${doc.id}`,
           name: doc.title,
           kind: '已完成',
-          modified: formatTime(doc.version?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.version?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'completed'
         });
       });
       
-      const reqDrafts = allDrafts.filter((doc) => doc.requirementId === reqId && !doc.stage);
-      reqDrafts.forEach((doc) => {
+      allDrafts.filter(doc => doc.requirementId === location.requirement.id && !doc.stage).forEach((doc) => {
         files.push({
           id: `draft-${doc.id}`,
           name: doc.title,
           kind: '草稿',
-          modified: formatTime(doc.draft?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.draft?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'draft'
         });
       });
     } else if (location.type === 'stage') {
-      const reqId = location.requirement.id;
-      const stageName = location.stageName;
-      
-      const stageCompleted = allDocs.filter(
-        (doc) => doc.requirementId === reqId && doc.stage === stageName && doc.version && doc.version.status === 'completed'
-      );
-      stageCompleted.forEach((doc) => {
+      // Show stage docs
+      allDocs.filter(doc => 
+        doc.requirementId === location.requirement.id && 
+        doc.stage === location.stageName
+      ).forEach((doc) => {
         files.push({
-          id: `completed-${doc.id}`,
+          id: `doc-${doc.id}`,
           name: doc.title,
           kind: '已完成',
-          modified: formatTime(doc.version?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.version?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'completed'
         });
       });
       
-      const stageDrafts = allDrafts.filter(
-        (doc) => doc.requirementId === reqId && doc.stage === stageName
-      );
-      stageDrafts.forEach((doc) => {
+      allDrafts.filter(doc => 
+        doc.requirementId === location.requirement.id && 
+        doc.stage === location.stageName
+      ).forEach((doc) => {
         files.push({
           id: `draft-${doc.id}`,
           name: doc.title,
           kind: '草稿',
-          modified: formatTime(doc.draft?.updatedAt || doc.updatedAt),
-          author: doc.role || '-',
+          modified: formatTime(doc.draft?.createdAt || null),
+          author: doc.authorId || '-',
           data: doc,
           itemType: 'draft'
         });
@@ -381,6 +518,11 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     
     return files;
   };
+
+  const filteredFiles = getFilesForLocation(currentLocation).filter(file => {
+    if (!searchQuery) return true;
+    return file.name.toLowerCase().includes(searchQuery.toLowerCase());
+  });
 
   const handleFileDoubleClick = (file: FileItem) => {
     if (!currentLocation) return;
@@ -541,13 +683,13 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
 
   const copyAIPrompt = (file: FileItem) => {
     const path = getDocumentPath(currentLocation!, file.name);
-    let content = `文档路径: ${path}\n\n`;
+    let content = `文档路径: 「${path}」\n\n`;
     
     if (file.itemType === 'completed') {
       const doc = file.data as VersionedDocument;
       const body = doc.version?.body || '';
       const format = detectFormat(doc.title, body);
-      content += `如何读取: 已完成文档，格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
+      content += `如何阅读本文档: 已完成文档，格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
       if (doc.role) content += `角色: ${doc.role}\n`;
       if (doc.stage) content += `阶段: ${doc.stage}\n`;
       if (doc.version) {
@@ -559,7 +701,7 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
       const doc = file.data as VersionedDocument;
       const body = doc.draft?.body || '';
       const format = detectFormat(doc.title, body);
-      content += `如何读取: 草稿（未发布），格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
+      content += `如何阅读本文档: 草稿（未发布），格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
       if (doc.role) content += `角色: ${doc.role}\n`;
       if (doc.stage) content += `阶段: ${doc.stage}\n`;
       if (doc.draft) {
@@ -569,13 +711,13 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
       }
     } else if (file.itemType === 'issue') {
       const issue = file.data as Issue;
-      content += `如何读取: 问题，纯文本\n`;
+      content += `如何阅读本文档: 问题，纯文本格式\n`;
       content += `优先级: ${issue.priority}\n`;
       content += `状态: ${issue.status}\n`;
       content += `\n描述:\n${issue.description}`;
     } else if (file.itemType === 'message') {
       const msg = file.data as AppNotification;
-      content += `如何读取: ${msg.kind === 'publish' ? '发布' : '提醒'}消息\n`;
+      content += `如何阅读本文档: ${msg.kind === 'publish' ? '发布' : '提醒'}消息，纯文本格式\n`;
       content += `作者: ${msg.authorName}\n`;
       content += `\n内容:\n${msg.summary}`;
     }
@@ -601,75 +743,126 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     return 'text';
   }
 
-  const allFiles = getFilesForLocation(currentLocation);
-  const files = searchQuery
-    ? allFiles.filter((file) => file.name.toLowerCase().includes(searchQuery.toLowerCase()))
-    : allFiles;
+  const renderTreeNode = (node: TreeNode, depth: number = 0): JSX.Element => {
+    const hasChildren = node.children.length > 0 || node.type === 'project';
+    const isSelected = currentLocation &&
+      ((node.type === 'project' && currentLocation.type === 'project' && currentLocation.projectId === node.projectId) ||
+       (node.type === 'global' && currentLocation.type === 'global' && currentLocation.projectId === node.projectId) ||
+       (node.type === 'requirement' && currentLocation.type === 'requirement' && currentLocation.requirement?.id === node.requirementData?.id) ||
+       (node.type === 'stage' && currentLocation.type === 'stage' && currentLocation.requirement?.id === node.requirementData?.id && currentLocation.stageName === node.stageName));
+    
+    return (
+      <div key={node.id} className="tree-node-container">
+        <div
+          className={`tree-node ${isSelected ? 'selected' : ''}`}
+          style={{ paddingLeft: `${depth * 16 + 8}px` }}
+          onClick={() => selectNode(node)}
+        >
+          {hasChildren && (
+            <span
+              className="tree-disclosure"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleNode(node.id);
+              }}
+            >
+              {node.expanded ? '▾' : '▸'}
+            </span>
+          )}
+          {!hasChildren && <span className="tree-disclosure tree-disclosure-spacer"></span>}
+          <span className="tree-label">{node.label}</span>
+        </div>
+        {node.expanded && node.children.map(child => renderTreeNode(child, depth + 1))}
+      </div>
+    );
+  };
 
   return (
-    <div className="file-manager-container">
-      <ErrorBanner message={error} />
+    <div className="file-manager-root">
+      {error && <ErrorBanner message={error} />}
       
+      {/* Top toolbar */}
       <div className="file-manager-toolbar">
-        <div className="file-manager-breadcrumb">
-          {currentLocation ? getDocumentPath(currentLocation) : '选择位置'}
+        <div className="toolbar-left">
+          {/* Team switcher */}
+          <select
+            className="team-switcher"
+            value={connection.id}
+            onChange={(e) => {
+              const conn = connections.find(c => c.id === e.target.value);
+              if (conn) setActiveConnection(conn.id);
+            }}
+          >
+            {connections.map((conn) => (
+              <option key={conn.id} value={conn.id}>
+                {conn.teamName || conn.userName || conn.serverUrl}
+              </option>
+            ))}
+          </select>
         </div>
-        <div className="file-manager-toolbar-actions">
+        
+        <div className="toolbar-center">
+          <button
+            className={`toolbar-button ${topView === 'files' ? 'active' : ''}`}
+            onClick={() => setTopView('files')}
+          >
+            文件
+          </button>
+          <button
+            className={`toolbar-button ${topView === 'messages' ? 'active' : ''}`}
+            onClick={() => setTopView('messages')}
+          >
+            消息
+          </button>
+          <button
+            className={`toolbar-button ${topView === 'issues' ? 'active' : ''}`}
+            onClick={() => setTopView('issues')}
+          >
+            问题
+          </button>
+          <button
+            className={`toolbar-button ${topView === 'settings' ? 'active' : ''}`}
+            onClick={() => setTopView('settings')}
+          >
+            设置
+          </button>
+        </div>
+        
+        <div className="toolbar-right">
           <input
             type="text"
-            placeholder="搜索"
-            className="file-manager-search"
+            className="toolbar-search"
+            placeholder="搜索..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
         </div>
       </div>
 
-      <div className="file-manager-panes">
-        <div className="file-manager-sidebar">
-          <div className="sidebar-section">
-            <div className="sidebar-section-title">位置</div>
-            <div
-              className={`sidebar-item ${currentLocation?.type === 'messages' ? 'active' : ''}`}
-              onClick={() => setCurrentLocation({ type: 'messages' })}
-            >
-              消息
+      <div className="file-manager-body">
+        {/* Left tree sidebar */}
+        {topView === 'files' && (
+          <div className="file-manager-tree">
+            <div className="tree-header">项目组</div>
+            <div className="tree-content">
+              {treeNodes.map(node => renderTreeNode(node))}
             </div>
-            <div
-              className={`sidebar-item ${currentLocation?.type === 'issues' ? 'active' : ''}`}
-              onClick={() => setCurrentLocation({ type: 'issues' })}
-            >
-              问题
-            </div>
-            <div
-              className={`sidebar-item ${currentLocation?.type === 'settings' ? 'active' : ''}`}
-              onClick={() => setCurrentLocation({ type: 'settings' })}
-            >
-              设置
-            </div>
+          </div>
+        )}
+
+        {/* Middle file list */}
+        <div className="file-manager-list">
+          <div className="file-manager-breadcrumb">
+            {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
           </div>
           
-          <div className="sidebar-section">
-            <div className="sidebar-section-title">项目组</div>
-            {projects.map((project) => (
-              <div
-                key={project.id}
-                className={`sidebar-item ${currentLocation?.type === 'project' && currentLocation.projectId === project.id ? 'active' : ''}`}
-                onClick={() => setCurrentLocation({ type: 'project', projectId: project.id, projectName: project.name })}
-              >
-                {project.name}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="file-manager-file-list">
-          <div className="file-manager-file-header">
+          <div className="file-manager-file-list-header">
             <div className="file-manager-file-col-name">名称</div>
             <div className="file-manager-file-col-kind">种类</div>
             <div className="file-manager-file-col-modified">修改时间</div>
             <div className="file-manager-file-col-author">作者</div>
           </div>
+          
           <div
             className="file-manager-file-list-body"
             onContextMenu={(e) => {
@@ -680,10 +873,10 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
             }}
           >
             {loading && <div className="loading">加载中...</div>}
-            {!loading && files.length === 0 && currentLocation?.type !== 'settings' && (
+            {!loading && filteredFiles.length === 0 && currentLocation?.type !== 'settings' && (
               <div className="file-manager-empty">此位置为空</div>
             )}
-            {!loading && files.map((file) => (
+            {!loading && filteredFiles.map((file) => (
               <div
                 key={file.id}
                 className={`file-manager-file-row ${selectedFile?.id === file.id ? 'selected' : ''}`}
@@ -720,6 +913,7 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           </div>
         </div>
 
+        {/* Right preview pane */}
         <div className="file-manager-preview">
           {currentLocation?.type === 'settings' ? (
             <div className="settings-container">
@@ -748,32 +942,47 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
           onClose={() => setContextMenu(null)}
           items={
             contextMenu.item
-              ? [
-                  {
-                    label: '复制 AI 提示词',
-                    onClick: () => {
-                      if (contextMenu.item) copyAIPrompt(contextMenu.item);
-                      setContextMenu(null);
+              ? contextMenu.item.itemType === 'folder'
+                ? [
+                    {
+                      label: '打开',
+                      onClick: () => {
+                        if (contextMenu.item) handleFileDoubleClick(contextMenu.item);
+                        setContextMenu(null);
+                      }
                     },
-                    disabled: contextMenu.item.itemType === 'folder'
-                  },
-                  {
-                    label: '重命名',
-                    onClick: () => {
-                      if (contextMenu.item) handleRename(contextMenu.item);
-                      setContextMenu(null);
+                    {
+                      label: '新建文档',
+                      onClick: () => {
+                        setContextMenu(null);
+                        void handleNew();
+                      },
+                      disabled: contextMenu.item.id !== 'global' && contextMenu.item.kind !== '需求' && contextMenu.item.kind !== '阶段'
+                    }
+                  ]
+                : [
+                    {
+                      label: '复制 AI 提示词',
+                      onClick: () => {
+                        if (contextMenu.item) copyAIPrompt(contextMenu.item);
+                        setContextMenu(null);
+                      }
                     },
-                    disabled: contextMenu.item.itemType === 'folder'
-                  },
-                  {
-                    label: '删除',
-                    onClick: () => {
-                      if (contextMenu.item) void handleDelete(contextMenu.item);
-                      setContextMenu(null);
+                    {
+                      label: '重命名',
+                      onClick: () => {
+                        if (contextMenu.item) handleRename(contextMenu.item);
+                        setContextMenu(null);
+                      }
                     },
-                    disabled: contextMenu.item.itemType === 'folder'
-                  }
-                ]
+                    {
+                      label: '删除',
+                      onClick: () => {
+                        if (contextMenu.item) void handleDelete(contextMenu.item);
+                        setContextMenu(null);
+                      }
+                    }
+                  ]
               : [
                   {
                     label: '新建文档',
