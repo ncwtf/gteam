@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { normalizeRequirementStages, publishFieldsRejected } from '@gteam/shared';
+import { isBlankPublishField, normalizeRequirementStages, publishFieldsRejected } from '@gteam/shared';
 import { getClient, query } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
@@ -274,6 +274,16 @@ router.post('/:documentId/publish', async (req, res) => {
       return res.status(403).json({ success: false, error: '只有作者或项目组管理员可以发布' });
     }
 
+    const summary = textField(req.body, 'summary');
+    const body = textField(req.body, 'body');
+    const unverified = textField(req.body, 'unverified');
+    const needsConfirmation = textField(req.body, 'needsConfirmation', 'needs_confirmation');
+    // 请求里已经有空字段或占位时，先拒绝。此时还没开始事务，不会写已完成版本。
+    if ((unverified.set && isBlankPublishField(unverified.value))
+      || (needsConfirmation.set && isBlankPublishField(needsConfirmation.value))) {
+      return res.status(400).json({ success: false, error: '没验证什么和需要确认的点需要填写' });
+    }
+
     await client.query('BEGIN');
     await abandonStaleDrafts(client);
     await client.query(
@@ -287,10 +297,6 @@ router.post('/:documentId/publish', async (req, res) => {
       return res.status(400).json({ success: false, error: '没有可发布的草稿' });
     }
 
-    const summary = textField(req.body, 'summary');
-    const body = textField(req.body, 'body');
-    const unverified = textField(req.body, 'unverified');
-    const needsConfirmation = textField(req.body, 'needsConfirmation', 'needs_confirmation');
     const resolvedUnverified = unverified.set ? unverified.value : draft.unverified;
     const resolvedNeeds = needsConfirmation.set ? needsConfirmation.value : draft.needs_confirmation;
     if (publishFieldsRejected(resolvedUnverified, resolvedNeeds)) {

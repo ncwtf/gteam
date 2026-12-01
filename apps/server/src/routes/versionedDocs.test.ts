@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import { query, getClient } from '../db';
 import { setupRoutes } from './index';
+import { broadcastEvent, pushToUsers } from '../websocket';
 
 jest.mock('../db', () => ({
   query: jest.fn(),
@@ -22,6 +23,7 @@ const USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OTHER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const BACKEND = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const OUTSIDER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const READER = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const TEAM = '22222222-2222-4222-8222-222222222222';
 const PROJECT = '11111111-1111-4111-8111-111111111111';
 const MISSING = '99999999-9999-4999-8999-999999999999';
@@ -30,6 +32,7 @@ const token = jwt.sign({ userId: USER, email: 'owner@example.com' }, 'dev-secret
 const otherToken = jwt.sign({ userId: OTHER, email: 'other@example.com' }, 'dev-secret-change-in-production');
 const backendToken = jwt.sign({ userId: BACKEND, email: 'backend@example.com' }, 'dev-secret-change-in-production');
 const outsiderToken = jwt.sign({ userId: OUTSIDER, email: 'out@example.com' }, 'dev-secret-change-in-production');
+const readerToken = jwt.sign({ userId: READER, email: 'reader@example.com' }, 'dev-secret-change-in-production');
 
 type Row = Record<string, any>;
 
@@ -1041,5 +1044,238 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(again.status).toBe(200);
     expect(again.body.data.draft.status).toBe('drafting');
     expect(db.versions.filter((row) => row.document_id === documentId && row.status === 'drafting')).toHaveLength(1);
+  });
+});
+
+function publishSideEffects() {
+  return {
+    versions: db.versions.map((row) => ({
+      id: row.id,
+      documentId: row.document_id,
+      version: row.version,
+      status: row.status
+    })),
+    messages: db.messages.length,
+    notifications: db.notifications.length,
+    todos: db.todos.map((row) => ({
+      id: row.id,
+      stage: row.stage,
+      role: row.role,
+      status: row.status,
+      sourceVersionId: row.source_version_id
+    }))
+  };
+}
+
+async function expectPublishRejected(documentId: string, body: Record<string, unknown>) {
+  const before = publishSideEffects();
+  const pushes = (pushToUsers as jest.Mock).mock.calls.length;
+  const broadcasts = (broadcastEvent as jest.Mock).mock.calls.length;
+  const res = await call('POST', `/api/docs/${documentId}/publish`, body, token);
+  expect(res.status).toBe(400);
+  expect(res.body).toEqual({ success: false, error: '没验证什么和需要确认的点需要填写' });
+  expect(publishSideEffects()).toEqual(before);
+  expect((pushToUsers as jest.Mock).mock.calls.length).toBe(pushes);
+  expect((broadcastEvent as jest.Mock).mock.calls.length).toBe(broadcasts);
+}
+
+function expectNoDraft(list: { status: number; body: any }, documentId: string, draftId: string, published: boolean) {
+  expect(list.status).toBe(200);
+  const docs = list.body.data as any[];
+  const blob = JSON.stringify(docs);
+  expect(blob).not.toContain(draftId);
+  expect(blob).not.toContain('drafting');
+  const doc = docs.find((item) => item.id === documentId);
+  if (!published) {
+    expect(doc).toBeUndefined();
+    return;
+  }
+  expect(doc.version.status).toBe('completed');
+  expect(doc.version.id).not.toBe(draftId);
+  expect(doc.draft).toBeUndefined();
+}
+
+describe('SPEC 第 13 节完成标准', () => {
+  it('产品发布后订阅者收到提醒，UI 看到指向该版本的待办，默认列表没有草稿；空或占位不能发布', async () => {
+    db.members.push({ team_id: TEAM, user_id: READER, is_admin: false, role: '测试' });
+    db.users.push({ id: READER, name: '阅读同学' });
+
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+    const otherRequirement = await createRequirement();
+    const otherRequirementId = otherRequirement.body.data.id as string;
+
+    expect((await call('POST', `/api/projects/${PROJECT}/subscriptions`, { targetUserId: USER }, otherToken)).status).toBe(200);
+    expect((await call('POST', `/api/projects/${PROJECT}/subscriptions`, { targetUserId: USER }, backendToken)).status).toBe(200);
+    expect((await call('POST', `/api/projects/${PROJECT}/subscriptions`, { targetUserId: USER }, token)).status).toBe(200);
+    expect((await call('POST', `/api/projects/${PROJECT}/subscriptions`, {
+      targetUserId: USER,
+      requirementId: otherRequirementId
+    }, readerToken)).status).toBe(200);
+
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: '产品原型',
+      title: '原型说明'
+    }, token);
+    expect(draft.status).toBe(200);
+    const documentId = draft.body.data.id as string;
+    const draftId = draft.body.data.draft.id as string;
+    expect(draft.body.data.draft.status).toBe('drafting');
+
+    const listPath = `/api/projects/${PROJECT}/docs?scope=requirement&requirementId=${requirementId}`;
+    const stagePath = `${listPath}&stage=${encodeURIComponent('产品原型')}`;
+    for (const auth of [otherToken, backendToken, readerToken, token]) {
+      expectNoDraft(await call('GET', listPath, undefined, auth), documentId, draftId, false);
+      expectNoDraft(await call('GET', stagePath, undefined, auth), documentId, draftId, false);
+    }
+    const uiWithFlag = await call('GET', `${listPath}&includeDrafts=1`, undefined, otherToken);
+    expectNoDraft(uiWithFlag, documentId, draftId, false);
+    const hiddenRead = await call('GET', `/api/docs/${documentId}`, undefined, otherToken);
+    expect(hiddenRead.status).toBe(404);
+
+    const denied = await call('POST', `/api/docs/${documentId}/publish`, {
+      unverified: '无',
+      needsConfirmation: 'TODO'
+    }, otherToken);
+    expect(denied.status).toBe(403);
+    expect(db.versions.some((row) => row.status === 'completed')).toBe(false);
+    expect(db.messages).toHaveLength(0);
+    expect(db.todos).toHaveLength(0);
+
+    const rejected = [
+      {},
+      { unverified: '', needsConfirmation: '' },
+      { unverified: '   ', needsConfirmation: '请确认接口字段' },
+      { unverified: '没有跑端到端', needsConfirmation: '\n\t' },
+      { unverified: null, needsConfirmation: '请确认接口字段' },
+      { unverified: '无', needsConfirmation: '请确认接口字段' },
+      { unverified: '没有跑端到端', needsConfirmation: '无' },
+      { unverified: 'TODO', needsConfirmation: '请确认接口字段' },
+      { unverified: '没有跑端到端', needsConfirmation: 'TODO' },
+      { unverified: 'todo', needsConfirmation: '请确认接口字段' },
+      { unverified: '待填写', needsConfirmation: '请确认接口字段' },
+      { unverified: '没有跑端到端', needsConfirmation: '待填写' },
+      { unverified: '无。', needsConfirmation: '请确认接口字段' },
+      { unverified: '（无）', needsConfirmation: '请确认接口字段' },
+      { unverified: '「TODO」', needsConfirmation: '请确认接口字段' },
+      { unverified: '- 待填写', needsConfirmation: '请确认接口字段' },
+      { unverified: '1. 待填写', needsConfirmation: '请确认接口字段' },
+      { unverified: '无、TODO', needsConfirmation: '待填写。' },
+      { unverified: '没有跑端到端', needs_confirmation: '待填写' }
+    ];
+    for (const body of rejected) {
+      await expectPublishRejected(documentId, body);
+    }
+
+    const patched = await call('PATCH', `/api/docs/${documentId}`, {
+      unverified: '（无）',
+      needsConfirmation: '「待填写」'
+    }, token);
+    expect(patched.status).toBe(200);
+    await expectPublishRejected(documentId, {});
+    expect(db.versions.filter((row) => row.document_id === documentId)).toHaveLength(1);
+    expect(db.versions[0].status).toBe('drafting');
+
+    const pushesBefore = (pushToUsers as jest.Mock).mock.calls.length;
+    const broadcastsBefore = (broadcastEvent as jest.Mock).mock.calls.length;
+    const published = await call('POST', `/api/docs/${documentId}/publish`, {
+      summary: '原型第一版',
+      unverified: '没有跑端到端，暂无阻塞',
+      needsConfirmation: '还有 TODO 要补登录态'
+    }, token);
+    expect(published.status).toBe(200);
+    const version = published.body.data.version;
+    expect(version).toMatchObject({
+      status: 'completed',
+      summary: '原型第一版',
+      unverified: '没有跑端到端，暂无阻塞',
+      needsConfirmation: '还有 TODO 要补登录态'
+    });
+    expect(version.id).not.toBe(draftId);
+    expect(db.versions.find((row) => row.id === draftId)?.status).toBe('drafting');
+    expect(db.versions.filter((row) => row.status === 'completed')).toHaveLength(1);
+    expect(db.messages).toHaveLength(1);
+    expect(db.messages[0].kind).toBe('publish');
+    expect(db.messages[0].document_version_id).toBe(version.id);
+    expect(db.notifications.map((row) => row.user_id).sort()).toEqual([BACKEND, OTHER].sort());
+    expect(db.notifications.some((row) => row.user_id === USER || row.user_id === READER)).toBe(false);
+
+    for (const auth of [otherToken, backendToken]) {
+      const notes = await call('GET', '/api/notifications', undefined, auth);
+      expect(notes.status).toBe(200);
+      expect(notes.body.data).toHaveLength(1);
+      expect(notes.body.data[0]).toMatchObject({
+        kind: 'publish',
+        authorName: '产品同学',
+        requirementTitle: '现代企业制度',
+        stage: '产品原型',
+        documentVersionId: version.id,
+        readAt: null
+      });
+    }
+    expect((await call('GET', '/api/notifications', undefined, token)).body.data).toEqual([]);
+    expect((await call('GET', '/api/notifications', undefined, readerToken)).body.data).toEqual([]);
+
+    const pushes = (pushToUsers as jest.Mock).mock.calls.slice(pushesBefore);
+    expect(pushes).toHaveLength(2);
+    const byUser = new Map(pushes.map((item) => [item[0][0], item[1]]));
+    expect([...byUser.keys()].sort()).toEqual([BACKEND, OTHER].sort());
+    for (const [userId, event] of byUser) {
+      expect(event.type).toBe('notification.created');
+      expect(event.payload.kind).toBe('publish');
+      expect(event.payload.authorName).toBe('产品同学');
+      expect(event.payload.notificationId).toBe(db.notifications.find((row) => row.user_id === userId)?.id);
+    }
+    const broadcasts = (broadcastEvent as jest.Mock).mock.calls.slice(broadcastsBefore);
+    expect(broadcasts.map((item) => item[0].type)).toEqual(['document.published']);
+
+    const uiTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(uiTodos.status).toBe(200);
+    expect(uiTodos.body.data).toHaveLength(1);
+    expect(uiTodos.body.data[0]).toMatchObject({
+      requirementId,
+      stage: 'UI设计',
+      role: 'UI',
+      status: 'open',
+      sourceVersionId: version.id,
+      sourceDocumentId: documentId,
+      sourceDocumentTitle: '原型说明',
+      sourceVersion: version.version,
+      sourceSummary: '原型第一版',
+      sourceStatus: 'completed'
+    });
+    expect((await call('GET', `/api/projects/${PROJECT}/todos`, undefined, token)).body.data).toEqual([]);
+    expect((await call('GET', `/api/projects/${PROJECT}/todos`, undefined, backendToken)).body.data).toEqual([]);
+    expect((await call('GET', `/api/projects/${PROJECT}/todos`, undefined, readerToken)).body.data).toEqual([]);
+
+    for (const auth of [otherToken, backendToken, readerToken, token]) {
+      expectNoDraft(await call('GET', listPath, undefined, auth), documentId, draftId, true);
+      expectNoDraft(await call('GET', stagePath, undefined, auth), documentId, draftId, true);
+    }
+    expectNoDraft(await call('GET', `${listPath}&includeDrafts=1`, undefined, otherToken), documentId, draftId, true);
+    const uiRead = await call('GET', `/api/docs/${documentId}`, undefined, otherToken);
+    expect(uiRead.status).toBe(200);
+    expect(uiRead.body.data.version.id).toBe(version.id);
+    expect(uiRead.body.data.draft).toBeUndefined();
+    expect((await call('GET', `/api/docs/${documentId}?version=1`, undefined, otherToken)).status).toBe(404);
+
+    const againRejected = [
+      {},
+      { unverified: '无', needsConfirmation: '还有 TODO 要补登录态' },
+      { unverified: '没有跑端到端，暂无阻塞', needsConfirmation: 'TODO' },
+      { unverified: '待填写', needsConfirmation: '请确认接口字段' },
+      { unverified: '没有跑端到端', needs_confirmation: '无' }
+    ];
+    for (const body of againRejected) {
+      await expectPublishRejected(documentId, body);
+    }
+    expect(db.versions.filter((row) => row.status === 'completed').map((row) => row.id)).toEqual([version.id]);
+    expect(db.versions.some((row) => row.status === 'superseded')).toBe(false);
+    expect(db.todos).toHaveLength(1);
+    expect(db.todos[0]).toMatchObject({ status: 'open', role: 'UI', source_version_id: version.id });
+    expect(db.messages).toHaveLength(1);
+    expect(db.notifications).toHaveLength(2);
   });
 });
