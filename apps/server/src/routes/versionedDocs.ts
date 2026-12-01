@@ -7,6 +7,7 @@ import { loadProjectAccess, sendAccessError } from '../access';
 import { handoffTemplate } from '../handoffTemplate';
 import { currentDraft, isPublicStatus, latestCompleted, maySeeUnpublished } from '../publishStatus';
 import { mapDocumentVersion, mapVersionedDocument } from '../serialize';
+import { recordStageTodosOnPublish } from '../stageTodos';
 
 const router = Router();
 
@@ -307,6 +308,11 @@ router.post('/:documentId/publish', async (req, res) => {
       ]
     );
     await client.query('UPDATE documents SET updated_at = CURRENT_TIMESTAMP WHERE id = $1', [document.id]);
+    await recordStageTodosOnPublish(client, {
+      requirementId: document.requirement_id ?? null,
+      stage: document.stage ?? null,
+      sourceVersionId: inserted.rows[0].id
+    });
     await client.query('COMMIT');
 
     res.json({ success: true, data: mapVersionedDocument(document, inserted.rows[0]) });

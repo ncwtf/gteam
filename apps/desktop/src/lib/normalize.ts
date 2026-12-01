@@ -6,6 +6,7 @@ import {
   Project,
   ProjectRepo,
   Requirement,
+  StageTodo,
   VersionedDocument,
   normalizeRequirementStages
 } from '@gteam/shared';
@@ -122,6 +123,23 @@ export function normalizeVersionedDocument(raw: any): VersionedDocument {
     document.draft = normalizeDocumentVersion(raw.draft);
   }
   return document;
+}
+
+export function normalizeStageTodo(raw: any): StageTodo {
+  return {
+    id: String(raw?.id ?? ''),
+    requirementId: raw?.requirementId ?? raw?.requirement_id ?? '',
+    requirementTitle: raw?.requirementTitle ?? raw?.requirement_title ?? '',
+    stage: raw?.stage ?? '',
+    role: raw?.role ?? '',
+    status: raw?.status === 'done' ? 'done' : 'open',
+    sourceVersionId: raw?.sourceVersionId ?? raw?.source_version_id ?? '',
+    sourceDocumentId: raw?.sourceDocumentId ?? raw?.source_document_id ?? '',
+    sourceDocumentTitle: raw?.sourceDocumentTitle ?? raw?.source_document_title ?? '',
+    sourceVersion: Number(raw?.sourceVersion ?? raw?.source_version_number ?? 0),
+    sourceSummary: raw?.sourceSummary ?? raw?.source_summary ?? null,
+    sourceStatus: raw?.sourceStatus ?? raw?.source_status ?? null
+  };
 }
 
 export function normalizeIssue(raw: any): Issue {

@@ -188,6 +188,24 @@ export interface VersionedDocument {
   draft?: DocumentVersion | null;
 }
 
+/** 阶段待办。只在某个阶段发布已完成版本后，由服务器写给下一阶段。 */
+export type StageTodoStatus = 'open' | 'done';
+
+export interface StageTodo {
+  id: string;
+  requirementId: string;
+  requirementTitle: string;
+  stage: string;
+  role: string;
+  status: StageTodoStatus;
+  sourceVersionId: string;
+  sourceDocumentId: string;
+  sourceDocumentTitle: string;
+  sourceVersion: number;
+  sourceSummary: string | null;
+  sourceStatus: string | null;
+}
+
 // ============ Git 进度 ============
 
 export interface GitProgress {

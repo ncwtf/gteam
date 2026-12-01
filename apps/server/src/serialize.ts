@@ -144,6 +144,23 @@ export function mapVersionedDocument(row: any, version: any | null, draft?: any 
   return document;
 }
 
+export function mapStageTodo(row: any) {
+  return {
+    id: row.id,
+    requirementId: row.requirementId ?? row.requirement_id,
+    requirementTitle: row.requirementTitle ?? row.requirement_title ?? '',
+    stage: row.stage,
+    role: row.role,
+    status: row.status,
+    sourceVersionId: row.sourceVersionId ?? row.source_version_id,
+    sourceDocumentId: row.sourceDocumentId ?? row.source_document_id,
+    sourceDocumentTitle: row.sourceDocumentTitle ?? row.source_document_title ?? '',
+    sourceVersion: Number(row.sourceVersion ?? row.source_version_number),
+    sourceSummary: row.sourceSummary ?? row.source_summary ?? null,
+    sourceStatus: row.sourceStatus ?? row.source_status ?? null
+  };
+}
+
 export function mapIssue(row: any) {
   return {
     id: row.id,

@@ -19,6 +19,7 @@ const mockQuery = query as jest.MockedFunction<typeof query>;
 
 const USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OTHER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const BACKEND = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const OUTSIDER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const TEAM = '22222222-2222-4222-8222-222222222222';
 const PROJECT = '11111111-1111-4111-8111-111111111111';
@@ -26,6 +27,7 @@ const MISSING = '99999999-9999-4999-8999-999999999999';
 
 const token = jwt.sign({ userId: USER, email: 'owner@example.com' }, 'dev-secret-change-in-production');
 const otherToken = jwt.sign({ userId: OTHER, email: 'other@example.com' }, 'dev-secret-change-in-production');
+const backendToken = jwt.sign({ userId: BACKEND, email: 'backend@example.com' }, 'dev-secret-change-in-production');
 const outsiderToken = jwt.sign({ userId: OUTSIDER, email: 'out@example.com' }, 'dev-secret-change-in-production');
 
 type Row = Record<string, any>;
@@ -36,19 +38,22 @@ const db = {
   requirements: [] as Row[],
   repos: [] as Row[],
   documents: [] as Row[],
-  versions: [] as Row[]
+  versions: [] as Row[],
+  todos: [] as Row[]
 };
 
 function resetDb() {
   db.projects = [{ id: PROJECT, team_id: TEAM, name: '苏商E家' }];
   db.members = [
     { team_id: TEAM, user_id: USER, is_admin: true, role: '产品' },
-    { team_id: TEAM, user_id: OTHER, is_admin: false, role: 'UI' }
+    { team_id: TEAM, user_id: OTHER, is_admin: false, role: 'UI' },
+    { team_id: TEAM, user_id: BACKEND, is_admin: false, role: '后端' }
   ];
   db.requirements = [];
   db.repos = [];
   db.documents = [];
   db.versions = [];
+  db.todos = [];
 }
 
 function insertVersion(text: string, params: any[] = []) {
@@ -144,6 +149,10 @@ async function interpret(sql: string, params: any[] = []) {
   if (text.startsWith('SELECT id FROM requirements')) {
     return { rows: db.requirements.filter((row) => row.id === params[0] && row.project_id === params[1]).map((row) => ({ id: row.id })) };
   }
+  if (text.startsWith('SELECT stages FROM requirements WHERE id')) {
+    const row = db.requirements.find((item) => item.id === params[0]);
+    return { rows: row ? [{ stages: row.stages }] : [] };
+  }
   if (text.startsWith('SELECT * FROM requirements WHERE id')) {
     return { rows: db.requirements.filter((row) => row.id === params[0] && row.project_id === params[1]) };
   }
@@ -157,6 +166,14 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: [row] };
   }
 
+  if (text.includes('SELECT v.id') && text.includes("v.status = 'completed'")) {
+    const hit = db.documents.some((doc) => (
+      doc.requirement_id === params[0]
+      && doc.stage === params[1]
+      && db.versions.some((version) => version.document_id === doc.id && version.status === 'completed')
+    ));
+    return { rows: hit ? [{ id: 'completed' }] : [] };
+  }
   if (text.includes('SELECT DISTINCT d.stage')) {
     const blocked = new Set<string>();
     for (const doc of db.documents) {
@@ -268,6 +285,80 @@ async function interpret(sql: string, params: any[] = []) {
     row.updated_at = new Date();
     return { rows: [{ ...row }] };
   }
+  if (text.startsWith('INSERT INTO stage_todos')) {
+    const row = {
+      id: randomUUID(),
+      requirement_id: params[0],
+      stage: params[1],
+      role: params[2],
+      source_version_id: params[3],
+      status: 'open',
+      created_at: new Date(),
+      updated_at: new Date()
+    };
+    db.todos.push(row);
+    return { rows: [row] };
+  }
+  if (text.startsWith('UPDATE stage_todos') && text.includes("status = 'done'")) {
+    for (const row of db.todos) {
+      if (row.requirement_id === params[0] && row.stage === params[1] && row.status === 'open') {
+        row.status = 'done';
+        row.updated_at = new Date();
+      }
+    }
+    return { rows: [] };
+  }
+  if (text.startsWith('UPDATE stage_todos') && text.includes('SET stage')) {
+    for (const row of db.todos) {
+      if (row.requirement_id === params[2] && row.stage === params[3]) {
+        row.stage = params[0];
+        row.role = params[1];
+        row.updated_at = new Date();
+      }
+    }
+    return { rows: [] };
+  }
+  if (text.startsWith('UPDATE stage_todos') && text.includes('SET role')) {
+    for (const row of db.todos) {
+      if (row.requirement_id === params[1] && row.stage === params[2]) {
+        row.role = params[0];
+        row.updated_at = new Date();
+      }
+    }
+    return { rows: [] };
+  }
+  if (text.startsWith('DELETE FROM stage_todos')) {
+    db.todos = db.todos.filter((row) => !(
+      row.requirement_id === params[0] && row.stage === params[1] && row.status === 'open'
+    ));
+    return { rows: [] };
+  }
+  if (text.includes('FROM stage_todos t')) {
+    const rows = db.todos
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => row.status === 'open' && row.role === params[1])
+      .filter(({ row }) => {
+        const requirement = db.requirements.find((item) => item.id === row.requirement_id);
+        return requirement && requirement.project_id === params[0];
+      })
+      .sort((a, b) => a.row.created_at - b.row.created_at || a.index - b.index)
+      .map(({ row }) => {
+        const requirement = db.requirements.find((item) => item.id === row.requirement_id);
+        const version = db.versions.find((item) => item.id === row.source_version_id);
+        const document = version ? db.documents.find((item) => item.id === version.document_id) : undefined;
+        return {
+          ...row,
+          requirement_title: requirement?.title ?? '',
+          source_version_number: version?.version ?? null,
+          source_summary: version?.summary ?? null,
+          source_status: version?.status ?? null,
+          source_document_id: version?.document_id ?? null,
+          source_document_title: document?.title ?? ''
+        };
+      });
+    return { rows };
+  }
+
   if (text.startsWith('UPDATE document_versions') && text.includes("status = 'superseded'")) {
     for (const row of db.versions) {
       if (row.document_id === params[0] && row.status === 'completed') {
@@ -565,5 +656,140 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(docs.body.data).toHaveLength(1);
     expect(docs.body.data[0].version.status).toBe('completed');
     expect(docs.body.data[0].draft).toBeUndefined();
+  });
+
+  it('发布后为下一阶段写入待办，本阶段发布后标成完成', async () => {
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+
+    const before = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(before.status).toBe(200);
+    expect(before.body.data).toEqual([]);
+
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: '产品原型',
+      title: '原型说明'
+    }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
+      summary: '第一版',
+      unverified: '无',
+      needsConfirmation: '待填写'
+    }, token);
+    expect(published.status).toBe(200);
+    const source = published.body.data.version;
+
+    const productTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, token);
+    expect(productTodos.body.data).toEqual([]);
+
+    const uiTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(uiTodos.body.data).toHaveLength(1);
+    expect(uiTodos.body.data[0]).toMatchObject({
+      requirementId,
+      requirementTitle: '现代企业制度',
+      stage: 'UI设计',
+      role: 'UI',
+      status: 'open',
+      sourceVersionId: source.id,
+      sourceDocumentId: draft.body.data.id,
+      sourceDocumentTitle: '原型说明',
+      sourceVersion: source.version,
+      sourceSummary: '第一版',
+      sourceStatus: 'completed'
+    });
+    expect(db.todos.some((row) => row.stage === '产品原型')).toBe(false);
+
+    const outsider = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, outsiderToken);
+    expect(outsider.status).toBe(403);
+    const missing = await call('GET', `/api/projects/${MISSING}/todos`, undefined, token);
+    expect(missing.status).toBe(404);
+
+    const globalDraft = await call('POST', '/api/docs', { projectId: PROJECT, title: '术语' }, token);
+    const globalPublished = await call('POST', `/api/docs/${globalDraft.body.data.id}/publish`, {
+      summary: '术语表',
+      unverified: '',
+      needsConfirmation: ''
+    }, token);
+    expect(globalPublished.status).toBe(200);
+    expect(db.todos).toHaveLength(1);
+
+    const uiDraft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: 'UI设计',
+      title: '界面'
+    }, token);
+    const uiPublished = await call('POST', `/api/docs/${uiDraft.body.data.id}/publish`, {
+      summary: '界面第一版'
+    }, token);
+    expect(uiPublished.status).toBe(200);
+    expect(db.todos.find((row) => row.stage === 'UI设计')?.status).toBe('done');
+    const uiAfter = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(uiAfter.body.data).toEqual([]);
+    const backendTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, backendToken);
+    expect(backendTodos.body.data).toHaveLength(1);
+    expect(backendTodos.body.data[0]).toMatchObject({
+      stage: '后端接口',
+      role: '后端',
+      status: 'open',
+      sourceVersionId: uiPublished.body.data.version.id,
+      sourceDocumentTitle: '界面',
+      sourceSummary: '界面第一版'
+    });
+  });
+
+  it('上一阶段没有已完成版本时，不为这一阶段产生待办', async () => {
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: 'UI设计',
+      title: '先做界面'
+    }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, { summary: '界面' }, token);
+    expect(published.status).toBe(200);
+    expect(db.todos.some((row) => row.stage === 'UI设计')).toBe(false);
+    expect(db.todos).toHaveLength(1);
+    expect(db.todos[0]).toMatchObject({ stage: '后端接口', role: '后端', status: 'open' });
+    const uiTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(uiTodos.body.data).toEqual([]);
+  });
+
+  it('阶段改名后待办跟着角色走，删掉阶段会清掉未完成待办', async () => {
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: '产品原型',
+      title: '原型'
+    }, token);
+    await call('POST', `/api/docs/${draft.body.data.id}/publish`, { summary: '原型' }, token);
+    expect(db.todos[0].stage).toBe('UI设计');
+
+    const renamed = await call('PUT', `/api/projects/${PROJECT}/requirements/${requirementId}`, {
+      stages: [
+        { name: '产品原型', role: '产品' },
+        { name: '界面', role: '交互', previousName: 'UI设计' },
+        { name: '后端接口', role: '后端' },
+        { name: '前端开发', role: '前端' }
+      ]
+    }, token);
+    expect(renamed.status).toBe(200);
+    expect(db.todos[0]).toMatchObject({ stage: '界面', role: '交互', status: 'open' });
+    const uiTodos = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
+    expect(uiTodos.body.data).toEqual([]);
+
+    const removed = await call('PUT', `/api/projects/${PROJECT}/requirements/${requirementId}`, {
+      stages: [
+        { name: '产品原型', role: '产品' },
+        { name: '后端接口', role: '后端' },
+        { name: '前端开发', role: '前端' }
+      ]
+    }, token);
+    expect(removed.status).toBe(200);
+    expect(db.todos.some((row) => row.status === 'open')).toBe(false);
   });
 });

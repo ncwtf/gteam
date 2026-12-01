@@ -240,6 +240,22 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_documents_requirement_id ON documents(requirement_id);
     `);
 
+    // 阶段待办独立成表，不和问题指派、消息混用。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS stage_todos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        requirement_id UUID NOT NULL REFERENCES requirements(id) ON DELETE CASCADE,
+        stage VARCHAR(255) NOT NULL,
+        role VARCHAR(255) NOT NULL,
+        source_version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL CHECK (status IN ('open', 'done')),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_requirement_id ON stage_todos(requirement_id);
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_role_status ON stage_todos(role, status);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

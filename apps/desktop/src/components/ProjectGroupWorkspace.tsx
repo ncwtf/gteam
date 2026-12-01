@@ -3,12 +3,13 @@ import {
   DEFAULT_REQUIREMENT_STAGES,
   Requirement,
   RequirementStage,
+  StageTodo,
   TeamConnection,
   VersionedDocument
 } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { normalizeProjectRepo, normalizeRequirement, normalizeVersionedDocument } from '../lib/normalize';
+import { normalizeProjectRepo, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
 import Modal from './Modal';
 
@@ -53,6 +54,12 @@ function stageRows(stages: RequirementStage[]): StageRow[] {
   }));
 }
 
+function sourceLabel(todo: StageTodo) {
+  const replaced = todo.sourceStatus === 'superseded' ? ' · 已被替换' : '';
+  const summary = todo.sourceSummary ? ` · ${todo.sourceSummary}` : '';
+  return `《${todo.sourceDocumentTitle}》版本 ${todo.sourceVersion}${replaced}${summary}`;
+}
+
 function rowsToPayload(rows: StageRow[]) {
   return rows.map((row) => {
     const name = row.name.trim();
@@ -77,20 +84,24 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
   const [showCreate, setShowCreate] = useState(false);
   const [draftForm, setDraftForm] = useState<DraftForm | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [todos, setTodos] = useState<StageTodo[]>([]);
 
   const loadHome = async () => {
     setLoading(true);
     setError('');
     try {
       const api = createApiClient(connection);
-      const [requirementRes, repoRes] = await Promise.all([
+      const [requirementRes, repoRes, todoRes] = await Promise.all([
         api.get(`/api/projects/${projectId}/requirements`),
-        api.get(`/api/projects/${projectId}/repos`)
+        api.get(`/api/projects/${projectId}/repos`),
+        api.get(`/api/projects/${projectId}/todos`)
       ]);
       if (requirementRes.data?.success === false) throw new Error(requirementRes.data.error || '加载需求失败');
       if (repoRes.data?.success === false) throw new Error(repoRes.data.error || '加载 Git 项目失败');
+      if (todoRes.data?.success === false) throw new Error(todoRes.data.error || '加载阶段待办失败');
       setRequirements((requirementRes.data?.data || []).map(normalizeRequirement));
       setRepos((repoRes.data?.data || []).map(normalizeProjectRepo));
+      setTodos((todoRes.data?.data || []).map(normalizeStageTodo));
     } catch (err) {
       setError(getApiErrorMessage(err, '加载项目组内容失败'));
     } finally {
@@ -130,6 +141,13 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
     setDrafts([]);
     void loadHome();
   }, [projectId, connection.id, connection.token]);
+
+  const loadTodos = async () => {
+    const api = createApiClient(connection);
+    const response = await api.get(`/api/projects/${projectId}/todos`);
+    if (response.data?.success === false) throw new Error(response.data.error || '加载阶段待办失败');
+    setTodos((response.data?.data || []).map(normalizeStageTodo));
+  };
 
   const openRequirement = (requirement: Requirement) => {
     setScreen({ kind: 'requirement', requirement });
@@ -229,6 +247,7 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
       setDraftForm(null);
       if (screen.kind === 'requirement') await loadDocs('requirement', screen.requirement.id);
       if (screen.kind === 'global') await loadDocs('global');
+      await loadTodos();
     } catch (err) {
       setError(getApiErrorMessage(err, '发布失败'));
     } finally {
@@ -243,6 +262,7 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
         <Home
           loading={loading}
           requirements={requirements}
+          todos={todos}
           repos={repos}
           connection={connection}
           projectId={projectId}
@@ -258,12 +278,14 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
           loading={loading}
           reading={reading}
           drafts={drafts}
+          todos={todos}
           onBack={backHome}
           onStartDraft={startDraft}
           onOpenDraft={openDraft}
           onRequirementUpdated={(requirement) => {
             setScreen({ kind: 'requirement', requirement });
             void loadDocs('requirement', requirement.id);
+            void loadTodos();
           }}
           connection={connection}
           projectId={projectId}
@@ -319,6 +341,7 @@ function ProjectGroupWorkspace({ projectId, connection }: ProjectGroupWorkspaceP
 function Home({
   loading,
   requirements,
+  todos,
   repos,
   connection,
   projectId,
@@ -329,6 +352,7 @@ function Home({
 }: {
   loading: boolean;
   requirements: Requirement[];
+  todos: StageTodo[];
   repos: { id: string; name: string; gitUrl: string }[];
   connection: TeamConnection;
   projectId: string;
@@ -393,6 +417,30 @@ function Home({
         </button>
       ))}
 
+      <h2 className="section-title">阶段待办</h2>
+      <p className="card-content" style={{ marginBottom: 12 }}>
+        只显示当前角色未完成的阶段待办。每条指向一份已发布的版本。
+      </p>
+      {todos.length === 0 ? (
+        <p className="card-content">当前角色没有未完成的阶段待办。</p>
+      ) : todos.map((todo) => {
+        const requirement = requirements.find((item) => item.id === todo.requirementId);
+        return (
+          <article key={todo.id} className="card">
+            <div className="card-title">{todo.requirementTitle}</div>
+            <p className="card-content">{todo.stage}（{todo.role}）· 未完成</p>
+            <p className="card-content">指向 {sourceLabel(todo)}</p>
+            {requirement && (
+              <div className="detail-actions">
+                <button type="button" className="btn btn-secondary" onClick={() => onOpenRequirement(requirement)}>
+                  打开需求
+                </button>
+              </div>
+            )}
+          </article>
+        );
+      })}
+
       <div className="header">
         <h2 className="section-title" style={{ margin: 0 }}>全局文档</h2>
         <button type="button" className="btn btn-secondary" onClick={onOpenGlobal}>打开全局文档</button>
@@ -430,6 +478,7 @@ function DocumentScreen({
   loading,
   reading,
   drafts,
+  todos,
   onBack,
   onStartDraft,
   onOpenDraft,
@@ -441,6 +490,7 @@ function DocumentScreen({
   loading: boolean;
   reading: VersionedDocument[];
   drafts: VersionedDocument[];
+  todos: StageTodo[];
   onBack: () => void;
   onStartDraft: (input: { title: string; requirementId?: string; stage?: string; documentId?: string }) => Promise<void>;
   onOpenDraft: (doc: VersionedDocument) => void;
@@ -558,6 +608,7 @@ function DocumentScreen({
           <StageCompleted
             docs={completedIn(stage.name)}
             drafts={drafts}
+            todos={todos}
             stage={stage.name}
             requirementId={requirement.id}
             onStartDraft={onStartDraft}
@@ -588,6 +639,7 @@ function DocumentScreen({
 function StageCompleted({
   docs,
   drafts,
+  todos,
   stage,
   requirementId,
   onStartDraft,
@@ -595,20 +647,29 @@ function StageCompleted({
 }: {
   docs: VersionedDocument[];
   drafts: VersionedDocument[];
+  todos: StageTodo[];
   stage: string;
   requirementId: string;
   onStartDraft: (input: { title: string; requirementId?: string; stage?: string; documentId?: string }) => Promise<void>;
   onOpenDraft: (doc: VersionedDocument) => void;
 }) {
   const [title, setTitle] = useState('');
+  const stageTodos = todos.filter((todo) => todo.requirementId === requirementId && todo.stage === stage);
   return (
     <div>
+      {stageTodos.map((todo) => (
+        <article key={todo.id} className="card">
+          <div className="card-title">阶段待办</div>
+          <p className="card-content">未完成 · 指向 {sourceLabel(todo)}</p>
+        </article>
+      ))}
       {docs.length === 0 && <p className="card-content">这一阶段还没有已完成文档。</p>}
       {docs.map((doc) => (
         <CompletedVersion
           key={doc.id}
           doc={doc}
           existingDraft={drafts.find((item) => item.id === doc.id)}
+          pointedHere={todos.some((todo) => todo.sourceDocumentId === doc.id && todo.sourceVersionId === doc.version?.id)}
           onStartDraft={onStartDraft}
           onOpenDraft={onOpenDraft}
         />
@@ -658,6 +719,7 @@ function GlobalCompleted({
           key={doc.id}
           doc={doc}
           existingDraft={drafts.find((item) => item.id === doc.id)}
+          pointedHere={false}
           onStartDraft={onStartDraft}
           onOpenDraft={onOpenDraft}
         />
@@ -690,11 +752,13 @@ function GlobalCompleted({
 function CompletedVersion({
   doc,
   existingDraft,
+  pointedHere,
   onStartDraft,
   onOpenDraft
 }: {
   doc: VersionedDocument;
   existingDraft?: VersionedDocument;
+  pointedHere: boolean;
   onStartDraft: (input: { title: string; documentId?: string }) => Promise<void>;
   onOpenDraft: (doc: VersionedDocument) => void;
 }) {
@@ -704,6 +768,7 @@ function CompletedVersion({
     <article className="card">
       <div className="card-title">{doc.title}</div>
       <p className="card-content">版本 {version.version} · 已完成 · 只读{doc.role ? ` · ${doc.role}` : ''}</p>
+      {pointedHere && <p className="card-content">有阶段待办指向这个版本。</p>}
       {version.summary && <p className="card-content">摘要：{version.summary}</p>}
       <div className="read-only-version">{version.body || '（正文为空）'}</div>
       {version.unverified && <p className="card-content" style={{ marginTop: 8 }}>没验证什么：{version.unverified}</p>}

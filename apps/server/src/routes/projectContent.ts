@@ -4,8 +4,9 @@ import { query, getClient } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
-import { mapProjectRepo, mapRequirement, mapVersionedDocument } from '../serialize';
+import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument } from '../serialize';
 import { parseStageInputs, planStageChange } from '../stages';
+import { syncStageTodoLabels } from '../stageTodos';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
 
 const router = Router();
@@ -126,6 +127,7 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
 
     let nextStages = normalizeRequirementStages(current.stages);
     let renames: { from: string; to: string }[] = [];
+    let deleted: string[] = [];
     if (rawStages !== undefined) {
       const parsed = parseStageInputs(rawStages);
       if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
@@ -148,6 +150,7 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
       }
       nextStages = plan.change.next;
       renames = plan.change.renames;
+      deleted = plan.change.deleted;
     }
 
     await client.query('BEGIN');
@@ -156,6 +159,9 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
         'UPDATE documents SET stage = $1, updated_at = CURRENT_TIMESTAMP WHERE requirement_id = $2 AND stage = $3',
         [rename.to, requirementId, rename.from]
       );
+    }
+    if (rawStages !== undefined) {
+      await syncStageTodoLabels(client, requirementId, renames, nextStages, deleted);
     }
     const updated = await client.query(
       `UPDATE requirements
@@ -178,6 +184,37 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
     res.status(500).json({ success: false, error: '更新需求失败' });
   } finally {
     client.release();
+  }
+});
+
+router.get('/:projectId/todos', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const role = access.access.role?.trim();
+    if (!role) {
+      return res.json({ success: true, data: [] });
+    }
+    const result = await query(
+      `SELECT t.id, t.requirement_id, t.stage, t.role, t.source_version_id, t.status,
+              r.title AS requirement_title,
+              v.version AS source_version_number,
+              v.summary AS source_summary,
+              v.status AS source_status,
+              v.document_id AS source_document_id,
+              d.title AS source_document_title
+       FROM stage_todos t
+       JOIN requirements r ON r.id = t.requirement_id
+       JOIN document_versions v ON v.id = t.source_version_id
+       JOIN documents d ON d.id = v.document_id
+       WHERE r.project_id = $1 AND t.status = 'open' AND t.role = $2
+       ORDER BY t.created_at ASC, t.id ASC`,
+      [access.access.projectId, role]
+    );
+    res.json({ success: true, data: result.rows.map(mapStageTodo) });
+  } catch (error) {
+    console.error('列出阶段待办错误:', error);
+    res.status(500).json({ success: false, error: '列出阶段待办失败' });
   }
 });
 
