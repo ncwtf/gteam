@@ -6,7 +6,7 @@ import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { handoffTemplate } from '../handoffTemplate';
 import { currentDraft, isPublicStatus, latestCompleted, maySeeUnpublished } from '../publishStatus';
-import { mapDocumentVersion, mapVersionedDocument } from '../serialize';
+import { insertedDocumentWithAuthorSql, mapDocumentVersion, mapVersionedDocument, versionedDocumentsSql } from '../serialize';
 import { recordStageTodosOnPublish } from '../stageTodos';
 import { emitPublishNotice, recordPublishMessage } from '../inbox';
 import { abandonStaleDrafts } from '../drafts';
@@ -33,7 +33,7 @@ function textField(body: any, ...keys: string[]): { set: boolean; value: string 
 
 async function loadVersionedDocument(documentId: string) {
   const result = await query(
-    'SELECT * FROM documents WHERE id = $1 AND author_id IS NOT NULL',
+    versionedDocumentsSql('WHERE d.id = $1 AND d.author_id IS NOT NULL'),
     [documentId]
   );
   return result.rows[0] || null;
@@ -136,9 +136,10 @@ router.post('/', async (req, res) => {
     }
 
     const created = await query(
-      `INSERT INTO documents (project_id, title, content, partition, owner_id, author_id, requirement_id, stage, role, metadata)
-       VALUES ($1, $2, NULL, NULL, $3, $3, $4, $5, $6, '{}'::jsonb)
-       RETURNING *`,
+      insertedDocumentWithAuthorSql(
+        `INSERT INTO documents (project_id, title, content, partition, owner_id, author_id, requirement_id, stage, role, metadata)
+         VALUES ($1, $2, NULL, NULL, $3, $3, $4, $5, $6, '{}'::jsonb)`
+      ),
       [access.access.projectId, String(title).trim(), userId, requirementId, stage, role]
     );
     const document = created.rows[0];

@@ -228,6 +228,7 @@ async function insertNotifications(db: Queryable, messageId: string, userIds: st
 
 export function emitPublishNotice(notice: PublishNotice, kind: 'publish' | 'note') {
   if (kind === 'publish') {
+    // 团队里其他在线成员仍收到 document.published。作者本人不收这条发布提醒。
     broadcastEvent({
       type: WSEventType.DocumentPublished,
       teamId: notice.teamId,
@@ -244,10 +245,13 @@ export function emitPublishNotice(notice: PublishNotice, kind: 'publish' | 'note
       },
       timestamp: new Date(),
       userId: notice.authorId
-    });
+    }, { excludeUserId: notice.authorId });
   }
-  if (notice.recipientIds.length === 0) return;
-  pushToUsers(notice.recipientIds, {
+  const recipientIds = kind === 'publish'
+    ? notice.recipientIds.filter((id) => id !== notice.authorId)
+    : notice.recipientIds;
+  if (recipientIds.length === 0) return;
+  pushToUsers(recipientIds, {
     type: WSEventType.NotificationCreated,
     teamId: notice.teamId,
     projectId: notice.projectId,

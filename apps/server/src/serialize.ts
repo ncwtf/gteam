@@ -125,6 +125,39 @@ export function mapDocumentVersion(row: any) {
   };
 }
 
+/** 只保留库里真实有的文本。空字符串不当成昵称或邮箱，也不用另一字段顶上。 */
+function knownText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text === '' ? null : text;
+}
+
+/**
+ * 版本化文档查询要关联 users。
+ * author_name 是昵称（users.name），author_email 是 users.email。
+ */
+export function versionedDocumentsSql(whereSql: string): string {
+  return `
+    SELECT d.*, u.name AS author_name, u.email AS author_email
+    FROM documents d
+    LEFT JOIN users u ON u.id = d.author_id
+    ${whereSql}
+  `;
+}
+
+/** INSERT ... RETURNING 不能直接带出用户表，插完再按 author_id 关联。 */
+export function insertedDocumentWithAuthorSql(insertSql: string): string {
+  return `
+    WITH inserted AS (
+      ${insertSql}
+      RETURNING *
+    )
+    SELECT inserted.*, u.name AS author_name, u.email AS author_email
+    FROM inserted
+    LEFT JOIN users u ON u.id = inserted.author_id
+  `;
+}
+
 export function mapVersionedDocument(row: any, version: any | null, draft?: any | null) {
   const document = {
     id: row.id,
@@ -132,6 +165,8 @@ export function mapVersionedDocument(row: any, version: any | null, draft?: any 
     requirementId: row.requirementId ?? row.requirement_id ?? null,
     stage: row.stage ?? null,
     authorId: row.authorId ?? row.author_id,
+    authorName: knownText(row.authorName ?? row.author_name),
+    authorEmail: knownText(row.authorEmail ?? row.author_email),
     role: row.role ?? null,
     title: row.title,
     createdAt: toIso(row.createdAt ?? row.created_at),

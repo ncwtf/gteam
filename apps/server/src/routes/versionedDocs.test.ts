@@ -2,7 +2,9 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
+import { WSEventType } from '@gteam/shared';
 import { query, getClient } from '../db';
+import { broadcastEvent, pushToUsers } from '../websocket';
 import { setupRoutes } from './index';
 
 jest.mock('../db', () => ({
@@ -17,6 +19,8 @@ jest.mock('../websocket', () => ({
 }));
 
 const mockQuery = query as jest.MockedFunction<typeof query>;
+const mockBroadcast = broadcastEvent as jest.MockedFunction<typeof broadcastEvent>;
+const mockPush = pushToUsers as jest.MockedFunction<typeof pushToUsers>;
 
 const USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OTHER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -60,14 +64,24 @@ function resetDb() {
   db.versions = [];
   db.todos = [];
   db.users = [
-    { id: USER, name: '产品同学' },
-    { id: OTHER, name: '界面同学' },
-    { id: BACKEND, name: '后端同学' },
-    { id: OUTSIDER, name: '外人' }
+    { id: USER, name: '产品同学', email: 'owner@example.com' },
+    { id: OTHER, name: '界面同学', email: 'other@example.com' },
+    { id: BACKEND, name: '后端同学', email: 'backend@example.com' },
+    { id: OUTSIDER, name: '外人', email: 'out@example.com' }
   ];
   db.subscriptions = [];
   db.messages = [];
   db.notifications = [];
+}
+
+function withAuthor(row: Row, text: string): Row {
+  if (!text.includes('JOIN users') || !text.includes('author_email')) return row;
+  const user = db.users.find((item) => item.id === row.author_id);
+  return {
+    ...row,
+    author_name: user?.name ?? null,
+    author_email: user?.email ?? null
+  };
 }
 
 function insertVersion(text: string, params: any[] = []) {
@@ -321,21 +335,25 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: [] };
   }
 
-  if (text.includes('requirement_id IS NULL AND stage IS NULL')) {
+  if (text.includes('requirement_id IS NULL') && text.includes('stage IS NULL') && !text.includes('requirement_id = $2')) {
     return {
-      rows: db.documents.filter((row) => (
-        row.project_id === params[0] && row.author_id && row.requirement_id == null && row.stage == null
-      ))
+      rows: db.documents
+        .filter((row) => (
+          row.project_id === params[0] && row.author_id && row.requirement_id == null && row.stage == null
+        ))
+        .map((row) => withAuthor(row, text))
     };
   }
-  if (text.includes('author_id IS NOT NULL AND requirement_id = $2')) {
+  if (text.includes('author_id IS NOT NULL') && text.includes('requirement_id = $2')) {
     return {
-      rows: db.documents.filter((row) => (
-        row.project_id === params[0]
-        && row.author_id
-        && row.requirement_id === params[1]
-        && (params[2] == null || row.stage === params[2])
-      ))
+      rows: db.documents
+        .filter((row) => (
+          row.project_id === params[0]
+          && row.author_id
+          && row.requirement_id === params[1]
+          && (params[2] == null || row.stage === params[2])
+        ))
+        .map((row) => withAuthor(row, text))
     };
   }
   if (text.includes('document_id = ANY')) {
@@ -350,10 +368,19 @@ async function interpret(sql: string, params: any[] = []) {
   if (text.startsWith('SELECT id FROM documents WHERE id')) {
     return { rows: db.documents.filter((row) => row.id === params[0] && row.author_id).map((row) => ({ id: row.id })) };
   }
-  if (text.startsWith('SELECT * FROM documents WHERE id = $1 AND author_id IS NOT NULL')) {
-    return { rows: db.documents.filter((row) => row.id === params[0] && row.author_id) };
+  if (
+    text.includes('JOIN users')
+    && text.includes('d.id = $1')
+    && text.includes('author_id IS NOT NULL')
+    && !text.includes('INSERT INTO documents')
+  ) {
+    return {
+      rows: db.documents
+        .filter((row) => row.id === params[0] && row.author_id)
+        .map((row) => withAuthor(row, text))
+    };
   }
-  if (text.startsWith('INSERT INTO documents')) {
+  if (text.includes('INSERT INTO documents')) {
     const row = {
       id: randomUUID(),
       project_id: params[0],
@@ -369,7 +396,7 @@ async function interpret(sql: string, params: any[] = []) {
       updated_at: new Date()
     };
     db.documents.push(row);
-    return { rows: [row] };
+    return { rows: [withAuthor(row, text)] };
   }
   if (text.startsWith('UPDATE documents SET title')) {
     const row = db.documents.find((item) => item.id === params[1]);
@@ -568,6 +595,8 @@ afterAll(async () => {
 
 beforeEach(() => {
   resetDb();
+  mockBroadcast.mockClear();
+  mockPush.mockClear();
   mockQuery.mockImplementation(interpret as any);
   (getClient as jest.Mock).mockImplementation(async () => ({
     query: interpret,
@@ -986,9 +1015,20 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       summary: '第一版'
     }), token);
     expect(published.status).toBe(200);
+    expect(published.body.data.authorName).toBe('产品同学');
+    expect(published.body.data.authorEmail).toBe('owner@example.com');
     expect(db.messages.filter((row) => row.kind === 'publish')).toHaveLength(1);
     expect(db.notifications.map((row) => row.user_id).sort()).toEqual([BACKEND, OTHER].sort());
     expect(db.notifications.some((row) => row.user_id === USER)).toBe(false);
+    const publishedEvents = mockBroadcast.mock.calls.filter((call) => call[0]?.type === WSEventType.DocumentPublished);
+    expect(publishedEvents).toHaveLength(1);
+    expect(publishedEvents[0][0].userId).toBe(USER);
+    expect(publishedEvents[0][1]).toEqual({ excludeUserId: USER });
+    expect(mockPush.mock.calls.length).toBeGreaterThan(0);
+    for (const call of mockPush.mock.calls) {
+      expect(call[0]).not.toContain(USER);
+      expect(call[1]?.type).not.toBe(WSEventType.DocumentPublished);
+    }
 
     const uiNotes = await call('GET', '/api/notifications', undefined, otherToken);
     expect(uiNotes.status).toBe(200);
@@ -1041,5 +1081,55 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(again.status).toBe(200);
     expect(again.body.data.draft.status).toBe('drafting');
     expect(db.versions.filter((row) => row.document_id === documentId && row.status === 'drafting')).toHaveLength(1);
+  });
+
+  it('文档载荷带上作者昵称和邮箱，空昵称不编造', async () => {
+    const created = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      title: '术语'
+    }, token);
+    expect(created.status).toBe(200);
+    expect(created.body.data).toMatchObject({
+      authorId: USER,
+      authorName: '产品同学',
+      authorEmail: 'owner@example.com'
+    });
+    const documentId = created.body.data.id as string;
+
+    const patched = await call('PATCH', `/api/docs/${documentId}`, { summary: '先改一版' }, token);
+    expect(patched.status).toBe(200);
+    expect(patched.body.data.authorName).toBe('产品同学');
+    expect(patched.body.data.authorEmail).toBe('owner@example.com');
+
+    const authorRead = await call('GET', `/api/docs/${documentId}?includeDrafts=1`, undefined, token);
+    expect(authorRead.status).toBe(200);
+    expect(authorRead.body.data.authorName).toBe('产品同学');
+    expect(authorRead.body.data.authorEmail).toBe('owner@example.com');
+
+    const published = await call('POST', `/api/docs/${documentId}/publish`, publishBody({ summary: '术语表' }), token);
+    expect(published.status).toBe(200);
+    expect(published.body.data.authorName).toBe('产品同学');
+    expect(published.body.data.authorEmail).toBe('owner@example.com');
+
+    const listed = await call('GET', `/api/projects/${PROJECT}/docs?scope=global`, undefined, otherToken);
+    expect(listed.status).toBe(200);
+    expect(listed.body.data[0]).toMatchObject({
+      authorId: USER,
+      authorName: '产品同学',
+      authorEmail: 'owner@example.com'
+    });
+
+    const author = db.users.find((item) => item.id === USER);
+    author!.name = '   ';
+    const blank = await call('GET', `/api/docs/${documentId}`, undefined, otherToken);
+    expect(blank.status).toBe(200);
+    expect(blank.body.data.authorName).toBeNull();
+    expect(blank.body.data.authorEmail).toBe('owner@example.com');
+    expect(JSON.stringify(blank.body.data)).not.toContain('作者');
+
+    author!.email = '';
+    const noEmail = await call('GET', `/api/docs/${documentId}`, undefined, otherToken);
+    expect(noEmail.body.data.authorName).toBeNull();
+    expect(noEmail.body.data.authorEmail).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import jwt from 'jsonwebtoken';
-import { WSEvent } from '@gteam/shared';
+import { WSEvent, WSEventType } from '@gteam/shared';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
 
@@ -76,10 +76,23 @@ function send(entry: LiveSocket, event: WSEvent) {
   entry.ws.send(JSON.stringify(event));
 }
 
-/** 广播给该团队当时在线的全部套接字。关闭某个套接字只删那一条连接。 */
-export function broadcastEvent(event: WSEvent) {
+export interface BroadcastOptions {
+  /** 不把这条事件发给该用户当前在线的全部套接字。 */
+  excludeUserId?: string;
+}
+
+/**
+ * 广播给该团队当时在线的套接字。关闭某个套接字只删那一条连接。
+ * document.published 是发布提醒，不发给事件上的作者，也不发给 excludeUserId。
+ */
+export function broadcastEvent(event: WSEvent, options?: BroadcastOptions) {
+  const skip = new Set<string>();
+  if (options?.excludeUserId) skip.add(options.excludeUserId);
+  if (event.type === WSEventType.DocumentPublished && event.userId) skip.add(event.userId);
   for (const entry of liveSockets.values()) {
-    if (entry.teamIds?.has(event.teamId)) send(entry, event);
+    if (!entry.teamIds?.has(event.teamId)) continue;
+    if (entry.userId && skip.has(entry.userId)) continue;
+    send(entry, event);
   }
 }
 

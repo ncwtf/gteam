@@ -4,7 +4,7 @@ import { query, getClient } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
-import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument } from '../serialize';
+import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument, versionedDocumentsSql } from '../serialize';
 import { parseStageInputs, planStageChange } from '../stages';
 import { syncStageTodoLabels } from '../stageTodos';
 import { abandonStaleDrafts } from '../drafts';
@@ -249,16 +249,18 @@ router.get('/:projectId/docs', async (req, res) => {
 
     const docs = scope === 'global'
       ? await query(
-        `SELECT * FROM documents
-         WHERE project_id = $1 AND author_id IS NOT NULL AND requirement_id IS NULL AND stage IS NULL
-         ORDER BY updated_at DESC`,
+        versionedDocumentsSql(
+          `WHERE d.project_id = $1 AND d.author_id IS NOT NULL AND d.requirement_id IS NULL AND d.stage IS NULL
+           ORDER BY d.updated_at DESC`
+        ),
         [access.access.projectId]
       )
       : await query(
-        `SELECT * FROM documents
-         WHERE project_id = $1 AND author_id IS NOT NULL AND requirement_id = $2
-           AND ($3::text IS NULL OR stage = $3)
-         ORDER BY updated_at DESC`,
+        versionedDocumentsSql(
+          `WHERE d.project_id = $1 AND d.author_id IS NOT NULL AND d.requirement_id = $2
+             AND ($3::text IS NULL OR d.stage = $3)
+           ORDER BY d.updated_at DESC`
+        ),
         [access.access.projectId, requirementId, stage ?? null]
       );
 
