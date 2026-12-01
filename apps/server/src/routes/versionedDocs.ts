@@ -8,6 +8,7 @@ import { handoffTemplate } from '../handoffTemplate';
 import { currentDraft, isPublicStatus, latestCompleted, maySeeUnpublished } from '../publishStatus';
 import { mapDocumentVersion, mapVersionedDocument } from '../serialize';
 import { recordStageTodosOnPublish } from '../stageTodos';
+import { emitPublishNotice, recordPublishMessage } from '../inbox';
 
 const router = Router();
 
@@ -313,7 +314,19 @@ router.post('/:documentId/publish', async (req, res) => {
       stage: document.stage ?? null,
       sourceVersionId: inserted.rows[0].id
     });
+    const notice = await recordPublishMessage(client, {
+      projectId: document.project_id,
+      authorId: document.author_id,
+      requirementId: document.requirement_id ?? null,
+      stage: document.stage ?? null,
+      documentId: document.id,
+      documentVersionId: inserted.rows[0].id,
+      versionNumber: Number(inserted.rows[0].version),
+      versionSummary: inserted.rows[0].summary ?? null,
+      documentTitle: document.title
+    });
     await client.query('COMMIT');
+    if (notice) emitPublishNotice(notice, 'publish');
 
     res.json({ success: true, data: mapVersionedDocument(document, inserted.rows[0]) });
   } catch (error) {

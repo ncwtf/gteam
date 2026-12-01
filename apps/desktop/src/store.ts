@@ -12,7 +12,7 @@ import {
 } from '@gteam/shared';
 import { captureLegacyTokens, safeLocalStorage } from './lib/legacySession';
 import { toWebSocketUrl } from './lib/serverUrl';
-import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement } from './lib/normalize';
+import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement, notificationSystemTitle } from './lib/normalize';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
 
@@ -342,6 +342,17 @@ export const useStore = create<AppState>()(
             wsEvent.teamName = connection.teamName;
             
             get().addNotification(connectionId, wsEvent);
+
+            if (wsEvent.type === WSEventType.NotificationCreated) {
+              const payload = wsEvent.payload || {};
+              const title = notificationSystemTitle(payload);
+              if ((window as any).__TAURI__?.notification) {
+                (window as any).__TAURI__.notification.sendNotification({
+                  title,
+                  body: payload.summary || title
+                });
+              }
+            }
 
             // 发送系统通知
             if (wsEvent.type === WSEventType.IssueCreated) {

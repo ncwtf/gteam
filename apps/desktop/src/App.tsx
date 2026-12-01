@@ -5,6 +5,7 @@ import TeamSidebar from './components/TeamSidebar';
 import Sidebar from './components/Sidebar';
 import ProjectsView from './components/ProjectsView';
 import IssuesView from './components/IssuesView';
+import MessagesView from './components/MessagesView';
 import SettingsView from './components/SettingsView';
 import FloatingWindow from './components/FloatingWindow';
 import AddTeamModal from './components/AddTeamModal';
@@ -16,7 +17,7 @@ import { useGitProgressSync } from './lib/gitSync';
 import { legacyTokenSnapshot, useStore } from './store';
 import ReconnectPrompt from './components/ReconnectPrompt';
 
-type View = 'projects' | 'issues' | 'settings';
+type View = 'projects' | 'messages' | 'issues' | 'settings';
 
 function App() {
   useGitProgressSync();
@@ -140,6 +141,7 @@ function App() {
           <ReconnectPrompt connection={activeConnection} />
         )}
         {activeConnection?.token && currentView === 'projects' && <ProjectsView />}
+        {activeConnection?.token && currentView === 'messages' && <MessagesView />}
         {activeConnection?.token && currentView === 'issues' && <IssuesView />}
         {activeConnection?.token && currentView === 'settings' && <SettingsView />}
       </main>

@@ -12,6 +12,7 @@ jest.mock('../db', () => ({
 
 jest.mock('../websocket', () => ({
   broadcastEvent: jest.fn(),
+  pushToUsers: jest.fn(),
   setupWebSocket: jest.fn()
 }));
 
@@ -39,7 +40,11 @@ const db = {
   repos: [] as Row[],
   documents: [] as Row[],
   versions: [] as Row[],
-  todos: [] as Row[]
+  todos: [] as Row[],
+  users: [] as Row[],
+  subscriptions: [] as Row[],
+  messages: [] as Row[],
+  notifications: [] as Row[]
 };
 
 function resetDb() {
@@ -54,6 +59,15 @@ function resetDb() {
   db.documents = [];
   db.versions = [];
   db.todos = [];
+  db.users = [
+    { id: USER, name: '产品同学' },
+    { id: OTHER, name: '界面同学' },
+    { id: BACKEND, name: '后端同学' },
+    { id: OUTSIDER, name: '外人' }
+  ];
+  db.subscriptions = [];
+  db.messages = [];
+  db.notifications = [];
 }
 
 function insertVersion(text: string, params: any[] = []) {
@@ -89,6 +103,121 @@ function insertVersion(text: string, params: any[] = []) {
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
   if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(text)) return { rows: [] };
+
+  if (text.startsWith('SELECT id, name, team_id FROM projects WHERE id')) {
+    const project = db.projects.find((row) => row.id === params[0]);
+    return { rows: project ? [project] : [] };
+  }
+  if (text.startsWith('SELECT name FROM users WHERE id')) {
+    const user = db.users.find((row) => row.id === params[0]);
+    return { rows: user ? [{ name: user.name }] : [] };
+  }
+  if (text.startsWith('SELECT title FROM requirements WHERE id')) {
+    const requirement = db.requirements.find((row) => row.id === params[0]);
+    return { rows: requirement ? [{ title: requirement.title }] : [] };
+  }
+  if (text.startsWith('INSERT INTO messages')) {
+    const row = {
+      id: randomUUID(),
+      project_id: params[0],
+      author_id: params[1],
+      kind: text.includes("'note'") ? 'note' : 'publish',
+      requirement_id: params[2],
+      document_version_id: text.includes("'note'") ? null : params[3],
+      summary: text.includes("'note'") ? params[3] : params[4],
+      created_at: new Date()
+    };
+    db.messages.push(row);
+    return { rows: [row] };
+  }
+  if (text.startsWith('SELECT * FROM subscriptions WHERE project_id = $1 AND subscriber_id')) {
+    return {
+      rows: db.subscriptions.filter((row) => row.project_id === params[0] && row.subscriber_id === params[1])
+    };
+  }
+  if (text.startsWith('SELECT * FROM subscriptions WHERE project_id')) {
+    return { rows: db.subscriptions.filter((row) => row.project_id === params[0]) };
+  }
+  if (text.startsWith('INSERT INTO subscriptions')) {
+    const row = {
+      id: randomUUID(),
+      project_id: params[0],
+      subscriber_id: params[1],
+      target_user_id: params[2],
+      target_role: params[3],
+      requirement_id: params[4],
+      created_at: new Date()
+    };
+    db.subscriptions.push(row);
+    return { rows: [row] };
+  }
+  if (text.startsWith('DELETE FROM subscriptions')) {
+    const index = db.subscriptions.findIndex((row) => row.id === params[0] && row.subscriber_id === params[1]);
+    if (index < 0) return { rows: [] };
+    const [row] = db.subscriptions.splice(index, 1);
+    return { rows: [{ id: row.id }] };
+  }
+  if (text.startsWith('INSERT INTO notifications')) {
+    const row = {
+      id: randomUUID(),
+      message_id: params[0],
+      user_id: params[1],
+      read_at: null
+    };
+    db.notifications.push(row);
+    return { rows: [{ id: row.id }] };
+  }
+  if (text.startsWith('UPDATE notifications')) {
+    const row = db.notifications.find((item) => item.id === params[0] && item.user_id === params[1]);
+    if (!row) return { rows: [] };
+    row.read_at = new Date();
+    return { rows: [{ ...row }] };
+  }
+  if (text.includes('FROM notifications n')) {
+    const rows = db.notifications
+      .filter((row) => !params[0] || row.user_id === params[0] || row.id === params[0])
+      .map((row) => {
+        const message = db.messages.find((item) => item.id === row.message_id);
+        const project = db.projects.find((item) => item.id === message?.project_id);
+        const author = db.users.find((item) => item.id === message?.author_id);
+        const member = db.members.find((item) => item.user_id === message?.author_id && item.team_id === project?.team_id);
+        const requirement = db.requirements.find((item) => item.id === message?.requirement_id);
+        const version = db.versions.find((item) => item.id === message?.document_version_id);
+        const document = version ? db.documents.find((item) => item.id === version.document_id) : undefined;
+        return {
+          id: row.id,
+          user_id: row.user_id,
+          read_at: row.read_at,
+          project_id: message?.project_id,
+          author_id: message?.author_id,
+          kind: message?.kind,
+          requirement_id: message?.requirement_id,
+          document_version_id: message?.document_version_id,
+          summary: message?.summary,
+          created_at: message?.created_at,
+          project_name: project?.name,
+          author_name: author?.name,
+          author_role: member?.role ?? null,
+          requirement_title: requirement?.title ?? null,
+          stage: document?.stage ?? null,
+          version_number: version?.version ?? null
+        };
+      })
+      .filter((row) => text.includes('WHERE n.id = $1') ? row.id === params[0] : row.user_id === params[0]);
+    return { rows };
+  }
+  if (text.includes('FROM team_members tm') && text.includes('JOIN users')) {
+    return {
+      rows: db.members
+        .filter((row) => row.team_id === params[0])
+        .map((row) => ({
+          user_id: row.user_id,
+          role: row.role,
+          is_admin: row.is_admin,
+          name: db.users.find((user) => user.id === row.user_id)?.name ?? ''
+        }))
+    };
+  }
 
   if (text.includes('FROM projects p') && text.includes('LEFT JOIN team_members')) {
     const project = db.projects.find((row) => row.id === params[0]);
@@ -791,5 +920,63 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     }, token);
     expect(removed.status).toBe(200);
     expect(db.todos.some((row) => row.status === 'open')).toBe(false);
+  });
+
+  it('发布只提醒订阅的人，作者自己和角色订阅的短提醒不会混进来', async () => {
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+    const subscribed = await call('POST', `/api/projects/${PROJECT}/subscriptions`, {
+      targetUserId: USER
+    }, otherToken);
+    expect(subscribed.status).toBe(200);
+    const roleSub = await call('POST', `/api/projects/${PROJECT}/subscriptions`, {
+      targetRole: '产品',
+      requirementId
+    }, backendToken);
+    expect(roleSub.status).toBe(200);
+
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: '产品原型',
+      title: '原型说明'
+    }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
+      summary: '第一版',
+      unverified: '无',
+      needsConfirmation: '待填写'
+    }, token);
+    expect(published.status).toBe(200);
+    expect(db.messages.filter((row) => row.kind === 'publish')).toHaveLength(1);
+    expect(db.notifications.map((row) => row.user_id).sort()).toEqual([BACKEND, OTHER].sort());
+    expect(db.notifications.some((row) => row.user_id === USER)).toBe(false);
+
+    const uiNotes = await call('GET', '/api/notifications', undefined, otherToken);
+    expect(uiNotes.status).toBe(200);
+    expect(uiNotes.body.data).toHaveLength(1);
+    expect(uiNotes.body.data[0].authorName).toBe('产品同学');
+    expect(uiNotes.body.data[0].requirementTitle).toBe('现代企业制度');
+    expect(uiNotes.body.data[0].readAt).toBeNull();
+    const authorNotes = await call('GET', '/api/notifications', undefined, token);
+    expect(authorNotes.body.data).toEqual([]);
+
+    const read = await call('POST', `/api/notifications/${uiNotes.body.data[0].id}/read`, {}, otherToken);
+    expect(read.status).toBe(200);
+    expect(read.body.data.readAt).toBeTruthy();
+
+    const note = await call('POST', `/api/projects/${PROJECT}/messages`, {
+      summary: '看一下术语',
+      requirementId
+    }, token);
+    expect(note.status).toBe(200);
+    const afterNote = await call('GET', '/api/notifications?unread=1', undefined, otherToken);
+    expect(afterNote.body.data.some((item: { summary: string }) => item.summary === '看一下术语')).toBe(true);
+    const backendNotes = await call('GET', '/api/notifications', undefined, backendToken);
+    expect(backendNotes.body.data.every((item: { kind: string }) => item.kind === 'publish')).toBe(true);
+
+    const removed = await call('DELETE', `/api/subscriptions/${subscribed.body.data.id}`, undefined, otherToken);
+    expect(removed.status).toBe(200);
+    const missing = await call('DELETE', `/api/subscriptions/${subscribed.body.data.id}`, undefined, otherToken);
+    expect(missing.status).toBe(404);
   });
 });

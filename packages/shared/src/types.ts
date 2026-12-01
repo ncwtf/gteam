@@ -221,6 +221,36 @@ export interface GitProgress {
 
 // ============ 问题和协作 ============
 
+export interface Subscription {
+  id: string;
+  projectId: string;
+  subscriberId: string;
+  targetUserId: string | null;
+  targetRole: string | null;
+  requirementId: string | null;
+  createdAt: Date | string | null;
+}
+
+export interface AppNotification {
+  id: string;
+  messageId: string;
+  userId: string;
+  readAt: string | null;
+  createdAt: string | null;
+  projectId: string;
+  projectName: string;
+  kind: 'publish' | 'note';
+  summary: string;
+  requirementId: string | null;
+  requirementTitle: string | null;
+  stage: string | null;
+  authorId: string;
+  authorName: string;
+  authorRole: string | null;
+  documentVersionId: string | null;
+  versionNumber: number | null;
+}
+
 export interface Issue {
   id: string;
   projectId: string;
@@ -275,7 +305,10 @@ export enum WSEventType {
   
   // 系统事件
   UserJoined = 'user:joined',
-  UserLeft = 'user:left'
+  UserLeft = 'user:left',
+
+  DocumentPublished = 'document.published',
+  NotificationCreated = 'notification.created'
 }
 
 export interface WSEvent<T = any> {

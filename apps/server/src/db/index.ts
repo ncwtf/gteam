@@ -256,6 +256,46 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_stage_todos_role_status ON stage_todos(role, status);
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        subscriber_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        target_role VARCHAR(255),
+        requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CHECK (target_user_id IS NOT NULL OR target_role IS NOT NULL)
+      );
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_project_subscriber
+        ON subscriptions(project_id, subscriber_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind VARCHAR(20) NOT NULL CHECK (kind IN ('publish', 'note')),
+        requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE,
+        document_version_id UUID REFERENCES document_versions(id) ON DELETE SET NULL,
+        summary TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_project_id ON messages(project_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS notifications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        read_at TIMESTAMP,
+        UNIQUE (message_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

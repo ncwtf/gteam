@@ -12,6 +12,7 @@ import { getApiErrorMessage } from '../lib/apiError';
 import { normalizeProjectRepo, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
 import Modal from './Modal';
+import ProjectSubscriptions from './ProjectSubscriptions';
 
 interface ProjectGroupWorkspaceProps {
   projectId: string;
@@ -416,6 +417,8 @@ function Home({
           </div>
         </button>
       ))}
+
+      <ProjectSubscriptions projectId={projectId} connection={connection} requirements={requirements} />
 
       <h2 className="section-title">阶段待办</h2>
       <p className="card-content" style={{ marginBottom: 12 }}>

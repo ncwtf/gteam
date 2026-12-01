@@ -35,7 +35,9 @@ function FloatingWindow() {
       [WSEventType.IssueReplied]: '💬 问题回复',
       [WSEventType.IssueDeleted]: '🗑️ 问题删除',
       [WSEventType.UserJoined]: '👋 成员加入',
-      [WSEventType.UserLeft]: '👋 成员离开'
+      [WSEventType.UserLeft]: '👋 成员离开',
+      [WSEventType.DocumentPublished]: '📄 文档已发布',
+      [WSEventType.NotificationCreated]: '🔔 新提醒'
     };
     return labels[type] || type;
   };

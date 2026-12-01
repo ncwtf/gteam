@@ -9,41 +9,49 @@ interface AuthenticatedWebSocket extends WebSocket {
   teamIds?: Set<string>;
 }
 
-const clients = new Map<string, AuthenticatedWebSocket>();
+interface LiveSocket {
+  id: number;
+  ws: AuthenticatedWebSocket;
+  userId?: string;
+  teamIds?: Set<string>;
+}
+
+let nextSocketId = 1;
+const liveSockets = new Map<number, LiveSocket>();
 
 export function setupWebSocket(wss: WebSocketServer) {
-  wss.on('connection', (ws: AuthenticatedWebSocket, req) => {
+  wss.on('connection', (ws: AuthenticatedWebSocket) => {
+    const id = nextSocketId++;
+    const entry: LiveSocket = { id, ws };
+    liveSockets.set(id, entry);
     console.log('新的 WebSocket 连接');
 
-    // 处理认证
     ws.on('message', async (data) => {
       try {
         const message = JSON.parse(data.toString());
-
-        if (message.type === 'auth') {
-          const token = message.token;
-          
-          try {
-            const decoded = jwt.verify(token, JWT_SECRET) as any;
-            ws.userId = decoded.userId;
-            
-            // 查询用户所属的团队
-            const { query } = await import('./db');
-            const result = await query(
-              'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',
-              [ws.userId]
-            );
-            
-            ws.teamIds = new Set(result.rows.map((row: any) => row.id));
-            if (ws.userId) {
-              clients.set(ws.userId, ws);
-              ws.send(JSON.stringify({ type: 'auth_success', userId: ws.userId }));
-              console.log(`用户 ${ws.userId} 已认证`);
-            }
-          } catch (error) {
+        if (message.type !== 'auth') return;
+        try {
+          const decoded = jwt.verify(message.token, JWT_SECRET) as { userId?: string };
+          const userId = decoded.userId;
+          if (!userId) {
             ws.send(JSON.stringify({ type: 'auth_error', error: '认证失败' }));
             ws.close();
+            return;
           }
+          const { query } = await import('./db');
+          const result = await query(
+            'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',
+            [userId]
+          );
+          entry.userId = userId;
+          entry.teamIds = new Set(result.rows.map((row: any) => row.id));
+          ws.userId = userId;
+          ws.teamIds = entry.teamIds;
+          ws.send(JSON.stringify({ type: 'auth_success', userId }));
+          console.log(`用户 ${userId} 已认证`);
+        } catch {
+          ws.send(JSON.stringify({ type: 'auth_error', error: '认证失败' }));
+          ws.close();
         }
       } catch (error) {
         console.error('WebSocket 消息处理错误:', error);
@@ -51,10 +59,8 @@ export function setupWebSocket(wss: WebSocketServer) {
     });
 
     ws.on('close', () => {
-      if (ws.userId) {
-        clients.delete(ws.userId);
-        console.log(`用户 ${ws.userId} 断开连接`);
-      }
+      liveSockets.delete(id);
+      if (entry.userId) console.log(`套接字 ${id} 断开，用户 ${entry.userId}`);
     });
 
     ws.on('error', (error) => {
@@ -65,18 +71,22 @@ export function setupWebSocket(wss: WebSocketServer) {
   console.log('WebSocket 服务器已设置');
 }
 
-/**
- * 广播事件给团队成员
- */
+function send(entry: LiveSocket, event: WSEvent) {
+  if (entry.ws.readyState !== WebSocket.OPEN) return;
+  entry.ws.send(JSON.stringify(event));
+}
+
+/** 广播给该团队当时在线的全部套接字。关闭某个套接字只删那一条连接。 */
 export function broadcastEvent(event: WSEvent) {
-  const message = JSON.stringify(event);
-  
-  clients.forEach((client, userId) => {
-    if (client.readyState === WebSocket.OPEN && client.teamIds) {
-      // 只发送给该团队的成员
-      if (client.teamIds.has(event.teamId)) {
-        client.send(message);
-      }
-    }
-  });
+  for (const entry of liveSockets.values()) {
+    if (entry.teamIds?.has(event.teamId)) send(entry, event);
+  }
+}
+
+/** 只推给指定用户当前在线的套接字。 */
+export function pushToUsers(userIds: string[], event: WSEvent) {
+  const targets = new Set(userIds);
+  for (const entry of liveSockets.values()) {
+    if (entry.userId && targets.has(entry.userId)) send(entry, event);
+  }
 }

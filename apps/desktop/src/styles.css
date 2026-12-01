@@ -273,7 +273,8 @@ body {
   color: var(--text-primary);
 }
 
-.form-group input[type='checkbox'] {
+.form-group input[type='checkbox'],
+.card input[type='checkbox'] {
   width: auto;
   margin: 0;
 }

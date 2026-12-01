@@ -161,6 +161,42 @@ export function mapStageTodo(row: any) {
   };
 }
 
+export function mapSubscription(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    subscriberId: row.subscriberId ?? row.subscriber_id,
+    targetUserId: row.targetUserId ?? row.target_user_id ?? null,
+    targetRole: row.targetRole ?? row.target_role ?? null,
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at)
+  };
+}
+
+export function mapAppNotification(row: any) {
+  return {
+    id: row.id,
+    messageId: row.messageId ?? row.message_id,
+    userId: row.userId ?? row.user_id,
+    readAt: toIso(row.readAt ?? row.read_at),
+    createdAt: toIso(row.createdAt ?? row.created_at ?? row.message_created_at),
+    projectId: row.projectId ?? row.project_id,
+    projectName: row.projectName ?? row.project_name ?? '',
+    kind: row.kind,
+    summary: row.summary ?? '',
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    requirementTitle: row.requirementTitle ?? row.requirement_title ?? null,
+    stage: row.stage ?? null,
+    authorId: row.authorId ?? row.author_id,
+    authorName: row.authorName ?? row.author_name ?? '',
+    authorRole: row.authorRole ?? row.author_role ?? null,
+    documentVersionId: row.documentVersionId ?? row.document_version_id ?? null,
+    versionNumber: row.versionNumber == null && row.version_number == null
+      ? null
+      : Number(row.versionNumber ?? row.version_number)
+  };
+}
+
 export function mapIssue(row: any) {
   return {
     id: row.id,

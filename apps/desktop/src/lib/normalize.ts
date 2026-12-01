@@ -7,6 +7,8 @@ import {
   ProjectRepo,
   Requirement,
   StageTodo,
+  Subscription,
+  AppNotification,
   VersionedDocument,
   normalizeRequirementStages
 } from '@gteam/shared';
@@ -140,6 +142,52 @@ export function normalizeStageTodo(raw: any): StageTodo {
     sourceSummary: raw?.sourceSummary ?? raw?.source_summary ?? null,
     sourceStatus: raw?.sourceStatus ?? raw?.source_status ?? null
   };
+}
+
+export function normalizeSubscription(raw: any): Subscription {
+  return {
+    id: String(raw?.id ?? ''),
+    projectId: raw?.projectId ?? raw?.project_id ?? '',
+    subscriberId: raw?.subscriberId ?? raw?.subscriber_id ?? '',
+    targetUserId: raw?.targetUserId ?? raw?.target_user_id ?? null,
+    targetRole: raw?.targetRole ?? raw?.target_role ?? null,
+    requirementId: raw?.requirementId ?? raw?.requirement_id ?? null,
+    createdAt: raw?.createdAt ?? raw?.created_at ?? null
+  };
+}
+
+export function normalizeAppNotification(raw: any): AppNotification {
+  const version = raw?.versionNumber ?? raw?.version_number;
+  return {
+    id: String(raw?.id ?? ''),
+    messageId: raw?.messageId ?? raw?.message_id ?? '',
+    userId: raw?.userId ?? raw?.user_id ?? '',
+    readAt: raw?.readAt ?? raw?.read_at ?? null,
+    createdAt: raw?.createdAt ?? raw?.created_at ?? null,
+    projectId: raw?.projectId ?? raw?.project_id ?? '',
+    projectName: raw?.projectName ?? raw?.project_name ?? '',
+    kind: raw?.kind === 'note' ? 'note' : 'publish',
+    summary: raw?.summary ?? '',
+    requirementId: raw?.requirementId ?? raw?.requirement_id ?? null,
+    requirementTitle: raw?.requirementTitle ?? raw?.requirement_title ?? null,
+    stage: raw?.stage ?? null,
+    authorId: raw?.authorId ?? raw?.author_id ?? '',
+    authorName: raw?.authorName ?? raw?.author_name ?? '',
+    authorRole: raw?.authorRole ?? raw?.author_role ?? null,
+    documentVersionId: raw?.documentVersionId ?? raw?.document_version_id ?? null,
+    versionNumber: version == null || version === '' ? null : Number(version)
+  };
+}
+
+export function notificationSystemTitle(payload: {
+  authorName?: string | null;
+  authorRole?: string | null;
+  requirementTitle?: string | null;
+  kind?: string | null;
+}): string {
+  const who = payload.authorName || payload.authorRole || '有人';
+  const what = payload.requirementTitle || (payload.kind === 'note' ? '一条提醒' : '全局文档');
+  return `${who} 更新了 ${what}`;
 }
 
 export function normalizeIssue(raw: any): Issue {
