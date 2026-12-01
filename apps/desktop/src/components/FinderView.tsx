@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   DEFAULT_REQUIREMENT_STAGES,
+  Issue,
   Requirement,
   RequirementStage,
   StageTodo,
@@ -12,10 +13,10 @@ import { getApiErrorMessage } from '../lib/apiError';
 import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
 import Modal from './Modal';
-import ProjectSubscriptions from './ProjectSubscriptions';
 
 interface FinderViewProps {
   projectId: string;
+  projectName: string;
   connection: TeamConnection;
 }
 
@@ -34,7 +35,7 @@ interface FileItem {
   kind: string;
   modified: string;
   author: string;
-  data: VersionedDocument | StageTodo;
+  data: VersionedDocument | Issue;
   type: 'completed' | 'draft' | 'issue';
 }
 
@@ -106,10 +107,11 @@ function formatTime(dateStr: Date | string | null): string {
   }
 }
 
-function FinderView({ projectId, connection }: FinderViewProps) {
+function FinderView({ projectId, projectName, connection }: FinderViewProps) {
   const [requirements, setRequirements] = useState<Requirement[]>([]);
   const [allDocs, setAllDocs] = useState<VersionedDocument[]>([]);
   const [allDrafts, setAllDrafts] = useState<VersionedDocument[]>([]);
+  const [allIssues, setAllIssues] = useState<Issue[]>([]);
   const [todos, setTodos] = useState<StageTodo[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -117,6 +119,7 @@ function FinderView({ projectId, connection }: FinderViewProps) {
   const [selectedNode, setSelectedNode] = useState<TreeNode | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set(['root']));
+  const [searchQuery, setSearchQuery] = useState('');
   
   const [showCreateReq, setShowCreateReq] = useState(false);
   const [draftForm, setDraftForm] = useState<DraftForm | null>(null);
@@ -127,16 +130,19 @@ function FinderView({ projectId, connection }: FinderViewProps) {
     setError('');
     try {
       const api = createApiClient(connection);
-      const [requirementRes, todoRes] = await Promise.all([
+      const [requirementRes, todoRes, issueRes] = await Promise.all([
         api.get(`/api/projects/${projectId}/requirements`),
-        api.get(`/api/projects/${projectId}/todos`)
+        api.get(`/api/projects/${projectId}/todos`),
+        api.get(`/api/issues?projectId=${projectId}`)
       ]);
       if (requirementRes.data?.success === false) throw new Error(requirementRes.data.error || '加载需求失败');
       if (todoRes.data?.success === false) throw new Error(todoRes.data.error || '加载阶段待办失败');
+      if (issueRes.data?.success === false) throw new Error(issueRes.data.error || '加载问题失败');
       
       const reqs = (requirementRes.data?.data || []).map(normalizeRequirement);
       setRequirements(reqs);
       setTodos((todoRes.data?.data || []).map(normalizeStageTodo));
+      setAllIssues(issueRes.data?.data || []);
       
       await loadAllDocs(reqs);
     } catch (err) {
@@ -195,7 +201,7 @@ function FinderView({ projectId, connection }: FinderViewProps) {
   const buildTree = (): TreeNode => {
     const root: TreeNode = {
       id: 'root',
-      label: '项目组',
+      label: projectName,
       type: 'root',
       children: [
         {
@@ -259,6 +265,19 @@ function FinderView({ projectId, connection }: FinderViewProps) {
           type: 'draft'
         });
       });
+
+      const globalIssues = allIssues.filter((issue) => !issue.requirementId);
+      globalIssues.forEach((issue) => {
+        files.push({
+          id: `issue-${issue.id}`,
+          name: issue.title,
+          kind: '问题',
+          modified: formatTime(issue.updatedAt),
+          author: '-',
+          data: issue,
+          type: 'issue'
+        });
+      });
     } else if (node.type === 'requirement') {
       const reqId = node.requirementId!;
       const reqCompleted = allDocs.filter(
@@ -288,24 +307,22 @@ function FinderView({ projectId, connection }: FinderViewProps) {
           type: 'draft'
         });
       });
-    } else if (node.type === 'stage') {
-      const reqId = node.requirementId!;
-      const stageName = node.stageName!;
-      
-      const stageTodos = todos.filter(
-        (todo) => todo.requirementId === reqId && todo.stage === stageName
-      );
-      stageTodos.forEach((todo) => {
+
+      const reqIssues = allIssues.filter((issue) => issue.requirementId === reqId);
+      reqIssues.forEach((issue) => {
         files.push({
-          id: `todo-${todo.id}`,
-          name: `待办：${todo.sourceDocumentTitle}`,
+          id: `issue-${issue.id}`,
+          name: issue.title,
           kind: '问题',
-          modified: '-',
-          author: todo.role,
-          data: todo,
+          modified: formatTime(issue.updatedAt),
+          author: '-',
+          data: issue,
           type: 'issue'
         });
       });
+    } else if (node.type === 'stage') {
+      const reqId = node.requirementId!;
+      const stageName = node.stageName!;
 
       const stageCompleted = allDocs.filter(
         (doc) => doc.requirementId === reqId && doc.stage === stageName && doc.version && doc.version.status === 'completed'
@@ -446,8 +463,32 @@ function FinderView({ projectId, connection }: FinderViewProps) {
     }
   };
 
+  const getBreadcrumb = (): string => {
+    if (!selectedNode) return projectName;
+    
+    const parts: string[] = [projectName];
+    
+    if (selectedNode.type === 'global') {
+      parts.push('全局文档');
+    } else if (selectedNode.type === 'requirement') {
+      const req = requirements.find((r) => r.id === selectedNode.requirementId);
+      if (req) parts.push(req.title);
+    } else if (selectedNode.type === 'stage') {
+      const req = requirements.find((r) => r.id === selectedNode.requirementId);
+      if (req) {
+        parts.push(req.title);
+        parts.push(selectedNode.stageName || '');
+      }
+    }
+    
+    return parts.join(' / ');
+  };
+
   const tree = buildTree();
-  const files = getFilesForNode(selectedNode);
+  const allFiles = getFilesForNode(selectedNode);
+  const files = searchQuery
+    ? allFiles.filter((file) => file.name.toLowerCase().includes(searchQuery.toLowerCase()))
+    : allFiles;
 
   const renderTree = (node: TreeNode, level: number = 0): JSX.Element => {
     const hasChildren = node.children && node.children.length > 0;
@@ -458,17 +499,23 @@ function FinderView({ projectId, connection }: FinderViewProps) {
       <div key={node.id}>
         <div
           className={`finder-tree-item ${isSelected ? 'selected' : ''}`}
-          style={{ paddingLeft: `${level * 16 + 8}px` }}
+          style={{ paddingLeft: `${level * 12 + 8}px` }}
           onClick={() => {
-            if (hasChildren) toggleNode(node.id);
+            if (hasChildren && level > 0) toggleNode(node.id);
             handleNodeSelect(node);
           }}
         >
-          {hasChildren && <span className="tree-arrow">{isExpanded ? '▼' : '▶'}</span>}
-          {!hasChildren && <span className="tree-arrow" style={{ opacity: 0 }}>▶</span>}
+          {hasChildren && level > 0 && <span className="tree-arrow">{isExpanded ? '▾' : '▸'}</span>}
+          {(!hasChildren || level === 0) && <span className="tree-arrow"></span>}
+          <span className="tree-icon">{hasChildren ? '📁' : '📄'}</span>
           <span className="tree-label">{node.label}</span>
         </div>
-        {hasChildren && isExpanded && (
+        {hasChildren && isExpanded && level > 0 && (
+          <div>
+            {node.children!.map((child) => renderTree(child, level + 1))}
+          </div>
+        )}
+        {hasChildren && level === 0 && (
           <div>
             {node.children!.map((child) => renderTree(child, level + 1))}
           </div>
@@ -482,18 +529,17 @@ function FinderView({ projectId, connection }: FinderViewProps) {
       <ErrorBanner message={error} />
       
       <div className="finder-toolbar">
-        <div className="finder-path">
-          {selectedNode ? selectedNode.label : '项目组'}
+        <div className="finder-breadcrumb">
+          {getBreadcrumb()}
         </div>
         <div className="finder-toolbar-actions">
           <input
             type="text"
             placeholder="搜索"
             className="finder-search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
           />
-          <button type="button" className="btn btn-secondary" onClick={() => setShowCreateReq(true)}>
-            新建需求
-          </button>
         </div>
       </div>
 
@@ -501,6 +547,15 @@ function FinderView({ projectId, connection }: FinderViewProps) {
         <div className="finder-sidebar">
           {loading && <div className="loading">加载中...</div>}
           {!loading && renderTree(tree)}
+          <div className="finder-sidebar-footer">
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => setShowCreateReq(true)}
+            >
+              + 新建需求
+            </button>
+          </div>
         </div>
 
         <div className="finder-file-list">
@@ -510,24 +565,26 @@ function FinderView({ projectId, connection }: FinderViewProps) {
             <div className="finder-file-col-modified">修改时间</div>
             <div className="finder-file-col-author">作者</div>
           </div>
-          {files.length === 0 && (
-            <div className="finder-empty">此文件夹为空</div>
-          )}
-          {files.map((file) => (
-            <div
-              key={file.id}
-              className={`finder-file-row ${selectedFile?.id === file.id ? 'selected' : ''}`}
-              onClick={() => handleFileSelect(file)}
-            >
-              <div className="finder-file-col-name">
-                <span className="file-icon">📄</span>
-                {file.name}
+          <div className="finder-file-list-body">
+            {files.length === 0 && (
+              <div className="finder-empty">此文件夹为空</div>
+            )}
+            {files.map((file) => (
+              <div
+                key={file.id}
+                className={`finder-file-row ${selectedFile?.id === file.id ? 'selected' : ''}`}
+                onClick={() => handleFileSelect(file)}
+              >
+                <div className="finder-file-col-name">
+                  <span className="file-icon-simple"></span>
+                  {file.name}
+                </div>
+                <div className="finder-file-col-kind">{file.kind}</div>
+                <div className="finder-file-col-modified">{file.modified}</div>
+                <div className="finder-file-col-author">{file.author}</div>
               </div>
-              <div className="finder-file-col-kind">{file.kind}</div>
-              <div className="finder-file-col-modified">{file.modified}</div>
-              <div className="finder-file-col-author">{file.author}</div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
 
         <div className="finder-preview">
@@ -548,7 +605,7 @@ function FinderView({ projectId, connection }: FinderViewProps) {
             />
           ) : (
             <div className="finder-preview-empty">
-              <div>选择一个项目查看预览</div>
+              <div>选择一个文件查看预览</div>
             </div>
           )}
         </div>
@@ -598,10 +655,6 @@ function FinderView({ projectId, connection }: FinderViewProps) {
           </div>
         </Modal>
       )}
-
-      <div style={{ marginTop: 24, padding: '0 24px' }}>
-        <ProjectSubscriptions projectId={projectId} connection={connection} requirements={requirements} />
-      </div>
     </div>
   );
 }
@@ -620,25 +673,25 @@ function FilePreview({
   allDrafts: VersionedDocument[];
 }) {
   if (file.type === 'issue') {
-    const todo = file.data as StageTodo;
+    const issue = file.data as Issue;
     return (
       <div className="finder-preview-content">
-        <h3 className="preview-title">阶段待办</h3>
+        <h3 className="preview-title">{issue.title}</h3>
         <div className="preview-section">
-          <div className="preview-label">需求</div>
-          <div className="preview-value">{todo.requirementTitle}</div>
+          <div className="preview-label">类型</div>
+          <div className="preview-value">问题</div>
         </div>
         <div className="preview-section">
-          <div className="preview-label">阶段</div>
-          <div className="preview-value">{todo.stage}（{todo.role}）</div>
+          <div className="preview-label">优先级</div>
+          <div className="preview-value">{issue.priority}</div>
         </div>
         <div className="preview-section">
           <div className="preview-label">状态</div>
-          <div className="preview-value">未完成</div>
+          <div className="preview-value">{issue.status}</div>
         </div>
         <div className="preview-section">
-          <div className="preview-label">指向</div>
-          <div className="preview-value">{sourceLabel(todo)}</div>
+          <div className="preview-label">描述</div>
+          <div className="preview-value">{issue.description}</div>
         </div>
       </div>
     );
@@ -649,6 +702,7 @@ function FilePreview({
   const draft = doc.draft;
   const existingDraft = allDrafts.find((item) => item.id === doc.id);
   const pointedHere = todos.some((todo) => todo.sourceDocumentId === doc.id && todo.sourceVersionId === version?.id);
+  const relatedTodos = todos.filter((todo) => todo.sourceDocumentId === doc.id && todo.sourceVersionId === version?.id);
 
   if (file.type === 'draft') {
     return (
@@ -693,8 +747,14 @@ function FilePreview({
         </div>
         {pointedHere && (
           <div className="preview-section">
-            <div className="preview-label">提示</div>
-            <div className="preview-value">有阶段待办指向这个版本</div>
+            <div className="preview-label">阶段待办</div>
+            <div className="preview-value">
+              {relatedTodos.map((todo) => (
+                <div key={todo.id} className="todo-item">
+                  {todo.stage}（{todo.role}）· {sourceLabel(todo)}
+                </div>
+              ))}
+            </div>
           </div>
         )}
         {version.summary && (

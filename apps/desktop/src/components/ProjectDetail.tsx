@@ -136,7 +136,7 @@ function ProjectDetail({ project, connection, onClose, onChanged }: ProjectDetai
         </div>
       )}
       <div style={{ flex: 1, overflow: 'hidden' }}>
-        <FinderView projectId={project.id} connection={connection} />
+        <FinderView projectId={project.id} projectName={project.name} connection={connection} />
       </div>
     </div>
   );
