@@ -71,7 +71,11 @@ function isOfficeUrl(content: string): boolean {
 function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState('');
+  const [editSummary, setEditSummary] = useState('');
+  const [editUnverified, setEditUnverified] = useState('');
+  const [editNeedsConfirmation, setEditNeedsConfirmation] = useState('');
   const [saving, setSaving] = useState(false);
+  const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState('');
   const [showMarkdownSource, setShowMarkdownSource] = useState(false);
 
@@ -149,10 +153,10 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
         const api = createApiClient(connection);
         const response = await api.patch(`/api/docs/${doc.id}`, {
           title: doc.title,
-          summary: draft.summary,
+          summary: editSummary,
           body: editContent,
-          unverified: draft.unverified,
-          needsConfirmation: draft.needsConfirmation
+          unverified: editUnverified,
+          needsConfirmation: editNeedsConfirmation
         });
         if (response.data?.success === false) throw new Error(response.data.error || '保存失败');
         setEditing(false);
@@ -161,6 +165,36 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
         setError(getApiErrorMessage(err, '保存失败'));
       } finally {
         setSaving(false);
+      }
+    };
+    
+    const handlePublish = async () => {
+      setPublishing(true);
+      setError('');
+      try {
+        const api = createApiClient(connection);
+        // Save first
+        await api.patch(`/api/docs/${doc.id}`, {
+          title: doc.title,
+          summary: editSummary,
+          body: editContent,
+          unverified: editUnverified,
+          needsConfirmation: editNeedsConfirmation
+        });
+        // Then publish
+        const response = await api.post(`/api/docs/${doc.id}/publish`, {
+          summary: editSummary,
+          body: editContent,
+          unverified: editUnverified,
+          needsConfirmation: editNeedsConfirmation
+        });
+        if (response.data?.success === false) throw new Error(response.data.error || '发布失败');
+        setEditing(false);
+        onReload();
+      } catch (err) {
+        setError(getApiErrorMessage(err, '发布失败'));
+      } finally {
+        setPublishing(false);
       }
     };
     
@@ -179,6 +213,9 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
                 onClick={() => {
                   setEditing(true);
                   setEditContent(content);
+                  setEditSummary(draft.summary || '');
+                  setEditUnverified(draft.unverified || '');
+                  setEditNeedsConfirmation(draft.needsConfirmation || '');
                 }}
               >
                 编辑
@@ -186,10 +223,13 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
             )}
             {editing && (
               <>
-                <button type="button" className="btn btn-sm" onClick={() => void handleSave()} disabled={saving}>
-                  {saving ? '保存中...' : '保存'}
+                <button type="button" className="btn btn-sm" onClick={() => void handleSave()} disabled={saving || publishing}>
+                  {saving ? '保存中...' : '保存草稿'}
                 </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(false)}>
+                <button type="button" className="btn btn-sm" onClick={() => void handlePublish()} disabled={saving || publishing}>
+                  {publishing ? '发布中...' : '发布为已完成'}
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(false)} disabled={saving || publishing}>
                   取消
                 </button>
               </>
@@ -211,16 +251,71 @@ function DocumentPreview({ file, connection, todos, onCopyAIPrompt, onReload }: 
           </div>
         )}
         
-        {editing ? (
+        {draft.summary && !editing && (
           <div className="preview-section">
-            <div className="preview-label">正文</div>
-            <textarea
-              className="preview-editor"
-              value={editContent}
-              onChange={(e) => setEditContent(e.target.value)}
-            />
+            <div className="preview-label">摘要</div>
+            <div className="preview-value">{draft.summary}</div>
           </div>
-        ) : (
+        )}
+        
+        {draft.unverified && !editing && (
+          <div className="preview-section">
+            <div className="preview-label">没验证什么</div>
+            <div className="preview-value">{draft.unverified}</div>
+          </div>
+        )}
+        
+        {draft.needsConfirmation && !editing && (
+          <div className="preview-section">
+            <div className="preview-label">需要确认的点</div>
+            <div className="preview-value">{draft.needsConfirmation}</div>
+          </div>
+        )}
+        
+        {editing && (
+          <>
+            <div className="preview-section">
+              <div className="preview-label">摘要</div>
+              <textarea
+                className="preview-editor-small"
+                value={editSummary}
+                onChange={(e) => setEditSummary(e.target.value)}
+                rows={2}
+                placeholder="这个版本做了什么..."
+              />
+            </div>
+            <div className="preview-section">
+              <div className="preview-label">没验证什么</div>
+              <textarea
+                className="preview-editor-small"
+                value={editUnverified}
+                onChange={(e) => setEditUnverified(e.target.value)}
+                rows={2}
+                placeholder="这个版本还没有验证的内容..."
+              />
+            </div>
+            <div className="preview-section">
+              <div className="preview-label">需要确认的点</div>
+              <textarea
+                className="preview-editor-small"
+                value={editNeedsConfirmation}
+                onChange={(e) => setEditNeedsConfirmation(e.target.value)}
+                rows={2}
+                placeholder="需要确认的问题或决策..."
+              />
+            </div>
+            <div className="preview-section">
+              <div className="preview-label">正文</div>
+              <textarea
+                className="preview-editor"
+                value={editContent}
+                onChange={(e) => setEditContent(e.target.value)}
+              />
+            </div>
+          </>
+        )}
+        
+        {!editing && (
           <div className="preview-section">
             <div className="preview-label">
               正文

@@ -133,6 +133,17 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
   
   const [renaming, setRenaming] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
+  
+  // Resizable panes
+  const [treeWidth, setTreeWidth] = useState(() => {
+    const saved = localStorage.getItem('fileManager.treeWidth');
+    return saved ? parseInt(saved, 10) : 240;
+  });
+  const [previewWidth, setPreviewWidth] = useState(() => {
+    const saved = localStorage.getItem('fileManager.previewWidth');
+    return saved ? parseInt(saved, 10) : 400;
+  });
+  const [resizing, setResizing] = useState<'tree' | 'preview' | null>(null);
 
   // Initialize tree from projects
   useEffect(() => {
@@ -147,6 +158,35 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
     }));
     setTreeNodes(nodes);
   }, [projects]);
+  
+  // Handle resizing
+  useEffect(() => {
+    if (!resizing) return;
+    
+    const handleMouseMove = (e: MouseEvent) => {
+      if (resizing === 'tree') {
+        const newWidth = Math.max(150, Math.min(500, e.clientX));
+        setTreeWidth(newWidth);
+        localStorage.setItem('fileManager.treeWidth', String(newWidth));
+      } else if (resizing === 'preview') {
+        const newWidth = Math.max(300, Math.min(800, window.innerWidth - e.clientX));
+        setPreviewWidth(newWidth);
+        localStorage.setItem('fileManager.previewWidth', String(newWidth));
+      }
+    };
+    
+    const handleMouseUp = () => {
+      setResizing(null);
+    };
+    
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+    
+    return () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [resizing]);
 
   // Load location data when it changes
   useEffect(() => {
@@ -909,12 +949,18 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
       <div className="file-manager-body">
         {/* Left tree sidebar */}
         {topView === 'files' && (
-          <div className="file-manager-tree">
-            <div className="tree-header">项目组</div>
-            <div className="tree-content">
-              {treeNodes.map(node => renderTreeNode(node))}
+          <>
+            <div className="file-manager-tree" style={{ width: `${treeWidth}px` }}>
+              <div className="tree-header">项目组</div>
+              <div className="tree-content">
+                {treeNodes.map(node => renderTreeNode(node))}
+              </div>
             </div>
-          </div>
+            <div
+              className="resize-handle"
+              onMouseDown={() => setResizing('tree')}
+            />
+          </>
         )}
 
         {/* Middle file list */}
@@ -981,7 +1027,11 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
         </div>
 
         {/* Right preview pane */}
-        <div className="file-manager-preview">
+        <div
+          className="resize-handle"
+          onMouseDown={() => setResizing('preview')}
+        />
+        <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
           {currentLocation?.type === 'settings' ? (
             <div className="settings-container">
               <SettingsView />
