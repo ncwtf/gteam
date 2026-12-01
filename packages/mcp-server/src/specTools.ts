@@ -22,13 +22,37 @@ export function assertPublishFields(unverified: unknown, needsConfirmation: unkn
   }
 }
 
-export function templateFile(name: string): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, '../../../docs/templates', name);
+/**
+ * 与 docs/templates 保持一致。单文件安装包是 CJS，import.meta.url 为空，
+ * 旁边也没有仓库目录，创建草稿和追加规则时用这里的正文。
+ */
+const TEMPLATE_FALLBACKS: Record<string, string> = {
+  'AGENTS.md': "<!-- gteam-rules -->\n\n# gteam 阅读和发布\n\n当前仓库登记在一个 gteam 项目组里。已完成的文档在服务器上，不在本仓库里。\n\n开工时：\n\n1. 用 MCP 读取这个需求上一阶段的最新已完成文档。\n2. 读取项目组的全局文档。\n3. 用 `list_my_todos` 看点名到本角色的待办。\n\n收工时：\n\n1. 用 `create_draft` 生成草稿。它会带上 git diff 和这次会话的摘要。\n2. 请人补上「没验证什么」和「需要确认的点」。这两项不能空。\n3. 用 `publish` 发布。发布后的版本不能再改。\n\n不要阅读别人的草稿。默认只读已完成版本。\n\n<!-- /gteam-rules -->\n",
+  'handoff.md': "# 交接\n\n## 做了什么\n\n由 git diff 和会话摘要生成。\n\n## 对下游的影响\n\n由改动文件推断。推断不了就留空，发布前由人看过。\n\n## 没验证什么\n\n待填写\n\n## 需要确认的点\n\n待填写\n\n## 下游需要做什么\n\n对应需求的下一阶段。没有下一阶段时写「无」。\n"
+};
+
+/** 源码和 dist 能定位到仓库里的 docs/templates。打包后拿不到模块路径时返回空列表。 */
+export function templatePaths(name: string, moduleUrl?: string): string[] {
+  if (typeof moduleUrl !== 'string' || moduleUrl.length === 0) return [];
+  try {
+    const here = path.dirname(fileURLToPath(moduleUrl));
+    return [path.resolve(here, '../../../docs/templates', name)];
+  } catch {
+    return [];
+  }
 }
 
-export function readTemplate(name: string): string {
-  return fs.readFileSync(templateFile(name), 'utf8');
+export function readTemplate(name: string, files = templatePaths(name, import.meta.url)): string {
+  for (const file of files) {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      // 安装包里没有这份目录，继续找内嵌正文
+    }
+  }
+  const fallback = TEMPLATE_FALLBACKS[name];
+  if (typeof fallback === 'string') return fallback;
+  throw new Error(`找不到模板 ${name}`);
 }
 
 export function buildHandoffBody(template: string, summary: string, paths: string[]): string {

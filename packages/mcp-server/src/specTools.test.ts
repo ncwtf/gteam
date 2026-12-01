@@ -10,7 +10,9 @@ import {
   buildHandoffBody,
   draftSummary,
   ensureRepoRules,
-  restErrorMessage
+  readTemplate,
+  restErrorMessage,
+  templatePaths
 } from './specTools.ts';
 
 test('401 使用规定的令牌失效文案', () => {
@@ -43,6 +45,25 @@ test('草稿只带路径和摘要，正文用交接模板', () => {
   assert.match(body, /apps\/server\/src\/routes\/auth\.ts/);
   assert.equal(body.includes('export const token'), false);
   assert.equal(draftSummary('改了登录', ['apps/server/src/routes/auth.ts']), '改了登录\napps/server/src/routes/auth.ts');
+});
+
+test('模板文件缺失时仍使用仓库里的交接和规则正文', () => {
+  const agentsPath = templatePaths('AGENTS.md', import.meta.url)[0];
+  const handoffPath = templatePaths('handoff.md', import.meta.url)[0];
+  const agents = fs.readFileSync(agentsPath, 'utf8');
+  const handoff = fs.readFileSync(handoffPath, 'utf8');
+  assert.equal(readTemplate('AGENTS.md'), agents);
+  assert.equal(readTemplate('handoff.md'), handoff);
+  assert.deepEqual(templatePaths('AGENTS.md', undefined), []);
+  assert.deepEqual(templatePaths('handoff.md', '::bad'), []);
+  assert.equal(readTemplate('AGENTS.md', []), agents);
+  assert.equal(readTemplate('handoff.md', []), handoff);
+  assert.match(readTemplate('AGENTS.md', []), /<!-- gteam-rules -->/);
+  assert.match(readTemplate('AGENTS.md', []), /<!-- \/gteam-rules -->/);
+  const custom = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-template-')), 'handoff.md');
+  fs.writeFileSync(custom, '自定义模板\n');
+  assert.equal(readTemplate('handoff.md', [custom, '/missing']), '自定义模板\n');
+  assert.throws(() => readTemplate('missing.md', []), /找不到模板/);
 });
 
 test('规则标记只追加一次，不覆盖原文', () => {
