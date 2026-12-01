@@ -780,7 +780,8 @@ body {
   border-right: 1px solid var(--border-color);
 }
 
-.file-manager-file-header {
+.file-manager-file-header,
+.file-manager-file-list-header {
   display: grid;
   grid-template-columns: 2fr 1fr 1fr 1fr;
   gap: 8px;
