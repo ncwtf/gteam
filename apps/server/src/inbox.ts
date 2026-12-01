@@ -246,22 +246,23 @@ export function emitPublishNotice(notice: PublishNotice, kind: 'publish' | 'note
       userId: notice.authorId
     });
   }
-  if (notice.recipientIds.length === 0) return;
-  pushToUsers(notice.recipientIds, {
-    type: WSEventType.NotificationCreated,
-    teamId: notice.teamId,
-    projectId: notice.projectId,
-    payload: {
-      notificationId: notice.notificationIds[0] ?? null,
-      messageId: notice.messageId,
-      kind,
-      authorName: notice.authorName,
-      authorRole: notice.authorRole,
-      requirementTitle: notice.requirementTitle,
-      projectName: notice.projectName,
-      summary: notice.summary
-    },
-    timestamp: new Date(),
-    userId: notice.authorId
+  notice.recipientIds.forEach((userId, index) => {
+    pushToUsers([userId], {
+      type: WSEventType.NotificationCreated,
+      teamId: notice.teamId,
+      projectId: notice.projectId,
+      payload: {
+        notificationId: notice.notificationIds[index] ?? null,
+        messageId: notice.messageId,
+        kind,
+        authorName: notice.authorName,
+        authorRole: notice.authorRole,
+        requirementTitle: notice.requirementTitle,
+        projectName: notice.projectName,
+        summary: notice.summary
+      },
+      timestamp: new Date(),
+      userId: notice.authorId
+    });
   });
 }
