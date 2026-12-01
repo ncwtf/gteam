@@ -1,5 +1,7 @@
 # gteam (God Team) 架构文档
 
+实现以 [SPEC.md](./SPEC.md) 和 `docs/diagrams/gteam-target-architecture.drawio`、`docs/diagrams/gteam-target-flow.drawio` 为准。本文其余部分描述的是较早的结构，和 SPEC 冲突时按 SPEC 做。
+
 ## 核心设计理念
 
 ### 去中心化 + Discord 风格多团队

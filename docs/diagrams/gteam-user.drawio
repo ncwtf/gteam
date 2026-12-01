@@ -1,0 +1,153 @@
+<mxfile host="Electron">
+  <diagram name="第 1 页" id="NqqD0rsNpUrbICnf1-Vf">
+    <mxGraphModel dx="764" dy="1729" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="827" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="uZeqq-vjaf8n69RH48K--35" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;verticalAlign=top;" value="架构说明" vertex="1">
+          <mxGeometry height="270" width="520" x="320" y="-220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;verticalAlign=top;" value="用户PC" vertex="1">
+          <mxGeometry height="600" width="580" x="50" y="140" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--40" edge="1" parent="1" source="uZeqq-vjaf8n69RH48K--1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;defaultLabelBackgroundColor=page;labelPadding=0 4;" target="uZeqq-vjaf8n69RH48K--2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--43" edge="1" parent="1" source="uZeqq-vjaf8n69RH48K--1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;entryX=0.474;entryY=0.019;entryDx=0;entryDy=0;defaultLabelBackgroundColor=page;labelPadding=0 4;exitX=0.474;exitY=1;exitDx=0;exitDy=0;exitPerimeter=0;entryPerimeter=0;" target="uZeqq-vjaf8n69RH48K--4">
+          <mxGeometry relative="1" x="0.0909" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--1" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="gteam 客户端" vertex="1">
+          <mxGeometry height="200" width="460" x="100" y="180" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--41" edge="1" parent="1" source="uZeqq-vjaf8n69RH48K--2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;entryX=0.996;entryY=0.438;entryDx=0;entryDy=0;defaultLabelBackgroundColor=page;labelPadding=0 4;exitX=0.001;exitY=0.426;exitDx=0;exitDy=0;exitPerimeter=0;entryPerimeter=0;" target="uZeqq-vjaf8n69RH48K--1">
+          <mxGeometry relative="1" x="0.0526" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--2" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="gteam 服务端" vertex="1">
+          <mxGeometry height="180" width="460" x="827" y="190" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--42" edge="1" parent="1" source="uZeqq-vjaf8n69RH48K--4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;entryX=0.5;entryY=1;entryDx=0;entryDy=0;defaultLabelBackgroundColor=page;labelPadding=0 4;" target="uZeqq-vjaf8n69RH48K--1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--44" connectable="0" parent="uZeqq-vjaf8n69RH48K--42" style="edgeLabel;html=1;align=center;verticalAlign=middle;resizable=0;points=[];inheritText=1;defaultLabelBackgroundColor=page;labelPadding=0 4;" value="&lt;span style=&quot;background-color: light-dark(#ffffff, var(--ge-dark-color, #121212));&quot;&gt;MCP&lt;/span&gt;" vertex="1">
+          <mxGeometry relative="1" x="0.0417" y="-2" as="geometry">
+            <mxPoint x="-9" y="3" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--4" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="IDE 客户端" vertex="1">
+          <mxGeometry height="180" width="460" x="100" y="500" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="项目" vertex="1">
+          <mxGeometry height="30" width="80" x="120" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="需求" vertex="1">
+          <mxGeometry height="30" width="80" x="207" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--7" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="问答" vertex="1">
+          <mxGeometry height="30" width="80" x="295" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--8" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="服务器" vertex="1">
+          <mxGeometry height="30" width="80" x="382" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--9" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="git管理" vertex="1">
+          <mxGeometry height="30" width="80" x="470" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--10" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="成员/角色" vertex="1">
+          <mxGeometry height="30" width="80" x="120" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--11" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="代办" vertex="1">
+          <mxGeometry height="30" width="80" x="208" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--12" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="上下游" vertex="1">
+          <mxGeometry height="30" width="80" x="295" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--13" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="..." vertex="1">
+          <mxGeometry height="30" width="80" x="382" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--14" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="..." vertex="1">
+          <mxGeometry height="30" width="80" x="470" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--20" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="通过MCP经过GTeam与上下游AI沟通" vertex="1">
+          <mxGeometry height="30" width="210" x="120" y="530" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--21" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="消息转发" vertex="1">
+          <mxGeometry height="30" width="80" x="840" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--22" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="用户同步" vertex="1">
+          <mxGeometry height="30" width="80" x="940" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--23" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#d5e8d4;strokeColor=#82b366;" value="项目信息同步" vertex="1">
+          <mxGeometry height="30" width="80" x="1040" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--24" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=center;" value="GTeam 客户端" vertex="1">
+          <mxGeometry height="180" width="423" x="367" y="-160" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--25" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;" value="GTeam服务器1" vertex="1">
+          <mxGeometry height="120" width="150" x="400" y="-120" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--26" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;" value="GTeam服务器2" vertex="1">
+          <mxGeometry height="120" width="150" x="610" y="-120" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--27" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目1" vertex="1">
+          <mxGeometry height="30" width="56" x="414" y="-90" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--28" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目2" vertex="1">
+          <mxGeometry height="30" width="56" x="414" y="-50" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--29" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目3" vertex="1">
+          <mxGeometry height="30" width="56" x="482" y="-90" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--30" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目4" vertex="1">
+          <mxGeometry height="30" width="56" x="482" y="-50" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--31" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目1" vertex="1">
+          <mxGeometry height="30" width="56" x="623" y="-90" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--32" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目2" vertex="1">
+          <mxGeometry height="30" width="56" x="623" y="-50" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--33" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目3" vertex="1">
+          <mxGeometry height="30" width="56" x="691" y="-90" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--34" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="项目4" vertex="1">
+          <mxGeometry height="30" width="56" x="691" y="-50" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--36" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="是否可以不经人工, 由AI自动提问题/回答?" vertex="1">
+          <mxGeometry height="30" width="240" x="120" y="300" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--37" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="弹框提醒,手动复制提示词, 回复" vertex="1">
+          <mxGeometry height="30" width="183" x="367" y="300" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--45" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="能否做到无需人工参与?" vertex="1">
+          <mxGeometry height="30" width="210" x="337" y="530" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--46" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="能否做到实时问答?" vertex="1">
+          <mxGeometry height="30" width="120" x="120" y="585" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--47" parent="1" style="rounded=1;whiteSpace=wrap;html=1;roundedPerimeter=1;fillColor=#f8cecc;strokeColor=#b85450;" value="对方ai不在线在么办?" vertex="1">
+          <mxGeometry height="30" width="135" x="255" y="585" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--48" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;" value="问题" vertex="1">
+          <mxGeometry height="1220" width="1370" x="80" y="800" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--51" edge="1" parent="1" source="uZeqq-vjaf8n69RH48K--49" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;defaultLabelBackgroundColor=page;labelPadding=0 4;" target="uZeqq-vjaf8n69RH48K--50">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--49" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="&lt;b style=&quot;color: rgb(255, 128, 0);&quot;&gt;如何让不同电脑的不同ide(ai agent) 来协同开发?&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;br&gt;1. 在服务器端写共享文件 分为只读/共享读写, 不同ai可在同一文件中利用格式 来互通上下文 回答问题&lt;br&gt;2. 统一使用服务器来同步项目文档, 且改文档文件夹不上传到git&lt;br&gt;3. 使用项目中的 AGENT.md 来约束AI行为&lt;br&gt;4. 使用MCP来约束AI行为?&lt;br&gt;5. GTeam 软件会有通知提醒: 什么角色 什么ai有什么问题, 可以直接复制发给ai, 并接收回复&lt;br&gt;或 A-AI 提问题 指定 B-AI 如何回复 如 通过某文件 某个topic进行回复, A-AI 轮询来接收回复&lt;br&gt;6. 集成企微等平台 通过机器人向目标AI宿主用户发送消息, 对方接收后同样通过复制给ai等操作串联&lt;div&gt;&lt;br/&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="300" width="280" x="120" y="850" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--50" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;verticalAlign=top;" value="Claude AI 的回复&lt;br&gt;&lt;br&gt;&lt;p dir=&quot;ltr&quot;&gt;这个问题的核心是:&lt;strong&gt;IDE 里的 agent 是&quot;拉模式&quot;的会话,不是常驻服务&lt;/strong&gt;。它只在用户触发一轮对话时才运行,无法被动接收消息。所以不能按&quot;实时通信&quot;设计,要按&quot;异步邮箱 + 状态协调&quot;设计。&lt;/p&gt;&lt;h3 dir=&quot;ltr&quot; aria-level=&quot;4&quot;&gt;核心思路&lt;/h3&gt;&lt;p dir=&quot;ltr&quot;&gt;&lt;strong&gt;1. 中心化消息总线 + 持久化收件箱&lt;/strong&gt;&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;所有 agent 不直接互连,统一经过一个中心服务(你的协同工具后端)&lt;/li&gt;&lt;br&gt;&lt;li&gt;每个 agent/会话有自己的 inbox,消息持久化(SQLite/Postgres/Redis Stream 均可)&lt;/li&gt;&lt;br&gt;&lt;li&gt;对方离线 = 消息排队,上线后拉取,不丢失&lt;/li&gt;&lt;/ul&gt;&lt;p dir=&quot;ltr&quot;&gt;&lt;strong&gt;2. 让 agent 主动&quot;拉&quot;,而不是等&quot;推&quot;&lt;/strong&gt;&lt;br&gt;IDE agent 无法被唤醒,可行的拉取点:&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;&lt;strong&gt;MCP Server&lt;/strong&gt;:最实用。你的工具暴露为 MCP server,提供 &lt;code dir=&quot;ltr&quot;&gt;check_inbox&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;send_message&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;claim_task&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;report_status&lt;/code&gt; 等 tool。Cursor、Claude Code、Windsurf、Cline 等都支持 MCP&lt;/li&gt;&lt;li&gt;&lt;strong&gt;规则文件强制轮询&lt;/strong&gt;:在 &lt;code dir=&quot;ltr&quot;&gt;CLAUDE.md&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;.cursorrules&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;AGENTS.md&lt;/code&gt; 里规定&quot;每轮开始先调用 &lt;code dir=&quot;ltr&quot;&gt;check_inbox&lt;/code&gt;,结束前调用 &lt;code dir=&quot;ltr&quot;&gt;report_status&lt;/code&gt;&quot;&lt;/li&gt;&lt;li&gt;&lt;strong&gt;Hooks&lt;/strong&gt;(Claude Code 等支持):在 UserPromptSubmit / Stop 钩子里自动注入未读消息,不依赖 agent 自觉&lt;/li&gt;&lt;li&gt;本地 daemon + 文件监听:daemon 通过 WebSocket 长连中心服务,把消息落到本地文件(如 &lt;code dir=&quot;ltr&quot;&gt;.agent/inbox.md&lt;/code&gt;),agent 读文件即可&lt;/li&gt;&lt;/ul&gt;&lt;p dir=&quot;ltr&quot;&gt;&lt;strong&gt;3. 把&quot;问答&quot;改成&quot;异步任务单&quot;&lt;/strong&gt;&lt;br&gt;不要设计同步 RPC(A 问 B 等回复),因为 B 可能 8 小时后才有会话。改为:&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;消息带 &lt;code dir=&quot;ltr&quot;&gt;id / from / to / type(question|task|handoff|notice) / status / thread_id / reply_to&lt;/code&gt;&lt;/li&gt;&lt;li&gt;提问方发出后&lt;strong&gt;不阻塞&lt;/strong&gt;,继续做其他事,下次会话时检查回复&lt;/li&gt;&lt;li&gt;设置 TTL 和超时策略:超时未回复 → 转给其他 agent / 通知人类 / 标记 blocked&lt;/li&gt;&lt;/ul&gt;&lt;p dir=&quot;ltr&quot;&gt;&lt;strong&gt;4. 状态协调比消息更重要&lt;/strong&gt;&lt;br&gt;大多数协同冲突其实不需要对话,只需要共享状态:&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;&lt;strong&gt;任务看板&lt;/strong&gt;:任务 claim/lock(带租约 lease,超时自动释放)&lt;/li&gt;&lt;li&gt;&lt;strong&gt;文件/模块级锁或所有权声明&lt;/strong&gt;,避免同时改同一块&lt;/li&gt;&lt;li&gt;&lt;strong&gt;共享上下文文档&lt;/strong&gt;:决策记录、接口契约、当前进度(agent 开工先读,收工前写)&lt;/li&gt;&lt;li&gt;&lt;strong&gt;心跳 + presence&lt;/strong&gt;:每次会话调用时更新 &lt;code dir=&quot;ltr&quot;&gt;last_seen&lt;/code&gt;,别人能看到谁&quot;可能在线&quot;&lt;/li&gt;&lt;/ul&gt;&lt;p dir=&quot;ltr&quot;&gt;&lt;strong&gt;5. 代码层面协同用 Git&lt;/strong&gt;&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;每个 agent 独立分支/worktree,通过 PR 或 patch 交接&lt;/li&gt;&lt;li&gt;中心服务只管协调元数据,不管代码同步&lt;/li&gt;&lt;/ul&gt;&lt;h3 dir=&quot;ltr&quot; aria-level=&quot;4&quot;&gt;推荐的最小架构&lt;/h3&gt;&lt;div&gt;&lt;div role=&quot;group&quot; aria-label=&quot;代码&quot; tabindex=&quot;0&quot; dir=&quot;ltr&quot;&gt;&lt;div&gt;&lt;div&gt;&lt;/div&gt;&lt;/div&gt;&lt;div&gt;&lt;pre&gt;&lt;code&gt;[IDE A + agent] ──MCP──┐&lt;br&gt;[IDE B + agent] ──MCP──┼──&amp;gt; 协同服务 (inbox / 任务 / 锁 / 共享上下文 / presence)&lt;br&gt;[IDE C + agent] ──MCP──┘          │&lt;br&gt;                                  └─&amp;gt; 人类通知 (飞书/企微/邮件/Web UI) 兜底&lt;/code&gt;&lt;/pre&gt;&lt;/div&gt;&lt;/div&gt;&lt;/div&gt;&lt;p dir=&quot;ltr&quot;&gt;MCP tool 建议:&lt;/p&gt;&lt;ul dir=&quot;ltr&quot;&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;whoami / register(agent_id, workspace)&lt;/code&gt;&lt;/li&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;check_inbox()&lt;/code&gt; → 未读消息 + 待办 + 被@的任务&lt;/li&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;send(to, type, content, thread_id)&lt;/code&gt;&lt;/li&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;claim_task / release_task / complete_task&lt;/code&gt;&lt;/li&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;update_status(summary, files_touching)&lt;/code&gt;&lt;/li&gt;&lt;li&gt;&lt;code dir=&quot;ltr&quot;&gt;get_shared_context(key)&lt;/code&gt; / &lt;code dir=&quot;ltr&quot;&gt;put_shared_context&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;" vertex="1">
+          <mxGeometry height="930" width="526" x="440" y="850" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--52" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="&lt;b style=&quot;color: rgb(255, 128, 0);&quot;&gt;是否需要再GTeam软件中集成项目的git仓库? 如果集成则要支持多个仓库 前端多个 后端多个&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;br&gt;1. 我不知道&lt;div&gt;&lt;br&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="90" width="280" x="120" y="1200" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--53" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="&lt;b style=&quot;color: rgb(255, 128, 0);&quot;&gt;每个角色都应有独立的知识文档库, 有权限管理, 某个库只有自己角色可读写 其他角色只读, 当某个环节的某个AI有问题时, 可直接读取对应角色的文档库来获取对应知识; 所有AI都应该完善AGENT.md 当有知识产出时, 记录到对应的文档空间&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;div&gt;&lt;br&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="150" width="280" x="120" y="1330" as="geometry" />
+        </mxCell>
+        <mxCell id="uZeqq-vjaf8n69RH48K--54" parent="1" style="rounded=0;whiteSpace=wrap;html=1;verticalAlign=top;align=left;" value="&lt;div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;我现在能想到的是 在云端(服务器端) 创建一个项目目录&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;每个用户登录 都会在项目目录下创建 用户(角色)目录&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;每个用户利用MCP/AGENT约定 来向 用户(角色)目录 持续交付产出文档等&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;每个目录中的文件 都有状态 用来表名该文档的版本 是否已完成 可被阅读&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;每个目录中都有 只读区(用户AI放进去不允许改的) 共享区(可根据规则等 实现问答沟通的)&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;每个文件都应有版本和状态 默认使用新版本, 状态: 正在编辑 正在查看 已完成 已废弃 等等&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;&amp;nbsp; 其中正在编辑 代表内容不准, 需要等待编辑完成再查看&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;&amp;nbsp; 正在查看需等查看完成再编辑 这个其实就跟数据库事务差不多 为了防止幻读等&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;还要防止风险&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;&lt;br&gt;&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b&gt;- 文档腐烂:没人看的交接单很快变成噪音。所以要尽量自动生成(从 git diff + 会话摘要),人只补&quot;没验证/需确认&quot;两项&lt;/b&gt;&lt;/font&gt;&lt;/div&gt;&lt;div&gt;&lt;font color=&quot;#ff8000&quot;&gt;&lt;b style=&quot;color: rgb(255, 128, 0);&quot;&gt;- 增加流程负担:团队会抵触&quot;又多一套规矩&quot;。必须让填写成本接近零,否则没人用(我想ai首次读取MCP时, 就可以直接通过MCP想当前项目中的AGENT.md 等文件中 填充约束 让ai主动使用MCP&lt;/b&gt;&lt;br&gt;&lt;br&gt;&lt;div style=&quot;&quot;&gt;&lt;b&gt;GTeam软件一定要加消息功能 并可以单独订阅其他人的消息, 比如当产品更新时 软件要提醒用户&lt;/b&gt;&lt;/div&gt;&lt;div style=&quot;&quot;&gt;&lt;b&gt;2. 软件中的项目指的是项目组的意思 git才是项目, 但这个不影响, 需求是推动的关键 每个需求的文档彼此独立, 这里要有一个 全局文档的概念了, 需求文档是独立的(但也可被查看) 比如 苏商E家项目组 开发的新需求 现代企业制度, 这里 现代企业制度 要经过产品原型 UI设计 后端接口开发 前端开发&amp;nbsp;&lt;/b&gt;&lt;/div&gt;&lt;div style=&quot;font-weight: bold;&quot;&gt;&lt;br&gt;&lt;/div&gt;&lt;/font&gt;&lt;/div&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="540" width="420" x="1010" y="850" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

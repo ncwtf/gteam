@@ -1,0 +1,270 @@
+# gteam 开发说明
+
+本文给后续实现用。目标图：
+
+- `docs/diagrams/gteam-target-architecture.drawio`
+- `docs/diagrams/gteam-target-flow.drawio`
+
+`docs/diagrams/gteam-user.drawio` 是讨论稿。`docs/ARCHITECTURE.md`、`docs/ROADMAP.md`、`gteam-architecture.drawio`、`gteam-current-flow.drawio` 描述旧结构，和本文冲突时按本文做。
+
+## 1. 名词
+
+软件里的「项目」是项目组。Git 仓库才是代码项目。需求是推进的单位。
+
+| 名词 | 含义 | 例子 |
+| --- | --- | --- |
+| 项目组 | 一组需求和若干 Git 仓库 | 苏商E家 |
+| Git 项目 | 登记在项目组下的仓库，只存地址，不托管源码 | 前端仓库、后端仓库 |
+| 需求 | 一次要做完的事情，文档按需求隔离 | 现代企业制度 |
+| 阶段 | 需求内部的顺序工作 | 产品原型、UI 设计、后端接口、前端开发 |
+| 全局文档 | 属于项目组、不挂在单个需求上的已发布文档 | 术语、账号约定 |
+| 草稿 | 某个用户还在写的版本，别人默认看不见 | 会话结束时自动生成的底稿 |
+| 消息 | 一次发布或一条短提醒。正文仍在文档版本里 | 产品发布了原型第 2 版 |
+
+## 2. 已确定的做法
+
+已发布文档放在团队服务器上，这样多个 Git 仓库里的人和 agent 都能读到。源码和测试留在 Git。
+
+| 议题 | 决定 |
+| --- | --- |
+| 文档放哪 | 项目组下分全局文档和需求文档。需求之间的文档互不覆盖 |
+| 谁能看见草稿 | 只有作者。读者只读该文档最新的「已完成」版本 |
+| 版本 | 发布产生新版本。已完成的旧版本不再修改。要改就再发一版 |
+| 正在查看 | 不做这个状态，也不做查看锁。会话中断不能把文件锁死 |
+| 正在编辑 | 只标在草稿上，表示内容还不准 |
+| 交接从哪来 | MCP 用 git diff 和会话摘要生成草稿。人只补「没验证什么」和「需要确认的点」 |
+| 规则从哪来 | agent 第一次调用该项目组的 MCP 时，向仓库里的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules` 追加一段标记。已有内容不覆盖，已有标记不重复写 |
+| 消息 | 软件内置消息。发布文档时自动产生一条。用户单独订阅某些人或某个角色，只有订阅命中才提醒 |
+| 问答文件夹 | 不做。下游要做的事写在发布内容里，并变成下一阶段的待办 |
+
+## 3. 例子
+
+项目组「苏商E家」下面有需求「现代企业制度」。这个需求按阶段推进：
+
+1. 产品原型
+2. UI 设计
+3. 后端接口开发
+4. 前端开发
+
+产品把原型发布为已完成后，订阅了这个产品同事、或订阅了「产品」角色的人，在软件里收到提醒。UI 的待办出现。UI 只读这份已完成原型，不读产品的草稿。后端、前端同理，各自的文档独立版本，但同一需求下可以互相查看已完成版本。
+
+「苏商E家」的全局文档所有需求都能读。它不代替需求文档，也不因为新需求而改版本。
+
+## 4. 服务器上的目录
+
+用户进入项目组时，保证下面这些位置存在。
+
+```text
+项目组/
+  全局文档/
+  需求/
+    现代企业制度/
+      产品原型/
+      UI设计/
+      后端接口/
+      前端开发/
+  用户/
+    {用户}/
+      草稿/
+  Git项目/          # 只有仓库地址
+```
+
+角色目录存放已完成版本，发布后不可原地修改。用户目录只放草稿。同一角色有多个人时，每人的草稿分开，发布都进入该需求的同一阶段目录，用作者和版本区分。
+
+阶段列表由需求自己保存，创建需求时带上默认四段，允许改名、增删和调序。删除已有已完成文档的阶段时拒绝。
+
+## 5. 版本和状态
+
+每份文档有多条版本。读者和 MCP 默认取版本号最大、状态为已完成的一条。指定版本号时读那一条。
+
+| 状态 | 含义 |
+| --- | --- |
+| `drafting` | 正在编辑。内容不准，不出现在默认阅读列表 |
+| `completed` | 已完成。可以阅读，不可改 |
+| `abandoned` | 草稿作废 |
+| `superseded` | 曾是已完成，已被同一文档的更新版本替换 |
+
+发布时：新建一条 `completed`，版本号为该文档最大版本加 1。同一文档原先的 `completed` 改为 `superseded`。草稿超过 24 小时没有更新，改为 `abandoned`。
+
+全局文档和需求文档用同一套版本规则。需求文档带 `requirement_id` 和 `stage`。全局文档这两项为空。
+
+## 6. 需求怎样推动下一阶段
+
+发布某个阶段的已完成版本后，若该需求还有下一阶段，就为下一阶段生成一条待办，接收角色对应该阶段。待办指向刚发布的版本。
+
+上一阶段没有已完成版本时，下一阶段不产生待办。全局文档不产生阶段待办。
+
+待办状态只用 `open`、`done`。该阶段发布自己的已完成版本后，对应待办改为 `done`。
+
+## 7. 消息和订阅
+
+消息存在服务器上。软件里有消息列表，并用本机通知提醒。
+
+两条来源：
+
+- `publish`：文档版本变为已完成时自动写入。内容包含项目组、需求或全局、阶段、作者、版本号、摘要。
+- `note`：用户手写的短提醒，必须属于一个项目组，可以指向一个需求。不替代文档正文。
+
+订阅是单独的，不默认接收整个项目组。
+
+| 订阅 | 何时提醒 |
+| --- | --- |
+| 订阅某个用户 | 该用户发布文档，或发出短提醒 |
+| 订阅某个角色 | 该角色的成员在这个项目组发布文档 |
+
+订阅可以再限定一个需求。不限定则覆盖该项目组里这个人或这个角色的全部发布。
+
+作者本人不因自己的发布收到提醒。一条消息对一个用户只提醒一次。已读状态记在提醒上，不改消息本身。
+
+WebSocket 只把新提醒推给当时在线的桌面。离线用户下次打开软件时拉取未读提醒。连接表按套接字登记，关闭时只删除这一条。
+
+## 8. MCP 和规则文件
+
+MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时返回：`令牌已失效，请在 gteam 客户端重新连接`。
+
+第一次成功调用某个 Git 仓库对应项目组的工具时，若仓库根目录的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules` 中还没有下面的标记，就追加 `docs/templates/AGENTS.md` 的正文。文件不存在则创建。标记已存在则不动。
+
+```text
+<!-- gteam-rules -->
+...规则...
+<!-- /gteam-rules -->
+```
+
+工具：
+
+| 工具 | 行为 |
+| --- | --- |
+| `list_global_docs` | 项目组的全局文档，默认每份只返回最新已完成版本 |
+| `list_requirement_docs` | 参数 `requirementId`、可选 `stage`。同样默认只返回最新已完成版本 |
+| `read_doc` | 参数 `documentId`、可选 `version` |
+| `list_my_todos` | 当前用户角色在该项目组中 `open` 的阶段待办 |
+| `create_draft` | 用当前仓库的 git diff 和调用方给的会话摘要生成草稿，挂到指定需求和阶段 |
+| `publish` | 参数 `documentId`、`unverified`、`needsConfirmation`。两项都空则拒绝。成功后写消息并生成下一阶段待办 |
+| `list_messages` | 当前用户收到的提醒 |
+
+`create_draft` 在本机执行 git，不把仓库上传到服务器。摘要和 diff 路径列表写入草稿，正文用交接模板。
+
+## 9. 草稿正文
+
+模板是 `docs/templates/handoff.md`。自动填「做了什么」和能从 diff 看出的「对下游的影响」。人必须补的只有：
+
+- 没验证什么
+- 需要确认的点
+
+这两节只写「无」「TODO」「待填写」时，`publish` 拒绝。
+
+## 10. 数据
+
+沿用现有用户、登录和 JWT。软件里原来的 `projects` 改称项目组，表可以仍叫 `projects`，界面和文档称项目组。
+
+新增或调整：
+
+**project_repos**（Git 项目）
+
+`id`，`project_id`，`name`，`git_url`
+
+**requirements**
+
+保留现有需求表时增加 `stages`，JSON 数组，按顺序保存阶段名。新建需求默认：
+
+```json
+["产品原型", "UI设计", "后端接口", "前端开发"]
+```
+
+**documents**
+
+`id`，`project_id`，`requirement_id` 可空，`stage` 可空，`author_id`，`role`，`title`
+
+**document_versions**
+
+`id`，`document_id`，`version`，`status`，`summary`，`body`，`unverified`，`needs_confirmation`，`created_at`，`updated_at`
+
+同一 `document_id` 的 `version` 唯一。同一文档同时最多一条 `drafting`。
+
+**subscriptions**
+
+`id`，`project_id`，`subscriber_id`，`target_user_id` 可空，`target_role` 可空，`requirement_id` 可空
+
+`target_user_id` 和 `target_role` 至少有一个。
+
+**messages**
+
+`id`，`project_id`，`author_id`，`kind`（`publish` 或 `note`），`requirement_id` 可空，`document_version_id` 可空，`summary`，`created_at`
+
+**notifications**
+
+`id`，`message_id`，`user_id`，`read_at` 可空
+
+唯一约束：`(message_id, user_id)`。
+
+**stage_todos**
+
+`id`，`requirement_id`，`stage`，`role`，`source_version_id`，`status`
+
+角色和阶段的对应由需求的阶段顺序决定，默认四段依次对应产品、UI、后端、前端。阶段被改名后，用阶段在数组中的位置对应角色；自定义阶段必须带 `role`。默认四段写成对象更稳：
+
+```json
+[
+  {"name": "产品原型", "role": "产品"},
+  {"name": "UI设计", "role": "UI"},
+  {"name": "后端接口", "role": "后端"},
+  {"name": "前端开发", "role": "前端"}
+]
+```
+
+## 11. HTTP
+
+错误体保持 `{ success: false, error: string }`。401 令牌无效，403 不是该项目组成员，404 对象不存在，409 该文档已有草稿，400 缺字段或发布时两项必填为空。
+
+- `GET /api/projects/:projectId/repos`
+- `POST /api/projects/:projectId/repos`
+- `GET /api/projects/:projectId/requirements`
+- `POST /api/projects/:projectId/requirements`
+- `GET /api/projects/:projectId/docs?scope=global|requirement&requirementId&stage`
+- `GET /api/docs/:documentId?version=`
+- `POST /api/docs` 创建草稿
+- `POST /api/docs/:documentId/publish`
+- `GET /api/projects/:projectId/todos`
+- `GET /api/projects/:projectId/subscriptions`
+- `POST /api/projects/:projectId/subscriptions`
+- `DELETE /api/subscriptions/:id`
+- `POST /api/projects/:projectId/messages` 只用于 `note`
+- `GET /api/notifications`
+- `POST /api/notifications/:id/read`
+
+`GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
+
+发布成功后的 WebSocket 事件：
+
+- `document.published`
+- `notification.created`
+
+事件沿用 `type`、`teamId`、`projectId`、`payload`、`timestamp`、`userId`。`notification.created` 只推给订阅命中的在线用户。
+
+## 12. 桌面
+
+- 项目组下面先列需求。点进需求后按阶段看文档，默认每份文档只显示最新已完成版本。
+- 全局文档单独入口。
+- Git 项目只做登记和本机监控。提交仍可上报到某个需求，没有需求 ID 时挂在项目组上，不丢弃。
+- 消息页列出收到的提醒，能按人、角色、需求筛选。
+- 订阅在成员和角色上单独开关。
+- 收到 `notification.created` 时发系统通知。标题用「{作者或角色} 更新了 {需求或全局文档}」。
+
+## 13. 实现顺序
+
+1. 项目组、Git 项目、需求阶段、文档版本、发布和默认阅读。
+2. 阶段待办。
+3. 订阅、消息、提醒和桌面通知。
+4. MCP：列文档、读文档、生成草稿、发布、首次追加规则标记。
+5. 草稿超时作废，以及 Git 上报不再因为缺少需求 ID 而丢弃。
+
+完成时至少满足：产品阶段发布后，订阅了该产品用户的桌面收到一条提醒；UI 角色看到一条指向该版本的待办；UI 的默认阅读列表里没有产品的草稿。
+
+## 14. 本阶段不做
+
+- 正在查看锁，以及把文档当成数据库事务。
+- 共享目录里的问答文件。
+- 服务器之间互调。
+- 托管 Git 或浏览源码树。
+- 企微、飞书。
+- 另一套需求规格语言。
