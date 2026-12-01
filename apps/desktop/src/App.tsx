@@ -4,8 +4,6 @@ import Login from './components/Login';
 import TeamSidebar from './components/TeamSidebar';
 import Sidebar from './components/Sidebar';
 import ProjectsView from './components/ProjectsView';
-import DocumentsView from './components/DocumentsView';
-import RequirementsView from './components/RequirementsView';
 import IssuesView from './components/IssuesView';
 import SettingsView from './components/SettingsView';
 import FloatingWindow from './components/FloatingWindow';
@@ -18,7 +16,7 @@ import { useGitProgressSync } from './lib/gitSync';
 import { legacyTokenSnapshot, useStore } from './store';
 import ReconnectPrompt from './components/ReconnectPrompt';
 
-type View = 'projects' | 'documents' | 'requirements' | 'issues' | 'settings';
+type View = 'projects' | 'issues' | 'settings';
 
 function App() {
   useGitProgressSync();
@@ -142,8 +140,6 @@ function App() {
           <ReconnectPrompt connection={activeConnection} />
         )}
         {activeConnection?.token && currentView === 'projects' && <ProjectsView />}
-        {activeConnection?.token && currentView === 'documents' && <DocumentsView />}
-        {activeConnection?.token && currentView === 'requirements' && <RequirementsView />}
         {activeConnection?.token && currentView === 'issues' && <IssuesView />}
         {activeConnection?.token && currentView === 'settings' && <SettingsView />}
       </main>

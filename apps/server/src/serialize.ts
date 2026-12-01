@@ -1,3 +1,5 @@
+import { normalizeRequirementStages } from '@gteam/shared';
+
 /** 把数据库蛇形字段转成客户端和 shared 类型使用的驼峰字段。 */
 
 export function toIso(value: unknown): string | null {
@@ -92,8 +94,70 @@ export function mapRequirement(row: any) {
     assigneeId: row.assigneeId ?? row.assignee_id ?? null,
     status: row.status,
     createdBy: row.createdBy ?? row.created_by,
+    stages: normalizeRequirementStages(row.stages),
     createdAt: toIso(row.createdAt ?? row.created_at),
     updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
+export function mapProjectRepo(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    name: row.name,
+    gitUrl: row.gitUrl ?? row.git_url,
+    createdAt: toIso(row.createdAt ?? row.created_at)
+  };
+}
+
+export function mapDocumentVersion(row: any) {
+  return {
+    id: row.id,
+    documentId: row.documentId ?? row.document_id,
+    version: Number(row.version),
+    status: row.status,
+    summary: row.summary ?? null,
+    body: row.body ?? null,
+    unverified: row.unverified ?? null,
+    needsConfirmation: row.needsConfirmation ?? row.needs_confirmation ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
+export function mapVersionedDocument(row: any, version: any | null, draft?: any | null) {
+  const document = {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    stage: row.stage ?? null,
+    authorId: row.authorId ?? row.author_id,
+    role: row.role ?? null,
+    title: row.title,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at),
+    version: version ? mapDocumentVersion(version) : null
+  };
+  if (draft !== undefined) {
+    return { ...document, draft: draft ? mapDocumentVersion(draft) : null };
+  }
+  return document;
+}
+
+export function mapStageTodo(row: any) {
+  return {
+    id: row.id,
+    requirementId: row.requirementId ?? row.requirement_id,
+    requirementTitle: row.requirementTitle ?? row.requirement_title ?? '',
+    stage: row.stage,
+    role: row.role,
+    status: row.status,
+    sourceVersionId: row.sourceVersionId ?? row.source_version_id,
+    sourceDocumentId: row.sourceDocumentId ?? row.source_document_id,
+    sourceDocumentTitle: row.sourceDocumentTitle ?? row.source_document_title ?? '',
+    sourceVersion: Number(row.sourceVersion ?? row.source_version_number),
+    sourceSummary: row.sourceSummary ?? row.source_summary ?? null,
+    sourceStatus: row.sourceStatus ?? row.source_status ?? null
   };
 }
 

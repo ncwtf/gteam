@@ -1,0 +1,294 @@
+import { Router } from 'express';
+import { DEFAULT_REQUIREMENT_STAGES, normalizeRequirementStages } from '@gteam/shared';
+import { query, getClient } from '../db';
+import { authenticateToken } from './auth';
+import { asString, field, isUuid } from '../http';
+import { loadProjectAccess, sendAccessError } from '../access';
+import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument } from '../serialize';
+import { parseStageInputs, planStageChange } from '../stages';
+import { syncStageTodoLabels } from '../stageTodos';
+import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
+
+const router = Router();
+
+router.use(authenticateToken);
+
+function userIdOf(req: any): string {
+  return req.user.userId;
+}
+
+router.get('/:projectId/repos', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const result = await query(
+      'SELECT * FROM project_repos WHERE project_id = $1 ORDER BY created_at ASC, name ASC',
+      [access.access.projectId]
+    );
+    res.json({ success: true, data: result.rows.map(mapProjectRepo) });
+  } catch (error) {
+    console.error('列出 Git 项目错误:', error);
+    res.status(500).json({ success: false, error: '列出 Git 项目失败' });
+  }
+});
+
+router.post('/:projectId/repos', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const name = field(req.body, 'name');
+    const gitUrl = field(req.body, 'gitUrl', 'git_url');
+    if (!name || !String(name).trim() || gitUrl == null || !String(gitUrl).trim()) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    const result = await query(
+      'INSERT INTO project_repos (project_id, name, git_url) VALUES ($1, $2, $3) RETURNING *',
+      [access.access.projectId, String(name).trim(), String(gitUrl).trim()]
+    );
+    res.json({ success: true, data: mapProjectRepo(result.rows[0]) });
+  } catch (error) {
+    console.error('登记 Git 项目错误:', error);
+    res.status(500).json({ success: false, error: '登记 Git 项目失败' });
+  }
+});
+
+router.get('/:projectId/requirements', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const result = await query(
+      'SELECT * FROM requirements WHERE project_id = $1 ORDER BY updated_at DESC',
+      [access.access.projectId]
+    );
+    res.json({ success: true, data: result.rows.map(mapRequirement) });
+  } catch (error) {
+    console.error('列出需求错误:', error);
+    res.status(500).json({ success: false, error: '列出需求失败' });
+  }
+});
+
+router.post('/:projectId/requirements', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const title = field(req.body, 'title');
+    const description = field(req.body, 'description');
+    if (!title || !String(title).trim()) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    let stages = DEFAULT_REQUIREMENT_STAGES;
+    const rawStages = field(req.body, 'stages');
+    if (rawStages !== undefined) {
+      const parsed = parseStageInputs(rawStages);
+      if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+      stages = parsed.stages.map(({ name, role }) => ({ name, role }));
+    }
+    const result = await query(
+      `INSERT INTO requirements (project_id, title, description, stages, created_by)
+       VALUES ($1, $2, $3, $4::jsonb, $5) RETURNING *`,
+      [
+        access.access.projectId,
+        String(title).trim(),
+        description == null ? '' : String(description),
+        JSON.stringify(stages),
+        userIdOf(req)
+      ]
+    );
+    res.json({ success: true, data: mapRequirement(result.rows[0]) });
+  } catch (error) {
+    console.error('创建需求错误:', error);
+    res.status(500).json({ success: false, error: '创建需求失败' });
+  }
+});
+
+router.put('/:projectId/requirements/:requirementId', async (req, res) => {
+  const client = await getClient();
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const requirementId = req.params.requirementId;
+    if (!isUuid(requirementId)) {
+      return res.status(400).json({ success: false, error: '需求 ID 无效' });
+    }
+    const found = await query(
+      'SELECT * FROM requirements WHERE id = $1 AND project_id = $2',
+      [requirementId, access.access.projectId]
+    );
+    if (found.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '需求不存在' });
+    }
+    const current = found.rows[0];
+    const title = field(req.body, 'title');
+    const description = field(req.body, 'description');
+    const rawStages = field(req.body, 'stages');
+    if (title !== undefined && !String(title).trim()) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+
+    let nextStages = normalizeRequirementStages(current.stages);
+    let renames: { from: string; to: string }[] = [];
+    let deleted: string[] = [];
+    if (rawStages !== undefined) {
+      const parsed = parseStageInputs(rawStages);
+      if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+      const plan = planStageChange(nextStages, parsed.stages);
+      if (!plan.ok) return res.status(400).json({ success: false, error: plan.error });
+      if (plan.change.deleted.length > 0) {
+        const published = await query(
+          `SELECT DISTINCT d.stage AS stage
+           FROM documents d
+           JOIN document_versions v ON v.document_id = d.id
+           WHERE d.requirement_id = $1
+             AND d.stage = ANY($2::text[])
+             AND v.status IN ('completed', 'superseded')`,
+          [requirementId, plan.change.deleted]
+        );
+        if (published.rows.length > 0) {
+          const name = published.rows[0].stage;
+          return res.status(409).json({ success: false, error: `阶段「${name}」已有已完成文档，不能删除` });
+        }
+      }
+      nextStages = plan.change.next;
+      renames = plan.change.renames;
+      deleted = plan.change.deleted;
+    }
+
+    await client.query('BEGIN');
+    for (const rename of renames) {
+      await client.query(
+        'UPDATE documents SET stage = $1, updated_at = CURRENT_TIMESTAMP WHERE requirement_id = $2 AND stage = $3',
+        [rename.to, requirementId, rename.from]
+      );
+    }
+    if (rawStages !== undefined) {
+      await syncStageTodoLabels(client, requirementId, renames, nextStages, deleted);
+    }
+    const updated = await client.query(
+      `UPDATE requirements
+       SET title = $1, description = $2, stages = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4 AND project_id = $5
+       RETURNING *`,
+      [
+        title === undefined ? current.title : String(title).trim(),
+        description === undefined ? current.description : String(description),
+        JSON.stringify(nextStages),
+        requirementId,
+        access.access.projectId
+      ]
+    );
+    await client.query('COMMIT');
+    res.json({ success: true, data: mapRequirement(updated.rows[0]) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    console.error('更新需求阶段错误:', error);
+    res.status(500).json({ success: false, error: '更新需求失败' });
+  } finally {
+    client.release();
+  }
+});
+
+router.get('/:projectId/todos', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const role = access.access.role?.trim();
+    if (!role) {
+      return res.json({ success: true, data: [] });
+    }
+    const result = await query(
+      `SELECT t.id, t.requirement_id, t.stage, t.role, t.source_version_id, t.status,
+              r.title AS requirement_title,
+              v.version AS source_version_number,
+              v.summary AS source_summary,
+              v.status AS source_status,
+              v.document_id AS source_document_id,
+              d.title AS source_document_title
+       FROM stage_todos t
+       JOIN requirements r ON r.id = t.requirement_id
+       JOIN document_versions v ON v.id = t.source_version_id
+       JOIN documents d ON d.id = v.document_id
+       WHERE r.project_id = $1 AND t.status = 'open' AND t.role = $2
+       ORDER BY t.created_at ASC, t.id ASC`,
+      [access.access.projectId, role]
+    );
+    res.json({ success: true, data: result.rows.map(mapStageTodo) });
+  } catch (error) {
+    console.error('列出阶段待办错误:', error);
+    res.status(500).json({ success: false, error: '列出阶段待办失败' });
+  }
+});
+
+router.get('/:projectId/docs', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const scope = asString(req.query.scope);
+    const requirementId = asString(req.query.requirementId);
+    const stage = asString(req.query.stage);
+    const includeDrafts = asString(req.query.includeDrafts) === '1';
+    if (scope !== 'global' && scope !== 'requirement') {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    if (scope === 'requirement' && !requirementId) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    if (scope === 'requirement' && !isUuid(requirementId)) {
+      return res.status(400).json({ success: false, error: '需求 ID 无效' });
+    }
+    if (scope === 'requirement') {
+      const requirement = await query(
+        'SELECT id FROM requirements WHERE id = $1 AND project_id = $2',
+        [requirementId, access.access.projectId]
+      );
+      if (requirement.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '需求不存在' });
+      }
+    }
+
+    const docs = scope === 'global'
+      ? await query(
+        `SELECT * FROM documents
+         WHERE project_id = $1 AND author_id IS NOT NULL AND requirement_id IS NULL AND stage IS NULL
+         ORDER BY updated_at DESC`,
+        [access.access.projectId]
+      )
+      : await query(
+        `SELECT * FROM documents
+         WHERE project_id = $1 AND author_id IS NOT NULL AND requirement_id = $2
+           AND ($3::text IS NULL OR stage = $3)
+         ORDER BY updated_at DESC`,
+        [access.access.projectId, requirementId, stage ?? null]
+      );
+
+    const ids = docs.rows.map((row) => row.id);
+    const versions = ids.length === 0
+      ? { rows: [] as any[] }
+      : await query(
+        'SELECT * FROM document_versions WHERE document_id = ANY($1::uuid[]) ORDER BY version ASC',
+        [ids]
+      );
+    const byDocument = new Map<string, any[]>();
+    for (const version of versions.rows) {
+      const list = byDocument.get(version.document_id) || [];
+      list.push(version);
+      byDocument.set(version.document_id, list);
+    }
+
+    const userId = userIdOf(req);
+    const data = [];
+    for (const row of docs.rows) {
+      const list = byDocument.get(row.id) || [];
+      const completed = latestCompleted(list);
+      const draft = currentDraft(list);
+      const showDraft = maySeeUnpublished(includeDrafts, access.access.isAdmin, row.author_id, userId) && draft;
+      if (!completed && !showDraft) continue;
+      data.push(mapVersionedDocument(row, completed, showDraft ? draft : undefined));
+    }
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('列出文档错误:', error);
+    res.status(500).json({ success: false, error: '列出文档失败' });
+  }
+});
+
+export default router;

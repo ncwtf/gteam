@@ -186,6 +186,76 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_invites_team_id ON invites(team_id);
     `);
 
+    // 项目组下的 Git 项目：只登记名称和地址。不复用本机监控列表，也不把源码放进服务器。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS project_repos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        git_url TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_repos_project_id ON project_repos(project_id);
+    `);
+
+    await client.query(`
+      ALTER TABLE requirements ADD COLUMN IF NOT EXISTS stages JSONB NOT NULL DEFAULT '[
+        {"name":"产品原型","role":"产品"},
+        {"name":"UI设计","role":"UI"},
+        {"name":"后端接口","role":"后端"},
+        {"name":"前端开发","role":"前端"}
+      ]'::jsonb;
+      ALTER TABLE requirements ALTER COLUMN git_branch DROP NOT NULL;
+      ALTER TABLE requirements ALTER COLUMN description DROP NOT NULL;
+    `);
+
+    // 发布版本单独成表。旧 documents.content 的就地修改不是发布状态。
+    await client.query(`
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS stage VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS author_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS role VARCHAR(50);
+      ALTER TABLE documents ALTER COLUMN content DROP NOT NULL;
+      ALTER TABLE documents ALTER COLUMN partition DROP NOT NULL;
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS document_versions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        status VARCHAR(50) NOT NULL CHECK (status IN ('drafting', 'completed', 'abandoned', 'superseded')),
+        summary TEXT,
+        body TEXT,
+        unverified TEXT,
+        needs_confirmation TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (document_id, version)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS document_versions_one_drafting
+        ON document_versions (document_id)
+        WHERE status = 'drafting';
+      CREATE INDEX IF NOT EXISTS idx_document_versions_document_id ON document_versions(document_id);
+      CREATE INDEX IF NOT EXISTS idx_documents_requirement_id ON documents(requirement_id);
+    `);
+
+    // 阶段待办独立成表，不和问题指派、消息混用。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS stage_todos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        requirement_id UUID NOT NULL REFERENCES requirements(id) ON DELETE CASCADE,
+        stage VARCHAR(255) NOT NULL,
+        role VARCHAR(255) NOT NULL,
+        source_version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL CHECK (status IN ('open', 'done')),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_requirement_id ON stage_todos(requirement_id);
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_role_status ON stage_todos(role, status);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

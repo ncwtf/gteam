@@ -49,7 +49,7 @@ router.get('/', async (req, res) => {
     const status = asString(req.query.status);
 
     if (projectId && !isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (status && !STATUSES.has(status)) {
       return res.status(400).json({ success: false, error: '状态无效' });
@@ -132,7 +132,7 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (requirementId && !isUuid(requirementId)) {
       return res.status(400).json({ success: false, error: '需求 ID 无效' });

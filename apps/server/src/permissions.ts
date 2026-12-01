@@ -132,7 +132,7 @@ export class PermissionChecker {
     );
 
     if (projectResult.rows.length === 0) {
-      return { allowed: false, reason: '项目不存在或您不是成员' };
+      return { allowed: false, reason: '项目组不存在或您不是成员' };
     }
 
     const isAdmin = projectResult.rows[0].is_admin;

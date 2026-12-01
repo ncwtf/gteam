@@ -61,7 +61,7 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
     <div className="card" style={{ maxWidth: 480 }}>
       <h1 className="card-title">重新登录</h1>
       <p className="card-content" style={{ marginBottom: 16 }}>
-        {connection.teamName} 的登录状态已失效，暂时不能加载项目。输入密码后即可继续使用这个团队。
+        {connection.teamName} 的登录状态已失效，暂时不能加载项目组。输入密码后即可继续使用这个团队。
         {prefill.email
           ? '服务器地址和邮箱已经填好。'
           : '服务器地址已经填好，请填写登录邮箱。'}

@@ -19,9 +19,9 @@ function FloatingWindow() {
 
   const getEventLabel = (type: WSEventType) => {
     const labels: Record<WSEventType, string> = {
-      [WSEventType.ProjectCreated]: '📁 新项目',
-      [WSEventType.ProjectUpdated]: '📁 项目更新',
-      [WSEventType.ProjectDeleted]: '🗑️ 项目删除',
+      [WSEventType.ProjectCreated]: '📁 新项目组',
+      [WSEventType.ProjectUpdated]: '📁 项目组更新',
+      [WSEventType.ProjectDeleted]: '🗑️ 项目组删除',
       [WSEventType.DocumentCreated]: '📄 新文档',
       [WSEventType.DocumentUpdated]: '📝 文档更新',
       [WSEventType.DocumentDeleted]: '🗑️ 文档删除',
