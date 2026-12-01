@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { WSEventType } from '@gteam/shared';
 import Login from './components/Login';
-import TeamSidebar from './components/TeamSidebar';
 import FileManagerApp from './components/FileManagerApp';
 import FloatingWindow from './components/FloatingWindow';
 import AddTeamModal from './components/AddTeamModal';
@@ -122,7 +121,6 @@ function App() {
   return (
     <div className="container">
       <UpdateBanner />
-      <TeamSidebar onAddTeam={() => setShowAddTeam(true)} />
       <div className="file-manager-main">
         <ErrorBanner message={sessionNotice} onRetry={() => setSessionNotice(null)} retryLabel="知道了" />
         <ErrorBanner message={activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null} />
@@ -132,7 +130,7 @@ function App() {
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing' && (
           <ReconnectPrompt connection={activeConnection} />
         )}
-        {activeConnection?.token && <FileManagerApp connection={activeConnection} />}
+        {activeConnection?.token && <FileManagerApp connection={activeConnection} onAddTeam={() => setShowAddTeam(true)} />}
       </div>
       <FloatingWindow />
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}

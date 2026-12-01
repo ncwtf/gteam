@@ -18,6 +18,7 @@ import SettingsView from './SettingsView';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
+  onAddTeam: () => void;
 }
 
 type Location = 
@@ -106,12 +107,13 @@ function getDocumentPath(location: Location, fileName?: string): string {
   return parts.join(' / ');
 }
 
-function FileManagerApp({ connection }: FileManagerAppProps) {
+function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
   const projects = bucket?.projects || [];
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
+  const [lastFileLocation, setLastFileLocation] = useState<Location | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -155,11 +157,32 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
   // Handle top view changes
   useEffect(() => {
     if (topView === 'messages') {
+      // Remember current file location before switching
+      if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+        setLastFileLocation(currentLocation);
+      }
       setCurrentLocation({ type: 'messages' });
     } else if (topView === 'issues') {
+      if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+        setLastFileLocation(currentLocation);
+      }
       setCurrentLocation({ type: 'issues' });
     } else if (topView === 'settings') {
+      if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+        setLastFileLocation(currentLocation);
+      }
       setCurrentLocation({ type: 'settings' });
+    } else if (topView === 'files') {
+      // Restore last file location, or select first project
+      if (lastFileLocation) {
+        setCurrentLocation(lastFileLocation);
+      } else if (projects.length > 0) {
+        setCurrentLocation({
+          type: 'project',
+          projectId: projects[0].id,
+          projectName: projects[0].name
+        });
+      }
     }
   }, [topView]);
 
@@ -399,12 +422,12 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     } else if (location.type === 'project') {
       // Show folders: 全局文档 and requirements
       files.push({
-        id: 'global',
+        id: `global-${location.projectId}`,
         name: '全局文档',
         kind: '文件夹',
         modified: '-',
         author: '-',
-        data: { type: 'global' },
+        data: { type: 'global', projectId: location.projectId, projectName: location.projectName },
         itemType: 'folder'
       });
       
@@ -529,7 +552,7 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     
     // Handle folder items
     if (file.itemType === 'folder') {
-      if (file.id === 'global' && currentLocation.type === 'project') {
+      if (file.id.startsWith('global-') && currentLocation.type === 'project') {
         setCurrentLocation({
           type: 'global',
           projectId: currentLocation.projectId,
@@ -568,11 +591,41 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
 
   const handleContextMenu = (e: React.MouseEvent, file: FileItem | null) => {
     e.preventDefault();
+    
+    // If right-clicking a folder, derive the location that folder represents
+    let contextLocation = currentLocation;
+    if (file && file.itemType === 'folder') {
+      if (file.id.startsWith('global-') && currentLocation?.type === 'project') {
+        contextLocation = {
+          type: 'global',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName
+        };
+      } else if (file.kind === '需求' && currentLocation?.type === 'project') {
+        const req = file.data as Requirement;
+        contextLocation = {
+          type: 'requirement',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName,
+          requirement: req
+        };
+      } else if (file.kind === '阶段' && currentLocation?.type === 'requirement') {
+        const stage = file.data as RequirementStage;
+        contextLocation = {
+          type: 'stage',
+          projectId: currentLocation.projectId,
+          projectName: currentLocation.projectName,
+          requirement: currentLocation.requirement,
+          stageName: stage.name
+        };
+      }
+    }
+    
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       item: file,
-      location: currentLocation
+      location: contextLocation
     });
   };
 
@@ -646,8 +699,9 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     }
   };
 
-  const handleNew = async () => {
-    if (!currentLocation) return;
+  const handleNew = async (targetLocation?: Location | null) => {
+    const location = targetLocation || currentLocation;
+    if (!location) return;
     
     const title = prompt('输入新文档名称:');
     if (!title?.trim()) return;
@@ -655,27 +709,33 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
     try {
       const api = createApiClient(connection);
       
-      if (currentLocation.type === 'global') {
+      if (location.type === 'global') {
         await api.post('/api/docs', {
-          projectId: currentLocation.projectId,
+          projectId: location.projectId,
           title: title.trim()
         });
-      } else if (currentLocation.type === 'stage') {
+      } else if (location.type === 'stage') {
         await api.post('/api/docs', {
-          projectId: currentLocation.projectId,
+          projectId: location.projectId,
           title: title.trim(),
-          requirementId: currentLocation.requirement.id,
-          stage: currentLocation.stageName
+          requirementId: location.requirement.id,
+          stage: location.stageName
         });
-      } else if (currentLocation.type === 'requirement') {
+      } else if (location.type === 'requirement') {
         await api.post('/api/docs', {
-          projectId: currentLocation.projectId,
+          projectId: location.projectId,
           title: title.trim(),
-          requirementId: currentLocation.requirement.id
+          requirementId: location.requirement.id
         });
       }
       
-      await loadLocation(currentLocation);
+      // Reload the location where the document was created
+      await loadLocation(location);
+      
+      // If we're currently viewing a different location, also navigate to the target
+      if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
+        setCurrentLocation(location);
+      }
     } catch (err) {
       setError(getApiErrorMessage(err, '创建失败'));
     }
@@ -799,6 +859,13 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
               </option>
             ))}
           </select>
+          <button
+            className="toolbar-button"
+            onClick={onAddTeam}
+            title="添加团队"
+          >
+            + 添加团队
+          </button>
         </div>
         
         <div className="toolbar-center">
@@ -954,10 +1021,15 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
                     {
                       label: '新建文档',
                       onClick: () => {
+                        const loc = contextMenu.location;
                         setContextMenu(null);
-                        void handleNew();
+                        void handleNew(loc);
                       },
-                      disabled: contextMenu.item.id !== 'global' && contextMenu.item.kind !== '需求' && contextMenu.item.kind !== '阶段'
+                      disabled: !contextMenu.location || (
+                        contextMenu.location.type !== 'global' &&
+                        contextMenu.location.type !== 'requirement' &&
+                        contextMenu.location.type !== 'stage'
+                      )
                     }
                   ]
                 : [
@@ -987,8 +1059,9 @@ function FileManagerApp({ connection }: FileManagerAppProps) {
                   {
                     label: '新建文档',
                     onClick: () => {
+                      const loc = contextMenu.location;
                       setContextMenu(null);
-                      void handleNew();
+                      void handleNew(loc);
                     },
                     disabled: !contextMenu.location || (
                       contextMenu.location.type !== 'global' &&
