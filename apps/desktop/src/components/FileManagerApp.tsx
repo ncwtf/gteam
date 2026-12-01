@@ -108,6 +108,20 @@ function getDocumentPath(location: Location, fileName?: string): string {
   return parts.join(' / ');
 }
 
+function formatAuthor(doc: VersionedDocument, connection: TeamConnection): string {
+  // Prefer authorName/authorEmail from API
+  if (doc.authorName) return doc.authorName;
+  if (doc.authorEmail) return doc.authorEmail;
+  
+  // Fallback: if it's the current user, use connection info
+  if (doc.authorId === connection.userId) {
+    return connection.userName || connection.email || '—';
+  }
+  
+  // Last resort: show placeholder instead of UUID
+  return '—';
+}
+
 function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
@@ -492,7 +506,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'completed'
         });
@@ -504,7 +518,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'draft'
         });
@@ -530,7 +544,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'completed'
         });
@@ -542,7 +556,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'draft'
         });
@@ -558,7 +572,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'completed'
         });
@@ -573,7 +587,7 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: doc.authorId || '-',
+          author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'draft'
         });

@@ -341,16 +341,25 @@ export const useStore = create<AppState>()(
             wsEvent.serverUrl = connection.serverUrl;
             wsEvent.teamName = connection.teamName;
             
-            get().addNotification(connectionId, wsEvent);
+            // Filter out self-publish notifications
+            const isSelfPublish = 
+              (wsEvent.type === WSEventType.DocumentPublished && wsEvent.userId === connection.userId) ||
+              (wsEvent.type === WSEventType.NotificationCreated && 
+               wsEvent.payload?.kind === 'publish' && 
+               wsEvent.userId === connection.userId);
+            
+            if (!isSelfPublish) {
+              get().addNotification(connectionId, wsEvent);
 
-            if (wsEvent.type === WSEventType.NotificationCreated) {
-              const payload = wsEvent.payload || {};
-              const title = notificationSystemTitle(payload);
-              if ((window as any).__TAURI__?.notification) {
-                (window as any).__TAURI__.notification.sendNotification({
-                  title,
-                  body: payload.summary || title
-                });
+              if (wsEvent.type === WSEventType.NotificationCreated) {
+                const payload = wsEvent.payload || {};
+                const title = notificationSystemTitle(payload);
+                if ((window as any).__TAURI__?.notification) {
+                  (window as any).__TAURI__.notification.sendNotification({
+                    title,
+                    body: payload.summary || title
+                  });
+                }
               }
             }
 

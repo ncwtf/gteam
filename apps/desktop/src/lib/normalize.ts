@@ -115,6 +115,8 @@ export function normalizeVersionedDocument(raw: any): VersionedDocument {
     requirementId: raw?.requirementId ?? raw?.requirement_id ?? null,
     stage: raw?.stage ?? null,
     authorId: raw?.authorId ?? raw?.author_id ?? '',
+    authorName: raw?.authorName ?? raw?.author_name ?? null,
+    authorEmail: raw?.authorEmail ?? raw?.author_email ?? null,
     role: raw?.role ?? null,
     title: raw?.title ?? '',
     createdAt: raw?.createdAt ?? raw?.created_at ?? null,

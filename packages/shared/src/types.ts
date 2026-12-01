@@ -180,6 +180,8 @@ export interface VersionedDocument {
   requirementId: string | null;
   stage: string | null;
   authorId: string;
+  authorName?: string | null;
+  authorEmail?: string | null;
   role: string | null;
   title: string;
   createdAt: Date | string | null;
