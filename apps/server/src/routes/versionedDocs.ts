@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { normalizeRequirementStages } from '@gteam/shared';
+import { normalizeRequirementStages, publishFieldsRejected } from '@gteam/shared';
 import { getClient, query } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
@@ -287,6 +287,12 @@ router.post('/:documentId/publish', async (req, res) => {
     const body = textField(req.body, 'body');
     const unverified = textField(req.body, 'unverified');
     const needsConfirmation = textField(req.body, 'needsConfirmation', 'needs_confirmation');
+    const resolvedUnverified = unverified.set ? unverified.value : draft.unverified;
+    const resolvedNeeds = needsConfirmation.set ? needsConfirmation.value : draft.needs_confirmation;
+    if (publishFieldsRejected(resolvedUnverified, resolvedNeeds)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: '没验证什么和需要确认的点需要填写' });
+    }
     const maxVersion = versions.reduce((max, version) => Math.max(max, Number(version.version)), 0);
 
     // 只在显式发布时新建已完成版本。草稿行保持 drafting，不把未发布记录改成 completed。
@@ -304,8 +310,8 @@ router.post('/:documentId/publish', async (req, res) => {
         maxVersion + 1,
         summary.set ? summary.value : draft.summary,
         body.set ? body.value : draft.body,
-        unverified.set ? unverified.value : draft.unverified,
-        needsConfirmation.set ? needsConfirmation.value : draft.needs_confirmation
+        resolvedUnverified,
+        resolvedNeeds
       ]
     );
     await client.query('UPDATE documents SET updated_at = CURRENT_TIMESTAMP WHERE id = $1', [document.id]);

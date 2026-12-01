@@ -9,6 +9,16 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import axios, { AxiosInstance } from 'axios';
 import { z } from 'zod';
+import {
+  assertPublishFields,
+  buildHandoffBody,
+  draftSummary,
+  injectRulesIntoRepo,
+  localDiffPaths,
+  readTemplate,
+  repoRoot,
+  restErrorMessage
+} from './specTools.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -126,6 +136,24 @@ class GteamMCPServer {
           
           case 'read_doc':
             return await this.readDoc(args as any);
+
+          case 'list_global_docs':
+            return await this.listGlobalDocs(args as any);
+
+          case 'list_requirement_docs':
+            return await this.listRequirementDocs(args as any);
+
+          case 'list_my_todos':
+            return await this.listMyTodos(args as any);
+
+          case 'create_draft':
+            return await this.createDraft(args as any);
+
+          case 'publish':
+            return await this.publishDoc(args as any);
+
+          case 'list_messages':
+            return await this.listMessages(args as any);
           
           case 'write_doc':
             return await this.writeDoc(args as any);
@@ -151,12 +179,12 @@ class GteamMCPServer {
           default:
             throw new Error(`未知工具: ${name}`);
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
         return {
           content: [
             {
               type: 'text',
-              text: `错误: ${error.message}`
+              text: restErrorMessage(error)
             }
           ],
           isError: true
@@ -224,14 +252,97 @@ class GteamMCPServer {
       },
       {
         name: 'read_doc',
-        description: '读取指定文档内容',
+        description: '读取文档。不指定版本时只返回最新已完成版本',
         inputSchema: {
           type: 'object',
           properties: {
             documentId: { type: 'string', description: '文档 ID' },
+            version: { type: 'number', description: '指定版本号' },
             ...teamParam
           },
           required: ['documentId']
+        }
+      },
+      {
+        name: 'list_global_docs',
+        description: '列出项目组的全局文档，默认每份只返回最新已完成版本',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID' },
+            ...teamParam
+          },
+          required: ['projectId']
+        }
+      },
+      {
+        name: 'list_requirement_docs',
+        description: '列出某个需求的文档，可按阶段过滤，默认只返回最新已完成版本',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID' },
+            requirementId: { type: 'string', description: '需求 ID' },
+            stage: { type: 'string', description: '阶段名称' },
+            ...teamParam
+          },
+          required: ['projectId', 'requirementId']
+        }
+      },
+      {
+        name: 'list_my_todos',
+        description: '列出当前用户角色在该项目组中未完成的阶段待办',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID' },
+            ...teamParam
+          },
+          required: ['projectId']
+        }
+      },
+      {
+        name: 'create_draft',
+        description: '用本机 git diff 和会话摘要生成草稿，不上传仓库',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID' },
+            requirementId: { type: 'string', description: '需求 ID' },
+            stage: { type: 'string', description: '阶段名称' },
+            summary: { type: 'string', description: '这次会话做了什么' },
+            title: { type: 'string', description: '草稿标题' },
+            repoRoot: { type: 'string', description: '仓库根目录，默认当前目录' },
+            ...teamParam
+          },
+          required: ['projectId', 'requirementId', 'stage', 'summary']
+        }
+      },
+      {
+        name: 'publish',
+        description: '发布草稿。没验证什么和要求确认的点都必须填写',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            documentId: { type: 'string', description: '文档 ID' },
+            unverified: { type: 'string', description: '没验证什么' },
+            needsConfirmation: { type: 'string', description: '需要确认的点' },
+            projectId: { type: 'string', description: '项目组 ID，用于首次写入仓库规则' },
+            ...teamParam
+          },
+          required: ['documentId', 'unverified', 'needsConfirmation']
+        }
+      },
+      {
+        name: 'list_messages',
+        description: '列出当前用户收到的提醒',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID，用于首次写入仓库规则' },
+            ...teamParam
+          },
+          required: []
         }
       },
       {
@@ -433,17 +544,90 @@ class GteamMCPServer {
     };
   }
 
-  private async readDoc(args: { documentId: string; team?: string }) {
-    const { api } = this.getApiClient(args.team);
-    const response = await api.get(`/api/documents/${args.documentId}`);
+  private textResult(data: unknown, projectId?: string | null) {
+    if (projectId) injectRulesIntoRepo(process.cwd());
     return {
       content: [
         {
           type: 'text',
-          text: JSON.stringify(response.data.data, null, 2)
+          text: JSON.stringify(data, null, 2)
         }
       ]
     };
+  }
+
+  private async readDoc(args: { documentId: string; version?: number; team?: string; projectId?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const version = args.version == null ? '' : `?version=${encodeURIComponent(String(args.version))}`;
+    const response = await api.get(`/api/docs/${args.documentId}${version}`);
+    return this.textResult(response.data.data, response.data.data?.projectId || args.projectId);
+  }
+
+  private async listGlobalDocs(args: { projectId: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const response = await api.get(`/api/projects/${args.projectId}/docs?scope=global`);
+    return this.textResult(response.data.data, args.projectId);
+  }
+
+  private async listRequirementDocs(args: { projectId: string; requirementId: string; stage?: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const params = new URLSearchParams({ scope: 'requirement', requirementId: args.requirementId });
+    if (args.stage) params.set('stage', args.stage);
+    const response = await api.get(`/api/projects/${args.projectId}/docs?${params}`);
+    return this.textResult(response.data.data, args.projectId);
+  }
+
+  private async listMyTodos(args: { projectId: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const response = await api.get(`/api/projects/${args.projectId}/todos`);
+    return this.textResult(response.data.data, args.projectId);
+  }
+
+  private async createDraft(args: {
+    projectId: string;
+    requirementId: string;
+    stage: string;
+    summary: string;
+    title?: string;
+    repoRoot?: string;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    const root = repoRoot(args.repoRoot || process.cwd());
+    const paths = root ? localDiffPaths(root) : [];
+    const summary = draftSummary(args.summary, paths);
+    const body = buildHandoffBody(readTemplate('handoff.md'), args.summary, paths);
+    const response = await api.post('/api/docs', {
+      projectId: args.projectId,
+      requirementId: args.requirementId,
+      stage: args.stage,
+      title: args.title || args.summary,
+      summary,
+      body
+    });
+    return this.textResult(response.data.data, args.projectId);
+  }
+
+  private async publishDoc(args: {
+    documentId: string;
+    unverified: string;
+    needsConfirmation: string;
+    projectId?: string;
+    team?: string;
+  }) {
+    assertPublishFields(args.unverified, args.needsConfirmation);
+    const { api } = this.getApiClient(args.team);
+    const response = await api.post(`/api/docs/${args.documentId}/publish`, {
+      unverified: args.unverified,
+      needsConfirmation: args.needsConfirmation
+    });
+    return this.textResult(response.data.data, response.data.data?.projectId || args.projectId);
+  }
+
+  private async listMessages(args: { projectId?: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const response = await api.get('/api/notifications');
+    return this.textResult(response.data.data, args.projectId);
   }
 
   private async writeDoc(args: any) {

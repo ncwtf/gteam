@@ -565,6 +565,15 @@ beforeEach(() => {
   }));
 });
 
+const publishFields = {
+  unverified: '没有跑端到端',
+  needsConfirmation: '请确认接口字段'
+};
+
+function publishBody(extra: Record<string, unknown> = {}) {
+  return { ...publishFields, ...extra };
+}
+
 async function createRequirement(stages?: unknown) {
   return call('POST', `/api/projects/${PROJECT}/requirements`, {
     title: '现代企业制度',
@@ -655,23 +664,21 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(hidden.status).toBe(200);
     expect(hidden.body.data).toEqual([]);
 
-    const published = await call('POST', `/api/docs/${documentId}/publish`, {
-      summary: '第一版',
-      unverified: '无',
-      needsConfirmation: 'TODO'
-    }, token);
+    const published = await call('POST', `/api/docs/${documentId}/publish`, publishBody({
+      summary: '第一版'
+    }), token);
     expect(published.status).toBe(200);
     expect(published.body.data.version).toMatchObject({
       version: 2,
       status: 'completed',
       summary: '第一版',
-      unverified: '无',
-      needsConfirmation: 'TODO'
+      unverified: '没有跑端到端',
+      needsConfirmation: '请确认接口字段'
     });
     expect(db.versions.find((row) => row.version === 1)?.status).toBe('drafting');
     expect(db.versions.filter((row) => row.status === 'completed')).toHaveLength(1);
 
-    const again = await call('POST', `/api/docs/${documentId}/publish`, {}, token);
+    const again = await call('POST', `/api/docs/${documentId}/publish`, publishBody(), token);
     expect(again.status).toBe(200);
     expect(again.body.data.version.version).toBe(3);
     expect(again.body.data.version.status).toBe('completed');
@@ -746,7 +753,7 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: '产品原型',
       title: '原型'
     }, token);
-    await call('POST', `/api/docs/${draft.body.data.id}/publish`, { unverified: '已经看过' }, token);
+    await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody({ unverified: '已经看过主路径' }), token);
 
     const removed = await call('PUT', `/api/projects/${PROJECT}/requirements/${requirementId}`, {
       stages: [
@@ -779,7 +786,7 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(created.status).toBe(200);
     expect(created.body.data.requirementId).toBeNull();
     expect(created.body.data.stage).toBeNull();
-    await call('POST', `/api/docs/${created.body.data.id}/publish`, { summary: '术语表' }, token);
+    await call('POST', `/api/docs/${created.body.data.id}/publish`, publishBody({ summary: '术语表' }), token);
 
     const docs = await call('GET', `/api/projects/${PROJECT}/docs?scope=global`, undefined, token);
     expect(docs.body.data).toHaveLength(1);
@@ -801,11 +808,9 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: '产品原型',
       title: '原型说明'
     }, token);
-    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
-      summary: '第一版',
-      unverified: '无',
-      needsConfirmation: '待填写'
-    }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody({
+      summary: '第一版'
+    }), token);
     expect(published.status).toBe(200);
     const source = published.body.data.version;
 
@@ -835,11 +840,9 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(missing.status).toBe(404);
 
     const globalDraft = await call('POST', '/api/docs', { projectId: PROJECT, title: '术语' }, token);
-    const globalPublished = await call('POST', `/api/docs/${globalDraft.body.data.id}/publish`, {
-      summary: '术语表',
-      unverified: '',
-      needsConfirmation: ''
-    }, token);
+    const globalPublished = await call('POST', `/api/docs/${globalDraft.body.data.id}/publish`, publishBody({
+      summary: '术语表'
+    }), token);
     expect(globalPublished.status).toBe(200);
     expect(db.todos).toHaveLength(1);
 
@@ -849,9 +852,9 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: 'UI设计',
       title: '界面'
     }, token);
-    const uiPublished = await call('POST', `/api/docs/${uiDraft.body.data.id}/publish`, {
+    const uiPublished = await call('POST', `/api/docs/${uiDraft.body.data.id}/publish`, publishBody({
       summary: '界面第一版'
-    }, token);
+    }), token);
     expect(uiPublished.status).toBe(200);
     expect(db.todos.find((row) => row.stage === 'UI设计')?.status).toBe('done');
     const uiAfter = await call('GET', `/api/projects/${PROJECT}/todos`, undefined, otherToken);
@@ -877,7 +880,7 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: 'UI设计',
       title: '先做界面'
     }, token);
-    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, { summary: '界面' }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody({ summary: '界面' }), token);
     expect(published.status).toBe(200);
     expect(db.todos.some((row) => row.stage === 'UI设计')).toBe(false);
     expect(db.todos).toHaveLength(1);
@@ -895,7 +898,7 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: '产品原型',
       title: '原型'
     }, token);
-    await call('POST', `/api/docs/${draft.body.data.id}/publish`, { summary: '原型' }, token);
+    await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody({ summary: '原型' }), token);
     expect(db.todos[0].stage).toBe('UI设计');
 
     const renamed = await call('PUT', `/api/projects/${PROJECT}/requirements/${requirementId}`, {
@@ -922,6 +925,34 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     expect(db.todos.some((row) => row.status === 'open')).toBe(false);
   });
 
+  it('没验证什么或需要确认的点为空、只写占位时拒绝发布', async () => {
+    const requirement = await createRequirement();
+    const draft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId: requirement.body.data.id,
+      stage: '产品原型',
+      title: '原型'
+    }, token);
+    const placeholders = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
+      unverified: '无',
+      needsConfirmation: 'TODO'
+    }, token);
+    expect(placeholders.status).toBe(400);
+    const oneBlank = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
+      unverified: '看过主路径',
+      needsConfirmation: '待填写'
+    }, token);
+    expect(oneBlank.status).toBe(400);
+    const empty = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {}, token);
+    expect(empty.status).toBe(400);
+    expect(db.versions.some((row) => row.status === 'completed')).toBe(false);
+    expect(db.messages).toHaveLength(0);
+    expect(db.todos).toHaveLength(0);
+    const ok = await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody(), token);
+    expect(ok.status).toBe(200);
+    expect(db.versions.some((row) => row.status === 'completed')).toBe(true);
+  });
+
   it('发布只提醒订阅的人，作者自己和角色订阅的短提醒不会混进来', async () => {
     const requirement = await createRequirement();
     const requirementId = requirement.body.data.id as string;
@@ -941,11 +972,9 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
       stage: '产品原型',
       title: '原型说明'
     }, token);
-    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, {
-      summary: '第一版',
-      unverified: '无',
-      needsConfirmation: '待填写'
-    }, token);
+    const published = await call('POST', `/api/docs/${draft.body.data.id}/publish`, publishBody({
+      summary: '第一版'
+    }), token);
     expect(published.status).toBe(200);
     expect(db.messages.filter((row) => row.kind === 'publish')).toHaveLength(1);
     expect(db.notifications.map((row) => row.user_id).sort()).toEqual([BACKEND, OTHER].sort());
