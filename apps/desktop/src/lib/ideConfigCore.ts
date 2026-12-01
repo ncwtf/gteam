@@ -65,7 +65,7 @@ export function ideTargets(os: DesktopOs, home: string): IdeTarget[] {
     {
       id: 'claude-code',
       name: 'Claude Code',
-      description: '用户级配置 ~/.claude.json 的 mcpServers，对所有项目生效',
+      description: '用户级配置 ~/.claude.json 的 mcpServers，对所有代码目录生效',
       paths: [joinHome(home, os, '.claude.json')],
     },
     {

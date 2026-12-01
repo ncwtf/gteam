@@ -170,6 +170,27 @@ body {
   margin-top: 12px;
 }
 
+.section-title {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 8px 0 12px;
+}
+
+.stage-block {
+  border-left: 3px solid var(--accent);
+  padding-left: 12px;
+  margin-bottom: 20px;
+}
+
+.read-only-version {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg-secondary);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 12px;
+}
+
 .detail-content {
   white-space: pre-wrap;
   word-break: break-word;
@@ -259,13 +280,21 @@ body {
 
 .form-group input,
 .form-group textarea,
-.form-group select {
+.form-group select,
+.card input,
+.detail-actions input {
   width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--border-color);
   border-radius: 6px;
   font-size: 14px;
   font-family: inherit;
+}
+
+.detail-actions input {
+  width: auto;
+  flex: 1;
+  min-width: 160px;
 }
 
 .form-group textarea {

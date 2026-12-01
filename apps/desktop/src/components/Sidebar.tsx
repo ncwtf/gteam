@@ -52,19 +52,7 @@ function Sidebar({ currentView, onViewChange }: SidebarProps) {
           className={`nav-item ${currentView === 'projects' ? 'active' : ''}`}
           onClick={() => onViewChange('projects')}
         >
-          📁 项目
-        </a>
-        <a
-          className={`nav-item ${currentView === 'documents' ? 'active' : ''}`}
-          onClick={() => onViewChange('documents')}
-        >
-          📄 文档
-        </a>
-        <a
-          className={`nav-item ${currentView === 'requirements' ? 'active' : ''}`}
-          onClick={() => onViewChange('requirements')}
-        >
-          ✅ 需求
+          📁 项目组
         </a>
         <a
           className={`nav-item ${currentView === 'issues' ? 'active' : ''}`}
