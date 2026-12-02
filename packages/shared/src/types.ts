@@ -90,6 +90,48 @@ export interface Project {
   updatedAt: Date;
 }
 
+/**
+ * 用户自建文件夹的父级。
+ * project / global / requirement / stage 是现有目录；folder 表示再套一层用户文件夹。
+ */
+export const FOLDER_PARENT_TYPES = ['project', 'global', 'requirement', 'stage', 'folder'] as const;
+
+export type FolderParentType = (typeof FOLDER_PARENT_TYPES)[number];
+
+/** 项目组里的用户文件夹。不替代项目组、全局文档、需求或阶段。 */
+export interface ProjectFolder {
+  id: string;
+  projectId: string;
+  name: string;
+  parentType: FolderParentType;
+  parentId: string | null;
+  stage: string | null;
+  createdBy: string | null;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+}
+
+/** 项目组下登记的 Git 仓库。只保存名称和地址，不托管源码。 */
+export interface ProjectRepo {
+  id: string;
+  projectId: string;
+  name: string;
+  gitUrl: string;
+  createdAt: Date | string;
+}
+
+export interface RequirementStage {
+  name: string;
+  role: string;
+}
+
+export const DEFAULT_REQUIREMENT_STAGES: RequirementStage[] = [
+  { name: '产品原型', role: '产品' },
+  { name: 'UI设计', role: 'UI' },
+  { name: '后端接口', role: '后端' },
+  { name: '前端开发', role: '前端' }
+];
+
 // ============ 文档 ============
 
 export enum DocumentPartition {
@@ -97,6 +139,17 @@ export enum DocumentPartition {
   Shared = 'shared',
   Collaborative = 'collaborative'
 }
+
+/** text 的正文在 content；file 的 content 为空，字节走下载接口。旧数据缺省视为 text。 */
+export const DOCUMENT_KINDS = ['text', 'file'] as const;
+
+export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
+
+/**
+ * 单个上传文件的硬上限（100MB）。
+ * 服务端可用环境变量 GTEAM_UPLOAD_MAX_BYTES 把实际上限调低，但不能超过该值。
+ */
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 export interface DocumentMetadata {
   projectId: string;
@@ -111,12 +164,26 @@ export interface Document {
   id: string;
   projectId: string;
   title: string;
-  content: string; // Markdown with front-matter
+  content: string; // Markdown with front-matter。kind=file 时为空字符串。
   partition: DocumentPartition;
   ownerId: string;
   metadata: DocumentMetadata;
   createdAt: Date;
   updatedAt: Date;
+  /** 缺省视为 text，兼容旧客户端和旧数据。 */
+  kind?: DocumentKind;
+  /** 未放入目录时为 null。folder 表示用户文件夹，其余与文件夹父级相同。 */
+  parentType?: FolderParentType | null;
+  parentId?: string | null;
+  /** 仅 parentType=stage 时有阶段名。 */
+  stage?: string | null;
+  /** kind=file 时的原始或生成文件名。 */
+  fileName?: string | null;
+  mimeType?: string | null;
+  /** 文件字节数。文本为 null。 */
+  size?: number | null;
+  /** 下载原始字节的路径，例如 /api/documents/:id/content。需要登录。 */
+  contentUrl?: string;
 }
 
 // ============ 需求 ============
@@ -130,9 +197,61 @@ export interface Requirement {
   gitRepoUrl?: string;
   assigneeId?: string;
   status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+  stages: RequirementStage[];
   createdBy: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** 发布状态。和旧文档正文的就地修改不是同一套记录。 */
+export type PublishStatus = 'drafting' | 'completed' | 'abandoned' | 'superseded';
+
+export interface DocumentVersion {
+  id: string;
+  documentId: string;
+  version: number;
+  status: PublishStatus;
+  summary: string | null;
+  body: string | null;
+  unverified: string | null;
+  needsConfirmation: string | null;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+}
+
+/** 带发布版本的文档。version 是默认阅读用的最新已完成版本。 */
+export interface VersionedDocument {
+  id: string;
+  projectId: string;
+  requirementId: string | null;
+  stage: string | null;
+  authorId: string;
+  authorName?: string | null;
+  authorEmail?: string | null;
+  role: string | null;
+  title: string;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+  version: DocumentVersion | null;
+  draft?: DocumentVersion | null;
+}
+
+/** 阶段待办。只在某个阶段发布已完成版本后，由服务器写给下一阶段。 */
+export type StageTodoStatus = 'open' | 'done';
+
+export interface StageTodo {
+  id: string;
+  requirementId: string;
+  requirementTitle: string;
+  stage: string;
+  role: string;
+  status: StageTodoStatus;
+  sourceVersionId: string;
+  sourceDocumentId: string;
+  sourceDocumentTitle: string;
+  sourceVersion: number;
+  sourceSummary: string | null;
+  sourceStatus: string | null;
 }
 
 // ============ Git 进度 ============
@@ -149,6 +268,36 @@ export interface GitProgress {
 }
 
 // ============ 问题和协作 ============
+
+export interface Subscription {
+  id: string;
+  projectId: string;
+  subscriberId: string;
+  targetUserId: string | null;
+  targetRole: string | null;
+  requirementId: string | null;
+  createdAt: Date | string | null;
+}
+
+export interface AppNotification {
+  id: string;
+  messageId: string;
+  userId: string;
+  readAt: string | null;
+  createdAt: string | null;
+  projectId: string;
+  projectName: string;
+  kind: 'publish' | 'note';
+  summary: string;
+  requirementId: string | null;
+  requirementTitle: string | null;
+  stage: string | null;
+  authorId: string;
+  authorName: string;
+  authorRole: string | null;
+  documentVersionId: string | null;
+  versionNumber: number | null;
+}
 
 export interface Issue {
   id: string;
@@ -204,7 +353,10 @@ export enum WSEventType {
   
   // 系统事件
   UserJoined = 'user:joined',
-  UserLeft = 'user:left'
+  UserLeft = 'user:left',
+
+  DocumentPublished = 'document.published',
+  NotificationCreated = 'notification.created'
 }
 
 export interface WSEvent<T = any> {

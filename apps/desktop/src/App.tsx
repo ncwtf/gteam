@@ -1,14 +1,7 @@
 import { useEffect, useState } from 'react';
 import { WSEventType } from '@gteam/shared';
 import Login from './components/Login';
-import TeamSidebar from './components/TeamSidebar';
-import Sidebar from './components/Sidebar';
-import ProjectsView from './components/ProjectsView';
-import DocumentsView from './components/DocumentsView';
-import RequirementsView from './components/RequirementsView';
-import IssuesView from './components/IssuesView';
-import SettingsView from './components/SettingsView';
-import FloatingWindow from './components/FloatingWindow';
+import FileManagerApp from './components/FileManagerApp';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
@@ -16,9 +9,6 @@ import { reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { legacyTokenSnapshot, useStore } from './store';
-import ReconnectPrompt from './components/ReconnectPrompt';
-
-type View = 'projects' | 'documents' | 'requirements' | 'issues' | 'settings';
 
 function App() {
   useGitProgressSync();
@@ -33,9 +23,27 @@ function App() {
     disconnectAllWebSockets,
     tokenRestore
   } = useStore();
-  const [currentView, setCurrentView] = useState<View>('projects');
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
+
+  // 禁用浏览器默认右键菜单
+  useEffect(() => {
+    const handleContextMenu = (e: MouseEvent) => {
+      // 检查是否点击在我们自定义的上下文菜单上
+      const target = e.target as HTMLElement;
+      const isCustomMenu = target.closest('.context-menu');
+      
+      // 如果不是自定义菜单，阻止默认行为
+      if (!isCustomMenu) {
+        e.preventDefault();
+      }
+    };
+
+    document.addEventListener('contextmenu', handleContextMenu);
+    return () => {
+      document.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, []);
 
   const activeConnection = getActiveConnection();
   const connectionKey = connections.map((connection) => `${connection.id}:${connection.token ? '1' : '0'}`).join('|');
@@ -52,9 +60,14 @@ function App() {
       useStore.getState().ensureTeamData(conn.id);
       connectWebSocket(conn.id);
     });
+    
+    // Start health probes
+    const { startHealthProbes, stopHealthProbes } = useStore.getState();
+    startHealthProbes();
 
     return () => {
       disconnectAllWebSockets();
+      stopHealthProbes();
     };
   }, [connectionKey]);
 
@@ -127,27 +140,25 @@ function App() {
     return null;
   }
 
+  const needsReconnect = !!(activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing');
+  
   return (
     <div className="container">
       <UpdateBanner />
-      <TeamSidebar onAddTeam={() => setShowAddTeam(true)} />
-      <Sidebar currentView={currentView} onViewChange={setCurrentView} />
-      <main className="main-content">
+      <div className="file-manager-main">
         <ErrorBanner message={sessionNotice} onRetry={() => setSessionNotice(null)} retryLabel="知道了" />
         <ErrorBanner message={activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null} />
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}
-        {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing' && (
-          <ReconnectPrompt connection={activeConnection} />
+        {activeConnection && (
+          <FileManagerApp 
+            connection={activeConnection} 
+            onAddTeam={() => setShowAddTeam(true)}
+            needsReconnect={needsReconnect}
+          />
         )}
-        {activeConnection?.token && currentView === 'projects' && <ProjectsView />}
-        {activeConnection?.token && currentView === 'documents' && <DocumentsView />}
-        {activeConnection?.token && currentView === 'requirements' && <RequirementsView />}
-        {activeConnection?.token && currentView === 'issues' && <IssuesView />}
-        {activeConnection?.token && currentView === 'settings' && <SettingsView />}
-      </main>
-      <FloatingWindow />
+      </div>
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
     </div>
   );

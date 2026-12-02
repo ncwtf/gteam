@@ -1,3 +1,5 @@
+import { normalizeRequirementStages } from '@gteam/shared';
+
 /** 把数据库蛇形字段转成客户端和 shared 类型使用的驼峰字段。 */
 
 export function toIso(value: unknown): string | null {
@@ -68,8 +70,11 @@ export function mapProject(row: any) {
 }
 
 export function mapDocument(row: any) {
+  const id = row.id;
+  const kind = row.kind === 'file' ? 'file' : 'text';
+  const rawSize = row.file_size ?? row.fileSize ?? row.size;
   return {
-    id: row.id,
+    id,
     projectId: row.projectId ?? row.project_id,
     title: row.title,
     content: row.content ?? '',
@@ -77,7 +82,15 @@ export function mapDocument(row: any) {
     ownerId: row.ownerId ?? row.owner_id,
     metadata: parseJson(row.metadata),
     createdAt: toIso(row.createdAt ?? row.created_at),
-    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+    updatedAt: toIso(row.updatedAt ?? row.updated_at),
+    kind,
+    parentType: row.parentType ?? row.parent_type ?? null,
+    parentId: row.parentId ?? row.parent_id ?? null,
+    stage: row.parentStage ?? row.parent_stage ?? null,
+    fileName: row.fileName ?? row.file_name ?? null,
+    mimeType: row.mimeType ?? row.mime_type ?? null,
+    size: rawSize == null || rawSize === '' ? null : Number(rawSize),
+    contentUrl: `/api/documents/${id}/content`
   };
 }
 
@@ -92,8 +105,155 @@ export function mapRequirement(row: any) {
     assigneeId: row.assigneeId ?? row.assignee_id ?? null,
     status: row.status,
     createdBy: row.createdBy ?? row.created_by,
+    stages: normalizeRequirementStages(row.stages),
     createdAt: toIso(row.createdAt ?? row.created_at),
     updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
+export function mapProjectFolder(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    name: row.name,
+    parentType: row.parentType ?? row.parent_type,
+    parentId: row.parentId ?? row.parent_id ?? null,
+    stage: row.stage ?? null,
+    createdBy: row.createdBy ?? row.created_by ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
+export function mapProjectRepo(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    name: row.name,
+    gitUrl: row.gitUrl ?? row.git_url,
+    createdAt: toIso(row.createdAt ?? row.created_at)
+  };
+}
+
+export function mapDocumentVersion(row: any) {
+  return {
+    id: row.id,
+    documentId: row.documentId ?? row.document_id,
+    version: Number(row.version),
+    status: row.status,
+    summary: row.summary ?? null,
+    body: row.body ?? null,
+    unverified: row.unverified ?? null,
+    needsConfirmation: row.needsConfirmation ?? row.needs_confirmation ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
+/** 只保留库里真实有的文本。空字符串不当成昵称或邮箱，也不用另一字段顶上。 */
+function knownText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text === '' ? null : text;
+}
+
+/**
+ * 版本化文档查询要关联 users。
+ * author_name 是昵称（users.name），author_email 是 users.email。
+ */
+export function versionedDocumentsSql(whereSql: string): string {
+  return `
+    SELECT d.*, u.name AS author_name, u.email AS author_email
+    FROM documents d
+    LEFT JOIN users u ON u.id = d.author_id
+    ${whereSql}
+  `;
+}
+
+/** INSERT ... RETURNING 不能直接带出用户表，插完再按 author_id 关联。 */
+export function insertedDocumentWithAuthorSql(insertSql: string): string {
+  return `
+    WITH inserted AS (
+      ${insertSql}
+      RETURNING *
+    )
+    SELECT inserted.*, u.name AS author_name, u.email AS author_email
+    FROM inserted
+    LEFT JOIN users u ON u.id = inserted.author_id
+  `;
+}
+
+export function mapVersionedDocument(row: any, version: any | null, draft?: any | null) {
+  const document = {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    stage: row.stage ?? null,
+    authorId: row.authorId ?? row.author_id,
+    authorName: knownText(row.authorName ?? row.author_name),
+    authorEmail: knownText(row.authorEmail ?? row.author_email),
+    role: row.role ?? null,
+    title: row.title,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at),
+    version: version ? mapDocumentVersion(version) : null
+  };
+  if (draft !== undefined) {
+    return { ...document, draft: draft ? mapDocumentVersion(draft) : null };
+  }
+  return document;
+}
+
+export function mapStageTodo(row: any) {
+  return {
+    id: row.id,
+    requirementId: row.requirementId ?? row.requirement_id,
+    requirementTitle: row.requirementTitle ?? row.requirement_title ?? '',
+    stage: row.stage,
+    role: row.role,
+    status: row.status,
+    sourceVersionId: row.sourceVersionId ?? row.source_version_id,
+    sourceDocumentId: row.sourceDocumentId ?? row.source_document_id,
+    sourceDocumentTitle: row.sourceDocumentTitle ?? row.source_document_title ?? '',
+    sourceVersion: Number(row.sourceVersion ?? row.source_version_number),
+    sourceSummary: row.sourceSummary ?? row.source_summary ?? null,
+    sourceStatus: row.sourceStatus ?? row.source_status ?? null
+  };
+}
+
+export function mapSubscription(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    subscriberId: row.subscriberId ?? row.subscriber_id,
+    targetUserId: row.targetUserId ?? row.target_user_id ?? null,
+    targetRole: row.targetRole ?? row.target_role ?? null,
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at)
+  };
+}
+
+export function mapAppNotification(row: any) {
+  return {
+    id: row.id,
+    messageId: row.messageId ?? row.message_id,
+    userId: row.userId ?? row.user_id,
+    readAt: toIso(row.readAt ?? row.read_at),
+    createdAt: toIso(row.createdAt ?? row.created_at ?? row.message_created_at),
+    projectId: row.projectId ?? row.project_id,
+    projectName: row.projectName ?? row.project_name ?? '',
+    kind: row.kind,
+    summary: row.summary ?? '',
+    requirementId: row.requirementId ?? row.requirement_id ?? null,
+    requirementTitle: row.requirementTitle ?? row.requirement_title ?? null,
+    stage: row.stage ?? null,
+    authorId: row.authorId ?? row.author_id,
+    authorName: row.authorName ?? row.author_name ?? '',
+    authorRole: row.authorRole ?? row.author_role ?? null,
+    documentVersionId: row.documentVersionId ?? row.document_version_id ?? null,
+    versionNumber: row.versionNumber == null && row.version_number == null
+      ? null
+      : Number(row.versionNumber ?? row.version_number)
   };
 }
 

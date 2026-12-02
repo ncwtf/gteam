@@ -17,6 +17,7 @@ interface EditState {
   followBranch: boolean;
   branch: string;
   requirementId: string;
+  projectId: string;
   accessToken: string;
   clearAccessToken: boolean;
 }
@@ -38,7 +39,10 @@ function kindLabel(repo: GitMonitor): string {
 function GitMonitorPanel() {
   const connections = useStore((state) => state.connections);
   const activeConnectionId = useStore((state) => state.activeConnectionId);
+  const teamData = useStore((state) => state.teamData);
+  const ensureTeamData = useStore((state) => state.ensureTeamData);
   const activeConnection = connections.find((connection) => connection.id === activeConnectionId) ?? null;
+  const projects = activeConnectionId ? teamData[activeConnectionId]?.projects || [] : [];
 
   const [repos, setRepos] = useState<GitMonitor[]>([]);
   const [listError, setListError] = useState('');
@@ -46,6 +50,7 @@ function GitMonitorPanel() {
   const [followBranch, setFollowBranch] = useState(true);
   const [branch, setBranch] = useState('');
   const [requirementId, setRequirementId] = useState('');
+  const [projectId, setProjectId] = useState('');
   const [accessToken, setAccessToken] = useState('');
   const [preview, setPreview] = useState<GitSourceInspection | null>(null);
   const [formError, setFormError] = useState('');
@@ -55,6 +60,7 @@ function GitMonitorPanel() {
     followBranch: true,
     branch: '',
     requirementId: '',
+    projectId: '',
     accessToken: '',
     clearAccessToken: false,
   });
@@ -68,6 +74,10 @@ function GitMonitorPanel() {
     setRepos(connectionId ? all.filter((repo) => repo.connectionId === connectionId) : []);
     setListError('');
   };
+
+  useEffect(() => {
+    if (activeConnectionId) ensureTeamData(activeConnectionId);
+  }, [activeConnectionId, ensureTeamData]);
 
   useEffect(() => {
     let cancelled = false;
@@ -175,11 +185,13 @@ function GitMonitorPanel() {
         followBranch,
         branch: followBranch ? null : branch.trim(),
         requirementId: requirementId.trim() || null,
+        projectId: projectId || null,
         accessToken: showToken && accessToken.trim() ? accessToken.trim() : null,
       });
       setSource('');
       setBranch('');
       setRequirementId('');
+      setProjectId('');
       setAccessToken('');
       setPreview(null);
       setFollowBranch(true);
@@ -198,6 +210,7 @@ function GitMonitorPanel() {
       followBranch: repo.followBranch,
       branch: repo.branch ?? '',
       requirementId: repo.requirementId ?? '',
+      projectId: repo.projectId ?? '',
       accessToken: '',
       clearAccessToken: false,
     });
@@ -216,6 +229,7 @@ function GitMonitorPanel() {
         followBranch: editState.followBranch,
         branch: editState.followBranch ? null : editState.branch.trim(),
         requirementId: editState.requirementId.trim() || null,
+        projectId: editState.projectId || null,
         accessToken: repo.kind === 'remote-https' && editState.accessToken.trim() ? editState.accessToken.trim() : null,
         clearAccessToken: repo.kind === 'remote-https' && editState.clearAccessToken && !editState.accessToken.trim(),
       });
@@ -304,6 +318,19 @@ function GitMonitorPanel() {
             )}
 
             <div className="form-group">
+              <label>挂到项目组</label>
+              <select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+                <option value="">按仓库地址匹配</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+              <small style={{ color: 'var(--text-secondary)', marginTop: '4px', display: 'block' }}>
+                没有需求 ID 时，新提交会记在这个项目组下。
+              </small>
+            </div>
+
+            <div className="form-group">
               <label>关联需求 ID</label>
               <input
                 type="text"
@@ -312,7 +339,7 @@ function GitMonitorPanel() {
                 onChange={(event) => setRequirementId(event.target.value)}
               />
               <small style={{ color: 'var(--text-secondary)', marginTop: '4px', display: 'block' }}>
-                可选。填写后，该仓库的新提交会关联到这个需求并同步给团队。
+                可选。填写后，该仓库的新提交会关联到这个需求。
               </small>
             </div>
 
@@ -386,7 +413,7 @@ function GitMonitorPanel() {
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{repo.source}</div>
                       <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                        {kindLabel(repo)} | 分支: {branchLabel(repo)} | 团队: {connection?.teamName || '未知'} | 需求: {repo.requirementId || '未关联'}
+                        {kindLabel(repo)} | 分支: {branchLabel(repo)} | 团队: {connection?.teamName || '未知'} | 项目组: {projects.find((project) => project.id === repo.projectId)?.name || '按地址匹配'} | 需求: {repo.requirementId || '未关联'}
                       </div>
                       <div style={{ fontSize: '13px', marginTop: '4px', color: repo.status === 'error' ? '#c00' : 'var(--text-secondary)' }}>
                         {repo.status === 'error' ? repo.statusMessage || '监控失败' : '监控中'}
@@ -431,6 +458,18 @@ function GitMonitorPanel() {
                           />
                         </div>
                       )}
+                      <div className="form-group">
+                        <label>挂到项目组</label>
+                        <select
+                          value={editState.projectId}
+                          onChange={(event) => setEditState({ ...editState, projectId: event.target.value })}
+                        >
+                          <option value="">按仓库地址匹配</option>
+                          {projects.map((project) => (
+                            <option key={project.id} value={project.id}>{project.name}</option>
+                          ))}
+                        </select>
+                      </div>
                       <div className="form-group">
                         <label>关联需求 ID</label>
                         <input

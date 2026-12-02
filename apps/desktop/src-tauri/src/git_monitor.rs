@@ -77,6 +77,8 @@ pub struct Monitor {
     pub current_branch: Option<String>,
     #[serde(default)]
     pub requirement_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub status: MonitorStatus,
     #[serde(default)]
     pub status_message: Option<String>,
@@ -101,6 +103,7 @@ pub struct GitMonitorDto {
     pub branch: Option<String>,
     pub current_branch: Option<String>,
     pub requirement_id: Option<String>,
+    pub project_id: Option<String>,
     pub has_access_token: bool,
     pub status: MonitorStatus,
     pub status_message: Option<String>,
@@ -120,6 +123,7 @@ pub struct GitProgressEvent {
     pub author: String,
     pub timestamp: i64,
     pub requirement_id: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -497,10 +501,6 @@ pub fn mirror_dir(data_dir: &Path, id: &str) -> PathBuf {
 }
 
 pub fn progress_event(monitor: &Monitor, commit: &CommitInfo) -> Option<GitProgressEvent> {
-    let requirement_id = monitor.requirement_id.clone()?;
-    if requirement_id.trim().is_empty() {
-        return None;
-    }
     Some(GitProgressEvent {
         repo_id: monitor.id.clone(),
         connection_id: monitor.connection_id.clone(),
@@ -510,7 +510,8 @@ pub fn progress_event(monitor: &Monitor, commit: &CommitInfo) -> Option<GitProgr
         commit_message: commit.message.clone(),
         author: commit.author.clone(),
         timestamp: commit.timestamp,
-        requirement_id: Some(requirement_id),
+        requirement_id: normalize_requirement_id(monitor.requirement_id.clone()),
+        project_id: normalize_requirement_id(monitor.project_id.clone()),
     })
 }
 
@@ -524,6 +525,7 @@ pub fn to_dto(monitor: &Monitor, has_access_token: bool) -> GitMonitorDto {
         branch: monitor.branch.clone(),
         current_branch: monitor.current_branch.clone(),
         requirement_id: monitor.requirement_id.clone(),
+        project_id: monitor.project_id.clone(),
         has_access_token,
         status: monitor.status,
         status_message: monitor.status_message.clone(),
@@ -1304,6 +1306,7 @@ mod tests {
             branch: None,
             current_branch: Some("main".into()),
             requirement_id: None,
+            project_id: None,
             status: MonitorStatus::Watching,
             status_message: None,
             ownership_note: None,
@@ -1388,14 +1391,17 @@ mod tests {
     }
 
     #[test]
-    fn progress_event_uses_the_source_and_skips_empty_requirement() {
+    fn progress_event_keeps_commits_without_a_requirement() {
         let mut monitor = sample_monitor();
         monitor.requirement_id = None;
+        monitor.project_id = Some("project-1".into());
         let commit = sample_commit();
-        assert!(progress_event(&monitor, &commit).is_none());
+        let hanging = progress_event(&monitor, &commit).unwrap();
+        assert!(hanging.requirement_id.is_none());
+        assert_eq!(hanging.project_id.as_deref(), Some("project-1"));
+        assert_eq!(hanging.repo_path, "https://github.com/ncwtf/gteam");
         monitor.requirement_id = Some("req-1".into());
         let event = progress_event(&monitor, &commit).unwrap();
-        assert_eq!(event.repo_path, "https://github.com/ncwtf/gteam");
         assert_eq!(event.requirement_id.as_deref(), Some("req-1"));
         assert_eq!(event.commit_hash, commit.hash);
     }
@@ -1411,6 +1417,7 @@ mod tests {
             branch: None,
             current_branch: Some("main".into()),
             requirement_id: None,
+            project_id: None,
             status: MonitorStatus::Watching,
             status_message: None,
             ownership_note: None,

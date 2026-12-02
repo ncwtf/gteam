@@ -254,6 +254,8 @@ function installScenario(next: Scenario = {}) {
       return { rows: [{ name: 'God Team' }] } as any;
     }
 
+    if (text.includes('folders')) return { rows: [] } as any;
+
     throw new Error(`未模拟的 SQL: ${text}`);
   });
 }

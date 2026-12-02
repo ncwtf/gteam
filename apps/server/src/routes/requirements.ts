@@ -1,11 +1,12 @@
 import { Router } from 'express';
-import { WSEventType } from '@gteam/shared';
+import { DEFAULT_REQUIREMENT_STAGES, WSEventType } from '@gteam/shared';
 import { query } from '../db';
 import { authenticateToken } from './auth';
 import { PermissionChecker } from '../permissions';
 import { broadcastEvent } from '../websocket';
 import { mapRequirement } from '../serialize';
 import { asString, buildPatch, field, isUuid, sendPermission } from '../http';
+import { deleteFoldersUnderRequirement } from '../folders';
 
 const router = Router();
 
@@ -47,7 +48,7 @@ router.get('/', async (req, res) => {
     const projectId = asString(req.query.projectId);
 
     if (projectId && !isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (projectId && !(await ensureProjectRead(userId, projectId, res))) return;
 
@@ -122,7 +123,7 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
     if (!isUuid(projectId)) {
-      return res.status(400).json({ success: false, error: '项目 ID 无效' });
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
     }
     if (assigneeId && !isUuid(assigneeId)) {
       return res.status(400).json({ success: false, error: '负责人 ID 无效' });
@@ -130,7 +131,7 @@ router.post('/', async (req, res) => {
     if (!(await ensureProjectRead(userId, String(projectId), res))) return;
 
     const result = await query(
-      'INSERT INTO requirements (project_id, title, description, git_branch, git_repo_url, assignee_id, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
+      'INSERT INTO requirements (project_id, title, description, git_branch, git_repo_url, assignee_id, created_by, stages) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) RETURNING *',
       [
         projectId,
         String(title).trim(),
@@ -138,7 +139,8 @@ router.post('/', async (req, res) => {
         String(gitBranch).trim(),
         gitRepoUrl ? String(gitRepoUrl) : null,
         assigneeId || null,
-        userId
+        userId,
+        JSON.stringify(DEFAULT_REQUIREMENT_STAGES)
       ]
     );
 
@@ -283,6 +285,7 @@ router.delete('/:id', async (req, res) => {
       return sendPermission(res, permission);
     }
 
+    await deleteFoldersUnderRequirement({ query }, requirementId);
     const result = await query('DELETE FROM requirements WHERE id = $1 RETURNING project_id, title', [requirementId]);
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: '需求不存在' });

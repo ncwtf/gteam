@@ -19,9 +19,9 @@ function FloatingWindow() {
 
   const getEventLabel = (type: WSEventType) => {
     const labels: Record<WSEventType, string> = {
-      [WSEventType.ProjectCreated]: '📁 新项目',
-      [WSEventType.ProjectUpdated]: '📁 项目更新',
-      [WSEventType.ProjectDeleted]: '🗑️ 项目删除',
+      [WSEventType.ProjectCreated]: '📁 新项目组',
+      [WSEventType.ProjectUpdated]: '📁 项目组更新',
+      [WSEventType.ProjectDeleted]: '🗑️ 项目组删除',
       [WSEventType.DocumentCreated]: '📄 新文档',
       [WSEventType.DocumentUpdated]: '📝 文档更新',
       [WSEventType.DocumentDeleted]: '🗑️ 文档删除',
@@ -35,7 +35,9 @@ function FloatingWindow() {
       [WSEventType.IssueReplied]: '💬 问题回复',
       [WSEventType.IssueDeleted]: '🗑️ 问题删除',
       [WSEventType.UserJoined]: '👋 成员加入',
-      [WSEventType.UserLeft]: '👋 成员离开'
+      [WSEventType.UserLeft]: '👋 成员离开',
+      [WSEventType.DocumentPublished]: '📄 文档已发布',
+      [WSEventType.NotificationCreated]: '🔔 新提醒'
     };
     return labels[type] || type;
   };

@@ -180,10 +180,204 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_requirements_project_id ON requirements(project_id);
       CREATE INDEX IF NOT EXISTS idx_requirements_branch ON requirements(git_branch);
       CREATE INDEX IF NOT EXISTS idx_git_progress_requirement_id ON git_progress(requirement_id);
+      CREATE INDEX IF NOT EXISTS idx_git_progress_project_id ON git_progress(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_project_id ON issues(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_created_by ON issues(created_by);
       CREATE INDEX IF NOT EXISTS idx_invites_code ON invites(code);
       CREATE INDEX IF NOT EXISTS idx_invites_team_id ON invites(team_id);
+    `);
+
+    // 没有需求的提交挂在项目组上，requirement_id 可以为空。
+    await client.query(`
+      ALTER TABLE git_progress ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE CASCADE;
+      ALTER TABLE git_progress ALTER COLUMN requirement_id DROP NOT NULL;
+    `);
+
+    // 项目组下的 Git 项目：只登记名称和地址。不复用本机监控列表，也不把源码放进服务器。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS project_repos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        git_url TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_repos_project_id ON project_repos(project_id);
+    `);
+
+    await client.query(`
+      ALTER TABLE requirements ADD COLUMN IF NOT EXISTS stages JSONB NOT NULL DEFAULT '[
+        {"name":"产品原型","role":"产品"},
+        {"name":"UI设计","role":"UI"},
+        {"name":"后端接口","role":"后端"},
+        {"name":"前端开发","role":"前端"}
+      ]'::jsonb;
+      ALTER TABLE requirements ALTER COLUMN git_branch DROP NOT NULL;
+      ALTER TABLE requirements ALTER COLUMN description DROP NOT NULL;
+    `);
+
+    // 发布版本单独成表。旧 documents.content 的就地修改不是发布状态。
+    await client.query(`
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS stage VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS author_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS role VARCHAR(50);
+      ALTER TABLE documents ALTER COLUMN content DROP NOT NULL;
+      ALTER TABLE documents ALTER COLUMN partition DROP NOT NULL;
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS document_versions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        status VARCHAR(50) NOT NULL CHECK (status IN ('drafting', 'completed', 'abandoned', 'superseded')),
+        summary TEXT,
+        body TEXT,
+        unverified TEXT,
+        needs_confirmation TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (document_id, version)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS document_versions_one_drafting
+        ON document_versions (document_id)
+        WHERE status = 'drafting';
+      CREATE INDEX IF NOT EXISTS idx_document_versions_document_id ON document_versions(document_id);
+      CREATE INDEX IF NOT EXISTS idx_documents_requirement_id ON documents(requirement_id);
+    `);
+
+    // 阶段待办独立成表，不和问题指派、消息混用。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS stage_todos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        requirement_id UUID NOT NULL REFERENCES requirements(id) ON DELETE CASCADE,
+        stage VARCHAR(255) NOT NULL,
+        role VARCHAR(255) NOT NULL,
+        source_version_id UUID NOT NULL REFERENCES document_versions(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL CHECK (status IN ('open', 'done')),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_requirement_id ON stage_todos(requirement_id);
+      CREATE INDEX IF NOT EXISTS idx_stage_todos_role_status ON stage_todos(role, status);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS subscriptions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        subscriber_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        target_role VARCHAR(255),
+        requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CHECK (target_user_id IS NOT NULL OR target_role IS NOT NULL)
+      );
+      CREATE INDEX IF NOT EXISTS idx_subscriptions_project_subscriber
+        ON subscriptions(project_id, subscriber_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind VARCHAR(20) NOT NULL CHECK (kind IN ('publish', 'note')),
+        requirement_id UUID REFERENCES requirements(id) ON DELETE CASCADE,
+        document_version_id UUID REFERENCES document_versions(id) ON DELETE SET NULL,
+        summary TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_project_id ON messages(project_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS notifications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        read_at TIMESTAMP,
+        UNIQUE (message_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
+    `);
+
+    // 用户自建文件夹。可挂在项目组、全局文档、需求、阶段或另一文件夹下，并自由嵌套。
+    // 不替代项目组 / 全局文档 / 需求 / 阶段。parent_id 在需求和阶段时是需求 ID，在文件夹时是父文件夹 ID。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS folders (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        parent_type VARCHAR(20) NOT NULL CHECK (parent_type IN ('project', 'global', 'requirement', 'stage', 'folder')),
+        parent_id UUID,
+        stage VARCHAR(255),
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT folders_parent_shape CHECK (
+          (parent_type IN ('project', 'global') AND parent_id IS NULL AND stage IS NULL)
+          OR (parent_type = 'requirement' AND parent_id IS NOT NULL AND stage IS NULL)
+          OR (parent_type = 'stage' AND parent_id IS NOT NULL AND stage IS NOT NULL AND stage <> '')
+          OR (parent_type = 'folder' AND parent_id IS NOT NULL AND stage IS NULL)
+        )
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS folders_name_per_parent
+        ON folders (
+          project_id,
+          parent_type,
+          COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid),
+          COALESCE(stage, ''),
+          name
+        );
+      CREATE INDEX IF NOT EXISTS idx_folders_project_id ON folders(project_id);
+      CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(project_id, parent_type, parent_id);
+    `);
+
+    // 图书馆文档（author_id 为空）可以挂到用户文件夹或其他现有父级。
+    // kind=text 仍把正文放在 content；kind=file 的字节在数据目录，不进这张表。
+    // parent_stage 与版本化文档的 stage 分开，避免阶段改名时互相覆盖。
+    await client.query(`
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'text';
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_type VARCHAR(20);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_id UUID;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_stage VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS file_name VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS mime_type VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS file_size BIGINT;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+      CREATE INDEX IF NOT EXISTS idx_documents_parent ON documents(project_id, parent_type, parent_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS documents_title_per_parent
+        ON documents (
+          project_id,
+          parent_type,
+          COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid),
+          COALESCE(parent_stage, ''),
+          title
+        )
+        WHERE author_id IS NULL AND parent_type IS NOT NULL;
+    `);
+
+    await client.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_kind_check') THEN
+          ALTER TABLE documents ADD CONSTRAINT documents_kind_check CHECK (
+            (kind = 'text' AND file_name IS NULL AND mime_type IS NULL AND file_size IS NULL AND storage_path IS NULL)
+            OR (kind = 'file' AND file_name IS NOT NULL AND mime_type IS NOT NULL AND file_size IS NOT NULL AND storage_path IS NOT NULL AND file_size >= 0)
+          );
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_parent_shape') THEN
+          ALTER TABLE documents ADD CONSTRAINT documents_parent_shape CHECK (
+            (parent_type IS NULL AND parent_id IS NULL AND parent_stage IS NULL)
+            OR (parent_type IN ('project', 'global') AND parent_id IS NULL AND parent_stage IS NULL)
+            OR (parent_type = 'requirement' AND parent_id IS NOT NULL AND parent_stage IS NULL)
+            OR (parent_type = 'stage' AND parent_id IS NOT NULL AND parent_stage IS NOT NULL AND parent_stage <> '')
+            OR (parent_type = 'folder' AND parent_id IS NOT NULL AND parent_stage IS NULL)
+          );
+        END IF;
+      END $$;
     `);
 
     await client.query('COMMIT');

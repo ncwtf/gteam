@@ -378,7 +378,7 @@ export function authenticateToken(req: any, res: any, next: any) {
 
   jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
     if (err) {
-      return res.status(403).json({ success: false, error: '令牌无效' });
+      return res.status(401).json({ success: false, error: '令牌无效' });
     }
     req.user = user;
     next();

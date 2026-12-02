@@ -4,6 +4,7 @@ import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate, normalizeDocument } from '../lib/normalize';
 import { partitionLabel } from '../lib/labels';
+import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
 import ErrorBanner from './ErrorBanner';
 
 interface DocumentDetailProps {
@@ -21,6 +22,8 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
   const [tags, setTags] = useState((document.metadata?.tags || []).join(', '));
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const [downloading, setDownloading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -63,9 +66,8 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
     setError('');
     try {
       const api = createApiClient(connection);
-      const response = await api.put(`/api/documents/${document.id}`, {
+      const payload: { title: string; partition: DocumentPartition; metadata: Document['metadata']; content?: string } = {
         title: title.trim(),
-        content,
         partition,
         metadata: {
           ...(document.metadata || {}),
@@ -73,7 +75,9 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
           ownerId: document.ownerId,
           tags: tags.split(',').map((tag) => tag.trim()).filter(Boolean)
         }
-      });
+      };
+      if (document.kind !== 'file') payload.content = content;
+      const response = await api.put(`/api/documents/${document.id}`, payload);
       if (response.data?.success === false) {
         throw new Error(response.data?.error || '保存文档失败');
       }
@@ -131,12 +135,14 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
             <label>标签（逗号分隔）</label>
             <input value={tags} onChange={(event) => setTags(event.target.value)} />
           </div>
-          <div className="form-group">
-            <label>内容 *</label>
-            <textarea value={content} onChange={(event) => setContent(event.target.value)} style={{ minHeight: 220 }} />
-          </div>
+          {document.kind !== 'file' && (
+            <div className="form-group">
+              <label>内容 *</label>
+              <textarea value={content} onChange={(event) => setContent(event.target.value)} style={{ minHeight: 220 }} />
+            </div>
+          )}
           <div className="detail-actions">
-            <button type="button" className="btn" disabled={saving || !title.trim() || !content.trim()} onClick={save}>
+            <button type="button" className="btn" disabled={saving || !title.trim() || (document.kind !== 'file' && !content.trim())} onClick={save}>
               {saving ? '保存中...' : '保存'}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setEditing(false)}>取消</button>
@@ -148,7 +154,31 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
           <div className="card-content">
             分区：{partitionLabel[document.partition] || document.partition} · 更新：{formatDate(document.updatedAt)}
           </div>
-          <pre className="detail-content">{document.content}</pre>
+          {document.kind === 'file' ? (
+            <div className="detail-actions">
+              <span>{document.fileName || document.title}</span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={downloading}
+                onClick={() => {
+                  setDownloading(true);
+                  setDownloadPercent(null);
+                  setError('');
+                  void fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
+                    setDownloadPercent(transferPercent(progress));
+                  }, { size: typeof document.size === 'number' ? document.size : undefined })
+                    .then((blob) => saveBlob(blob, document.fileName || document.title || 'file'))
+                    .catch((err) => setError(getApiErrorMessage(err, '下载失败')))
+                    .finally(() => setDownloading(false));
+                }}
+              >
+                {downloading ? (downloadPercent == null ? '下载中...' : `另存 ${downloadPercent}%`) : '另存'}
+              </button>
+            </div>
+          ) : (
+            <pre className="detail-content">{document.content}</pre>
+          )}
           <div className="detail-actions">
             <button type="button" className="btn" onClick={() => setEditing(true)}>编辑</button>
             {confirmDelete ? (
