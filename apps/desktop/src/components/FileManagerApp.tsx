@@ -8,6 +8,7 @@ import {
   TeamConnection,
   VersionedDocument,
   AppNotification,
+  WSEventType,
   publishFieldsRejected
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
@@ -154,6 +155,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [renaming, setRenaming] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
   const [showCreateProject, setShowCreateProject] = useState(false);
+  const [lastViewedMessagesTime, setLastViewedMessagesTime] = useState<number>(Date.now());
   
   // Resizable panes
   const [treeWidth, setTreeWidth] = useState(() => {
@@ -194,6 +196,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     setCurrentLocation(newLocation);
     setLastFileLocation(newLocation);
     setTopView('files');
+  };
+  
+  // Calculate unread notification count
+  const getUnreadNotificationCount = () => {
+    const notifications = bucket?.notifications || [];
+    return notifications.filter(n => {
+      const timestamp = typeof n.timestamp === 'number' ? n.timestamp : new Date(n.timestamp).getTime();
+      return timestamp > lastViewedMessagesTime;
+    }).length;
   };
   
   // Handle resizing
@@ -344,7 +355,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const selectNode = (node: TreeNode) => {
     setTopView('files');
     
+    // For project nodes, toggle expand/collapse on click
     if (node.type === 'project') {
+      toggleNode(node.id);
       setCurrentLocation({
         type: 'project',
         projectId: node.projectId,
@@ -473,6 +486,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     const files: FileItem[] = [];
     
     if (location.type === 'messages') {
+      // Show API notifications
       messages.forEach((msg) => {
         files.push({
           id: `message-${msg.id}`,
@@ -481,6 +495,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           modified: formatTime(msg.createdAt),
           author: msg.authorName,
           data: msg,
+          itemType: 'message'
+        });
+      });
+      
+      // Show real-time WebSocket notifications
+      const wsNotifications = bucket?.notifications || [];
+      wsNotifications.forEach((notification, index) => {
+        const eventLabel = getEventLabel(notification.type);
+        const title = notification.payload?.title || notification.payload?.name || eventLabel;
+        files.push({
+          id: `ws-notification-${index}`,
+          name: title,
+          kind: '实时通知',
+          modified: formatTime(new Date(notification.timestamp)),
+          author: '-',
+          data: notification,
           itemType: 'message'
         });
       });
@@ -914,6 +944,31 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     navigator.clipboard.writeText(content);
   };
 
+  function getEventLabel(type: WSEventType): string {
+    const labels: Record<WSEventType, string> = {
+      [WSEventType.ProjectCreated]: '新项目组',
+      [WSEventType.ProjectUpdated]: '项目组更新',
+      [WSEventType.ProjectDeleted]: '项目组删除',
+      [WSEventType.DocumentCreated]: '新文档',
+      [WSEventType.DocumentUpdated]: '文档更新',
+      [WSEventType.DocumentDeleted]: '文档删除',
+      [WSEventType.RequirementCreated]: '新需求',
+      [WSEventType.RequirementUpdated]: '需求更新',
+      [WSEventType.RequirementStatusChanged]: '需求状态变更',
+      [WSEventType.RequirementDeleted]: '需求删除',
+      [WSEventType.GitProgressUpdated]: 'Git 提交',
+      [WSEventType.IssueCreated]: '新问题',
+      [WSEventType.IssueUpdated]: '问题更新',
+      [WSEventType.IssueReplied]: '问题回复',
+      [WSEventType.IssueDeleted]: '问题删除',
+      [WSEventType.UserJoined]: '成员加入',
+      [WSEventType.UserLeft]: '成员离开',
+      [WSEventType.DocumentPublished]: '文档已发布',
+      [WSEventType.NotificationCreated]: '新提醒'
+    };
+    return labels[type] || type;
+  }
+
   function detectFormat(title: string, content: string): 'markdown' | 'text' | 'image' | 'office' {
     const ext = title.split('.').pop()?.toLowerCase();
     
@@ -930,6 +985,67 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
     
     return 'text';
+  }
+
+  function getFileIcon(item: FileItem): string {
+    // Folders get a folder icon
+    if (item.itemType === 'folder') {
+      return '📁';
+    }
+    
+    // Extract extension from filename
+    const filename = item.name;
+    const parts = filename.split('.');
+    const ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
+    
+    // No extension = treat as Markdown
+    if (!ext || ext === 'md') {
+      return '📝';
+    }
+    
+    // Images
+    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) {
+      return '🖼️';
+    }
+    
+    // Office documents
+    if (['doc', 'docx'].includes(ext)) {
+      return '📄';
+    }
+    if (['xls', 'xlsx'].includes(ext)) {
+      return '📊';
+    }
+    if (['ppt', 'pptx'].includes(ext)) {
+      return '📊';
+    }
+    
+    // PDFs
+    if (ext === 'pdf') {
+      return '📕';
+    }
+    
+    // Text files
+    if (['txt', 'log', 'csv'].includes(ext)) {
+      return '📄';
+    }
+    
+    // Code files
+    if (['js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php'].includes(ext)) {
+      return '💻';
+    }
+    
+    // JSON/YAML/XML
+    if (['json', 'yaml', 'yml', 'xml', 'toml'].includes(ext)) {
+      return '⚙️';
+    }
+    
+    // Archives
+    if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) {
+      return '📦';
+    }
+    
+    // Default for unknown types
+    return '📄';
   }
 
   const renderTreeNode = (node: TreeNode, depth: number = 0): JSX.Element => {
@@ -1006,9 +1122,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           </button>
           <button
             className={`toolbar-button ${topView === 'messages' ? 'active' : ''}`}
-            onClick={() => setTopView('messages')}
+            onClick={() => {
+              setTopView('messages');
+              setLastViewedMessagesTime(Date.now());
+            }}
+            style={{ position: 'relative' }}
           >
             消息
+            {getUnreadNotificationCount() > 0 && (
+              <span className="unread-badge">{getUnreadNotificationCount()}</span>
+            )}
           </button>
           <button
             className={`toolbar-button ${topView === 'issues' ? 'active' : ''}`}
@@ -1132,7 +1255,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     />
                   ) : (
                     <>
-                      <span className="file-icon-simple"></span>
+                      <span className="file-icon-simple">{getFileIcon(file)}</span>
                       {file.name}
                     </>
                   )}

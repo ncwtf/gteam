@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { WSEventType } from '@gteam/shared';
 import Login from './components/Login';
 import FileManagerApp from './components/FileManagerApp';
-import FloatingWindow from './components/FloatingWindow';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
@@ -160,7 +159,6 @@ function App() {
           />
         )}
       </div>
-      <FloatingWindow />
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
     </div>
   );
