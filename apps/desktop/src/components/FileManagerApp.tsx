@@ -306,114 +306,147 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   }, [topView]);
 
-  const toggleNode = async (nodeId: string) => {
-    const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
-      return nodes.map(node => {
-        if (node.id === nodeId) {
-          const newExpanded = !node.expanded;
-          if (newExpanded && node.children.length === 0 && node.type === 'project') {
-            // Load requirements for this project
-            void loadRequirementsForNode(node);
+  const toggleNode = (node: TreeNode) => {
+    const willExpand = !node.expanded;
+    setTreeNodes(prev => {
+      const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
+        return nodes.map(current => {
+          if (current.id === node.id) {
+            return { ...current, expanded: !current.expanded };
           }
-          return { ...node, expanded: newExpanded };
-        }
-        if (node.children.length > 0) {
-          return { ...node, children: updateNodes(node.children) };
-        }
-        return node;
-      });
-    };
-    
-    setTreeNodes(updateNodes(treeNodes));
+          if (current.children.length > 0) {
+            return { ...current, children: updateNodes(current.children) };
+          }
+          return current;
+        });
+      };
+      return updateNodes(prev);
+    });
+    // Every expand refetches. A collapsed project keeps its children, so a
+    // later expand must not depend on children.length === 0.
+    if (willExpand && node.type === 'project') {
+      void loadRequirementsForNode(node);
+    }
   };
 
-  const buildFolderTreeNodes = (parentType: string, parentId: string | null, stage: string | null, projectId: string, projectName: string): TreeNode[] => {
-    const folders = getFoldersForLocation(parentType, parentId, stage);
-    return folders.map(folder => ({
-      id: `folder-${folder.id}`,
-      label: folder.name,
-      type: 'folder' as const,
-      expanded: false,
-      children: buildFolderTreeNodes('folder', folder.id, null, projectId, projectName),
-      projectId,
-      projectName,
-      folderData: folder
-    }));
+  const collectExpandedIds = (nodes: TreeNode[], into: Set<string>) => {
+    nodes.forEach(current => {
+      if (current.expanded) into.add(current.id);
+      if (current.children.length > 0) collectExpandedIds(current.children, into);
+    });
+  };
+
+  const buildFolderTreeNodes = (
+    folders: ProjectFolder[],
+    parentType: string,
+    parentId: string | null,
+    stage: string | null,
+    projectId: string,
+    projectName: string,
+    expandedIds: Set<string>
+  ): TreeNode[] => {
+    return folders
+      .filter(folder =>
+        folder.projectId === projectId &&
+        folder.parentType === parentType &&
+        (folder.parentId ?? null) === parentId &&
+        (folder.stage ?? null) === stage
+      )
+      .map(folder => {
+        const id = `folder-${folder.id}`;
+        return {
+          id,
+          label: folder.name,
+          type: 'folder' as const,
+          expanded: expandedIds.has(id),
+          children: buildFolderTreeNodes(folders, 'folder', folder.id, null, projectId, projectName, expandedIds),
+          projectId,
+          projectName,
+          folderData: folder
+        };
+      });
   };
 
   const loadRequirementsForNode = async (node: TreeNode) => {
     try {
       const api = createApiClient(connection);
-      const res = await api.get(`/api/projects/${node.projectId}/requirements`);
-      const reqs = (res.data?.data || []).map(normalizeRequirement);
+      const [reqRes, folderRes] = await Promise.all([
+        api.get(`/api/projects/${node.projectId}/requirements`),
+        api.get(`/api/projects/${node.projectId}/folders`)
+      ]);
+      if (reqRes.data?.success === false) throw new Error(reqRes.data.error);
+      if (folderRes.data?.success === false) throw new Error(folderRes.data.error);
+
+      const reqs = (reqRes.data?.data || []).map(normalizeRequirement);
+      const folders: ProjectFolder[] = folderRes.data?.data || [];
       setProjectRequirements(prev => ({ ...prev, [node.projectId]: reqs }));
-      
-      // Update tree with requirements and folders
-      const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
-        return nodes.map(n => {
-          if (n.id === node.id) {
-            // Build global node with its user folders
-            const globalFolders = buildFolderTreeNodes('global', node.projectId, null, node.projectId, node.projectName);
-            
-            const children: TreeNode[] = [
-              {
-                id: `global-${node.projectId}`,
-                label: '全局文档',
-                type: 'global',
-                expanded: false,
-                children: globalFolders,
-                projectId: node.projectId,
-                projectName: node.projectName
-              },
-              ...reqs.map((req: Requirement) => {
-                // Build requirement folders
-                const reqFolders = buildFolderTreeNodes('requirement', req.id, null, node.projectId, node.projectName);
-                
-                return {
-                  id: `req-${node.projectId}-${req.id}`,
-                  label: req.title,
-                  type: 'requirement' as const,
-                  expanded: false,
-                  children: [
-                    ...req.stages.map((stage: RequirementStage) => {
-                      // Build stage folders
-                      const stageFolders = buildFolderTreeNodes('stage', req.id, stage.name, node.projectId, node.projectName);
-                      
-                      return {
-                        id: `stage-${node.projectId}-${req.id}-${stage.name}`,
-                        label: stage.name,
-                        type: 'stage' as const,
-                        expanded: false,
-                        children: stageFolders,
-                        projectId: node.projectId,
-                        projectName: node.projectName,
-                        requirementData: req,
-                        stageName: stage.name
-                      };
-                    }),
-                    ...reqFolders
-                  ],
-                  projectId: node.projectId,
-                  projectName: node.projectName,
-                  requirementData: req
-                };
-              })
-            ];
-            
-            // Add project-level folders
-            const projectFolders = buildFolderTreeNodes('project', null, null, node.projectId, node.projectName);
-            children.push(...projectFolders);
-            
-            return { ...n, children };
-          }
-          if (n.children.length > 0) {
-            return { ...n, children: updateNodes(n.children) };
-          }
-          return n;
-        });
-      };
-      
-      setTreeNodes(updateNodes(treeNodes));
+      setAllFolders(prev => [
+        ...prev.filter(folder => folder.projectId !== node.projectId),
+        ...folders
+      ]);
+
+      setTreeNodes(prev => {
+        const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
+          return nodes.map(n => {
+            if (n.id === node.id) {
+              const expandedIds = new Set<string>();
+              collectExpandedIds(n.children, expandedIds);
+              const projectId = node.projectId;
+              const projectName = node.projectName || n.projectName;
+              const globalId = `global-${projectId}`;
+
+              const children: TreeNode[] = [
+                {
+                  id: globalId,
+                  label: '全局文档',
+                  type: 'global',
+                  expanded: expandedIds.has(globalId),
+                  children: buildFolderTreeNodes(folders, 'global', projectId, null, projectId, projectName, expandedIds),
+                  projectId,
+                  projectName
+                },
+                ...reqs.map((req: Requirement) => {
+                  const reqId = `req-${projectId}-${req.id}`;
+                  return {
+                    id: reqId,
+                    label: req.title,
+                    type: 'requirement' as const,
+                    expanded: expandedIds.has(reqId),
+                    children: [
+                      ...req.stages.map((stage: RequirementStage) => {
+                        const stageId = `stage-${projectId}-${req.id}-${stage.name}`;
+                        return {
+                          id: stageId,
+                          label: stage.name,
+                          type: 'stage' as const,
+                          expanded: expandedIds.has(stageId),
+                          children: buildFolderTreeNodes(folders, 'stage', req.id, stage.name, projectId, projectName, expandedIds),
+                          projectId,
+                          projectName,
+                          requirementData: req,
+                          stageName: stage.name
+                        };
+                      }),
+                      ...buildFolderTreeNodes(folders, 'requirement', req.id, null, projectId, projectName, expandedIds)
+                    ],
+                    projectId,
+                    projectName,
+                    requirementData: req
+                  };
+                }),
+                ...buildFolderTreeNodes(folders, 'project', null, null, projectId, projectName, expandedIds)
+              ];
+
+              return { ...n, projectName, children };
+            }
+            if (n.children.length > 0) {
+              return { ...n, children: updateNodes(n.children) };
+            }
+            return n;
+          });
+        };
+        return updateNodes(prev);
+      });
     } catch (err) {
       console.error('Failed to load requirements:', err);
     }
@@ -424,7 +457,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     
     // For project nodes, toggle expand/collapse on click
     if (node.type === 'project') {
-      toggleNode(node.id);
+      toggleNode(node);
       setCurrentLocation({
         type: 'project',
         projectId: node.projectId,
@@ -557,11 +590,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     setAllIssues(allProjectIssues);
   };
 
-  const getFoldersForLocation = (parentType: string, parentId: string | null, stage: string | null = null): ProjectFolder[] => {
-    return allFolders.filter(folder => 
+  const getFoldersForLocation = (projectId: string, parentType: string, parentId: string | null, stage: string | null = null): ProjectFolder[] => {
+    return allFolders.filter(folder =>
+      folder.projectId === projectId &&
       folder.parentType === parentType &&
-      folder.parentId === parentId &&
-      folder.stage === stage
+      (folder.parentId ?? null) === parentId &&
+      (folder.stage ?? null) === stage
     );
   };
 
@@ -637,7 +671,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
       
       // Show user-created folders at project root
-      const projectFolders = getFoldersForLocation('project', null);
+      const projectFolders = getFoldersForLocation(location.projectId, 'project', null);
       projectFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -651,7 +685,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
     } else if (location.type === 'global') {
       // Show user-created folders in global
-      const globalFolders = getFoldersForLocation('global', location.projectId);
+      const globalFolders = getFoldersForLocation(location.projectId, 'global', location.projectId);
       globalFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -703,7 +737,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
       
       // Show user-created folders in requirement
-      const reqFolders = getFoldersForLocation('requirement', location.requirement.id);
+      const reqFolders = getFoldersForLocation(location.projectId, 'requirement', location.requirement.id);
       reqFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -742,7 +776,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
     } else if (location.type === 'stage') {
       // Show user-created folders in stage
-      const stageFolders = getFoldersForLocation('stage', location.requirement.id, location.stageName);
+      const stageFolders = getFoldersForLocation(location.projectId, 'stage', location.requirement.id, location.stageName);
       stageFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -787,7 +821,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
     } else if (location.type === 'folder') {
       // Show nested folders inside this user folder
-      const nestedFolders = getFoldersForLocation('folder', location.folder.id);
+      const nestedFolders = getFoldersForLocation(location.projectId, 'folder', location.folder.id);
       nestedFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -968,27 +1002,39 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       try {
         const api = createApiClient(connection);
         await api.delete(`/api/projects/${folder.projectId}/folders/${folder.id}`);
-        
-        // If we're currently viewing this folder, navigate to parent or project
+
+        const projectName =
+          projects.find(project => project.id === folder.projectId)?.name ||
+          (currentLocation && 'projectName' in currentLocation && currentLocation.projectId === folder.projectId
+            ? currentLocation.projectName
+            : '');
+
+        // Leave a deleted folder that is currently open. The location effect reloads that project.
         if (currentLocation && currentLocation.type === 'folder' && currentLocation.folder.id === folder.id) {
-          // Navigate to project root to avoid showing deleted folder
           setCurrentLocation({
             type: 'project',
             projectId: folder.projectId,
-            projectName: currentLocation.projectName
+            projectName
           });
-        }
-        
-        // Reload folders and refresh tree
-        if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+        } else if (
+          currentLocation &&
+          currentLocation.type !== 'messages' &&
+          currentLocation.type !== 'issues' &&
+          currentLocation.type !== 'settings' &&
+          currentLocation.projectId === folder.projectId
+        ) {
           await loadProjectLocation(currentLocation);
-          
-          // Find and refresh the project node in the tree to update folder structure
-          const projectNode = treeNodes.find(n => n.projectId === folder.projectId);
-          if (projectNode && projectNode.expanded) {
-            await loadRequirementsForNode(projectNode);
-          }
         }
+
+        await loadRequirementsForNode({
+          id: `project-${folder.projectId}`,
+          label: projectName,
+          type: 'project',
+          expanded: false,
+          children: [],
+          projectId: folder.projectId,
+          projectName
+        });
       } catch (err) {
         setError(getApiErrorMessage(err, '删除文件夹失败'));
       }
@@ -1142,14 +1188,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       
       await api.post(`/api/projects/${location.projectId}/folders`, body);
       
-      // Reload folders
+      // Reload the middle pane, then rebuild the tree from a fresh folder list.
       await loadProjectLocation(location);
-      
-      // Find and refresh the project node in the tree to update folder structure
-      const projectNode = treeNodes.find(n => n.projectId === location.projectId);
-      if (projectNode && projectNode.expanded) {
-        await loadRequirementsForNode(projectNode);
-      }
+      await loadRequirementsForNode({
+        id: `project-${location.projectId}`,
+        label: location.projectName,
+        type: 'project',
+        expanded: false,
+        children: [],
+        projectId: location.projectId,
+        projectName: location.projectName
+      });
       
       // If we're currently viewing a different location, also navigate to the target
       if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
@@ -1218,7 +1267,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     // Tree node context menu
     if (contextMenu.treeNode) {
       const node = contextMenu.treeNode;
-      return [
+      const items: { label: string; onClick: () => void; disabled?: boolean }[] = [
         {
           label: node.type === 'project' && !node.expanded ? '展开' : node.expanded ? '收起' : '打开',
           onClick: () => {
@@ -1255,6 +1304,25 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           )
         }
       ];
+      if (node.type === 'folder' && node.id.startsWith('folder-') && node.folderData) {
+        const folder = node.folderData;
+        items.push({
+          label: '删除',
+          onClick: () => {
+            void handleDelete({
+              id: `folder-${folder.id}`,
+              name: folder.name,
+              kind: '文件夹',
+              modified: '-',
+              author: '-',
+              data: folder,
+              itemType: 'folder'
+            });
+            setContextMenu(null);
+          }
+        });
+      }
+      return items;
     }
     
     // File item context menu
@@ -1609,7 +1677,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               className="tree-disclosure"
               onClick={(e) => {
                 e.stopPropagation();
-                toggleNode(node.id);
+                toggleNode(node);
               }}
             >
               {node.expanded ? '▾' : '▸'}
