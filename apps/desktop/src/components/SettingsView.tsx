@@ -22,9 +22,9 @@ import {
 } from '../lib/updater';
 
 function SettingsView() {
-  const { connections, activeConnectionId, getActiveConnection } = useStore();
+  const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
-  const [activeTab, setActiveTab] = useState<'ide' | 'git' | 'about'>('ide');
+  const [activeTab, setActiveTab] = useState<'team' | 'ide' | 'git' | 'about'>('team');
   const [ideMessage, setIdeMessage] = useState('');
   const [ideMessageOk, setIdeMessageOk] = useState(true);
   const [ideInspections, setIdeInspections] = useState<IdeInspection[]>([]);
@@ -34,6 +34,12 @@ function SettingsView() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  
+  // Team management state
+  const [editingTeam, setEditingTeam] = useState(false);
+  const [editServerUrl, setEditServerUrl] = useState('');
+  const [teamMessage, setTeamMessage] = useState('');
+  const [teamMessageOk, setTeamMessageOk] = useState(true);
 
   useEffect(() => {
     getCurrentVersion().then((version) => {
@@ -133,6 +139,12 @@ function SettingsView() {
 
       <div style={{ display: 'flex', gap: '8px', marginBottom: '24px' }}>
         <button
+          className={activeTab === 'team' ? 'btn' : 'btn btn-secondary'}
+          onClick={() => setActiveTab('team')}
+        >
+          团队管理
+        </button>
+        <button
           className={activeTab === 'ide' ? 'btn' : 'btn btn-secondary'}
           onClick={() => setActiveTab('ide')}
         >
@@ -151,6 +163,185 @@ function SettingsView() {
           关于
         </button>
       </div>
+
+      {activeTab === 'team' && (
+        <div>
+          {teamMessage && (
+            <div
+              className="card"
+              style={{
+                marginBottom: '16px',
+                backgroundColor: teamMessageOk ? 'var(--bg-secondary)' : '#fee',
+                color: teamMessageOk ? 'var(--text-primary)' : '#c00'
+              }}
+            >
+              {teamMessage}
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-title">当前团队</div>
+            {activeConnection ? (
+              <div className="card-content">
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>团队名称</div>
+                  <div style={{ fontSize: '16px', fontWeight: 600 }}>{activeConnection.teamName}</div>
+                </div>
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>服务器地址</div>
+                  {editingTeam ? (
+                    <input
+                      type="text"
+                      value={editServerUrl}
+                      onChange={(e) => setEditServerUrl(e.target.value)}
+                      placeholder="https://..."
+                      style={{
+                        width: '100%',
+                        padding: '6px 12px',
+                        fontSize: '14px',
+                        border: '1px solid var(--border-color)',
+                        borderRadius: '4px'
+                      }}
+                    />
+                  ) : (
+                    <div style={{ fontSize: '14px' }}>{activeConnection.serverUrl}</div>
+                  )}
+                </div>
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>用户</div>
+                  <div style={{ fontSize: '14px' }}>
+                    {activeConnection.userName || activeConnection.email}
+                    {activeConnection.isAdmin && <span style={{ marginLeft: 8, color: 'var(--accent)' }}>（管理员）</span>}
+                  </div>
+                </div>
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>连接状态</div>
+                  <div style={{ fontSize: '14px' }}>
+                    {teamData[activeConnection.id]?.ws ? (
+                      <span style={{ color: '#0a0' }}>● 在线</span>
+                    ) : teamData[activeConnection.id]?.realtimeError ? (
+                      <span style={{ color: '#c00' }}>● 离线 ({teamData[activeConnection.id]?.realtimeError})</span>
+                    ) : (
+                      <span style={{ color: '#888' }}>○ 未连接</span>
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
+                  {editingTeam ? (
+                    <>
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          const normalizedUrl = editServerUrl.trim();
+                          if (!normalizedUrl) {
+                            setTeamMessage('服务器地址不能为空');
+                            setTeamMessageOk(false);
+                            return;
+                          }
+                          try {
+                            const url = new URL(normalizedUrl.startsWith('http') ? normalizedUrl : `https://${normalizedUrl}`);
+                            const finalUrl = `${url.protocol}//${url.host}`;
+                            updateConnection(activeConnection.id, { serverUrl: finalUrl });
+                            setEditingTeam(false);
+                            setTeamMessage('服务器地址已更新，重新连接中...');
+                            setTeamMessageOk(true);
+                            // Reconnect WebSocket
+                            setTimeout(() => {
+                              const { disconnectWebSocket, connectWebSocket } = useStore.getState();
+                              disconnectWebSocket(activeConnection.id);
+                              setTimeout(() => connectWebSocket(activeConnection.id), 500);
+                            }, 100);
+                          } catch {
+                            setTeamMessage('服务器地址格式无效');
+                            setTeamMessageOk(false);
+                          }
+                        }}
+                      >
+                        保存
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          setEditingTeam(false);
+                          setEditServerUrl(activeConnection.serverUrl);
+                        }}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          setEditingTeam(true);
+                          setEditServerUrl(activeConnection.serverUrl);
+                        }}
+                      >
+                        编辑服务器地址
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        style={{ color: '#c00' }}
+                        onClick={() => {
+                          if (confirm(`确认要退出团队「${activeConnection.teamName}」吗？\n\n这将从本机移除该团队的连接信息。`)) {
+                            removeConnection(activeConnection.id);
+                            setTeamMessage('已退出团队');
+                            setTeamMessageOk(true);
+                          }
+                        }}
+                      >
+                        退出团队
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="card-content">
+                <div style={{ color: 'var(--text-secondary)' }}>未选择团队</div>
+              </div>
+            )}
+          </div>
+
+          {connections.length > 1 && (
+            <div className="card" style={{ marginTop: '16px' }}>
+              <div className="card-title">所有团队</div>
+              <div className="card-content">
+                {connections.map((conn) => (
+                  <div
+                    key={conn.id}
+                    style={{
+                      padding: '12px',
+                      marginBottom: '8px',
+                      backgroundColor: conn.id === activeConnectionId ? 'var(--accent)' : 'var(--bg-secondary)',
+                      color: conn.id === activeConnectionId ? 'white' : 'inherit',
+                      borderRadius: '4px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center'
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{conn.teamName}</div>
+                      <div style={{ fontSize: '12px', opacity: 0.8 }}>{conn.serverUrl}</div>
+                    </div>
+                    <div style={{ fontSize: '12px' }}>
+                      {teamData[conn.id]?.ws ? (
+                        <span style={{ color: conn.id === activeConnectionId ? 'white' : '#0a0' }}>● 在线</span>
+                      ) : teamData[conn.id]?.realtimeError ? (
+                        <span style={{ color: conn.id === activeConnectionId ? '#fcc' : '#c00' }}>● 离线</span>
+                      ) : (
+                        <span style={{ opacity: 0.6 }}>○ 未连接</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {activeTab === 'ide' && (
         <div>
