@@ -52,6 +52,7 @@ interface ContextMenuState {
   y: number;
   item: FileItem | null;
   location: Location | null;
+  treeNode?: TreeNode | null;
 }
 
 interface TreeNode {
@@ -198,13 +199,26 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     setTopView('files');
   };
   
-  // Calculate unread notification count
+  // Calculate unread notification count (both API messages and WebSocket notifications)
   const getUnreadNotificationCount = () => {
-    const notifications = bucket?.notifications || [];
-    return notifications.filter(n => {
+    let count = 0;
+    
+    // Count API messages that are newer than last viewed time
+    const apiMessages = messages || [];
+    count += apiMessages.filter(msg => {
+      if (!msg.createdAt) return false;
+      const msgTime = new Date(msg.createdAt).getTime();
+      return msgTime > lastViewedMessagesTime;
+    }).length;
+    
+    // Count WebSocket notifications that are newer than last viewed time
+    const wsNotifications = bucket?.notifications || [];
+    count += wsNotifications.filter(n => {
       const timestamp = typeof n.timestamp === 'number' ? n.timestamp : new Date(n.timestamp).getTime();
       return timestamp > lastViewedMessagesTime;
     }).length;
+    
+    return count;
   };
   
   // Handle resizing
@@ -736,6 +750,42 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   };
 
+  const handleTreeNodeContextMenu = (e: React.MouseEvent, node: TreeNode) => {
+    e.preventDefault();
+    e.stopPropagation();
+    
+    // Derive location from tree node
+    let location: Location | null = null;
+    if (node.type === 'project') {
+      location = { type: 'project', projectId: node.projectId, projectName: node.projectName };
+    } else if (node.type === 'global') {
+      location = { type: 'global', projectId: node.projectId, projectName: node.projectName };
+    } else if (node.type === 'requirement') {
+      location = { 
+        type: 'requirement', 
+        projectId: node.projectId, 
+        projectName: node.projectName,
+        requirement: node.requirementData!
+      };
+    } else if (node.type === 'stage') {
+      location = {
+        type: 'stage',
+        projectId: node.projectId,
+        projectName: node.projectName,
+        requirement: node.requirementData!,
+        stageName: node.stageName!
+      };
+    }
+    
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      item: null,
+      location,
+      treeNode: node
+    });
+  };
+
   const handleDelete = async (file: FileItem) => {
     // Don't allow deleting folders
     if (file.itemType === 'folder') {
@@ -900,6 +950,136 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     return doc.authorId === connection.userId || connection.isAdmin === true;
   };
 
+  const getContextMenuItems = () => {
+    if (!contextMenu) return [];
+    
+    // Tree node context menu
+    if (contextMenu.treeNode) {
+      const node = contextMenu.treeNode;
+      return [
+        {
+          label: node.type === 'project' && !node.expanded ? '展开' : node.expanded ? '收起' : '打开',
+          onClick: () => {
+            if (node.type === 'project') {
+              toggleNode(node.id);
+            }
+            selectNode(node);
+            setContextMenu(null);
+          }
+        },
+        {
+          label: '新建文档',
+          onClick: () => {
+            const loc = contextMenu.location;
+            setContextMenu(null);
+            void handleNew(loc);
+          },
+          disabled: !contextMenu.location || (
+            contextMenu.location.type !== 'global' &&
+            contextMenu.location.type !== 'requirement' &&
+            contextMenu.location.type !== 'stage'
+          )
+        }
+      ];
+    }
+    
+    // File item context menu
+    if (contextMenu.item) {
+      const item = contextMenu.item;
+      
+      // Folder context menu
+      if (item.itemType === 'folder') {
+        return [
+          {
+            label: '打开',
+            onClick: () => {
+              handleFileDoubleClick(item);
+              setContextMenu(null);
+            }
+          },
+          {
+            label: '新建文档',
+            onClick: () => {
+              const loc = contextMenu.location;
+              setContextMenu(null);
+              void handleNew(loc);
+            },
+            disabled: !contextMenu.location || (
+              contextMenu.location.type !== 'global' &&
+              contextMenu.location.type !== 'requirement' &&
+              contextMenu.location.type !== 'stage'
+            )
+          }
+        ];
+      }
+      
+      // Document context menu
+      return [
+        {
+          label: '打开',
+          onClick: () => {
+            setSelectedFile(item);
+            setContextMenu(null);
+          }
+        },
+        {
+          label: '复制 AI 提示词',
+          onClick: () => {
+            copyAIPrompt(item);
+            setContextMenu(null);
+          }
+        },
+        ...(item.itemType === 'draft' ? [{
+          label: '发布为已完成',
+          onClick: () => {
+            void handlePublishDraft(item);
+            setContextMenu(null);
+          },
+          disabled: item.data && !canPublish(item.data as VersionedDocument)
+        }] : []),
+        ...(item.itemType === 'completed' || item.itemType === 'draft' ? [{
+          label: '重命名',
+          onClick: () => {
+            handleRename(item);
+            setContextMenu(null);
+          }
+        }, {
+          label: '删除',
+          onClick: () => {
+            void handleDelete(item);
+            setContextMenu(null);
+          }
+        }] : [])
+      ];
+    }
+    
+    // Blank area context menu
+    return [
+      {
+        label: '新建文档',
+        onClick: () => {
+          const loc = contextMenu.location;
+          setContextMenu(null);
+          void handleNew(loc);
+        },
+        disabled: !contextMenu.location || (
+          contextMenu.location.type !== 'global' &&
+          contextMenu.location.type !== 'requirement' &&
+          contextMenu.location.type !== 'stage'
+        )
+      },
+      {
+        label: '刷新',
+        onClick: () => {
+          if (contextMenu.location) {
+            void loadLocation(contextMenu.location);
+          }
+          setContextMenu(null);
+        }
+      }
+    ];
+  };
+
   const copyAIPrompt = (file: FileItem) => {
     const path = getDocumentPath(currentLocation!, file.name);
     let content = `文档路径: 「${path}」\n\n`;
@@ -993,12 +1173,35 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       return '📁';
     }
     
-    // Extract extension from filename
+    // Extract extension from filename - only if it's a known type
     const filename = item.name;
     const parts = filename.split('.');
-    const ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
+    const possibleExt = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
     
-    // No extension = treat as Markdown
+    // Define all known extensions
+    const knownExtensions = [
+      // Images
+      'jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico',
+      // Office
+      'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+      // PDF
+      'pdf',
+      // Text
+      'txt', 'log', 'csv',
+      // Code
+      'js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php',
+      // Config
+      'json', 'yaml', 'yml', 'xml', 'toml',
+      // Archives
+      'zip', 'tar', 'gz', '7z', 'rar',
+      // Markdown
+      'md'
+    ];
+    
+    // Only treat as extension if it's a known type
+    const ext = knownExtensions.includes(possibleExt) ? possibleExt : '';
+    
+    // No extension or .md = treat as Markdown
     if (!ext || ext === 'md') {
       return '📝';
     }
@@ -1016,7 +1219,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       return '📊';
     }
     if (['ppt', 'pptx'].includes(ext)) {
-      return '📊';
+      return '📈';  // Different from Excel
     }
     
     // PDFs
@@ -1048,6 +1251,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     return '📄';
   }
 
+  function getTreeNodeIcon(node: TreeNode): string {
+    if (node.type === 'project') return '📁';
+    if (node.type === 'global') return '📁';
+    if (node.type === 'requirement') return '📁';
+    if (node.type === 'stage') return '📁';
+    return '📄';
+  }
+
   const renderTreeNode = (node: TreeNode, depth: number = 0): JSX.Element => {
     const hasChildren = node.children.length > 0 || node.type === 'project';
     const isSelected = currentLocation &&
@@ -1062,6 +1273,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           className={`tree-node ${isSelected ? 'selected' : ''}`}
           style={{ paddingLeft: `${depth * 16 + 8}px` }}
           onClick={() => selectNode(node)}
+          onContextMenu={(e) => handleTreeNodeContextMenu(e, node)}
         >
           {hasChildren && (
             <span
@@ -1075,6 +1287,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             </span>
           )}
           {!hasChildren && <span className="tree-disclosure tree-disclosure-spacer"></span>}
+          <span className="tree-icon">{getTreeNodeIcon(node)}</span>
           <span className="tree-label">{node.label}</span>
         </div>
         {node.expanded && node.children.map(child => renderTreeNode(child, depth + 1))}
@@ -1300,78 +1513,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           x={contextMenu.x}
           y={contextMenu.y}
           onClose={() => setContextMenu(null)}
-          items={
-            contextMenu.item
-              ? contextMenu.item.itemType === 'folder'
-                ? [
-                    {
-                      label: '打开',
-                      onClick: () => {
-                        if (contextMenu.item) handleFileDoubleClick(contextMenu.item);
-                        setContextMenu(null);
-                      }
-                    },
-                    {
-                      label: '新建文档',
-                      onClick: () => {
-                        const loc = contextMenu.location;
-                        setContextMenu(null);
-                        void handleNew(loc);
-                      },
-                      disabled: !contextMenu.location || (
-                        contextMenu.location.type !== 'global' &&
-                        contextMenu.location.type !== 'requirement' &&
-                        contextMenu.location.type !== 'stage'
-                      )
-                    }
-                  ]
-                : [
-                    {
-                      label: '复制 AI 提示词',
-                      onClick: () => {
-                        if (contextMenu.item) copyAIPrompt(contextMenu.item);
-                        setContextMenu(null);
-                      }
-                    },
-                    ...(contextMenu.item.itemType === 'draft' ? [{
-                      label: '发布为已完成',
-                      onClick: () => {
-                        if (contextMenu.item) void handlePublishDraft(contextMenu.item);
-                        setContextMenu(null);
-                      },
-                      disabled: contextMenu.item.data && !canPublish(contextMenu.item.data as VersionedDocument)
-                    }] : []),
-                    {
-                      label: '重命名',
-                      onClick: () => {
-                        if (contextMenu.item) handleRename(contextMenu.item);
-                        setContextMenu(null);
-                      }
-                    },
-                    {
-                      label: '删除',
-                      onClick: () => {
-                        if (contextMenu.item) void handleDelete(contextMenu.item);
-                        setContextMenu(null);
-                      }
-                    }
-                  ]
-              : [
-                  {
-                    label: '新建文档',
-                    onClick: () => {
-                      const loc = contextMenu.location;
-                      setContextMenu(null);
-                      void handleNew(loc);
-                    },
-                    disabled: !contextMenu.location || (
-                      contextMenu.location.type !== 'global' &&
-                      contextMenu.location.type !== 'requirement' &&
-                      contextMenu.location.type !== 'stage'
-                    )
-                  }
-                ]
-          }
+          items={getContextMenuItems()}
         />
       )}
       
