@@ -1,12 +1,13 @@
 import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
-import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { DEFAULT_REQUIREMENT_STAGES } from '@gteam/shared';
 import { query, getClient } from '../db';
+import { MAX_UPLOAD_SESSION_BYTES, UPLOAD_CHUNK_BYTES, uploadByteLimit, uploadSessionByteLimit } from '../files';
 import { setupRoutes } from './index';
 
 jest.mock('../db', () => ({
@@ -1030,5 +1031,517 @@ describe('文件上传和下载', () => {
     expect(db.folders.find((item) => item.id === bucket.body.data.id)).toBeUndefined();
     expect(existsSync(stored)).toBe(false);
     expect(db.folders.find((item) => item.id === folder.body.data.id)).toBeTruthy();
+  });
+});
+
+function jsonOf(response: { status: number; headers: http.IncomingHttpHeaders; body: Buffer }) {
+  let body: any = {};
+  try {
+    body = response.body.length ? JSON.parse(response.body.toString('utf8')) : {};
+  } catch {
+    body = { raw: response.body.toString('utf8') };
+  }
+  return { status: response.status, headers: response.headers, body };
+}
+
+function createSession(body: Record<string, unknown>, auth = token) {
+  return call('POST', '/api/documents/upload-sessions', body, auth);
+}
+
+function putChunk(
+  id: string,
+  index: number | string,
+  bytes: Buffer,
+  auth = token,
+  headers: Record<string, string> = {}
+) {
+  return rawCall('PUT', `/api/documents/upload-sessions/${id}/chunks/${index}`, bytes, {
+    Authorization: `Bearer ${auth}`,
+    'Content-Type': 'application/octet-stream',
+    ...headers
+  }).then(jsonOf);
+}
+
+function withEnv(name: string, value: string | undefined, run: () => Promise<void>) {
+  const previous = process.env[name];
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+  return run().finally(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+}
+
+describe('分片上传会话', () => {
+  it('创建时拒绝空大小、非法大小、超限和同名，且不抬高两个上限', async () => {
+    const anon = await createSession({ projectId: PROJECT, fileName: 'a.bin', size: 4 }, '');
+    expect(anon.status).toBe(401);
+    expect(anon.body.error).toBe('未提供认证令牌');
+
+    const outsider = await createSession({ projectId: PROJECT, fileName: 'a.bin', size: 4 }, outsiderToken);
+    expect(outsider.status).toBe(403);
+    expect(outsider.body.error).toBe('不是该项目组成员');
+
+    const missingProject = await createSession({ fileName: 'a.bin', size: 4 }, token);
+    expect(missingProject.status).toBe(400);
+    expect(missingProject.body.error).toBe('缺少必要字段');
+
+    for (const size of [undefined, null, -1, 1.5, 'nope']) {
+      const rejected = await createSession({ projectId: PROJECT, fileName: 'a.bin', size }, token);
+      expect(rejected.status).toBe(400);
+      expect(rejected.body.error).toBe('文件大小无效');
+    }
+    const zero = await createSession({ projectId: PROJECT, fileName: 'a.bin', size: 0 }, token);
+    expect(zero.status).toBe(400);
+    expect(zero.body.error).toBe('文件内容为空');
+
+    const over = await createSession({
+      projectId: PROJECT,
+      fileName: 'big.bin',
+      size: MAX_UPLOAD_SESSION_BYTES + 1
+    }, token);
+    expect(over.status).toBe(413);
+    expect(over.body.error).toBe('文件超过大小限制（最大 1024MB）');
+
+    await withEnv('GTEAM_UPLOAD_SESSION_MAX_BYTES', String(MAX_UPLOAD_SESSION_BYTES * 2), async () => {
+      expect(uploadSessionByteLimit()).toBe(MAX_UPLOAD_SESSION_BYTES);
+      const stillOver = await createSession({
+        projectId: PROJECT,
+        fileName: 'big.bin',
+        size: MAX_UPLOAD_SESSION_BYTES + 1
+      }, token);
+      expect(stillOver.status).toBe(413);
+    });
+
+    await withEnv('GTEAM_UPLOAD_MAX_BYTES', String(MAX_UPLOAD_SESSION_BYTES * 2), async () => {
+      expect(uploadByteLimit()).toBe(100 * 1024 * 1024);
+      const session = await createSession({ projectId: PROJECT, fileName: 'over-whole.bin', size: 2048 }, token);
+      expect(session.status).toBe(200);
+      expect(session.body.data.totalBytes).toBe(2048);
+    });
+
+    await withEnv('GTEAM_UPLOAD_SESSION_MAX_BYTES', '1024', async () => {
+      const capped = await createSession({ projectId: PROJECT, fileName: 'cap.bin', size: 1025 }, token);
+      expect(capped.status).toBe(413);
+      expect(capped.body.error).toBe('文件超过大小限制（最大 1KB）');
+      const allowed = await createSession({ projectId: PROJECT, fileName: 'cap.bin', size: 1024 }, otherToken);
+      expect(allowed.status).toBe(200);
+      const whole = await upload(
+        { projectId: PROJECT },
+        { name: 'still-small.bin', type: 'application/octet-stream', bytes: Buffer.alloc(32, 2) },
+        token
+      );
+      expect(whole.status).toBe(200);
+    });
+
+    const folder = await createFolder('分片目录');
+    const existing = await createText({
+      title: '合同.pdf',
+      parentType: 'folder',
+      parentId: folder.body.data.id
+    });
+    expect(existing.status).toBe(200);
+    const duplicate = await createSession({
+      project_id: PROJECT,
+      parent_type: 'folder',
+      parent_id: folder.body.data.id,
+      file_name: '合同.pdf',
+      mime_type: 'application/pdf',
+      size: 12
+    }, otherToken);
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.error).toBe('同一位置已有同名文档');
+
+    const atCap = await createSession({
+      projectId: PROJECT,
+      fileName: 'upper.bin',
+      mimeType: 'application/octet-stream',
+      size: MAX_UPLOAD_SESSION_BYTES
+    }, token);
+    expect(atCap.status).toBe(200);
+    expect(atCap.body.data.chunkSize).toBe(UPLOAD_CHUNK_BYTES);
+    expect(atCap.body.data.chunkCount).toBe(Math.ceil(MAX_UPLOAD_SESSION_BYTES / UPLOAD_CHUNK_BYTES));
+
+    const aboveWholeFile = await createSession({
+      projectId: PROJECT,
+      fileName: 'larger-than-whole.bin',
+      size: 100 * 1024 * 1024 + 1
+    }, token);
+    expect(aboveWholeFile.status).toBe(200);
+    expect(aboveWholeFile.body.data.chunkCount).toBe(21);
+    expect(aboveWholeFile.body.data.totalBytes).toBe(100 * 1024 * 1024 + 1);
+  });
+
+  it('按分片序号和长度接收，允许重传，完成后得到和整文件上传一样的文档', async () => {
+    const folder = await createFolder('续传');
+    const tiny = await createSession({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      fileName: 'blob',
+      mimeType: 'image/png',
+      size: 4
+    }, token);
+    expect(tiny.status).toBe(200);
+    expect(tiny.body.data.fileName).toMatch(/^粘贴-\d{8}-\d{6}-[0-9a-f]{4}\.png$/);
+    expect(tiny.body.data.title).toBe(tiny.body.data.fileName);
+    expect(tiny.body.data).toMatchObject({
+      status: 'open',
+      chunkSize: 5242880,
+      chunkCount: 1,
+      receivedIndexes: [],
+      receivedBytes: 0,
+      totalBytes: 4,
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      mimeType: 'image/png',
+      documentId: null
+    });
+    const expiresIn = Date.parse(tiny.body.data.expiresAt) - Date.now();
+    expect(expiresIn).toBeGreaterThan(23 * 60 * 60 * 1000);
+    expect(expiresIn).toBeLessThanOrEqual(24 * 60 * 60 * 1000 + 5000);
+
+    const missing = await call('GET', `/api/documents/upload-sessions/${MISSING}`, undefined, token);
+    expect(missing.status).toBe(404);
+    expect(missing.body.error).toBe('上传会话不存在');
+    const badId = await call('GET', '/api/documents/upload-sessions/not-a-uuid', undefined, token);
+    expect(badId.status).toBe(404);
+
+    const denied = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('abcd'), outsiderToken);
+    expect(denied.status).toBe(403);
+    const wrongType = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('abcd'), token, {
+      'Content-Type': 'text/plain'
+    });
+    expect(wrongType.status).toBe(400);
+    expect(wrongType.body.error).toBe('上传内容无效');
+    const badIndex = await putChunk(tiny.body.data.sessionId, 1, Buffer.from('abcd'), token);
+    expect(badIndex.status).toBe(400);
+    expect(badIndex.body.error).toBe('分片序号无效');
+    const short = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('abc'), otherToken);
+    expect(short.status).toBe(400);
+    expect(short.body.error).toBe('分片长度无效');
+
+    const first = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('aaaa'), otherToken);
+    expect(first.status).toBe(200);
+    expect(first.body.data.receivedIndexes).toEqual([0]);
+    expect(first.body.data.receivedBytes).toBe(4);
+    const again = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('bbbb'), token);
+    expect(again.status).toBe(200);
+    expect(again.body.data.receivedIndexes).toEqual([0]);
+    const shrunk = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('ccc'), token);
+    expect(shrunk.status).toBe(400);
+
+    const viewed = await call('GET', `/api/documents/upload-sessions/${tiny.body.data.sessionId}`, undefined, token);
+    expect(viewed.status).toBe(200);
+    expect(viewed.body.data.receivedIndexes).toEqual([0]);
+    expect(viewed.body.data.receivedBytes).toBe(4);
+    expect(viewed.body.data.totalBytes).toBe(4);
+
+    const unfinished = await createSession({
+      projectId: PROJECT,
+      fileName: 'half.bin',
+      size: 4
+    }, token);
+    const notReady = await call('POST', `/api/documents/upload-sessions/${unfinished.body.data.sessionId}/complete`, undefined, token);
+    expect(notReady.status).toBe(400);
+    expect(notReady.body.error).toBe('分片不完整');
+
+    const done = await call('POST', `/api/documents/upload-sessions/${tiny.body.data.sessionId}/complete`, undefined, otherToken);
+    expect(done.status).toBe(200);
+    expect(done.body.data).toMatchObject({
+      kind: 'file',
+      title: tiny.body.data.fileName,
+      content: '',
+      fileName: tiny.body.data.fileName,
+      mimeType: 'image/png',
+      size: 4,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      ownerId: USER,
+      partition: 'collaborative',
+      projectId: PROJECT
+    });
+    expect(done.body.data.contentUrl).toBe(`/api/documents/${done.body.data.id}/content`);
+    expect(existsSync(path.join(dataRoot, 'uploads', PROJECT, done.body.data.id))).toBe(true);
+    expect(existsSync(path.join(dataRoot, 'sessions', tiny.body.data.sessionId, 'chunks'))).toBe(false);
+
+    const repeated = await call('POST', `/api/documents/upload-sessions/${tiny.body.data.sessionId}/complete`, undefined, token);
+    expect(repeated.status).toBe(200);
+    expect(repeated.body.data.id).toBe(done.body.data.id);
+    expect(db.documents.filter((doc) => doc.id === done.body.data.id)).toHaveLength(1);
+
+    const lateChunk = await putChunk(tiny.body.data.sessionId, 0, Buffer.from('bbbb'), token);
+    expect(lateChunk.status).toBe(409);
+    expect(lateChunk.body.error).toBe('上传已完成');
+    const lateDelete = await call('DELETE', `/api/documents/upload-sessions/${tiny.body.data.sessionId}`, undefined, token);
+    expect(lateDelete.status).toBe(409);
+    expect(lateDelete.body.error).toBe('上传已完成');
+
+    const downloaded = await rawCall('GET', done.body.data.contentUrl, undefined, { Authorization: `Bearer ${token}` });
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.body.toString('utf8')).toBe('bbbb');
+
+    const settled = await call('GET', `/api/documents/upload-sessions/${tiny.body.data.sessionId}`, undefined, otherToken);
+    expect(settled.body.data).toMatchObject({
+      status: 'completed',
+      documentId: done.body.data.id,
+      receivedIndexes: [0],
+      receivedBytes: 4,
+      totalBytes: 4
+    });
+  });
+
+  it('跨片上传可乱序续传，最后一片是余数，整除时最后一片也必须写满', async () => {
+    const exact = await createSession({
+      projectId: PROJECT,
+      fileName: 'exact.bin',
+      mimeType: 'application/octet-stream',
+      size: UPLOAD_CHUNK_BYTES
+    }, token);
+    expect(exact.body.data.chunkCount).toBe(1);
+    const shortExact = await putChunk(exact.body.data.sessionId, 0, Buffer.alloc(8, 1), token);
+    expect(shortExact.status).toBe(400);
+    expect(shortExact.body.error).toBe('分片长度无效');
+    const full = Buffer.alloc(UPLOAD_CHUNK_BYTES, 7);
+    const exactPut = await putChunk(exact.body.data.sessionId, 0, full, token);
+    expect(exactPut.status).toBe(200);
+    const extraIndex = await putChunk(exact.body.data.sessionId, 1, Buffer.from('x'), token);
+    expect(extraIndex.status).toBe(400);
+
+    const remainder = Buffer.from([1, 2, 3]);
+    const split = await createSession({
+      projectId: PROJECT,
+      parentType: 'project',
+      fileName: 'split.bin',
+      size: UPLOAD_CHUNK_BYTES + remainder.length
+    }, token);
+    expect(split.status).toBe(200);
+    expect(split.body.data.chunkCount).toBe(2);
+    const tailFirst = await putChunk(split.body.data.sessionId, 1, remainder, token);
+    expect(tailFirst.status).toBe(200);
+    expect(tailFirst.body.data.receivedIndexes).toEqual([1]);
+    expect(tailFirst.body.data.receivedBytes).toBe(remainder.length);
+    const tailTooBig = await putChunk(split.body.data.sessionId, 1, Buffer.alloc(4, 9), token);
+    expect(tailTooBig.status).toBe(400);
+    const headTooSmall = await putChunk(split.body.data.sessionId, 0, Buffer.from('nope'), token);
+    expect(headTooSmall.status).toBe(400);
+    const head = Buffer.alloc(UPLOAD_CHUNK_BYTES, 4);
+    const headPut = await putChunk(split.body.data.sessionId, 0, head, otherToken);
+    expect(headPut.status).toBe(200);
+    expect(headPut.body.data.receivedIndexes).toEqual([0, 1]);
+    expect(headPut.body.data.receivedBytes).toBe(UPLOAD_CHUNK_BYTES + remainder.length);
+
+    const created = await call('POST', `/api/documents/upload-sessions/${split.body.data.sessionId}/complete`, undefined, token);
+    expect(created.status).toBe(200);
+    expect(created.body.data).toMatchObject({
+      kind: 'file',
+      fileName: 'split.bin',
+      title: 'split.bin',
+      size: UPLOAD_CHUNK_BYTES + remainder.length,
+      parentType: 'project',
+      parentId: null,
+      stage: null
+    });
+    const body = await rawCall('GET', created.body.data.contentUrl, undefined, { Authorization: `Bearer ${otherToken}` });
+    expect(body.status).toBe(200);
+    expect(body.body.equals(Buffer.concat([head, remainder]))).toBe(true);
+  });
+
+  it('完成时核对校验和与同名，取消会删掉分片但不会删已完成文档', async () => {
+    const folder = await createFolder('核对');
+    const bytes = Buffer.from('checksum-ok');
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const bad = await createSession({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      fileName: '校验.bin',
+      size: bytes.length,
+      checksum: 'ab',
+      checksumAlgorithm: 'sha256'
+    }, token);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toBe('校验和无效');
+    const md5 = await createSession({
+      projectId: PROJECT,
+      fileName: '校验.bin',
+      size: bytes.length,
+      checksum: hash,
+      checksumAlgorithm: 'md5'
+    }, token);
+    expect(md5.status).toBe(400);
+    expect(md5.body.error).toBe('不支持的校验算法');
+
+    const mismatch = await createSession({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      fileName: '校验.bin',
+      mimeType: 'application/octet-stream',
+      size: bytes.length,
+      checksum: hash.replace(/^./, hash.startsWith('a') ? 'b' : 'a')
+    }, token);
+    expect(mismatch.status).toBe(200);
+    expect(mismatch.body.data.checksumAlgorithm).toBe('sha256');
+    expect((await putChunk(mismatch.body.data.sessionId, 0, bytes, token)).status).toBe(200);
+    const rejected = await call('POST', `/api/documents/upload-sessions/${mismatch.body.data.sessionId}/complete`, undefined, token);
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.error).toBe('校验和不匹配');
+    expect(db.documents.find((doc) => doc.title === '校验.bin')).toBeUndefined();
+    const stillOpen = await call('GET', `/api/documents/upload-sessions/${mismatch.body.data.sessionId}`, undefined, token);
+    expect(stillOpen.body.data.status).toBe('open');
+
+    const matched = await createSession({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      fileName: '校验.bin',
+      size: bytes.length,
+      checksum: hash.toUpperCase()
+    }, token);
+    expect((await putChunk(matched.body.data.sessionId, 0, bytes, token)).status).toBe(200);
+    const created = await call('POST', `/api/documents/upload-sessions/${matched.body.data.sessionId}/complete`, undefined, token);
+    expect(created.status).toBe(200);
+    expect(created.body.data.title).toBe('校验.bin');
+
+    const raced = await createSession({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      fileName: '后来者.txt',
+      mimeType: 'text/plain',
+      size: 3
+    }, token);
+    expect((await putChunk(raced.body.data.sessionId, 0, Buffer.from('xyz'), token)).status).toBe(200);
+    const occupier = await upload({
+      projectId: PROJECT,
+      parentType: 'folder',
+      parentId: folder.body.data.id,
+      title: '后来者.txt'
+    }, { name: '后来者.txt', type: 'text/plain', bytes: Buffer.from('taken') }, otherToken);
+    expect(occupier.status).toBe(200);
+    const conflict = await call('POST', `/api/documents/upload-sessions/${raced.body.data.sessionId}/complete`, undefined, token);
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.error).toBe('同一位置已有同名文档');
+    expect((await call('GET', `/api/documents/upload-sessions/${raced.body.data.sessionId}`, undefined, token)).body.data.status).toBe('open');
+
+    const chunkFile = path.join(dataRoot, 'sessions', raced.body.data.sessionId, 'chunks', '0');
+    writeFileSync(chunkFile, Buffer.from('x'));
+    const sizeMismatch = await call('POST', `/api/documents/upload-sessions/${raced.body.data.sessionId}/complete`, undefined, token);
+    expect(sizeMismatch.status).toBe(400);
+    expect(sizeMismatch.body.error).toBe('文件大小与分片不一致');
+
+    const pending = await createSession({
+      projectId: PROJECT,
+      fileName: '待取消.bin',
+      size: 2
+    }, token);
+    expect((await putChunk(pending.body.data.sessionId, 0, Buffer.from('go'), token)).status).toBe(200);
+    const removed = await call('DELETE', `/api/documents/upload-sessions/${pending.body.data.sessionId}`, undefined, otherToken);
+    expect(removed.status).toBe(200);
+    expect(removed.body.message).toBe('上传已取消');
+    expect(existsSync(path.join(dataRoot, 'sessions', pending.body.data.sessionId))).toBe(false);
+    const gone = await call('GET', `/api/documents/upload-sessions/${pending.body.data.sessionId}`, undefined, token);
+    expect(gone.status).toBe(404);
+    const goneDelete = await call('DELETE', `/api/documents/upload-sessions/${pending.body.data.sessionId}`, undefined, token);
+    expect(goneDelete.status).toBe(404);
+
+    const metaPath = path.join(dataRoot, 'sessions', matched.body.data.sessionId, 'meta.json');
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    meta.expiresAt = new Date(Date.now() - 1000).toISOString();
+    writeFileSync(metaPath, JSON.stringify(meta));
+    const expired = await call('GET', `/api/documents/upload-sessions/${matched.body.data.sessionId}`, undefined, token);
+    expect(expired.status).toBe(404);
+    expect(expired.body.error).toBe('上传会话不存在');
+    expect(existsSync(path.dirname(metaPath))).toBe(false);
+    const stillThere = await rawCall('GET', created.body.data.contentUrl, undefined, { Authorization: `Bearer ${token}` });
+    expect(stillThere.status).toBe(200);
+    expect(stillThere.body.equals(bytes)).toBe(true);
+  });
+});
+
+describe('断点下载', () => {
+  it('文件和文本都返回 Accept-Ranges，并处理 206 与 416', async () => {
+    const bytes = Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const created = await upload(
+      { projectId: PROJECT, filename: '范围.bin', mimeType: 'application/octet-stream' },
+      { name: '范围.bin', type: 'application/octet-stream', bytes },
+      token
+    );
+    expect(created.status).toBe(200);
+    const url = created.body.data.contentUrl as string;
+
+    const full = await rawCall('GET', url, undefined, { Authorization: `Bearer ${token}` });
+    expect(full.status).toBe(200);
+    expect(full.headers['accept-ranges']).toBe('bytes');
+    expect(full.headers['content-range']).toBeUndefined();
+    expect(full.headers['content-length']).toBe(String(bytes.length));
+    expect(full.body.equals(bytes)).toBe(true);
+
+    const middle = await rawCall('GET', url, undefined, {
+      Authorization: `Bearer ${otherToken}`,
+      Range: 'bytes=2-5'
+    });
+    expect(middle.status).toBe(206);
+    expect(middle.headers['content-range']).toBe('bytes 2-5/10');
+    expect(middle.headers['content-length']).toBe('4');
+    expect(middle.headers['accept-ranges']).toBe('bytes');
+    expect(middle.body.equals(Buffer.from([2, 3, 4, 5]))).toBe(true);
+
+    const openEnded = await rawCall('GET', url, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=8-'
+    });
+    expect(openEnded.status).toBe(206);
+    expect(openEnded.headers['content-range']).toBe('bytes 8-9/10');
+    expect(openEnded.body.equals(Buffer.from([8, 9]))).toBe(true);
+
+    const suffix = await rawCall('GET', url, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=-3'
+    });
+    expect(suffix.status).toBe(206);
+    expect(suffix.headers['content-range']).toBe('bytes 7-9/10');
+    expect(suffix.body.equals(Buffer.from([7, 8, 9]))).toBe(true);
+
+    const clamped = await rawCall('GET', `${url}?disposition=attachment`, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=0-100'
+    });
+    expect(clamped.status).toBe(206);
+    expect(clamped.headers['content-range']).toBe('bytes 0-9/10');
+    expect(String(clamped.headers['content-disposition'])).toContain('attachment;');
+    expect(clamped.body.equals(bytes)).toBe(true);
+
+    const beyond = await rawCall('GET', url, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=10-10'
+    });
+    expect(beyond.status).toBe(416);
+    expect(beyond.headers['content-range']).toBe('bytes */10');
+    expect(jsonOf(beyond).body).toEqual({ success: false, error: '请求范围无效' });
+
+    const backwards = await rawCall('GET', url, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=5-3'
+    });
+    expect(backwards.status).toBe(416);
+
+    const text = await createText({ title: '范围文本', content: 'hello' });
+    const partialText = await rawCall('GET', text.body.data.contentUrl, undefined, {
+      Authorization: `Bearer ${token}`,
+      Range: 'bytes=1-3'
+    });
+    expect(partialText.status).toBe(206);
+    expect(partialText.headers['content-range']).toBe('bytes 1-3/5');
+    expect(String(partialText.headers['content-type'])).toContain('text/plain');
+    expect(partialText.body.toString('utf8')).toBe('ell');
+    const wholeText = await rawCall('GET', text.body.data.contentUrl, undefined, {
+      Authorization: `Bearer ${token}`
+    });
+    expect(wholeText.status).toBe(200);
+    expect(wholeText.headers['accept-ranges']).toBe('bytes');
+    expect(wholeText.body.toString('utf8')).toBe('hello');
   });
 });

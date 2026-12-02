@@ -1,7 +1,7 @@
-import { randomUUID } from 'crypto';
-import { Router } from 'express';
+import { randomUUID, timingSafeEqual } from 'crypto';
+import express, { Router } from 'express';
 import multer from 'multer';
-import { DOCUMENT_KINDS, DocumentPartition, MAX_UPLOAD_BYTES, WSEventType } from '@gteam/shared';
+import { DOCUMENT_KINDS, DocumentPartition, FolderParentType, MAX_UPLOAD_BYTES, WSEventType } from '@gteam/shared';
 import { query } from '../db';
 import { authenticateToken } from './auth';
 import { PermissionChecker } from '../permissions';
@@ -11,16 +11,32 @@ import { asString, buildPatch, field, isUuid, sendPermission } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { documentTitleTaken, normalizeDocumentTitle, parentFromRow, resolveDocumentParent } from '../documents';
 import {
+  UPLOAD_CHUNK_BYTES,
   contentDisposition,
   filenameFromPart,
   normalizeMime,
   normalizeUploadFilename,
-  readStoredFile,
+  openStoredRange,
+  resolveByteRange,
+  statStoredFile,
   removeStoredFiles,
   saveUpload,
   uploadByteLimit,
-  uploadLimitError
+  uploadLimitError,
+  uploadSessionByteLimit,
+  uploadSessionLimitError
 } from '../files';
+import {
+  SessionRecord,
+  assembleSession,
+  createStoredSession,
+  deleteSessionFiles,
+  discardAssembled,
+  markSessionCompleted,
+  presentSession,
+  storeChunk,
+  useSession
+} from '../uploadSessions';
 
 const router = Router();
 
@@ -30,6 +46,23 @@ const PARTITIONS = new Set<string>(Object.values(DocumentPartition));
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 }
+});
+
+// 必须写在 /:id 之前，否则 upload-sessions 会被当成文档 ID。
+router.post('/upload-sessions', (req, res) => {
+  void createUploadSessionRoute(req, res);
+});
+router.get('/upload-sessions/:id', (req, res) => {
+  void getUploadSessionRoute(req, res);
+});
+router.put('/upload-sessions/:id/chunks/:index', readChunkBody, (req, res) => {
+  void putUploadChunkRoute(req, res);
+});
+router.post('/upload-sessions/:id/complete', (req, res) => {
+  void completeUploadSessionRoute(req, res);
+});
+router.delete('/upload-sessions/:id', (req, res) => {
+  void deleteUploadSessionRoute(req, res);
 });
 
 async function emitDocument(projectId: string, type: WSEventType, payload: unknown, userId?: string) {
@@ -210,22 +243,32 @@ router.get('/:id/content', async (req, res) => {
     const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private');
+    res.setHeader('Accept-Ranges', 'bytes');
 
     if ((row.kind ?? 'text') === 'file') {
-      const bytes = row.storage_path ? await readStoredFile(row.storage_path) : null;
-      if (!bytes) return res.status(404).json({ success: false, error: '文件内容不存在' });
+      const stored = row.storage_path ? await statStoredFile(row.storage_path) : null;
+      if (!stored) return res.status(404).json({ success: false, error: '文件内容不存在' });
       const filename = row.file_name || 'file';
       res.setHeader('Content-Type', normalizeMime(row.mime_type));
       res.setHeader('Content-Disposition', contentDisposition(filename, disposition));
-      res.setHeader('Content-Length', String(bytes.length));
-      return res.status(200).end(bytes);
+      return sendByteBody(req, res, stored.size, (start, end) => {
+        const stream = openStoredRange(stored.absolute, start, end);
+        if (!stream) return res.end();
+        stream.on('error', (error) => {
+          console.error('下载文档内容错误:', error);
+          if (!res.headersSent) res.status(500).json({ success: false, error: '下载文档内容失败' });
+          else res.destroy();
+        });
+        stream.pipe(res);
+      });
     }
 
     const body = Buffer.from(String(row.content ?? ''), 'utf8');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', contentDisposition(`${row.title || 'document'}.txt`, disposition));
-    res.setHeader('Content-Length', String(body.length));
-    return res.status(200).end(body);
+    return sendByteBody(req, res, body.length, (start, end) => {
+      res.end(body.subarray(start, end + 1));
+    });
   } catch (error) {
     console.error('下载文档内容错误:', error);
     res.status(500).json({ success: false, error: '下载文档内容失败' });
@@ -564,5 +607,307 @@ router.delete('/:id', async (req, res) => {
     res.status(500).json({ success: false, error: '删除文档失败' });
   }
 });
+
+function headerValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
+}
+
+/** 无 Range 时 200 整段；可满足的 Range 回 206；无法满足回 416。 */
+function sendByteBody(req: any, res: any, size: number, send: (start: number, end: number) => void) {
+  const range = resolveByteRange(headerValue(req.headers.range), size);
+  if (range.kind === 'unsatisfiable') {
+    res.setHeader('Content-Range', `bytes */${size}`);
+    return res.status(416).json({ success: false, error: '请求范围无效' });
+  }
+  if (range.kind === 'full') {
+    res.setHeader('Content-Length', String(size));
+    res.status(200);
+    if (size === 0) return res.end();
+    return send(0, size - 1);
+  }
+  res.status(206);
+  res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
+  res.setHeader('Content-Length', String(range.end - range.start + 1));
+  return send(range.start, range.end);
+}
+
+function parseTotalSize(raw: unknown): { ok: true; size: number } | { ok: false; status: number; error: string } {
+  let size: number | null = null;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw)) size = raw;
+  else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (Number.isSafeInteger(parsed)) size = parsed;
+  }
+  if (size == null || size < 0) return { ok: false, status: 400, error: '文件大小无效' };
+  if (size === 0) return { ok: false, status: 400, error: '文件内容为空' };
+  if (size > uploadSessionByteLimit()) {
+    return { ok: false, status: 413, error: uploadSessionLimitError() };
+  }
+  return { ok: true, size };
+}
+
+function parseChecksum(body: any): { ok: true; checksum: string | null; algorithm: 'sha256' | null } | { ok: false; error: string } {
+  const algorithmRaw = field(body, 'checksumAlgorithm', 'checksum_algorithm');
+  const checksumRaw = field(body, 'checksum');
+  const algorithm = algorithmRaw == null || algorithmRaw === '' ? '' : String(algorithmRaw).trim().toLowerCase();
+  if (algorithm && algorithm !== 'sha256') return { ok: false, error: '不支持的校验算法' };
+  if (checksumRaw == null || checksumRaw === '') return { ok: true, checksum: null, algorithm: null };
+  if (typeof checksumRaw !== 'string' || !/^[0-9a-fA-F]{64}$/.test(checksumRaw.trim())) {
+    return { ok: false, error: '校验和无效' };
+  }
+  return { ok: true, checksum: checksumRaw.trim().toLowerCase(), algorithm: 'sha256' };
+}
+
+function parseChunkIndex(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !/^(0|[1-9]\d*)$/.test(raw)) return null;
+  const index = Number(raw);
+  return Number.isSafeInteger(index) ? index : null;
+}
+
+function sessionParent(session: SessionRecord): { parentType: FolderParentType; parentId: string | null; stage: string | null } | null {
+  if (!session.parentType) return null;
+  return {
+    parentType: session.parentType as FolderParentType,
+    parentId: session.parentId,
+    stage: session.stage
+  };
+}
+
+function sameChecksum(actual: string, expected: string): boolean {
+  const left = Buffer.from(actual, 'hex');
+  const right = Buffer.from(expected, 'hex');
+  return left.length > 0 && left.length === right.length && timingSafeEqual(left, right);
+}
+
+/**
+ * 分片请求体只能是原始字节。超过单片大小直接按长度错误拒绝，不进入 413 的整文件上限。
+ */
+function readChunkBody(req: any, res: any, next: any) {
+  express.raw({ type: 'application/octet-stream', limit: UPLOAD_CHUNK_BYTES })(req, res, (err: unknown) => {
+    if (err) return res.status(400).json({ success: false, error: '分片长度无效' });
+    if (!Buffer.isBuffer(req.body)) return res.status(400).json({ success: false, error: '上传内容无效' });
+    next();
+  });
+}
+
+/**
+ * 创建分片会话。
+ * 服务端接受 1 字节到会话上限（默认 1 GiB）。
+ * 客户端约定：小于等于 100MB 仍用 POST /api/documents/upload；更大的才走会话。这里不强制 100MB 下限。
+ * GTEAM_UPLOAD_SESSION_MAX_BYTES 只影响会话，不能抬高整文件 100MB 上限。
+ */
+async function createUploadSessionRoute(req: any, res: any) {
+  try {
+    const userId = req.user.userId;
+    const projectId = field(req.body, 'projectId', 'project_id');
+    if (projectId == null || projectId === '') {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    if (!isUuid(String(projectId))) {
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
+    }
+    const access = await loadProjectAccess(userId, String(projectId));
+    if (!access.ok) return sendAccessError(res, access);
+
+    const size = parseTotalSize(field(req.body, 'size'));
+    if (!size.ok) return res.status(size.status).json({ success: false, error: size.error });
+
+    const mime = normalizeMime(field(req.body, 'mimeType', 'mime_type', 'mime'));
+    const fileName = normalizeUploadFilename(field(req.body, 'fileName', 'filename', 'file_name'), mime);
+    const titleRaw = field(req.body, 'title');
+    const titleSource = typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw : fileName;
+    const normalized = normalizeDocumentTitle(titleSource);
+    if (!normalized.ok) return res.status(400).json({ success: false, error: normalized.error });
+
+    const checksum = parseChecksum(req.body);
+    if (!checksum.ok) return res.status(400).json({ success: false, error: checksum.error });
+
+    const partitionRaw = field(req.body, 'partition');
+    const partition = partitionRaw == null || partitionRaw === '' ? DocumentPartition.Collaborative : String(partitionRaw);
+    if (!PARTITIONS.has(partition)) return res.status(400).json({ success: false, error: '分区无效' });
+
+    const metadata = metadataJson(field(req.body, 'metadata'));
+    if (!metadata.ok) return res.status(400).json({ success: false, error: '元数据无效' });
+
+    const parent = await resolveDocumentParent(
+      { query },
+      access.access.projectId,
+      {
+        parentType: field(req.body, 'parentType', 'parent_type'),
+        parentId: field(req.body, 'parentId', 'parent_id'),
+        stage: field(req.body, 'stage')
+      }
+    );
+    if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    if (parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
+    }
+
+    const session = await createStoredSession({
+      projectId: access.access.projectId,
+      ownerId: userId,
+      parentType: parent.parent?.parentType ?? null,
+      parentId: parent.parent?.parentId ?? null,
+      stage: parent.parent?.stage ?? null,
+      partition,
+      title: normalized.title,
+      fileName,
+      mimeType: mime,
+      size: size.size,
+      checksum: checksum.checksum,
+      checksumAlgorithm: checksum.algorithm,
+      metadata: metadata.value
+    });
+    res.json({ success: true, data: await presentSession(session) });
+  } catch (error) {
+    console.error('创建上传会话错误:', error);
+    res.status(500).json({ success: false, error: '创建上传会话失败' });
+  }
+}
+
+async function getUploadSessionRoute(req: any, res: any) {
+  try {
+    const userId = req.user.userId;
+    const result = await useSession(String(req.params.id), async (session) => {
+      const access = await loadProjectAccess(userId, session.projectId);
+      if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
+      return { ok: true as const, view: await presentSession(session) };
+    });
+    if (!result.ok) return res.status(result.status).json({ success: false, error: result.error });
+    res.json({ success: true, data: result.view });
+  } catch (error) {
+    console.error('查询上传会话错误:', error);
+    res.status(500).json({ success: false, error: '查询上传会话失败' });
+  }
+}
+
+async function putUploadChunkRoute(req: any, res: any) {
+  try {
+    const userId = req.user.userId;
+    const result = await useSession(String(req.params.id), async (session) => {
+      const access = await loadProjectAccess(userId, session.projectId);
+      if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
+      if (session.status === 'completed') return { ok: false as const, status: 409, error: '上传已完成' };
+      const index = parseChunkIndex(req.params.index);
+      if (index == null) return { ok: false as const, status: 400, error: '分片序号无效' };
+      const stored = await storeChunk(session, index, req.body as Buffer);
+      if (!stored.ok) return stored;
+      return { ok: true as const, view: await presentSession(session) };
+    });
+    if (!result.ok) return res.status(result.status).json({ success: false, error: result.error });
+    res.json({ success: true, data: result.view });
+  } catch (error) {
+    console.error('上传分片错误:', error);
+    res.status(500).json({ success: false, error: '上传分片失败' });
+  }
+}
+
+async function insertUploadedFile(session: SessionRecord, documentId: string, relative: string) {
+  return query(
+    `INSERT INTO documents (
+       id, project_id, title, content, partition, owner_id, metadata,
+       kind, parent_type, parent_id, parent_stage,
+       file_name, mime_type, file_size, storage_path
+     ) VALUES (
+       $1, $2, $3, NULL, $4, $5, $6,
+       'file', $7, $8, $9,
+       $10, $11, $12, $13
+     )
+     RETURNING *`,
+    [
+      documentId,
+      session.projectId,
+      session.title,
+      session.partition,
+      session.ownerId,
+      session.metadata,
+      session.parentType,
+      session.parentId,
+      session.stage,
+      session.fileName,
+      session.mimeType,
+      session.size,
+      relative
+    ]
+  );
+}
+
+async function completeUploadSessionRoute(req: any, res: any) {
+  try {
+    const userId = req.user.userId;
+    const result = await useSession(String(req.params.id), async (session) => {
+      const access = await loadProjectAccess(userId, session.projectId);
+      if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
+      if (session.status === 'completed') {
+        if (!session.documentId) return { ok: false as const, status: 404, error: '文档不存在' };
+        const row = await loadRow(session.documentId);
+        if (!row) return { ok: false as const, status: 404, error: '文档不存在' };
+        return { ok: true as const, row, created: false };
+      }
+
+      const parent = sessionParent(session);
+      let relative: string | null = null;
+      try {
+        const documentId = randomUUID();
+        const assembled = await assembleSession(session, documentId);
+        if (!assembled.ok) return assembled;
+        relative = assembled.relative;
+        if (session.checksum && !sameChecksum(assembled.sha256, session.checksum)) {
+          await discardAssembled(relative);
+          relative = null;
+          return { ok: false as const, status: 400, error: '校验和不匹配' };
+        }
+        if (parent && await documentTitleTaken({ query }, session.projectId, parent, session.title)) {
+          await discardAssembled(relative);
+          relative = null;
+          return { ok: false as const, status: 409, error: '同一位置已有同名文档' };
+        }
+        const inserted = await insertUploadedFile(session, documentId, assembled.relative);
+        relative = null;
+        try {
+          await markSessionCompleted(session, documentId);
+        } catch (error) {
+          console.error('标记上传会话完成失败:', error);
+        }
+        return { ok: true as const, row: inserted.rows[0], created: true };
+      } catch (error: any) {
+        await discardAssembled(relative);
+        if (error?.code === '23505') {
+          return { ok: false as const, status: 409, error: '同一位置已有同名文档' };
+        }
+        throw error;
+      }
+    });
+    if (!result.ok) return res.status(result.status).json({ success: false, error: result.error });
+    const document = mapDocument(result.row);
+    if (result.created) {
+      await emitDocument(document.projectId, WSEventType.DocumentCreated, document, userId);
+    }
+    res.json({ success: true, data: document });
+  } catch (error) {
+    console.error('完成上传错误:', error);
+    res.status(500).json({ success: false, error: '上传文件失败' });
+  }
+}
+
+async function deleteUploadSessionRoute(req: any, res: any) {
+  try {
+    const userId = req.user.userId;
+    const result = await useSession(String(req.params.id), async (session) => {
+      const access = await loadProjectAccess(userId, session.projectId);
+      if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
+      if (session.status === 'completed') return { ok: false as const, status: 409, error: '上传已完成' };
+      await deleteSessionFiles(session.id);
+      return { ok: true as const };
+    });
+    if (!result.ok) return res.status(result.status).json({ success: false, error: result.error });
+    res.json({ success: true, message: '上传已取消' });
+  } catch (error) {
+    console.error('取消上传会话错误:', error);
+    res.status(500).json({ success: false, error: '取消上传会话失败' });
+  }
+}
 
 export default router;

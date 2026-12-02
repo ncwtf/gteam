@@ -1,8 +1,20 @@
 import { randomBytes } from 'crypto';
-import { mkdir, readFile, rm, writeFile } from 'fs/promises';
+import { createReadStream, type ReadStream } from 'fs';
+import { mkdir, readFile, rm, stat, writeFile } from 'fs/promises';
 import path from 'path';
 import { MAX_UPLOAD_BYTES } from '@gteam/shared';
 import { isUuid } from './http';
+
+/**
+ * 分片上传的单片大小（5 MiB）。
+ * 客户端约定，只写在这里，服务端不拿它当 100MB 下限：
+ * 不超过 MAX_UPLOAD_BYTES（100MB）的文件继续走 POST /api/documents/upload；
+ * 大于 100MB、且不超过会话上限的文件走上传会话。会话本身接受 1 字节到上限。
+ */
+export const UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024;
+
+/** 分片会话硬上限（1 GiB）。环境变量只能把实际上限调低，不能抬高。 */
+export const MAX_UPLOAD_SESSION_BYTES = 1024 * 1024 * 1024;
 
 const INVALID_NAME = /[\\/\u0000-\u001F\u007F]/;
 const WEAK_STEMS = new Set([
@@ -68,6 +80,17 @@ export function uploadLimitError(): string {
   return `文件超过大小限制（最大 ${formatByteLimit(uploadByteLimit())}）`;
 }
 
+/** 会话上限。GTEAM_UPLOAD_SESSION_MAX_BYTES 只能调低，且不影响整文件 100MB 上限。 */
+export function uploadSessionByteLimit(): number {
+  const raw = Number(process.env.GTEAM_UPLOAD_SESSION_MAX_BYTES);
+  if (!Number.isFinite(raw) || raw < 1) return MAX_UPLOAD_SESSION_BYTES;
+  return Math.min(Math.floor(raw), MAX_UPLOAD_SESSION_BYTES);
+}
+
+export function uploadSessionLimitError(): string {
+  return `文件超过大小限制（最大 ${formatByteLimit(uploadSessionByteLimit())}）`;
+}
+
 export function normalizeMime(raw: unknown): string {
   const text = typeof raw === 'string' ? raw.split(';')[0].trim().toLowerCase() : '';
   if (/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(text) && !/[\r\n]/.test(text)) return text;
@@ -131,6 +154,43 @@ export function normalizeUploadFilename(original: unknown, mime: string, now = n
   return trimFilename(`粘贴-${stamp}-${suffix}.${ext}`);
 }
 
+export type ByteRangeResult =
+  | { kind: 'full' }
+  | { kind: 'partial'; start: number; end: number }
+  | { kind: 'unsatisfiable' };
+
+/**
+ * 解析单个 Range。未知单位忽略，按整文件返回。
+ * 多个范围、空范围、起点越界视为无法满足。
+ * bytes=start- 和 bytes=-n 按开放范围夹到文件末尾。
+ */
+export function resolveByteRange(header: string | undefined, size: number): ByteRangeResult {
+  if (header == null) return { kind: 'full' };
+  const value = header.trim();
+  if (!value) return { kind: 'full' };
+  const match = /^bytes=(.*)$/i.exec(value);
+  if (!match) return { kind: 'full' };
+  const spec = match[1].trim();
+  if (!spec || spec.includes(',')) return { kind: 'unsatisfiable' };
+  const parts = /^(\d*)-(\d*)$/.exec(spec);
+  if (!parts || (parts[1] === '' && parts[2] === '')) return { kind: 'unsatisfiable' };
+  if (!Number.isFinite(size) || size < 0) return { kind: 'unsatisfiable' };
+  if (size === 0) return { kind: 'unsatisfiable' };
+
+  if (parts[1] === '') {
+    const suffix = Number(parts[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: 'unsatisfiable' };
+    const length = Math.min(suffix, size);
+    return { kind: 'partial', start: size - length, end: size - 1 };
+  }
+
+  const start = Number(parts[1]);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return { kind: 'unsatisfiable' };
+  const end = parts[2] === '' ? size - 1 : Number(parts[2]);
+  if (!Number.isSafeInteger(end) || end < start) return { kind: 'unsatisfiable' };
+  return { kind: 'partial', start, end: Math.min(end, size - 1) };
+}
+
 export function contentDisposition(filename: string, disposition: 'inline' | 'attachment'): string {
   const cleaned = filename.replace(/[\r\n"]/g, '_');
   const ascii = cleaned.replace(/[^\x20-\x7E]/g, '_') || 'file';
@@ -167,6 +227,25 @@ export async function readStoredFile(relative: string): Promise<Buffer | null> {
     if (error?.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+export async function statStoredFile(relative: string): Promise<{ size: number; absolute: string } | null> {
+  const absolute = resolveStored(relative);
+  if (!absolute) return null;
+  try {
+    const info = await stat(absolute);
+    if (!info.isFile()) return null;
+    return { size: info.size, absolute };
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** end 含在范围内，与 HTTP Range 一致。长度为 0 时不打开文件。 */
+export function openStoredRange(absolute: string, start: number, end: number): ReadStream | null {
+  if (end < start) return null;
+  return createReadStream(absolute, { start, end });
 }
 
 export async function removeStoredFiles(relatives: Array<string | null | undefined>) {

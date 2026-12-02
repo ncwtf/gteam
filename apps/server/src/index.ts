@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { initDatabase } from './db';
 import { abandonStaleDrafts } from './drafts';
 import { setupRoutes } from './routes';
+import { sweepExpiredUploadSessions } from './uploadSessions';
 import { setupWebSocket } from './websocket';
 
 dotenv.config();
@@ -45,6 +46,11 @@ async function start() {
     };
     sweepDrafts();
     setInterval(sweepDrafts, 15 * 60 * 1000).unref();
+    const sweepUploads = () => {
+      sweepExpiredUploadSessions().catch((error) => console.error('清理过期上传会话失败:', error));
+    };
+    sweepUploads();
+    setInterval(sweepUploads, 15 * 60 * 1000).unref();
 
     // Setup WebSocket
     setupWebSocket(wss);
