@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Issue,
   Project,
@@ -16,7 +16,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
+import { normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
 import { reloadProjects } from '../lib/teamData';
 import {
   LibraryParent,
@@ -81,6 +81,25 @@ function documentInLocation(doc: Document, location: Location): boolean {
     return parentType === 'stage' && parentId === location.requirement.id && stage === location.stageName;
   }
   if (location.type === 'folder') return parentType === 'folder' && parentId === location.folder.id && !stage;
+  return false;
+}
+
+function samePlace(a: Location | null, b: Location | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.type !== b.type) return false;
+  if (a.type === 'messages' || a.type === 'issues' || a.type === 'settings') return true;
+  if ((a.type === 'project' && b.type === 'project') || (a.type === 'global' && b.type === 'global')) {
+    return a.projectId === b.projectId;
+  }
+  if (a.type === 'requirement' && b.type === 'requirement') {
+    return a.projectId === b.projectId && a.requirement.id === b.requirement.id;
+  }
+  if (a.type === 'stage' && b.type === 'stage') {
+    return a.projectId === b.projectId && a.requirement.id === b.requirement.id && a.stageName === b.stageName;
+  }
+  if (a.type === 'folder' && b.type === 'folder') {
+    return a.projectId === b.projectId && a.folder.id === b.folder.id;
+  }
   return false;
 }
 
@@ -182,6 +201,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const projects = bucket?.projects || [];
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
+  const currentLocationRef = useRef<Location | null>(null);
+  currentLocationRef.current = currentLocation;
+  const libraryRequestSeq = useRef(0);
   const [lastFileLocation, setLastFileLocation] = useState<Location | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -640,15 +662,28 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   };
 
   const loadLibraryDocs = async (projectId: string, location: Location) => {
+    const requestId = ++libraryRequestSeq.current;
+    const stillCurrent = () =>
+      requestId === libraryRequestSeq.current && samePlace(currentLocationRef.current, location);
     const parent = libraryParentOf(location);
     if (!parent) {
-      setLibraryDocs([]);
+      if (stillCurrent()) setLibraryDocs([]);
       return;
     }
     const api = createApiClient(connection);
-    const res = await api.get(libraryListPath(projectId, parent));
+    let res;
+    try {
+      res = await api.get(libraryListPath(projectId, parent));
+    } catch (err) {
+      if (!stillCurrent()) return;
+      throw err;
+    }
+    if (!stillCurrent()) return;
     if (res.data?.success === false) throw new Error(res.data.error);
-    const docs = ((res.data?.data || []) as Document[]).filter(doc => documentInLocation(doc, location));
+    const docs = (Array.isArray(res.data?.data) ? res.data.data : [])
+      .map(normalizeDocument)
+      .filter((doc: Document) => documentInLocation(doc, location));
+    if (!stillCurrent()) return;
     setLibraryDocs(docs);
   };
 
@@ -1650,9 +1685,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         errors.push(message.startsWith(label) ? message : `${label}：${message}`);
       }
     }
-    await loadLocation(location);
-    if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
-      setCurrentLocation(location);
+    if (samePlace(currentLocationRef.current, location)) {
+      await loadLocation(location);
     }
     if (errors.length > 0) setError(errors.join('；'));
   };
@@ -1669,7 +1703,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  });
+  }, [currentLocation, connection]);
 
   function getEventLabel(type: WSEventType): string {
     const labels: Record<WSEventType, string> = {

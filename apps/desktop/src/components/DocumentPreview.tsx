@@ -61,6 +61,7 @@ function detectFormat(title: string, content: string): 'markdown' | 'text' | 'im
 
 function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
   const [editSummary, setEditSummary] = useState('');
   const [editUnverified, setEditUnverified] = useState('');
@@ -70,6 +71,11 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   const [error, setError] = useState('');
   const [showMarkdownSource, setShowMarkdownSource] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setError('');
+  }, [file.id]);
   
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -421,15 +427,79 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   if (file.itemType === 'library') {
     const doc = file.data as Document;
     const textDocument = doc.kind !== 'file';
+    const handleSave = async () => {
+      const title = editTitle.trim();
+      const content = editContent;
+      if (!title || !content.trim()) {
+        setError('标题和正文不能为空');
+        return;
+      }
+      setSaving(true);
+      setError('');
+      try {
+        const api = createApiClient(connection);
+        const response = await api.put(`/api/documents/${doc.id}`, { title, content });
+        if (response.data?.success === false) throw new Error(response.data.error || '保存失败');
+        setEditing(false);
+        onReload();
+      } catch (err) {
+        setError(getApiErrorMessage(err, '保存失败'));
+      } finally {
+        setSaving(false);
+      }
+    };
     return (
       <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
-          <h3 className="preview-title">{doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title}</h3>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
-            复制 AI 提示词
-          </button>
+          <h3 className="preview-title">{doc.kind === 'file' ? (doc.fileName || doc.title) : (editing ? editTitle : doc.title)}</h3>
+          <div className="preview-header-actions">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
+              复制 AI 提示词
+            </button>
+            {textDocument && !editing && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setEditing(true);
+                  setEditTitle(doc.title);
+                  setEditContent(doc.content || '');
+                  setError('');
+                }}
+              >
+                编辑
+              </button>
+            )}
+            {textDocument && editing && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleSave()}
+                  disabled={saving || !editTitle.trim() || !editContent.trim()}
+                >
+                  {saving ? '保存中...' : '保存'}
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(false)} disabled={saving}>
+                  取消
+                </button>
+              </>
+            )}
+          </div>
         </div>
-        {textDocument ? (
+        {error && <div className="error">{error}</div>}
+        {textDocument && editing ? (
+          <>
+            <div className="preview-section">
+              <div className="preview-label">标题</div>
+              <input className="preview-editor-small" value={editTitle} onChange={(event) => setEditTitle(event.target.value)} />
+            </div>
+            <div className="preview-section">
+              <div className="preview-label">正文</div>
+              <textarea className="preview-editor" value={editContent} onChange={(event) => setEditContent(event.target.value)} />
+            </div>
+          </>
+        ) : textDocument ? (
           <div className="preview-section">
             <div className="preview-label">
               正文
