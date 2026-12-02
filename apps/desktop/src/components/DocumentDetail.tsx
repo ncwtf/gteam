@@ -4,7 +4,7 @@ import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate, normalizeDocument } from '../lib/normalize';
 import { partitionLabel } from '../lib/labels';
-import { fetchDocumentBytes, saveBlob } from '../lib/libraryFiles';
+import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
 import ErrorBanner from './ErrorBanner';
 
 interface DocumentDetailProps {
@@ -22,6 +22,8 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
   const [tags, setTags] = useState((document.metadata?.tags || []).join(', '));
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const [downloading, setDownloading] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -158,13 +160,20 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
               <button
                 type="button"
                 className="btn btn-secondary"
+                disabled={downloading}
                 onClick={() => {
-                  void fetchDocumentBytes(connection, document.id, 'attachment')
+                  setDownloading(true);
+                  setDownloadPercent(null);
+                  setError('');
+                  void fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
+                    setDownloadPercent(transferPercent(progress));
+                  })
                     .then((blob) => saveBlob(blob, document.fileName || document.title || 'file'))
-                    .catch((err) => setError(getApiErrorMessage(err, '下载失败')));
+                    .catch((err) => setError(getApiErrorMessage(err, '下载失败')))
+                    .finally(() => setDownloading(false));
                 }}
               >
-                另存
+                {downloading ? (downloadPercent == null ? '下载中...' : `另存 ${downloadPercent}%`) : '另存'}
               </button>
             </div>
           ) : (

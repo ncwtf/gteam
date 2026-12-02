@@ -22,6 +22,7 @@ import {
   LibraryParent,
   filesFromDataTransfer,
   libraryListPath,
+  transferPercent,
   uploadLibraryFile
 } from '../lib/libraryFiles';
 import ErrorBanner from './ErrorBanner';
@@ -221,6 +222,21 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [allFolders, setAllFolders] = useState<ProjectFolder[]>([]);
   const [libraryDocs, setLibraryDocs] = useState<Document[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [paneView, setPaneView] = useState<'list' | 'grid'>(() => {
+    try {
+      return localStorage.getItem('fileManager.paneView') === 'grid' ? 'grid' : 'list';
+    } catch {
+      return 'list';
+    }
+  });
+  const [transfers, setTransfers] = useState<Array<{
+    id: string;
+    name: string;
+    status: 'queued' | 'active' | 'done' | 'error';
+    loaded: number;
+    total?: number;
+    error?: string;
+  }>>([]);
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -1717,17 +1733,51 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     navigator.clipboard.writeText(content);
   };
 
+  const choosePaneView = (view: 'list' | 'grid') => {
+    setPaneView(view);
+    try {
+      localStorage.setItem('fileManager.paneView', view);
+    } catch {
+      // 记不住时仍切换当前这次的视图。
+    }
+  };
+
   const uploadFilesToLocation = async (location: Location, incoming: File[]) => {
     const parent = libraryParentOf(location);
     if (!parent || !('projectId' in location) || incoming.length === 0) return;
+    const stamp = Date.now();
+    const rows = incoming.map((file, index) => ({
+      id: `${stamp}-${index}`,
+      name: file.name || '未命名文件',
+      status: 'queued' as const,
+      loaded: 0,
+      total: file.size > 0 ? file.size : undefined
+    }));
+    setTransfers((prev) => [...rows, ...prev].slice(0, 30));
     const errors: string[] = [];
-    for (const file of incoming) {
+    for (let index = 0; index < incoming.length; index += 1) {
+      const file = incoming[index];
+      const id = rows[index].id;
+      const label = file.name || '未命名文件';
+      setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'active' } : item)));
       try {
-        await uploadLibraryFile(connection, file, location.projectId, parent);
+        await uploadLibraryFile(connection, file, location.projectId, parent, (progress) => {
+          setTransfers((prev) => prev.map((item) => (
+            item.id === id
+              ? { ...item, status: 'active', loaded: progress.loaded, total: progress.total ?? item.total }
+              : item
+          )));
+        });
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded } : item
+        )));
       } catch (err) {
         const message = err instanceof Error ? err.message : '上传失败';
-        const label = file.name || '未命名文件';
-        errors.push(message.startsWith(label) ? message : `${label}：${message}`);
+        const detail = message.startsWith(label) ? message : `${label}：${message}`;
+        errors.push(detail);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'error', error: detail } : item
+        )));
       }
     }
     if (samePlace(currentLocationRef.current, location)) {
@@ -2011,21 +2061,47 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           }}
         >
           <div className="file-manager-breadcrumb">
-            {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
+            <span className="file-manager-breadcrumb-path">
+              {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
+            </span>
+            <div className="pane-view-toggle" role="group" aria-label="中栏视图">
+              <button
+                type="button"
+                className={paneView === 'list' ? 'active' : ''}
+                aria-pressed={paneView === 'list'}
+                onClick={() => choosePaneView('list')}
+              >
+                列表
+              </button>
+              <button
+                type="button"
+                className={paneView === 'grid' ? 'active' : ''}
+                aria-pressed={paneView === 'grid'}
+                onClick={() => choosePaneView('grid')}
+              >
+                平铺
+              </button>
+            </div>
           </div>
           
-          <div className="file-manager-file-list-header">
-            <div className="file-manager-file-col-name">名称</div>
-            <div className="file-manager-file-col-kind">种类</div>
-            <div className="file-manager-file-col-modified">修改时间</div>
-            <div className="file-manager-file-col-author">作者</div>
-          </div>
+          {paneView === 'list' && (
+            <div className="file-manager-file-list-header">
+              <div className="file-manager-file-col-name">名称</div>
+              <div className="file-manager-file-col-kind">种类</div>
+              <div className="file-manager-file-col-modified">修改时间</div>
+              <div className="file-manager-file-col-author">作者</div>
+            </div>
+          )}
           
           <div
-            className="file-manager-file-list-body"
+            className={paneView === 'grid' ? 'file-manager-file-list-body file-grid-body' : 'file-manager-file-list-body'}
             onContextMenu={(e) => {
               const target = e.target as HTMLElement;
-              if (target.classList.contains('file-manager-file-list-body') || target.classList.contains('file-manager-empty')) {
+              if (
+                target.classList.contains('file-manager-file-list-body') ||
+                target.classList.contains('file-grid-body') ||
+                target.classList.contains('file-manager-empty')
+              ) {
                 handleContextMenu(e, null);
               }
             }}
@@ -2034,41 +2110,95 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             {!loading && filteredFiles.length === 0 && currentLocation?.type !== 'settings' && (
               <div className="file-manager-empty">此位置为空</div>
             )}
-            {!loading && filteredFiles.map((file) => (
-              <div
-                key={file.id}
-                className={`file-manager-file-row ${selectedFile?.id === file.id ? 'selected' : ''}`}
-                onClick={() => setSelectedFile(file)}
-                onDoubleClick={() => handleFileDoubleClick(file)}
-                onContextMenu={(e) => handleContextMenu(e, file)}
-              >
-                <div className="file-manager-file-col-name">
-                  {renaming === file.id ? (
-                    <input
-                      type="text"
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
-                      onBlur={() => void saveRename(file)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void saveRename(file);
-                        if (e.key === 'Escape') setRenaming(null);
-                      }}
-                      autoFocus
-                      className="rename-input"
-                    />
-                  ) : (
-                    <>
-                      <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
-                      <span className="file-row-label">{file.name}</span>
-                    </>
-                  )}
+            {!loading && filteredFiles.map((file) => {
+              const selected = selectedFile?.id === file.id;
+              const nameNode = renaming === file.id ? (
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  onBlur={() => void saveRename(file)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void saveRename(file);
+                    if (e.key === 'Escape') setRenaming(null);
+                  }}
+                  autoFocus
+                  className="rename-input"
+                />
+              ) : paneView === 'grid' ? (
+                <span className="file-grid-name">{file.name}</span>
+              ) : (
+                <span className="file-row-label">{file.name}</span>
+              );
+              if (paneView === 'grid') {
+                return (
+                  <div
+                    key={file.id}
+                    className={`file-grid-card${selected ? ' selected' : ''}`}
+                    onClick={() => setSelectedFile(file)}
+                    onDoubleClick={() => handleFileDoubleClick(file)}
+                    onContextMenu={(e) => handleContextMenu(e, file)}
+                  >
+                    <span className="file-grid-icon"><FileTypeIcon kind={getFileIconKind(file)} /></span>
+                    {nameNode}
+                  </div>
+                );
+              }
+              return (
+                <div
+                  key={file.id}
+                  className={`file-manager-file-row${selected ? ' selected' : ''}`}
+                  onClick={() => setSelectedFile(file)}
+                  onDoubleClick={() => handleFileDoubleClick(file)}
+                  onContextMenu={(e) => handleContextMenu(e, file)}
+                >
+                  <div className="file-manager-file-col-name">
+                    <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
+                    {nameNode}
+                  </div>
+                  <div className="file-manager-file-col-kind">{file.kind}</div>
+                  <div className="file-manager-file-col-modified">{file.modified}</div>
+                  <div className="file-manager-file-col-author">{file.author}</div>
                 </div>
-                <div className="file-manager-file-col-kind">{file.kind}</div>
-                <div className="file-manager-file-col-modified">{file.modified}</div>
-                <div className="file-manager-file-col-author">{file.author}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
+          {transfers.length > 0 && (
+            <div className="transfer-panel" aria-live="polite">
+              <div className="transfer-panel-head">
+                <span>传输</span>
+                <button
+                  type="button"
+                  onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active'))}
+                >
+                  清除已完成
+                </button>
+              </div>
+              {transfers.map((item) => {
+                const percent = transferPercent(item);
+                const statusText = item.status === 'queued'
+                  ? '等待'
+                  : item.status === 'done'
+                    ? '完成'
+                    : item.status === 'error'
+                      ? (item.error || '失败')
+                      : percent == null
+                        ? '上传中'
+                        : `${percent}%`;
+                return (
+                  <div key={item.id} className={`transfer-row ${item.status}`}>
+                    <span className="transfer-name">{item.name}</span>
+                    <span className="transfer-status">{statusText}</span>
+                    {item.status === 'active' && percent != null && (
+                      <span className="transfer-bar" aria-hidden="true">
+                        <span style={{ width: `${percent}%` }} />
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Right preview pane */}

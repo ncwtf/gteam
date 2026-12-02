@@ -56,6 +56,23 @@ export function filesFromDataTransfer(data: DataTransfer | null): File[] {
   return found;
 }
 
+export type ByteProgress = { loaded: number; total?: number };
+
+export function transferPercent(progress: ByteProgress): number | null {
+  if (!progress.total || progress.total <= 0) return null;
+  return Math.max(0, Math.min(100, Math.round((progress.loaded / progress.total) * 100)));
+}
+
+function reportProgress(
+  onProgress: ((progress: ByteProgress) => void) | undefined,
+  event: { loaded: number; total?: number }
+) {
+  onProgress?.({
+    loaded: event.loaded,
+    total: typeof event.total === 'number' && event.total > 0 ? event.total : undefined
+  });
+}
+
 export function rejectUploadLocally(file: File): string | null {
   const label = file.name || '未命名文件';
   if (file.size === 0) return `${label}：文件内容为空`;
@@ -68,7 +85,8 @@ export async function uploadLibraryFile(
   connection: TeamConnection,
   file: File,
   projectId: string,
-  parent: LibraryParent
+  parent: LibraryParent,
+  onProgress?: (progress: ByteProgress) => void
 ): Promise<void> {
   const rejected = rejectUploadLocally(file);
   if (rejected) throw new Error(rejected);
@@ -87,7 +105,8 @@ export async function uploadLibraryFile(
 
   try {
     const response = await axios.post(`${serverBase(connection)}/api/documents/upload`, form, {
-      headers: { Authorization: `Bearer ${connection.token}` }
+      headers: { Authorization: `Bearer ${connection.token}` },
+      onUploadProgress: (event) => reportProgress(onProgress, event)
     });
     if (response.data?.success === false) {
       throw new Error(response.data.error || '上传失败');
@@ -101,7 +120,8 @@ export async function uploadLibraryFile(
 export async function fetchDocumentBytes(
   connection: TeamConnection,
   documentId: string,
-  disposition?: 'attachment'
+  disposition?: 'attachment',
+  onProgress?: (progress: ByteProgress) => void
 ): Promise<Blob> {
   const suffix = disposition === 'attachment' ? '?disposition=attachment' : '';
   try {
@@ -109,7 +129,8 @@ export async function fetchDocumentBytes(
       `${serverBase(connection)}/api/documents/${documentId}/content${suffix}`,
       {
         headers: { Authorization: `Bearer ${connection.token}` },
-        responseType: 'blob'
+        responseType: 'blob',
+        onDownloadProgress: (event) => reportProgress(onProgress, event)
       }
     );
     return response.data as Blob;

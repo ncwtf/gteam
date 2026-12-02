@@ -10,7 +10,7 @@ import {
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { messageAuthorLabel } from '../lib/normalize';
-import { fetchDocumentBytes, saveBlob } from '../lib/libraryFiles';
+import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
 import SimpleMarkdown from './SimpleMarkdown';
 import ContextMenu from './ContextMenu';
 
@@ -665,6 +665,9 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(needsBytes);
+  const [loadPercent, setLoadPercent] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [savePercent, setSavePercent] = useState<number | null>(null);
 
   useEffect(() => {
     if (!needsBytes) {
@@ -674,12 +677,15 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
     let cancelled = false;
     let objectUrl = '';
     setLoading(true);
+    setLoadPercent(null);
     setError('');
     setUrl(null);
     setText('');
     (async () => {
       try {
-        const blob = await fetchDocumentBytes(connection, document.id);
+        const blob = await fetchDocumentBytes(connection, document.id, undefined, (progress) => {
+          if (!cancelled) setLoadPercent(transferPercent(progress));
+        });
         if (cancelled) return;
         if (kind === 'text') {
           setText(await blob.text());
@@ -704,11 +710,18 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
   }, [connection.serverUrl, connection.token, document.id, kind, needsBytes]);
 
   const save = async () => {
+    setSaving(true);
+    setSavePercent(null);
+    setError('');
     try {
-      const blob = await fetchDocumentBytes(connection, document.id, 'attachment');
+      const blob = await fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
+        setSavePercent(transferPercent(progress));
+      });
       saveBlob(blob, document.fileName || document.title || 'file');
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载失败');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -719,7 +732,7 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
         {document.size != null ? ` · ${document.size} 字节` : ''}
       </div>
       {error && <div className="error" role="alert">{error}</div>}
-      {loading && <div className="loading">加载中...</div>}
+      {loading && <div className="loading">{loadPercent == null ? '下载中...' : `下载 ${loadPercent}%`}</div>}
       {kind === 'image' && url && (
         <div className="preview-image-container">
           <img src={url} alt={document.title} className="preview-image" />
@@ -736,7 +749,9 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
         <div className="preview-placeholder">此文件请下载后查看。</div>
       )}
       <div className="detail-actions">
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void save()}>另存</button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void save()} disabled={saving}>
+          {saving ? (savePercent == null ? '下载中...' : `另存 ${savePercent}%`) : '另存'}
+        </button>
       </div>
     </div>
   );
