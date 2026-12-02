@@ -661,30 +661,71 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
-  const loadLibraryDocs = async (projectId: string, location: Location) => {
+  const loadLibraryDocs = async (projectId: string, location: Location): Promise<Document[] | null> => {
     const requestId = ++libraryRequestSeq.current;
     const stillCurrent = () =>
       requestId === libraryRequestSeq.current && samePlace(currentLocationRef.current, location);
     const parent = libraryParentOf(location);
     if (!parent) {
       if (stillCurrent()) setLibraryDocs([]);
-      return;
+      return null;
     }
     const api = createApiClient(connection);
     let res;
     try {
       res = await api.get(libraryListPath(projectId, parent));
     } catch (err) {
-      if (!stillCurrent()) return;
+      if (!stillCurrent()) return null;
       throw err;
     }
-    if (!stillCurrent()) return;
+    if (!stillCurrent()) return null;
     if (res.data?.success === false) throw new Error(res.data.error);
     const docs = (Array.isArray(res.data?.data) ? res.data.data : [])
       .map(normalizeDocument)
       .filter((doc: Document) => documentInLocation(doc, location));
-    if (!stillCurrent()) return;
+    if (!stillCurrent()) return null;
     setLibraryDocs(docs);
+    return docs;
+  };
+
+  const refreshSavedLibraryText = async (raw: unknown) => {
+    const saved = normalizeDocument(raw);
+    if (!saved.id || !currentLocation || !('projectId' in currentLocation)) return;
+    const location = currentLocation;
+    if (!samePlace(currentLocationRef.current, location)) return;
+    const selectSaved = (doc: Document, replace: boolean) => {
+      setSelectedFile((current) => {
+        if (!current || current.itemType !== 'library') return current;
+        const existing = current.data as Document;
+        if (existing.id !== doc.id) return current;
+        const data = replace
+          ? doc
+          : {
+              ...existing,
+              title: doc.title || existing.title,
+              content: doc.content || existing.content,
+              updatedAt: doc.updatedAt || existing.updatedAt
+            };
+        return {
+          id: `library-${data.id}`,
+          name: data.title,
+          kind: '文档',
+          modified: formatTime(data.updatedAt),
+          author: current.author,
+          data,
+          itemType: 'library'
+        };
+      });
+    };
+    selectSaved(saved, false);
+    try {
+      const docs = await loadLibraryDocs(location.projectId, location);
+      if (!docs || !samePlace(currentLocationRef.current, location)) return;
+      const fresh = docs.find((item) => item.id === saved.id);
+      if (fresh) selectSaved(fresh, true);
+    } catch (err) {
+      setError(getApiErrorMessage(err, '加载失败'));
+    }
   };
 
   const loadMessages = async () => {
@@ -2044,6 +2085,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
               onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
               onReload={() => currentLocation && loadLocation(currentLocation)}
+              onLibraryTextSaved={(saved) => { void refreshSavedLibraryText(saved); }}
               onRename={() => handleRename(selectedFile)}
               onDelete={() => void handleDelete(selectedFile)}
               onCopyContent={() => copyContent(selectedFile)}

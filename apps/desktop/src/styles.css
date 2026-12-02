@@ -1044,6 +1044,16 @@ body {
   outline: none;
 }
 
+.preview-title-input {
+  width: 100%;
+  height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+
 .preview-editor-small {
   width: 100%;
   padding: 8px;

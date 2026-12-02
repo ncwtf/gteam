@@ -30,6 +30,7 @@ interface DocumentPreviewProps {
   canPublish?: boolean;
   onCopyAIPrompt: () => void;
   onReload: () => void;
+  onLibraryTextSaved?: (saved: unknown) => void;
   onRename?: () => void;
   onDelete?: () => void;
   onCopyContent?: () => void;
@@ -59,7 +60,7 @@ function detectFormat(title: string, content: string): 'markdown' | 'text' | 'im
   return 'text';
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
@@ -441,7 +442,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
         const response = await api.put(`/api/documents/${doc.id}`, { title, content });
         if (response.data?.success === false) throw new Error(response.data.error || '保存失败');
         setEditing(false);
-        onReload();
+        onLibraryTextSaved?.(response.data?.data ?? { id: doc.id, title, content });
       } catch (err) {
         setError(getApiErrorMessage(err, '保存失败'));
       } finally {
@@ -492,7 +493,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           <>
             <div className="preview-section">
               <div className="preview-label">标题</div>
-              <input className="preview-editor-small" value={editTitle} onChange={(event) => setEditTitle(event.target.value)} />
+              <input className="preview-title-input" value={editTitle} onChange={(event) => setEditTitle(event.target.value)} />
             </div>
             <div className="preview-section">
               <div className="preview-label">正文</div>
