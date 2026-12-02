@@ -61,7 +61,15 @@ export function normalizeDocument(raw: any): Document {
     ownerId: raw?.ownerId ?? raw?.owner_id,
     metadata: parseMetadata(raw?.metadata),
     createdAt: raw?.createdAt ?? raw?.created_at,
-    updatedAt: raw?.updatedAt ?? raw?.updated_at
+    updatedAt: raw?.updatedAt ?? raw?.updated_at,
+    kind: raw?.kind,
+    parentType: raw?.parentType ?? raw?.parent_type ?? null,
+    parentId: raw?.parentId ?? raw?.parent_id ?? null,
+    stage: raw?.stage ?? raw?.parent_stage ?? null,
+    fileName: raw?.fileName ?? raw?.file_name ?? null,
+    mimeType: raw?.mimeType ?? raw?.mime_type ?? null,
+    size: raw?.size ?? null,
+    contentUrl: raw?.contentUrl ?? raw?.content_url
   };
 }
 

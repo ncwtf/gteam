@@ -820,6 +820,11 @@ body {
   color: var(--text-secondary);
 }
 
+.file-manager-list.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+
 .file-manager-file-list-body {
   flex: 1;
   overflow-y: auto;

@@ -10,12 +10,20 @@ import {
   AppNotification,
   WSEventType,
   publishFieldsRejected,
-  ProjectFolder
+  ProjectFolder,
+  Document,
+  DocumentPartition
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
 import { reloadProjects } from '../lib/teamData';
+import {
+  LibraryParent,
+  filesFromDataTransfer,
+  libraryListPath,
+  uploadLibraryFile
+} from '../lib/libraryFiles';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
@@ -47,7 +55,42 @@ interface FileItem {
   modified: string;
   author: string;
   data: VersionedDocument | Issue | AppNotification | Requirement | RequirementStage | any;
-  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder';
+  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder' | 'library';
+}
+
+function libraryParentOf(location: Location): LibraryParent | null {
+  if (location.type === 'project') return { type: 'project' };
+  if (location.type === 'global') return { type: 'global' };
+  if (location.type === 'requirement') return { type: 'requirement', requirementId: location.requirement.id };
+  if (location.type === 'stage') return { type: 'stage', requirementId: location.requirement.id, stage: location.stageName };
+  if (location.type === 'folder') return { type: 'folder', folderId: location.folder.id };
+  return null;
+}
+
+function documentInLocation(doc: Document, location: Location): boolean {
+  if (!('projectId' in location) || doc.projectId !== location.projectId) return false;
+  const parentType = doc.parentType ?? null;
+  const parentId = doc.parentId ?? null;
+  const stage = doc.stage ?? null;
+  if (location.type === 'project') return parentType === 'project' && !parentId && !stage;
+  if (location.type === 'global') return parentType === 'global' && !parentId && !stage;
+  if (location.type === 'requirement') {
+    return parentType === 'requirement' && parentId === location.requirement.id && !stage;
+  }
+  if (location.type === 'stage') {
+    return parentType === 'stage' && parentId === location.requirement.id && stage === location.stageName;
+  }
+  if (location.type === 'folder') return parentType === 'folder' && parentId === location.folder.id && !stage;
+  return false;
+}
+
+function canCreateTextDocument(location: Location | null): boolean {
+  return !!location && (
+    location.type === 'global' ||
+    location.type === 'requirement' ||
+    location.type === 'stage' ||
+    location.type === 'folder'
+  );
 }
 
 interface ContextMenuState {
@@ -154,6 +197,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [messages, setMessages] = useState<AppNotification[]>([]);
   const [todos, setTodos] = useState<StageTodo[]>([]);
   const [allFolders, setAllFolders] = useState<ProjectFolder[]>([]);
+  const [libraryDocs, setLibraryDocs] = useState<Document[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -402,7 +447,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   label: '全局文档',
                   type: 'global',
                   expanded: expandedIds.has(globalId),
-                  children: buildFolderTreeNodes(folders, 'global', projectId, null, projectId, projectName, expandedIds),
+                  children: buildFolderTreeNodes(folders, 'global', null, null, projectId, projectName, expandedIds),
                   projectId,
                   projectName
                 },
@@ -572,6 +617,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           .map(normalizeVersionedDocument)
           .filter((doc: VersionedDocument) => doc.draft && doc.draft.status === 'drafting')
       );
+      await loadLibraryDocs(projectId, location);
     } else if (location.type === 'requirement' || location.type === 'stage') {
       const reqId = location.requirement.id;
       const params = new URLSearchParams({ scope: 'requirement', requirementId: reqId });
@@ -585,7 +631,25 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           .map(normalizeVersionedDocument)
           .filter((doc: VersionedDocument) => doc.draft && doc.draft.status === 'drafting')
       );
+      await loadLibraryDocs(projectId, location);
+    } else if (location.type === 'folder') {
+      setAllDocs([]);
+      setAllDrafts([]);
+      await loadLibraryDocs(projectId, location);
     }
+  };
+
+  const loadLibraryDocs = async (projectId: string, location: Location) => {
+    const parent = libraryParentOf(location);
+    if (!parent) {
+      setLibraryDocs([]);
+      return;
+    }
+    const api = createApiClient(connection);
+    const res = await api.get(libraryListPath(projectId, parent));
+    if (res.data?.success === false) throw new Error(res.data.error);
+    const docs = ((res.data?.data || []) as Document[]).filter(doc => documentInLocation(doc, location));
+    setLibraryDocs(docs);
   };
 
   const loadMessages = async () => {
@@ -707,7 +771,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
     } else if (location.type === 'global') {
       // Show user-created folders in global
-      const globalFolders = getFoldersForLocation(location.projectId, 'global', location.projectId);
+      const globalFolders = getFoldersForLocation(location.projectId, 'global', null);
       globalFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
@@ -853,6 +917,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           author: '-',
           data: folder,
           itemType: 'folder'
+        });
+      });
+    }
+
+    if (libraryParentOf(location)) {
+      libraryDocs.filter((doc) => documentInLocation(doc, location)).forEach((doc) => {
+        files.push({
+          id: `library-${doc.id}`,
+          name: doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title,
+          kind: doc.kind === 'file' ? '文件' : '文档',
+          modified: formatTime(doc.updatedAt),
+          author: '-',
+          data: doc,
+          itemType: 'library'
         });
       });
     }
@@ -1077,6 +1155,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       if (file.itemType === 'completed' || file.itemType === 'draft') {
         const doc = file.data as VersionedDocument;
         await api.delete(`/api/docs/${doc.id}`);
+      } else if (file.itemType === 'library') {
+        const doc = file.data as Document;
+        const response = await api.delete(`/api/documents/${doc.id}`);
+        if (response.data?.success === false) throw new Error(response.data.error || '删除失败');
       } else if (file.itemType === 'issue') {
         const issue = file.data as Issue;
         await api.delete(`/api/issues/${issue.id}`);
@@ -1118,6 +1200,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       if (file.itemType === 'completed' || file.itemType === 'draft') {
         const doc = file.data as VersionedDocument;
         await api.patch(`/api/docs/${doc.id}`, { title: newName.trim() });
+      } else if (file.itemType === 'library') {
+        const doc = file.data as Document;
+        const response = await api.put(`/api/documents/${doc.id}`, { title: newName.trim() });
+        if (response.data?.success === false) throw new Error(response.data.error || '重命名失败');
       } else if (file.itemType === 'issue') {
         const issue = file.data as Issue;
         await api.put(`/api/issues/${issue.id}`, { title: newName.trim() });
@@ -1160,6 +1246,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           title: title.trim(),
           requirementId: location.requirement.id
         });
+      } else if (location.type === 'folder') {
+        const trimmed = title.trim();
+        const response = await api.post('/api/documents', {
+          projectId: location.projectId,
+          title: trimmed,
+          content: `# ${trimmed}\n`,
+          partition: DocumentPartition.Collaborative,
+          parentType: 'folder',
+          parentId: location.folder.id
+        });
+        if (response.data?.success === false) throw new Error(response.data.error || '创建失败');
       }
       
       // Reload the location where the document was created
@@ -1195,7 +1292,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         // parentId omitted for project root
       } else if (location.type === 'global') {
         body.parentType = 'global';
-        body.parentId = location.projectId;
       } else if (location.type === 'requirement') {
         body.parentType = 'requirement';
         body.parentId = location.requirement.id;
@@ -1308,11 +1404,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             setContextMenu(null);
             void handleNew(loc);
           },
-          disabled: !contextMenu.location || !(
-            contextMenu.location.type === 'global' ||
-            contextMenu.location.type === 'requirement' ||
-            contextMenu.location.type === 'stage'
-          )
+          disabled: !canCreateTextDocument(contextMenu.location)
         },
         {
           label: '新建文件夹',
@@ -1371,11 +1463,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               setContextMenu(null);
               void handleNew(loc);
             },
-            disabled: !contextMenu.location || (
-              contextMenu.location.type !== 'global' &&
-              contextMenu.location.type !== 'requirement' &&
-              contextMenu.location.type !== 'stage'
-            )
+            disabled: !canCreateTextDocument(contextMenu.location)
           },
           {
             label: '新建文件夹',
@@ -1425,7 +1513,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           },
           disabled: item.data && !canPublish(item.data as VersionedDocument)
         }] : []),
-        ...(item.itemType === 'completed' || item.itemType === 'draft' ? [{
+        ...(item.itemType === 'completed' || item.itemType === 'draft' || item.itemType === 'library' ? [{
           label: '重命名',
           onClick: () => {
             handleRename(item);
@@ -1450,11 +1538,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           setContextMenu(null);
           void handleNew(loc);
         },
-        disabled: !contextMenu.location || (
-          contextMenu.location.type !== 'global' &&
-          contextMenu.location.type !== 'requirement' &&
-          contextMenu.location.type !== 'stage'
-        )
+        disabled: !canCreateTextDocument(contextMenu.location)
       },
       {
         label: '新建文件夹',
@@ -1520,6 +1604,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       content += `如何阅读本文档: ${msg.kind === 'publish' ? '发布' : '提醒'}消息，纯文本格式\n`;
       content += `作者: ${msg.authorName}\n`;
       content += `\n内容:\n${msg.summary}`;
+    } else if (file.itemType === 'library') {
+      const doc = file.data as Document;
+      if (doc.kind === 'file') {
+        content += `如何阅读本文档: 文件 ${doc.fileName || doc.title}，请下载原始内容\n`;
+      } else {
+        content += `如何阅读本文档: Markdown\n\n正文:\n${doc.content}`;
+      }
     }
     
     navigator.clipboard.writeText(content);
@@ -1539,9 +1630,46 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     } else if (file.itemType === 'message') {
       const msg = file.data as AppNotification;
       content = msg.summary || '';
+    } else if (file.itemType === 'library') {
+      const doc = file.data as Document;
+      content = doc.kind === 'file' ? '' : (doc.content || '');
     }
     navigator.clipboard.writeText(content);
   };
+
+  const uploadFilesToLocation = async (location: Location, incoming: File[]) => {
+    const parent = libraryParentOf(location);
+    if (!parent || !('projectId' in location) || incoming.length === 0) return;
+    const errors: string[] = [];
+    for (const file of incoming) {
+      try {
+        await uploadLibraryFile(connection, file, location.projectId, parent);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '上传失败';
+        const label = file.name || '未命名文件';
+        errors.push(message.startsWith(label) ? message : `${label}：${message}`);
+      }
+    }
+    await loadLocation(location);
+    if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
+      setCurrentLocation(location);
+    }
+    if (errors.length > 0) setError(errors.join('；'));
+  };
+
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, [contenteditable="true"]')) return;
+      if (!currentLocation || !libraryParentOf(currentLocation)) return;
+      const files = filesFromDataTransfer(event.clipboardData);
+      if (files.length === 0) return;
+      event.preventDefault();
+      void uploadFilesToLocation(currentLocation, files);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
 
   function getEventLabel(type: WSEventType): string {
     const labels: Record<WSEventType, string> = {
@@ -1778,7 +1906,31 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         )}
 
         {/* Middle file list */}
-        <div className="file-manager-list">
+        <div
+          className={`file-manager-list${dragOver ? ' drag-over' : ''}`}
+          tabIndex={0}
+          onDragEnter={(event) => {
+            if (!currentLocation || !libraryParentOf(currentLocation)) return;
+            if (filesFromDataTransfer(event.dataTransfer).length === 0 && !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            setDragOver(true);
+          }}
+          onDragOver={(event) => {
+            if (!currentLocation || !libraryParentOf(currentLocation)) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+          }}
+          onDragLeave={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+            setDragOver(false);
+          }}
+          onDrop={(event) => {
+            if (!currentLocation || !libraryParentOf(currentLocation)) return;
+            event.preventDefault();
+            setDragOver(false);
+            void uploadFilesToLocation(currentLocation, filesFromDataTransfer(event.dataTransfer));
+          }}
+        >
           <div className="file-manager-breadcrumb">
             {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
           </div>

@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  Document,
   Issue,
   StageTodo,
   TeamConnection,
@@ -8,6 +9,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
+import { fetchDocumentBytes, saveBlob } from '../lib/libraryFiles';
 import SimpleMarkdown from './SimpleMarkdown';
 import ContextMenu from './ContextMenu';
 
@@ -18,7 +20,7 @@ interface FileItem {
   modified: string;
   author: string;
   data: VersionedDocument | Issue | AppNotification | any;
-  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder';
+  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder' | 'library';
 }
 
 interface DocumentPreviewProps {
@@ -55,22 +57,6 @@ function detectFormat(title: string, content: string): 'markdown' | 'text' | 'im
   }
   
   return 'text';
-}
-
-function isImageUrl(content: string): boolean {
-  if (!content) return false;
-  const trimmed = content.trim();
-  return (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:image/')
-  );
-}
-
-function isOfficeUrl(content: string): boolean {
-  if (!content) return false;
-  const trimmed = content.trim();
-  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
 }
 
 function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
@@ -114,7 +100,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     // Note: Publish action is omitted from context menu since it's already
     // prominently displayed as a button in the preview UI
     
-    if ((file.itemType === 'draft' || file.itemType === 'completed') && onRename) {
+    if ((file.itemType === 'draft' || file.itemType === 'completed' || file.itemType === 'library') && onRename) {
       items.push({
         label: '重命名',
         onClick: () => {
@@ -124,7 +110,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
       });
     }
     
-    if ((file.itemType === 'draft' || file.itemType === 'completed') && onDelete) {
+    if ((file.itemType === 'draft' || file.itemType === 'completed' || file.itemType === 'library') && onDelete) {
       items.push({
         label: '删除',
         onClick: () => {
@@ -415,40 +401,57 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
               <div className="preview-markdown">
                 <SimpleMarkdown>{content}</SimpleMarkdown>
               </div>
-            ) : format === 'image' ? (
-              isImageUrl(content) ? (
-                <div className="preview-image-container">
-                  <img src={content.trim()} alt={doc.title} className="preview-image" />
-                </div>
-              ) : (
-                <div className="preview-placeholder">
-                  此文档没有可预览的图片内容。
-                  <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                    当前数据模型存储文本内容，未来版本将支持文件上传。
-                  </div>
-                </div>
-              )
-            ) : format === 'office' ? (
-              isOfficeUrl(content) ? (
-                <div className="preview-office-container">
-                  <iframe
-                    src={`https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(content.trim())}`}
-                    className="preview-office-frame"
-                    title={doc.title}
-                  />
-                </div>
-              ) : (
-                <div className="preview-placeholder">
-                  此文档没有可预览的 Office 文件内容。
-                  <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                    当前数据模型存储文本内容，未来版本将支持文件上传和预览。
-                  </div>
-                </div>
-              )
             ) : (
               <div className="preview-body">{content || '（正文为空）'}</div>
             )}
           </div>
+        )}
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            items={getContextMenuItems()}
+          />
+        )}
+      </div>
+    );
+  }
+
+  if (file.itemType === 'library') {
+    const doc = file.data as Document;
+    const textDocument = doc.kind !== 'file';
+    return (
+      <div className="document-preview-content" onContextMenu={handleContextMenu}>
+        <div className="preview-header">
+          <h3 className="preview-title">{doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title}</h3>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
+            复制 AI 提示词
+          </button>
+        </div>
+        {textDocument ? (
+          <div className="preview-section">
+            <div className="preview-label">
+              正文
+              <button
+                type="button"
+                className="btn-link btn-sm"
+                onClick={() => setShowMarkdownSource(!showMarkdownSource)}
+                style={{ marginLeft: 8 }}
+              >
+                {showMarkdownSource ? '显示渲染' : '显示源码'}
+              </button>
+            </div>
+            {showMarkdownSource ? (
+              <div className="preview-body">{doc.content || '（正文为空）'}</div>
+            ) : (
+              <div className="preview-markdown">
+                <SimpleMarkdown>{doc.content || ''}</SimpleMarkdown>
+              </div>
+            )}
+          </div>
+        ) : (
+          <StoredFilePreview document={doc} connection={connection} />
         )}
         {contextMenu && (
           <ContextMenu
@@ -525,36 +528,6 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             <div className="preview-markdown">
               <SimpleMarkdown>{content}</SimpleMarkdown>
             </div>
-          ) : format === 'image' ? (
-            isImageUrl(content) ? (
-              <div className="preview-image-container">
-                <img src={content.trim()} alt={doc.title} className="preview-image" />
-              </div>
-            ) : (
-              <div className="preview-placeholder">
-                此文档没有可预览的图片内容。
-                <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                  当前数据模型存储文本内容，未来版本将支持文件上传。
-                </div>
-              </div>
-            )
-          ) : format === 'office' ? (
-            isOfficeUrl(content) ? (
-              <div className="preview-office-container">
-                <iframe
-                  src={`https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(content.trim())}`}
-                  className="preview-office-frame"
-                  title={doc.title}
-                />
-              </div>
-            ) : (
-              <div className="preview-placeholder">
-                此文档没有可预览的 Office 文件内容。
-                <div style={{ fontSize: '12px', marginTop: 8, color: 'var(--text-secondary)' }}>
-                  当前数据模型存储文本内容，未来版本将支持文件上传和预览。
-                </div>
-              </div>
-            )
           ) : (
             <div className="preview-body">{content || '（正文为空）'}</div>
           )}
@@ -586,6 +559,110 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   }
 
   return null;
+}
+
+type StoredPreviewKind = 'image' | 'video' | 'pdf' | 'text' | 'office' | 'download';
+
+function storedPreviewKind(doc: Document): StoredPreviewKind {
+  const name = (doc.fileName || doc.title || '').toLowerCase();
+  const ext = name.includes('.') ? (name.split('.').pop() || '') : '';
+  const mime = (doc.mimeType || '').toLowerCase();
+  if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) return 'image';
+  if (mime.startsWith('video/') || ['mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv'].includes(ext)) return 'video';
+  if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (
+    ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext) ||
+    mime.includes('officedocument') ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.ms-powerpoint'
+  ) return 'office';
+  if (mime.startsWith('text/') || ['txt', 'md', 'csv', 'json', 'log', 'yaml', 'yml', 'xml'].includes(ext)) return 'text';
+  return 'download';
+}
+
+function StoredFilePreview({ document, connection }: { document: Document; connection: TeamConnection }) {
+  const kind = storedPreviewKind(document);
+  const needsBytes = kind === 'image' || kind === 'video' || kind === 'pdf' || kind === 'text';
+  const [url, setUrl] = useState<string | null>(null);
+  const [text, setText] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(needsBytes);
+
+  useEffect(() => {
+    if (!needsBytes) {
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl = '';
+    setLoading(true);
+    setError('');
+    setUrl(null);
+    setText('');
+    (async () => {
+      try {
+        const blob = await fetchDocumentBytes(connection, document.id);
+        if (cancelled) return;
+        if (kind === 'text') {
+          setText(await blob.text());
+        } else {
+          objectUrl = URL.createObjectURL(blob);
+          if (cancelled) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          setUrl(objectUrl);
+        }
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : '读取文件失败');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [connection.serverUrl, connection.token, document.id, kind, needsBytes]);
+
+  const save = async () => {
+    try {
+      const blob = await fetchDocumentBytes(connection, document.id, 'attachment');
+      saveBlob(blob, document.fileName || document.title || 'file');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '下载失败');
+    }
+  };
+
+  return (
+    <div className="preview-section">
+      <div className="preview-label">
+        {document.fileName || document.title}
+        {document.size != null ? ` · ${document.size} 字节` : ''}
+      </div>
+      {error && <div className="error" role="alert">{error}</div>}
+      {loading && <div className="loading">加载中...</div>}
+      {kind === 'image' && url && (
+        <div className="preview-image-container">
+          <img src={url} alt={document.title} className="preview-image" />
+        </div>
+      )}
+      {kind === 'video' && url && (
+        <video src={url} controls className="preview-video" />
+      )}
+      {kind === 'pdf' && url && (
+        <iframe src={url} title={document.title} className="preview-pdf" />
+      )}
+      {kind === 'text' && !loading && <pre className="preview-body">{text}</pre>}
+      {(kind === 'office' || kind === 'download') && (
+        <div className="preview-placeholder">此文件请下载后查看。</div>
+      )}
+      <div className="detail-actions">
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void save()}>另存</button>
+      </div>
+    </div>
+  );
 }
 
 export default DocumentPreview;
