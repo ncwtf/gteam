@@ -16,7 +16,9 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const { updateConnection, setTokenRestore, setSessionNotice } = useStore();
+  const { connections, updateConnection, setTokenRestore, setSessionNotice, setActiveConnection } = useStore();
+  
+  const otherTeams = connections.filter(c => c.id !== connection.id && c.token);
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -59,6 +61,25 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
 
   return (
     <div className="card" style={{ maxWidth: 480 }}>
+      {otherTeams.length > 0 && (
+        <div style={{ marginBottom: 16, padding: '12px', background: 'var(--surface-secondary)', borderRadius: 6 }}>
+          <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: 8 }}>
+            切换到其他团队:
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {otherTeams.map(team => (
+              <button
+                key={team.id}
+                onClick={() => setActiveConnection(team.id)}
+                className="btn-secondary"
+                style={{ fontSize: '13px', padding: '6px 12px' }}
+              >
+                {team.teamName}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <h1 className="card-title">重新登录</h1>
       <p className="card-content" style={{ marginBottom: 16 }}>
         {connection.teamName} 的登录状态已失效，暂时不能加载项目组。输入密码后即可继续使用这个团队。

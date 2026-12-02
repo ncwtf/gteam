@@ -28,6 +28,25 @@ function App() {
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
 
+  // 禁用浏览器默认右键菜单
+  useEffect(() => {
+    const handleContextMenu = (e: MouseEvent) => {
+      // 检查是否点击在我们自定义的上下文菜单上
+      const target = e.target as HTMLElement;
+      const isCustomMenu = target.closest('.context-menu');
+      
+      // 如果不是自定义菜单，阻止默认行为
+      if (!isCustomMenu) {
+        e.preventDefault();
+      }
+    };
+
+    document.addEventListener('contextmenu', handleContextMenu);
+    return () => {
+      document.removeEventListener('contextmenu', handleContextMenu);
+    };
+  }, []);
+
   const activeConnection = getActiveConnection();
   const connectionKey = connections.map((connection) => `${connection.id}:${connection.token ? '1' : '0'}`).join('|');
   const projectEvent = activeConnectionId
@@ -123,6 +142,10 @@ function App() {
     return null;
   }
 
+  // 检查是否有其他可用的团队 (有 token 的)
+  const hasOtherAvailableTeams = connections.some(c => c.id !== activeConnection?.id && c.token);
+  const needsReconnect = activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing';
+  
   return (
     <div className="container">
       <UpdateBanner />
@@ -132,10 +155,13 @@ function App() {
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}
-        {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing' && (
+        {needsReconnect && !hasOtherAvailableTeams ? (
           <ReconnectPrompt connection={activeConnection} />
-        )}
-        {activeConnection?.token && <FileManagerApp connection={activeConnection} onAddTeam={() => setShowAddTeam(true)} />}
+        ) : activeConnection?.token ? (
+          <FileManagerApp connection={activeConnection} onAddTeam={() => setShowAddTeam(true)} />
+        ) : needsReconnect && hasOtherAvailableTeams ? (
+          <ReconnectPrompt connection={activeConnection} />
+        ) : null}
       </div>
       <FloatingWindow />
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
