@@ -9,7 +9,8 @@ import {
   VersionedDocument,
   AppNotification,
   WSEventType,
-  publishFieldsRejected
+  publishFieldsRejected,
+  ProjectFolder
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
@@ -33,6 +34,7 @@ type Location =
   | { type: 'global'; projectId: string; projectName: string }
   | { type: 'requirement'; projectId: string; projectName: string; requirement: Requirement }
   | { type: 'stage'; projectId: string; projectName: string; requirement: Requirement; stageName: string }
+  | { type: 'folder'; projectId: string; projectName: string; folder: ProjectFolder }
   | { type: 'messages' }
   | { type: 'issues' }
   | { type: 'settings' };
@@ -149,6 +151,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [allIssues, setAllIssues] = useState<Issue[]>([]);
   const [messages, setMessages] = useState<AppNotification[]>([]);
   const [todos, setTodos] = useState<StageTodo[]>([]);
+  const [allFolders, setAllFolders] = useState<ProjectFolder[]>([]);
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -440,15 +443,18 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const loadProjectLocation = async (location: Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>) => {
     const api = createApiClient(connection);
     
-    const [requirementRes, todoRes] = await Promise.all([
+    const [requirementRes, todoRes, foldersRes] = await Promise.all([
       api.get(`/api/projects/${location.projectId}/requirements`),
-      api.get(`/api/projects/${location.projectId}/todos`)
+      api.get(`/api/projects/${location.projectId}/todos`),
+      api.get(`/api/projects/${location.projectId}/folders`)
     ]);
     
     if (requirementRes.data?.success === false) throw new Error(requirementRes.data.error);
     if (todoRes.data?.success === false) throw new Error(todoRes.data.error);
+    if (foldersRes.data?.success === false) throw new Error(foldersRes.data.error);
     
     setTodos((todoRes.data?.data || []).map(normalizeStageTodo));
+    setAllFolders(foldersRes.data?.data || []);
     
     await loadDocs(location.projectId, location);
   };
@@ -506,6 +512,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       }
     }
     setAllIssues(allProjectIssues);
+  };
+
+  const getFoldersForLocation = (parentType: string, parentId: string | null, stage: string | null = null): ProjectFolder[] => {
+    return allFolders.filter(folder => 
+      folder.parentType === parentType &&
+      folder.parentId === parentId &&
+      folder.stage === stage
+    );
   };
 
   const getFilesForLocation = (location: Location | null): FileItem[] => {
@@ -578,7 +592,35 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           itemType: 'folder'
         });
       });
+      
+      // Show user-created folders at project root
+      const projectFolders = getFoldersForLocation('project', null);
+      projectFolders.forEach((folder) => {
+        files.push({
+          id: `folder-${folder.id}`,
+          name: folder.name,
+          kind: '文件夹',
+          modified: formatTime(folder.createdAt),
+          author: '-',
+          data: folder,
+          itemType: 'folder'
+        });
+      });
     } else if (location.type === 'global') {
+      // Show user-created folders in global
+      const globalFolders = getFoldersForLocation('global', location.projectId);
+      globalFolders.forEach((folder) => {
+        files.push({
+          id: `folder-${folder.id}`,
+          name: folder.name,
+          kind: '文件夹',
+          modified: formatTime(folder.createdAt),
+          author: '-',
+          data: folder,
+          itemType: 'folder'
+        });
+      });
+      
       // Show global docs
       allDocs.filter(doc => !doc.requirementId).forEach((doc) => {
         files.push({
@@ -617,6 +659,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         });
       });
       
+      // Show user-created folders in requirement
+      const reqFolders = getFoldersForLocation('requirement', location.requirement.id);
+      reqFolders.forEach((folder) => {
+        files.push({
+          id: `folder-${folder.id}`,
+          name: folder.name,
+          kind: '文件夹',
+          modified: formatTime(folder.createdAt),
+          author: '-',
+          data: folder,
+          itemType: 'folder'
+        });
+      });
+      
       // Show requirement docs not specific to a stage
       allDocs.filter(doc => doc.requirementId === location.requirement.id && !doc.stage).forEach((doc) => {
         files.push({
@@ -642,6 +698,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         });
       });
     } else if (location.type === 'stage') {
+      // Show user-created folders in stage
+      const stageFolders = getFoldersForLocation('stage', location.requirement.id, location.stageName);
+      stageFolders.forEach((folder) => {
+        files.push({
+          id: `folder-${folder.id}`,
+          name: folder.name,
+          kind: '文件夹',
+          modified: formatTime(folder.createdAt),
+          author: '-',
+          data: folder,
+          itemType: 'folder'
+        });
+      });
+      
       // Show stage docs
       allDocs.filter(doc => 
         doc.requirementId === location.requirement.id && 
@@ -670,6 +740,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           author: formatAuthor(doc, connection),
           data: doc,
           itemType: 'draft'
+        });
+      });
+    } else if (location.type === 'folder') {
+      // Show nested folders inside this user folder
+      const nestedFolders = getFoldersForLocation('folder', location.folder.id);
+      nestedFolders.forEach((folder) => {
+        files.push({
+          id: `folder-${folder.id}`,
+          name: folder.name,
+          kind: '文件夹',
+          modified: formatTime(folder.createdAt),
+          author: '-',
+          data: folder,
+          itemType: 'folder'
         });
       });
     }
@@ -718,6 +802,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         });
         return;
       }
+      
+      // Handle user-created folders
+      if (file.kind === '文件夹' && file.id.startsWith('folder-')) {
+        const folder = file.data as ProjectFolder;
+        if (currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+          setCurrentLocation({
+            type: 'folder',
+            projectId: currentLocation.projectId,
+            projectName: currentLocation.projectName,
+            folder
+          });
+        }
+        return;
+      }
     }
     
     // For documents, just select them (single-click already did this)
@@ -753,6 +851,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           requirement: currentLocation.requirement,
           stageName: stage.name
         };
+      } else if (file.kind === '文件夹' && file.id.startsWith('folder-')) {
+        const folder = file.data as ProjectFolder;
+        if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+          contextLocation = {
+            type: 'folder',
+            projectId: currentLocation.projectId,
+            projectName: currentLocation.projectName,
+            folder
+          };
+        }
       }
     }
     
@@ -801,9 +909,29 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   };
 
   const handleDelete = async (file: FileItem) => {
-    // Don't allow deleting folders
+    // Handle user-created folder deletion
+    if (file.itemType === 'folder' && file.id.startsWith('folder-')) {
+      const folder = file.data as ProjectFolder;
+      const confirmed = window.confirm(`确定要删除文件夹「${folder.name}」吗？如果文件夹不为空将无法删除。`);
+      if (!confirmed) return;
+      
+      try {
+        const api = createApiClient(connection);
+        await api.delete(`/api/projects/${folder.projectId}/folders/${folder.id}`);
+        
+        // Reload folders
+        if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+          await loadProjectLocation(currentLocation);
+        }
+      } catch (err) {
+        setError(getApiErrorMessage(err, '删除文件夹失败'));
+      }
+      return;
+    }
+    
+    // Don't allow deleting system folders
     if (file.itemType === 'folder') {
-      setError('不支持删除文件夹');
+      setError('不支持删除系统文件夹');
       return;
     }
     
@@ -912,6 +1040,54 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
+  const handleNewFolder = async (location: Location | null) => {
+    if (!location) return;
+    
+    // Only allow creating folders in specific locations
+    if (location.type === 'messages' || location.type === 'issues' || location.type === 'settings') {
+      setError('此位置不支持创建文件夹');
+      return;
+    }
+    
+    const name = prompt('文件夹名称:');
+    if (!name || !name.trim()) return;
+    
+    try {
+      const api = createApiClient(connection);
+      const body: any = { name: name.trim() };
+      
+      if (location.type === 'project') {
+        body.parentType = 'project';
+        // parentId omitted for project root
+      } else if (location.type === 'global') {
+        body.parentType = 'global';
+        body.parentId = location.projectId;
+      } else if (location.type === 'requirement') {
+        body.parentType = 'requirement';
+        body.parentId = location.requirement.id;
+      } else if (location.type === 'stage') {
+        body.parentType = 'stage';
+        body.parentId = location.requirement.id;
+        body.stage = location.stageName;
+      } else if (location.type === 'folder') {
+        body.parentType = 'folder';
+        body.parentId = location.folder.id;
+      }
+      
+      await api.post(`/api/projects/${location.projectId}/folders`, body);
+      
+      // Reload folders
+      await loadProjectLocation(location);
+      
+      // If we're currently viewing a different location, also navigate to the target
+      if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
+        setCurrentLocation(location);
+      }
+    } catch (err) {
+      setError(getApiErrorMessage(err, '创建文件夹失败'));
+    }
+  };
+
   const handlePublishDraft = async (file: FileItem) => {
     const doc = file.data as VersionedDocument;
     const draft = doc.draft;
@@ -992,6 +1168,19 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             contextMenu.location.type !== 'requirement' &&
             contextMenu.location.type !== 'stage'
           )
+        },
+        {
+          label: '新建文件夹',
+          onClick: () => {
+            const loc = contextMenu.location;
+            setContextMenu(null);
+            void handleNewFolder(loc);
+          },
+          disabled: !contextMenu.location || (
+            contextMenu.location.type === 'messages' ||
+            contextMenu.location.type === 'issues' ||
+            contextMenu.location.type === 'settings'
+          )
         }
       ];
     }
@@ -1002,7 +1191,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       
       // Folder context menu
       if (item.itemType === 'folder') {
-        return [
+        const isUserFolder = item.id.startsWith('folder-');
+        const menuItems = [
           {
             label: '打开',
             onClick: () => {
@@ -1022,8 +1212,29 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               contextMenu.location.type !== 'requirement' &&
               contextMenu.location.type !== 'stage'
             )
+          },
+          {
+            label: '新建文件夹',
+            onClick: () => {
+              const loc = contextMenu.location;
+              setContextMenu(null);
+              void handleNewFolder(loc);
+            }
           }
         ];
+        
+        // Add delete option for user-created folders
+        if (isUserFolder) {
+          menuItems.push({
+            label: '删除',
+            onClick: () => {
+              void handleDelete(item);
+              setContextMenu(null);
+            }
+          });
+        }
+        
+        return menuItems;
       }
       
       // Document context menu
@@ -1079,6 +1290,19 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           contextMenu.location.type !== 'global' &&
           contextMenu.location.type !== 'requirement' &&
           contextMenu.location.type !== 'stage'
+        )
+      },
+      {
+        label: '新建文件夹',
+        onClick: () => {
+          const loc = contextMenu.location;
+          setContextMenu(null);
+          void handleNewFolder(loc);
+        },
+        disabled: !contextMenu.location || (
+          contextMenu.location.type === 'messages' ||
+          contextMenu.location.type === 'issues' ||
+          contextMenu.location.type === 'settings'
         )
       },
       {
