@@ -205,17 +205,31 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     
     // Count API messages that are newer than last viewed time
     const apiMessages = messages || [];
-    count += apiMessages.filter(msg => {
+    const unreadApiMessages = apiMessages.filter(msg => {
       if (!msg.createdAt) return false;
       const msgTime = new Date(msg.createdAt).getTime();
       return msgTime > lastViewedMessagesTime;
-    }).length;
+    });
+    count += unreadApiMessages.length;
+    
+    // Create a set of API message IDs for deduplication
+    const apiMessageIds = new Set(apiMessages.map(msg => msg.id));
     
     // Count WebSocket notifications that are newer than last viewed time
+    // Exclude NotificationCreated events that already exist in API messages
     const wsNotifications = bucket?.notifications || [];
     count += wsNotifications.filter(n => {
       const timestamp = typeof n.timestamp === 'number' ? n.timestamp : new Date(n.timestamp).getTime();
-      return timestamp > lastViewedMessagesTime;
+      if (timestamp <= lastViewedMessagesTime) return false;
+      
+      // If this is a NotificationCreated event and its ID matches an API message, skip it (dedupe)
+      if (n.type === WSEventType.NotificationCreated && n.payload?.id) {
+        if (apiMessageIds.has(n.payload.id)) {
+          return false;
+        }
+      }
+      
+      return true;
     }).length;
     
     return count;
@@ -960,9 +974,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         {
           label: node.type === 'project' && !node.expanded ? '展开' : node.expanded ? '收起' : '打开',
           onClick: () => {
-            if (node.type === 'project') {
-              toggleNode(node.id);
-            }
+            // For project nodes, selectNode already calls toggleNode
+            // For other nodes, just select them
             selectNode(node);
             setContextMenu(null);
           }
@@ -1121,6 +1134,24 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       content += `\n内容:\n${msg.summary}`;
     }
     
+    navigator.clipboard.writeText(content);
+  };
+
+  const copyContent = (file: FileItem) => {
+    let content = '';
+    if (file.itemType === 'draft') {
+      const doc = file.data as VersionedDocument;
+      content = doc.draft?.body || '';
+    } else if (file.itemType === 'completed') {
+      const doc = file.data as VersionedDocument;
+      content = doc.version?.body || '';
+    } else if (file.itemType === 'issue') {
+      const issue = file.data as Issue;
+      content = issue.description || '';
+    } else if (file.itemType === 'message') {
+      const msg = file.data as AppNotification;
+      content = msg.summary || '';
+    }
     navigator.clipboard.writeText(content);
   };
 
@@ -1499,6 +1530,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
               onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
               onReload={() => currentLocation && loadLocation(currentLocation)}
+              onRename={() => handleRename(selectedFile)}
+              onDelete={() => void handleDelete(selectedFile)}
+              onCopyContent={() => copyContent(selectedFile)}
             />
           ) : (
             <div className="file-manager-preview-empty">

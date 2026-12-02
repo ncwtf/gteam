@@ -9,6 +9,7 @@ import {
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import SimpleMarkdown from './SimpleMarkdown';
+import ContextMenu from './ContextMenu';
 
 interface FileItem {
   id: string;
@@ -27,6 +28,9 @@ interface DocumentPreviewProps {
   canPublish?: boolean;
   onCopyAIPrompt: () => void;
   onReload: () => void;
+  onRename?: () => void;
+  onDelete?: () => void;
+  onCopyContent?: () => void;
 }
 
 function sourceLabel(todo: StageTodo) {
@@ -69,7 +73,7 @@ function isOfficeUrl(content: string): boolean {
   return trimmed.startsWith('http://') || trimmed.startsWith('https://');
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState('');
   const [editSummary, setEditSummary] = useState('');
@@ -79,11 +83,64 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   const [publishing, setPublishing] = useState(false);
   const [error, setError] = useState('');
   const [showMarkdownSource, setShowMarkdownSource] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setContextMenu({ x: e.clientX, y: e.clientY });
+  };
+  
+  const getContextMenuItems = () => {
+    const items = [];
+    
+    if (onCopyContent) {
+      items.push({
+        label: '复制内容',
+        onClick: () => {
+          onCopyContent();
+          setContextMenu(null);
+        }
+      });
+    }
+    
+    items.push({
+      label: '复制 AI 提示词',
+      onClick: () => {
+        onCopyAIPrompt();
+        setContextMenu(null);
+      }
+    });
+    
+    // Note: Publish action is omitted from context menu since it's already
+    // prominently displayed as a button in the preview UI
+    
+    if ((file.itemType === 'draft' || file.itemType === 'completed') && onRename) {
+      items.push({
+        label: '重命名',
+        onClick: () => {
+          onRename();
+          setContextMenu(null);
+        }
+      });
+    }
+    
+    if ((file.itemType === 'draft' || file.itemType === 'completed') && onDelete) {
+      items.push({
+        label: '删除',
+        onClick: () => {
+          onDelete();
+          setContextMenu(null);
+        }
+      });
+    }
+    
+    return items;
+  };
 
   if (file.itemType === 'issue') {
     const issue = file.data as Issue;
     return (
-      <div className="document-preview-content">
+      <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
           <h3 className="preview-title">{issue.title}</h3>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
@@ -106,6 +163,14 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           <div className="preview-label">描述</div>
           <div className="preview-value preview-body">{issue.description}</div>
         </div>
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            items={getContextMenuItems()}
+          />
+        )}
       </div>
     );
   }
@@ -113,7 +178,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   if (file.itemType === 'message') {
     const msg = file.data as AppNotification;
     return (
-      <div className="document-preview-content">
+      <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
           <h3 className="preview-title">{msg.summary}</h3>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
@@ -133,6 +198,14 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             <div className="preview-label">需求</div>
             <div className="preview-value">{msg.requirementTitle}</div>
           </div>
+        )}
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            items={getContextMenuItems()}
+          />
         )}
       </div>
     );
@@ -200,7 +273,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     };
     
     return (
-      <div className="document-preview-content">
+      <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
           <h3 className="preview-title">{doc.title}</h3>
           <div className="preview-header-actions">
@@ -377,6 +450,14 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             )}
           </div>
         )}
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            items={getContextMenuItems()}
+          />
+        )}
       </div>
     );
   }
@@ -393,7 +474,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     const relatedTodos = todos.filter((todo) => todo.sourceDocumentId === doc.id && todo.sourceVersionId === version.id);
     
     return (
-      <div className="document-preview-content">
+      <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
           <h3 className="preview-title">{doc.title}</h3>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
@@ -491,6 +572,14 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             <div className="preview-label">需要确认的点</div>
             <div className="preview-value">{version.needsConfirmation}</div>
           </div>
+        )}
+        {contextMenu && (
+          <ContextMenu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            onClose={() => setContextMenu(null)}
+            items={getContextMenuItems()}
+          />
         )}
       </div>
     );
