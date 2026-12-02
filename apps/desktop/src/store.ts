@@ -13,6 +13,7 @@ import {
 import { captureLegacyTokens, safeLocalStorage } from './lib/legacySession';
 import { toWebSocketUrl } from './lib/serverUrl';
 import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement, notificationSystemTitle } from './lib/normalize';
+import { forgetToken } from './lib/session';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
 
@@ -29,6 +30,8 @@ interface TeamData {
   projectsLoaded: boolean;
   projectsError: string | null;
   realtimeError: string | null;
+  serverOnline: boolean | null; // null = unknown, true = reachable, false = unreachable
+  lastProbeTime: number | null;
 }
 
 interface AppState {
@@ -57,6 +60,11 @@ interface AppState {
   disconnectWebSocket: (connectionId: string) => void;
   disconnectAllWebSockets: () => void;
   
+  // Server health probing
+  probeServerHealth: (connectionId: string) => Promise<void>;
+  startHealthProbes: () => void;
+  stopHealthProbes: () => void;
+  
   // 聚合查询
   getAllNotifications: () => (WSEvent & { connectionId: string })[];
 
@@ -79,7 +87,9 @@ const createDefaultTeamData = (): TeamData => ({
   ws: null,
   projectsLoaded: false,
   projectsError: null,
-  realtimeError: null
+  realtimeError: null,
+  serverOnline: null,
+  lastProbeTime: null
 });
 
 function teamBucket(state: { teamData: Record<string, TeamData> }, connectionId: string): TeamData {
@@ -139,7 +149,16 @@ export const useStore = create<AppState>()(
       },
 
       removeConnection: (connectionId) => {
+        const connection = get().connections.find((c) => c.id === connectionId);
+        
         get().disconnectWebSocket(connectionId);
+        
+        // Clean up token from keychain (don't block on failure)
+        if (connection?.serverUrl) {
+          forgetToken(connection.serverUrl).catch((err) => {
+            console.warn('清理 token 时出现错误:', err);
+          });
+        }
         
         set((state) => {
           const newTeamData = { ...state.teamData };
@@ -427,6 +446,74 @@ export const useStore = create<AppState>()(
         Object.keys(state.teamData).forEach((connectionId) => {
           get().disconnectWebSocket(connectionId);
         });
+      },
+
+      probeServerHealth: async (connectionId) => {
+        const state = get();
+        const connection = state.connections.find((c) => c.id === connectionId);
+        if (!connection) return;
+        
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 5000);
+          
+          const response = await fetch(`${connection.serverUrl}/api/auth/setup-status`, {
+            signal: controller.signal,
+            method: 'GET'
+          });
+          
+          clearTimeout(timeoutId);
+          
+          set((current) => ({
+            teamData: {
+              ...current.teamData,
+              [connectionId]: {
+                ...teamBucket(current, connectionId),
+                serverOnline: response.ok,
+                lastProbeTime: Date.now()
+              }
+            }
+          }));
+        } catch (error) {
+          set((current) => ({
+            teamData: {
+              ...current.teamData,
+              [connectionId]: {
+                ...teamBucket(current, connectionId),
+                serverOnline: false,
+                lastProbeTime: Date.now()
+              }
+            }
+          }));
+        }
+      },
+
+      startHealthProbes: () => {
+        // Initial probe for all connections
+        const state = get();
+        state.connections.forEach((conn) => {
+          get().probeServerHealth(conn.id);
+        });
+        
+        // Set up periodic probing (every 30 seconds)
+        const interval = setInterval(() => {
+          const state = get();
+          state.connections.forEach((conn) => {
+            get().probeServerHealth(conn.id);
+          });
+        }, 30000);
+        
+        // Store interval ID for cleanup (not in zustand state)
+        if (typeof window !== 'undefined') {
+          (window as any).__healthProbeInterval = interval;
+        }
+      },
+
+      stopHealthProbes: () => {
+        if (typeof window !== 'undefined' && (window as any).__healthProbeInterval) {
+          clearInterval((window as any).__healthProbeInterval);
+          delete (window as any).__healthProbeInterval;
+        }
       },
 
       getAllNotifications: () => {

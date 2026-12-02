@@ -43,9 +43,14 @@ function App() {
       useStore.getState().ensureTeamData(conn.id);
       connectWebSocket(conn.id);
     });
+    
+    // Start health probes
+    const { startHealthProbes, stopHealthProbes } = useStore.getState();
+    startHealthProbes();
 
     return () => {
       disconnectAllWebSockets();
+      stopHealthProbes();
     };
   }, [connectionKey]);
 

@@ -1,5 +1,6 @@
 import { useState, useEffect, type CSSProperties } from 'react';
 import type { Update } from '@tauri-apps/plugin-updater';
+import { normalizeServerUrl } from '@gteam/shared';
 import { useStore } from '../store';
 import InviteCard from './InviteCard';
 import GitMonitorPanel from './GitMonitorPanel';
@@ -20,6 +21,7 @@ import {
   getCurrentVersion,
   installAndRelaunch,
 } from '../lib/updater';
+import { rememberToken, forgetToken } from '../lib/session';
 
 function SettingsView() {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
@@ -215,14 +217,19 @@ function SettingsView() {
                   </div>
                 </div>
                 <div style={{ marginBottom: '12px' }}>
-                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>连接状态</div>
+                  <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>服务器状态</div>
                   <div style={{ fontSize: '14px' }}>
-                    {teamData[activeConnection.id]?.ws ? (
+                    {teamData[activeConnection.id]?.serverOnline === true ? (
                       <span style={{ color: '#0a0' }}>● 在线</span>
-                    ) : teamData[activeConnection.id]?.realtimeError ? (
-                      <span style={{ color: '#c00' }}>● 离线 ({teamData[activeConnection.id]?.realtimeError})</span>
+                    ) : teamData[activeConnection.id]?.serverOnline === false ? (
+                      <span style={{ color: '#c00' }}>● 离线</span>
                     ) : (
-                      <span style={{ color: '#888' }}>○ 未连接</span>
+                      <span style={{ color: '#888' }}>○ 检测中...</span>
+                    )}
+                    {teamData[activeConnection.id]?.ws && (
+                      <span style={{ marginLeft: 8, fontSize: '12px', color: 'var(--text-secondary)' }}>
+                        (WebSocket 已连接)
+                      </span>
                     )}
                   </div>
                 </div>
@@ -231,30 +238,50 @@ function SettingsView() {
                     <>
                       <button
                         className="btn"
-                        onClick={() => {
+                        onClick={async () => {
                           const normalizedUrl = editServerUrl.trim();
                           if (!normalizedUrl) {
                             setTeamMessage('服务器地址不能为空');
                             setTeamMessageOk(false);
                             return;
                           }
-                          try {
-                            const url = new URL(normalizedUrl.startsWith('http') ? normalizedUrl : `https://${normalizedUrl}`);
-                            const finalUrl = `${url.protocol}//${url.host}`;
-                            updateConnection(activeConnection.id, { serverUrl: finalUrl });
-                            setEditingTeam(false);
-                            setTeamMessage('服务器地址已更新，重新连接中...');
-                            setTeamMessageOk(true);
-                            // Reconnect WebSocket
-                            setTimeout(() => {
-                              const { disconnectWebSocket, connectWebSocket } = useStore.getState();
-                              disconnectWebSocket(activeConnection.id);
-                              setTimeout(() => connectWebSocket(activeConnection.id), 500);
-                            }, 100);
-                          } catch {
+                          
+                          const finalUrl = normalizeServerUrl(normalizedUrl);
+                          if (!finalUrl) {
                             setTeamMessage('服务器地址格式无效');
                             setTeamMessageOk(false);
+                            return;
                           }
+                          
+                          const oldUrl = activeConnection.serverUrl;
+                          const urlChanged = finalUrl !== oldUrl;
+                          
+                          // Migrate token if URL changed
+                          if (urlChanged && activeConnection.token) {
+                            const notice = await rememberToken(finalUrl, activeConnection.token);
+                            if (notice) {
+                              setTeamMessage(notice);
+                              setTeamMessageOk(false);
+                            }
+                            
+                            // Clean up old token (don't block on failure)
+                            const forgetNotice = await forgetToken(oldUrl);
+                            if (forgetNotice) {
+                              console.warn('清理旧 token 时出现提示:', forgetNotice);
+                            }
+                          }
+                          
+                          updateConnection(activeConnection.id, { serverUrl: finalUrl });
+                          setEditingTeam(false);
+                          setTeamMessage('服务器地址已更新，重新连接中...');
+                          setTeamMessageOk(true);
+                          
+                          // Reconnect WebSocket with new URL
+                          setTimeout(() => {
+                            const { disconnectWebSocket, connectWebSocket } = useStore.getState();
+                            disconnectWebSocket(activeConnection.id);
+                            setTimeout(() => connectWebSocket(activeConnection.id), 500);
+                          }, 100);
                         }}
                       >
                         保存
@@ -327,12 +354,12 @@ function SettingsView() {
                       <div style={{ fontSize: '12px', opacity: 0.8 }}>{conn.serverUrl}</div>
                     </div>
                     <div style={{ fontSize: '12px' }}>
-                      {teamData[conn.id]?.ws ? (
+                      {teamData[conn.id]?.serverOnline === true ? (
                         <span style={{ color: conn.id === activeConnectionId ? 'white' : '#0a0' }}>● 在线</span>
-                      ) : teamData[conn.id]?.realtimeError ? (
+                      ) : teamData[conn.id]?.serverOnline === false ? (
                         <span style={{ color: conn.id === activeConnectionId ? '#fcc' : '#c00' }}>● 离线</span>
                       ) : (
-                        <span style={{ opacity: 0.6 }}>○ 未连接</span>
+                        <span style={{ opacity: 0.6 }}>○ 检测中</span>
                       )}
                     </div>
                   </div>
