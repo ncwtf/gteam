@@ -16,10 +16,12 @@ import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
 import SettingsView from './SettingsView';
+import ReconnectPrompt from './ReconnectPrompt';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
   onAddTeam: () => void;
+  needsReconnect?: boolean;
 }
 
 type Location = 
@@ -122,7 +124,7 @@ function formatAuthor(doc: VersionedDocument, connection: TeamConnection): strin
   return '—';
 }
 
-function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
+function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
   const projects = bucket?.projects || [];
@@ -1012,6 +1014,13 @@ function FileManagerApp({ connection, onAddTeam }: FileManagerAppProps) {
           />
         </div>
       </div>
+
+      {/* Reconnect prompt banner */}
+      {needsReconnect && (
+        <div style={{ padding: '16px', background: 'var(--bg-secondary)', borderBottom: '1px solid var(--border-color)' }}>
+          <ReconnectPrompt connection={connection} />
+        </div>
+      )}
 
       <div className="file-manager-body">
         {/* Left tree sidebar */}

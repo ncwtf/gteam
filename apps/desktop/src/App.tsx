@@ -10,7 +10,6 @@ import { reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { legacyTokenSnapshot, useStore } from './store';
-import ReconnectPrompt from './components/ReconnectPrompt';
 
 function App() {
   useGitProgressSync();
@@ -142,9 +141,7 @@ function App() {
     return null;
   }
 
-  // 检查是否有其他可用的团队 (有 token 的)
-  const hasOtherAvailableTeams = connections.some(c => c.id !== activeConnection?.id && c.token);
-  const needsReconnect = activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing';
+  const needsReconnect = !!(activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing');
   
   return (
     <div className="container">
@@ -155,13 +152,13 @@ function App() {
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}
-        {needsReconnect && !hasOtherAvailableTeams ? (
-          <ReconnectPrompt connection={activeConnection} />
-        ) : activeConnection?.token ? (
-          <FileManagerApp connection={activeConnection} onAddTeam={() => setShowAddTeam(true)} />
-        ) : needsReconnect && hasOtherAvailableTeams ? (
-          <ReconnectPrompt connection={activeConnection} />
-        ) : null}
+        {activeConnection && (
+          <FileManagerApp 
+            connection={activeConnection} 
+            onAddTeam={() => setShowAddTeam(true)}
+            needsReconnect={needsReconnect}
+          />
+        )}
       </div>
       <FloatingWindow />
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
