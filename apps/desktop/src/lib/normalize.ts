@@ -189,6 +189,18 @@ export function normalizeAppNotification(raw: any): AppNotification {
   };
 }
 
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 消息作者：昵称，其次角色；空串和 UUID 都不显示。 */
+export function messageAuthorLabel(authorName?: string | null, authorRole?: string | null): string {
+  for (const value of [authorName, authorRole]) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!text || UUID_TEXT.test(text)) continue;
+    return text;
+  }
+  return '—';
+}
+
 export function notificationSystemTitle(payload: {
   authorName?: string | null;
   authorRole?: string | null;

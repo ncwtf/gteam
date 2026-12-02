@@ -9,6 +9,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
+import { messageAuthorLabel } from '../lib/normalize';
 import { fetchDocumentBytes, saveBlob } from '../lib/libraryFiles';
 import SimpleMarkdown from './SimpleMarkdown';
 import ContextMenu from './ContextMenu';
@@ -169,27 +170,32 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   }
 
   if (file.itemType === 'message') {
-    const msg = file.data as AppNotification;
+    const msg = file.data as AppNotification & { payload?: { authorName?: string | null; authorRole?: string | null; summary?: string; kind?: string; requirementTitle?: string | null } };
+    const authorName = msg.authorName || msg.payload?.authorName;
+    const authorRole = msg.authorRole || msg.payload?.authorRole;
+    const summary = msg.summary || msg.payload?.summary || file.name;
+    const kind = msg.kind || msg.payload?.kind;
+    const requirementTitle = msg.requirementTitle || msg.payload?.requirementTitle;
     return (
       <div className="document-preview-content" onContextMenu={handleContextMenu}>
         <div className="preview-header">
-          <h3 className="preview-title">{msg.summary}</h3>
+          <h3 className="preview-title">{summary}</h3>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
             复制 AI 提示词
           </button>
         </div>
         <div className="preview-section">
           <div className="preview-label">类型</div>
-          <div className="preview-value">{msg.kind === 'publish' ? '发布' : '提醒'}</div>
+          <div className="preview-value">{kind === 'publish' ? '发布' : '提醒'}</div>
         </div>
         <div className="preview-section">
           <div className="preview-label">作者</div>
-          <div className="preview-value">{msg.authorName}</div>
+          <div className="preview-value">{messageAuthorLabel(authorName, authorRole)}</div>
         </div>
-        {msg.requirementTitle && (
+        {requirementTitle && (
           <div className="preview-section">
             <div className="preview-label">需求</div>
-            <div className="preview-value">{msg.requirementTitle}</div>
+            <div className="preview-value">{requirementTitle}</div>
           </div>
         )}
         {contextMenu && (

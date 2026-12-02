@@ -16,7 +16,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
+import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
 import { reloadProjects } from '../lib/teamData';
 import {
   LibraryParent,
@@ -774,7 +774,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: msg.summary,
           kind: msg.kind === 'publish' ? '发布' : '提醒',
           modified: formatTime(msg.createdAt),
-          author: msg.authorName,
+          author: messageAuthorLabel(msg.authorName, msg.authorRole),
           data: msg,
           itemType: 'message'
         });
@@ -790,7 +790,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: title,
           kind: '实时通知',
           modified: formatTime(new Date(notification.timestamp)),
-          author: '-',
+          author: messageAuthorLabel(notification.payload?.authorName, notification.payload?.authorRole),
           data: notification,
           itemType: 'message'
         });
@@ -1676,10 +1676,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       content += `状态: ${issue.status}\n`;
       content += `\n描述:\n${issue.description}`;
     } else if (file.itemType === 'message') {
-      const msg = file.data as AppNotification;
-      content += `如何阅读本文档: ${msg.kind === 'publish' ? '发布' : '提醒'}消息，纯文本格式\n`;
-      content += `作者: ${msg.authorName}\n`;
-      content += `\n内容:\n${msg.summary}`;
+      const msg = file.data as AppNotification & { payload?: { authorName?: string | null; authorRole?: string | null; kind?: string; summary?: string } };
+      const authorName = msg.authorName || msg.payload?.authorName;
+      const authorRole = msg.authorRole || msg.payload?.authorRole;
+      const kind = msg.kind || msg.payload?.kind;
+      const summary = msg.summary || msg.payload?.summary || '';
+      content += `如何阅读本文档: ${kind === 'publish' ? '发布' : '提醒'}消息，纯文本格式\n`;
+      content += `作者: ${messageAuthorLabel(authorName, authorRole)}\n`;
+      content += `\n内容:\n${summary}`;
     } else if (file.itemType === 'library') {
       const doc = file.data as Document;
       if (doc.kind === 'file') {

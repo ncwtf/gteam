@@ -30,6 +30,7 @@
         "height": 800,
         "resizable": true,
         "fullscreen": false,
+        "dragDropEnabled": false,
         "label": "main"
       }
     ],
