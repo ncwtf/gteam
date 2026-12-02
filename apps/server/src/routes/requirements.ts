@@ -6,6 +6,7 @@ import { PermissionChecker } from '../permissions';
 import { broadcastEvent } from '../websocket';
 import { mapRequirement } from '../serialize';
 import { asString, buildPatch, field, isUuid, sendPermission } from '../http';
+import { deleteFoldersUnderRequirement } from '../folders';
 
 const router = Router();
 
@@ -284,6 +285,7 @@ router.delete('/:id', async (req, res) => {
       return sendPermission(res, permission);
     }
 
+    await deleteFoldersUnderRequirement({ query }, requirementId);
     const result = await query('DELETE FROM requirements WHERE id = $1 RETURNING project_id, title', [requirementId]);
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: '需求不存在' });

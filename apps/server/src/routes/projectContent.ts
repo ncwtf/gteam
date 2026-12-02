@@ -9,6 +9,7 @@ import { parseStageInputs, planStageChange } from '../stages';
 import { syncStageTodoLabels } from '../stageTodos';
 import { abandonStaleDrafts } from '../drafts';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
+import { syncFoldersForStageChange } from '../folders';
 
 const router = Router();
 
@@ -148,6 +149,16 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
           const name = published.rows[0].stage;
           return res.status(409).json({ success: false, error: `阶段「${name}」已有已完成文档，不能删除` });
         }
+        const blockingFolder = await query(
+          `SELECT stage FROM folders
+           WHERE project_id = $1 AND parent_type = 'stage' AND parent_id = $2 AND stage = ANY($3::text[])
+           LIMIT 1`,
+          [access.access.projectId, requirementId, plan.change.deleted]
+        );
+        if (blockingFolder.rows.length > 0) {
+          const name = blockingFolder.rows[0].stage;
+          return res.status(409).json({ success: false, error: `阶段「${name}」下还有文件夹，请先删除` });
+        }
       }
       nextStages = plan.change.next;
       renames = plan.change.renames;
@@ -163,6 +174,18 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
     }
     if (rawStages !== undefined) {
       await syncStageTodoLabels(client, requirementId, renames, nextStages, deleted);
+    }
+    if (renames.length > 0) {
+      const folderSync = await syncFoldersForStageChange(
+        client,
+        access.access.projectId,
+        requirementId,
+        renames
+      );
+      if (!folderSync.ok) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ success: false, error: folderSync.error });
+      }
     }
     const updated = await client.query(
       `UPDATE requirements

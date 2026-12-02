@@ -100,6 +100,20 @@ export function mapRequirement(row: any) {
   };
 }
 
+export function mapProjectFolder(row: any) {
+  return {
+    id: row.id,
+    projectId: row.projectId ?? row.project_id,
+    name: row.name,
+    parentType: row.parentType ?? row.parent_type,
+    parentId: row.parentId ?? row.parent_id ?? null,
+    stage: row.stage ?? null,
+    createdBy: row.createdBy ?? row.created_by ?? null,
+    createdAt: toIso(row.createdAt ?? row.created_at),
+    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
 export function mapProjectRepo(row: any) {
   return {
     id: row.id,

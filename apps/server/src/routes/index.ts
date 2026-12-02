@@ -2,6 +2,7 @@ import { Express } from 'express';
 import authRoutes from './auth';
 import projectRoutes from './projects';
 import projectContentRoutes from './projectContent';
+import folderRoutes from './folders';
 import documentRoutes from './documents';
 import versionedDocRoutes from './versionedDocs';
 import requirementRoutes from './requirements';
@@ -13,6 +14,7 @@ export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
   app.use('/api/projects', projectRoutes);
   app.use('/api/projects', projectContentRoutes);
+  app.use('/api/projects', folderRoutes);
   app.use('/api/projects', inboxProjectRouter);
   app.use('/api/subscriptions', subscriptionRouter);
   app.use('/api/notifications', notificationRouter);

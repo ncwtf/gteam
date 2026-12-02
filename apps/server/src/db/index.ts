@@ -303,6 +303,38 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id);
     `);
 
+    // 用户自建文件夹。可挂在项目组、全局文档、需求、阶段或另一文件夹下，并自由嵌套。
+    // 不替代项目组 / 全局文档 / 需求 / 阶段。parent_id 在需求和阶段时是需求 ID，在文件夹时是父文件夹 ID。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS folders (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        parent_type VARCHAR(20) NOT NULL CHECK (parent_type IN ('project', 'global', 'requirement', 'stage', 'folder')),
+        parent_id UUID,
+        stage VARCHAR(255),
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT folders_parent_shape CHECK (
+          (parent_type IN ('project', 'global') AND parent_id IS NULL AND stage IS NULL)
+          OR (parent_type = 'requirement' AND parent_id IS NOT NULL AND stage IS NULL)
+          OR (parent_type = 'stage' AND parent_id IS NOT NULL AND stage IS NOT NULL AND stage <> '')
+          OR (parent_type = 'folder' AND parent_id IS NOT NULL AND stage IS NULL)
+        )
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS folders_name_per_parent
+        ON folders (
+          project_id,
+          parent_type,
+          COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid),
+          COALESCE(stage, ''),
+          name
+        );
+      CREATE INDEX IF NOT EXISTS idx_folders_project_id ON folders(project_id);
+      CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(project_id, parent_type, parent_id);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

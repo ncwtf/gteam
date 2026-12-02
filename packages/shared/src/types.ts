@@ -90,6 +90,27 @@ export interface Project {
   updatedAt: Date;
 }
 
+/**
+ * 用户自建文件夹的父级。
+ * project / global / requirement / stage 是现有目录；folder 表示再套一层用户文件夹。
+ */
+export const FOLDER_PARENT_TYPES = ['project', 'global', 'requirement', 'stage', 'folder'] as const;
+
+export type FolderParentType = (typeof FOLDER_PARENT_TYPES)[number];
+
+/** 项目组里的用户文件夹。不替代项目组、全局文档、需求或阶段。 */
+export interface ProjectFolder {
+  id: string;
+  projectId: string;
+  name: string;
+  parentType: FolderParentType;
+  parentId: string | null;
+  stage: string | null;
+  createdBy: string | null;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+}
+
 /** 项目组下登记的 Git 仓库。只保存名称和地址，不托管源码。 */
 export interface ProjectRepo {
   id: string;
