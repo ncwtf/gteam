@@ -1,5 +1,6 @@
 import { FOLDER_PARENT_TYPES, FolderParentType, normalizeRequirementStages } from '@gteam/shared';
 import { isUuid } from './http';
+import { removeStoredFiles } from './files';
 
 interface Queryable {
   query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;
@@ -136,23 +137,67 @@ export async function syncFoldersForStageChange(
        WHERE project_id = $2 AND parent_type = 'stage' AND parent_id = $3 AND stage = $4`,
       [rename.to, projectId, requirementId, rename.from]
     );
+    const documentClash = await db.query(
+      `SELECT d.title AS name
+       FROM documents d
+       JOIN documents existing
+         ON existing.project_id = d.project_id
+        AND existing.author_id IS NULL
+        AND existing.parent_type = 'stage'
+        AND existing.parent_id = d.parent_id
+        AND existing.parent_stage = $1
+        AND existing.title = d.title
+        AND existing.id <> d.id
+       WHERE d.project_id = $2
+         AND d.author_id IS NULL
+         AND d.parent_type = 'stage'
+         AND d.parent_id = $3
+         AND d.parent_stage = $4
+       LIMIT 1`,
+      [rename.to, projectId, requirementId, rename.from]
+    );
+    if (documentClash.rows.length > 0) {
+      return { ok: false, error: `阶段改名后，文档「${documentClash.rows[0].name}」与现有文档重名` };
+    }
+    await db.query(
+      `UPDATE documents
+       SET parent_stage = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE project_id = $2 AND author_id IS NULL AND parent_type = 'stage' AND parent_id = $3 AND parent_stage = $4`,
+      [rename.to, projectId, requirementId, rename.from]
+    );
   }
   return { ok: true };
 }
 
-/** 删除需求时一并删掉挂在该需求或阶段上的文件夹，以及它们里面嵌套的文件夹。 */
+const DOOMED_FOLDERS = `
+  WITH RECURSIVE doomed AS (
+    SELECT id, project_id
+    FROM folders
+    WHERE parent_id = $1 AND parent_type IN ('requirement', 'stage')
+    UNION ALL
+    SELECT f.id, f.project_id
+    FROM folders f
+    JOIN doomed d ON f.parent_type = 'folder' AND f.parent_id = d.id AND f.project_id = d.project_id
+  )
+`;
+
+/** 删除需求时一并删掉挂在该需求或阶段上的文件夹、嵌套文件夹，以及里面的文档和文件。 */
 export async function deleteFoldersUnderRequirement(db: Queryable, requirementId: string) {
+  const removed = await db.query(
+    `${DOOMED_FOLDERS}
+     DELETE FROM documents
+     WHERE author_id IS NULL
+       AND (
+         (parent_type IN ('requirement', 'stage') AND parent_id = $1)
+         OR (parent_type = 'folder' AND parent_id IN (SELECT id FROM doomed))
+       )
+     RETURNING storage_path`,
+    [requirementId]
+  );
   await db.query(
-    `WITH RECURSIVE doomed AS (
-       SELECT id, project_id
-       FROM folders
-       WHERE parent_id = $1 AND parent_type IN ('requirement', 'stage')
-       UNION ALL
-       SELECT f.id, f.project_id
-       FROM folders f
-       JOIN doomed d ON f.parent_type = 'folder' AND f.parent_id = d.id AND f.project_id = d.project_id
-     )
+    `${DOOMED_FOLDERS}
      DELETE FROM folders WHERE id IN (SELECT id FROM doomed)`,
     [requirementId]
   );
+  await removeStoredFiles(removed.rows.map((row) => row.storage_path));
 }

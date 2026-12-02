@@ -123,7 +123,7 @@ router.post('/:projectId/folders', async (req, res) => {
   }
 });
 
-// 只删除空文件夹。里面还有子文件夹时拒绝，调用方要先移走或删掉内容。
+// 只删除空文件夹。里面还有子文件夹或文档时拒绝，调用方要先移走或删掉内容。
 router.delete('/:projectId/folders/:folderId', async (req, res) => {
   try {
     const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
@@ -148,6 +148,16 @@ router.delete('/:projectId/folders/:folderId', async (req, res) => {
       [access.access.projectId, folderId]
     );
     if (children.rows.length > 0) {
+      return res.status(409).json({ success: false, error: '文件夹不为空，请先移走或删除其中的内容' });
+    }
+
+    const documents = await query(
+      `SELECT id FROM documents
+       WHERE project_id = $1 AND author_id IS NULL AND parent_type = 'folder' AND parent_id = $2
+       LIMIT 1`,
+      [access.access.projectId, folderId]
+    );
+    if (documents.rows.length > 0) {
       return res.status(409).json({ success: false, error: '文件夹不为空，请先移走或删除其中的内容' });
     }
 

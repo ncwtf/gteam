@@ -159,6 +159,20 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
           const name = blockingFolder.rows[0].stage;
           return res.status(409).json({ success: false, error: `阶段「${name}」下还有文件夹，请先删除` });
         }
+        const blockingDocument = await query(
+          `SELECT parent_stage AS stage FROM documents
+           WHERE project_id = $1
+             AND author_id IS NULL
+             AND parent_type = 'stage'
+             AND parent_id = $2
+             AND parent_stage = ANY($3::text[])
+           LIMIT 1`,
+          [access.access.projectId, requirementId, plan.change.deleted]
+        );
+        if (blockingDocument.rows.length > 0) {
+          const name = blockingDocument.rows[0].stage;
+          return res.status(409).json({ success: false, error: `阶段「${name}」下还有文档，请先删除` });
+        }
       }
       nextStages = plan.change.next;
       renames = plan.change.renames;

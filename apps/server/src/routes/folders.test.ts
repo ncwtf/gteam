@@ -37,7 +37,8 @@ const db = {
   projects: [] as Row[],
   members: [] as Row[],
   requirements: [] as Row[],
-  folders: [] as Row[]
+  folders: [] as Row[],
+  documents: [] as Row[]
 };
 
 let clock = 0;
@@ -62,6 +63,7 @@ function resetDb() {
   ];
   db.requirements = [];
   db.folders = [];
+  db.documents = [];
 }
 
 function byListing(a: Row, b: Row) {
@@ -92,6 +94,7 @@ async function interpret(sql: string, params: any[] = []) {
       db.members = restored.members;
       db.requirements = restored.requirements;
       db.folders = restored.folders;
+      db.documents = restored.documents || [];
     }
     snapshot = null;
     return { rows: [] };
@@ -187,8 +190,14 @@ async function interpret(sql: string, params: any[] = []) {
         }
       }
     }
+    const removedFiles = db.documents.filter((doc) => {
+      if (doc.author_id) return false;
+      if ((doc.parent_type === 'requirement' || doc.parent_type === 'stage') && doc.parent_id === requirementId) return true;
+      return doc.parent_type === 'folder' && doc.parent_id && doomed.has(doc.parent_id);
+    });
+    db.documents = db.documents.filter((doc) => !removedFiles.includes(doc));
     db.folders = db.folders.filter((folder) => !doomed.has(folder.id));
-    return { rows: [] };
+    return { rows: removedFiles.map((doc) => ({ storage_path: doc.storage_path ?? null })) };
   }
   if (text.includes('JOIN folders existing')) {
     const [toStage, projectId, requirementId, fromStage] = params;
@@ -303,6 +312,38 @@ async function interpret(sql: string, params: any[] = []) {
     || text.includes('SELECT DISTINCT d.stage')
   ) {
     return { rows: [] };
+  }
+
+  if (text.includes('JOIN documents existing') && text.includes('parent_stage')) {
+    return { rows: [] };
+  }
+  if (text.startsWith('UPDATE documents') && text.includes('parent_stage')) {
+    const [toStage, projectId, requirementId, fromStage] = params;
+    for (const doc of db.documents) {
+      if (
+        doc.project_id === projectId
+        && doc.author_id == null
+        && doc.parent_type === 'stage'
+        && doc.parent_id === requirementId
+        && doc.parent_stage === fromStage
+      ) {
+        doc.parent_stage = toStage;
+        doc.updated_at = stamp();
+      }
+    }
+    return { rows: [] };
+  }
+  if (text.includes('parent_stage') && text.includes('FROM documents')) {
+    return { rows: [] };
+  }
+  if (text.includes('SELECT id FROM documents') && text.includes("parent_type = 'folder'")) {
+    const hit = db.documents.find((doc) => (
+      doc.project_id === params[0]
+      && doc.author_id == null
+      && doc.parent_type === 'folder'
+      && doc.parent_id === params[1]
+    ));
+    return { rows: hit ? [{ id: hit.id }] : [] };
   }
 
   throw new Error(`未模拟的 SQL: ${text}`);

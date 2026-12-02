@@ -335,6 +335,51 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(project_id, parent_type, parent_id);
     `);
 
+    // 图书馆文档（author_id 为空）可以挂到用户文件夹或其他现有父级。
+    // kind=text 仍把正文放在 content；kind=file 的字节在数据目录，不进这张表。
+    // parent_stage 与版本化文档的 stage 分开，避免阶段改名时互相覆盖。
+    await client.query(`
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'text';
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_type VARCHAR(20);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_id UUID;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS parent_stage VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS file_name VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS mime_type VARCHAR(255);
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS file_size BIGINT;
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS storage_path TEXT;
+      CREATE INDEX IF NOT EXISTS idx_documents_parent ON documents(project_id, parent_type, parent_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS documents_title_per_parent
+        ON documents (
+          project_id,
+          parent_type,
+          COALESCE(parent_id, '00000000-0000-0000-0000-000000000000'::uuid),
+          COALESCE(parent_stage, ''),
+          title
+        )
+        WHERE author_id IS NULL AND parent_type IS NOT NULL;
+    `);
+
+    await client.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_kind_check') THEN
+          ALTER TABLE documents ADD CONSTRAINT documents_kind_check CHECK (
+            (kind = 'text' AND file_name IS NULL AND mime_type IS NULL AND file_size IS NULL AND storage_path IS NULL)
+            OR (kind = 'file' AND file_name IS NOT NULL AND mime_type IS NOT NULL AND file_size IS NOT NULL AND storage_path IS NOT NULL AND file_size >= 0)
+          );
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'documents_parent_shape') THEN
+          ALTER TABLE documents ADD CONSTRAINT documents_parent_shape CHECK (
+            (parent_type IS NULL AND parent_id IS NULL AND parent_stage IS NULL)
+            OR (parent_type IN ('project', 'global') AND parent_id IS NULL AND parent_stage IS NULL)
+            OR (parent_type = 'requirement' AND parent_id IS NOT NULL AND parent_stage IS NULL)
+            OR (parent_type = 'stage' AND parent_id IS NOT NULL AND parent_stage IS NOT NULL AND parent_stage <> '')
+            OR (parent_type = 'folder' AND parent_id IS NOT NULL AND parent_stage IS NULL)
+          );
+        END IF;
+      END $$;
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

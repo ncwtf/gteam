@@ -37,3 +37,6 @@ apps/desktop/src-tauri/.mcp-cache/
 # Temp
 tmp/
 temp/
+
+# 服务器上传的文件字节。数据库仍在 Postgres，这里只是内容目录。
+data/

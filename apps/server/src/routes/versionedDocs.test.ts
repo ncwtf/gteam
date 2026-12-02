@@ -535,7 +535,7 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: [] };
   }
 
-  if (text.includes('folders')) return { rows: [] };
+  if (text.includes('folders') || text.includes('parent_stage')) return { rows: [] };
 
   throw new Error(`未模拟的 SQL: ${text}`);
 }

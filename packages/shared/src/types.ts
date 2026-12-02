@@ -140,6 +140,17 @@ export enum DocumentPartition {
   Collaborative = 'collaborative'
 }
 
+/** text 的正文在 content；file 的 content 为空，字节走下载接口。旧数据缺省视为 text。 */
+export const DOCUMENT_KINDS = ['text', 'file'] as const;
+
+export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
+
+/**
+ * 单个上传文件的硬上限（100MB）。
+ * 服务端可用环境变量 GTEAM_UPLOAD_MAX_BYTES 把实际上限调低，但不能超过该值。
+ */
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
 export interface DocumentMetadata {
   projectId: string;
   ownerId: string;
@@ -153,12 +164,26 @@ export interface Document {
   id: string;
   projectId: string;
   title: string;
-  content: string; // Markdown with front-matter
+  content: string; // Markdown with front-matter。kind=file 时为空字符串。
   partition: DocumentPartition;
   ownerId: string;
   metadata: DocumentMetadata;
   createdAt: Date;
   updatedAt: Date;
+  /** 缺省视为 text，兼容旧客户端和旧数据。 */
+  kind?: DocumentKind;
+  /** 未放入目录时为 null。folder 表示用户文件夹，其余与文件夹父级相同。 */
+  parentType?: FolderParentType | null;
+  parentId?: string | null;
+  /** 仅 parentType=stage 时有阶段名。 */
+  stage?: string | null;
+  /** kind=file 时的原始或生成文件名。 */
+  fileName?: string | null;
+  mimeType?: string | null;
+  /** 文件字节数。文本为 null。 */
+  size?: number | null;
+  /** 下载原始字节的路径，例如 /api/documents/:id/content。需要登录。 */
+  contentUrl?: string;
 }
 
 // ============ 需求 ============

@@ -70,8 +70,11 @@ export function mapProject(row: any) {
 }
 
 export function mapDocument(row: any) {
+  const id = row.id;
+  const kind = row.kind === 'file' ? 'file' : 'text';
+  const rawSize = row.file_size ?? row.fileSize ?? row.size;
   return {
-    id: row.id,
+    id,
     projectId: row.projectId ?? row.project_id,
     title: row.title,
     content: row.content ?? '',
@@ -79,7 +82,15 @@ export function mapDocument(row: any) {
     ownerId: row.ownerId ?? row.owner_id,
     metadata: parseJson(row.metadata),
     createdAt: toIso(row.createdAt ?? row.created_at),
-    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+    updatedAt: toIso(row.updatedAt ?? row.updated_at),
+    kind,
+    parentType: row.parentType ?? row.parent_type ?? null,
+    parentId: row.parentId ?? row.parent_id ?? null,
+    stage: row.parentStage ?? row.parent_stage ?? null,
+    fileName: row.fileName ?? row.file_name ?? null,
+    mimeType: row.mimeType ?? row.mime_type ?? null,
+    size: rawSize == null || rawSize === '' ? null : Number(rawSize),
+    contentUrl: `/api/documents/${id}/content`
   };
 }
 
