@@ -60,13 +60,14 @@ interface ContextMenuState {
 interface TreeNode {
   id: string;
   label: string;
-  type: 'project' | 'global' | 'requirement' | 'stage';
+  type: 'project' | 'global' | 'requirement' | 'stage' | 'folder';
   expanded: boolean;
   children: TreeNode[];
   projectId: string;
   projectName: string;
   requirementData?: Requirement;
   stageName?: string;
+  folderData?: ProjectFolder;
 }
 
 function formatTime(dateStr: Date | string | null): string {
@@ -326,6 +327,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     setTreeNodes(updateNodes(treeNodes));
   };
 
+  const buildFolderTreeNodes = (parentType: string, parentId: string | null, stage: string | null, projectId: string, projectName: string): TreeNode[] => {
+    const folders = getFoldersForLocation(parentType, parentId, stage);
+    return folders.map(folder => ({
+      id: `folder-${folder.id}`,
+      label: folder.name,
+      type: 'folder' as const,
+      expanded: false,
+      children: buildFolderTreeNodes('folder', folder.id, null, projectId, projectName),
+      projectId,
+      projectName,
+      folderData: folder
+    }));
+  };
+
   const loadRequirementsForNode = async (node: TreeNode) => {
     try {
       const api = createApiClient(connection);
@@ -333,41 +348,62 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       const reqs = (res.data?.data || []).map(normalizeRequirement);
       setProjectRequirements(prev => ({ ...prev, [node.projectId]: reqs }));
       
-      // Update tree with requirements
+      // Update tree with requirements and folders
       const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
         return nodes.map(n => {
           if (n.id === node.id) {
+            // Build global node with its user folders
+            const globalFolders = buildFolderTreeNodes('global', node.projectId, null, node.projectId, node.projectName);
+            
             const children: TreeNode[] = [
               {
                 id: `global-${node.projectId}`,
                 label: '全局文档',
                 type: 'global',
                 expanded: false,
-                children: [],
+                children: globalFolders,
                 projectId: node.projectId,
                 projectName: node.projectName
               },
-              ...reqs.map((req: Requirement) => ({
-                id: `req-${node.projectId}-${req.id}`,
-                label: req.title,
-                type: 'requirement' as const,
-                expanded: false,
-                children: req.stages.map((stage: RequirementStage) => ({
-                  id: `stage-${node.projectId}-${req.id}-${stage.name}`,
-                  label: stage.name,
-                  type: 'stage' as const,
+              ...reqs.map((req: Requirement) => {
+                // Build requirement folders
+                const reqFolders = buildFolderTreeNodes('requirement', req.id, null, node.projectId, node.projectName);
+                
+                return {
+                  id: `req-${node.projectId}-${req.id}`,
+                  label: req.title,
+                  type: 'requirement' as const,
                   expanded: false,
-                  children: [],
+                  children: [
+                    ...req.stages.map((stage: RequirementStage) => {
+                      // Build stage folders
+                      const stageFolders = buildFolderTreeNodes('stage', req.id, stage.name, node.projectId, node.projectName);
+                      
+                      return {
+                        id: `stage-${node.projectId}-${req.id}-${stage.name}`,
+                        label: stage.name,
+                        type: 'stage' as const,
+                        expanded: false,
+                        children: stageFolders,
+                        projectId: node.projectId,
+                        projectName: node.projectName,
+                        requirementData: req,
+                        stageName: stage.name
+                      };
+                    }),
+                    ...reqFolders
+                  ],
                   projectId: node.projectId,
                   projectName: node.projectName,
-                  requirementData: req,
-                  stageName: stage.name
-                })),
-                projectId: node.projectId,
-                projectName: node.projectName,
-                requirementData: req
-              }))
+                  requirementData: req
+                };
+              })
             ];
+            
+            // Add project-level folders
+            const projectFolders = buildFolderTreeNodes('project', null, null, node.projectId, node.projectName);
+            children.push(...projectFolders);
+            
             return { ...n, children };
           }
           if (n.children.length > 0) {
@@ -414,6 +450,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         projectName: node.projectName,
         requirement: node.requirementData!,
         stageName: node.stageName!
+      });
+    } else if (node.type === 'folder') {
+      setCurrentLocation({
+        type: 'folder',
+        projectId: node.projectId,
+        projectName: node.projectName,
+        folder: node.folderData!
       });
     }
   };
@@ -897,6 +940,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         requirement: node.requirementData!,
         stageName: node.stageName!
       };
+    } else if (node.type === 'folder') {
+      location = {
+        type: 'folder',
+        projectId: node.projectId,
+        projectName: node.projectName,
+        folder: node.folderData!
+      };
     }
     
     setContextMenu({
@@ -919,9 +969,25 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         const api = createApiClient(connection);
         await api.delete(`/api/projects/${folder.projectId}/folders/${folder.id}`);
         
-        // Reload folders
+        // If we're currently viewing this folder, navigate to parent or project
+        if (currentLocation && currentLocation.type === 'folder' && currentLocation.folder.id === folder.id) {
+          // Navigate to project root to avoid showing deleted folder
+          setCurrentLocation({
+            type: 'project',
+            projectId: folder.projectId,
+            projectName: currentLocation.projectName
+          });
+        }
+        
+        // Reload folders and refresh tree
         if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
           await loadProjectLocation(currentLocation);
+          
+          // Find and refresh the project node in the tree to update folder structure
+          const projectNode = treeNodes.find(n => n.projectId === folder.projectId);
+          if (projectNode && projectNode.expanded) {
+            await loadRequirementsForNode(projectNode);
+          }
         }
       } catch (err) {
         setError(getApiErrorMessage(err, '删除文件夹失败'));
@@ -1079,6 +1145,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       // Reload folders
       await loadProjectLocation(location);
       
+      // Find and refresh the project node in the tree to update folder structure
+      const projectNode = treeNodes.find(n => n.projectId === location.projectId);
+      if (projectNode && projectNode.expanded) {
+        await loadRequirementsForNode(projectNode);
+      }
+      
       // If we're currently viewing a different location, also navigate to the target
       if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
         setCurrentLocation(location);
@@ -1163,10 +1235,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             setContextMenu(null);
             void handleNew(loc);
           },
-          disabled: !contextMenu.location || (
-            contextMenu.location.type !== 'global' &&
-            contextMenu.location.type !== 'requirement' &&
-            contextMenu.location.type !== 'stage'
+          disabled: !contextMenu.location || !(
+            contextMenu.location.type === 'global' ||
+            contextMenu.location.type === 'requirement' ||
+            contextMenu.location.type === 'stage'
           )
         },
         {
@@ -1511,6 +1583,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     if (node.type === 'global') return '📁';
     if (node.type === 'requirement') return '📁';
     if (node.type === 'stage') return '📁';
+    if (node.type === 'folder') return '📁';
     return '📄';
   }
 
@@ -1520,7 +1593,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       ((node.type === 'project' && currentLocation.type === 'project' && currentLocation.projectId === node.projectId) ||
        (node.type === 'global' && currentLocation.type === 'global' && currentLocation.projectId === node.projectId) ||
        (node.type === 'requirement' && currentLocation.type === 'requirement' && currentLocation.requirement?.id === node.requirementData?.id) ||
-       (node.type === 'stage' && currentLocation.type === 'stage' && currentLocation.requirement?.id === node.requirementData?.id && currentLocation.stageName === node.stageName));
+       (node.type === 'stage' && currentLocation.type === 'stage' && currentLocation.requirement?.id === node.requirementData?.id && currentLocation.stageName === node.stageName) ||
+       (node.type === 'folder' && currentLocation.type === 'folder' && currentLocation.folder?.id === node.folderData?.id));
     
     return (
       <div key={node.id} className="tree-node-container">
