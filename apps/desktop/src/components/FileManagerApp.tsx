@@ -19,6 +19,7 @@ import { reloadProjects } from '../lib/teamData';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
+import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
 import ReconnectPrompt from './ReconnectPrompt';
 import CreateProjectModal from './CreateProjectModal';
@@ -452,12 +453,33 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
+  const expandNode = (node: TreeNode) => {
+    if (node.expanded) return;
+    setTreeNodes(prev => {
+      const updateNodes = (nodes: TreeNode[]): TreeNode[] => {
+        return nodes.map(current => {
+          if (current.id === node.id) {
+            return { ...current, expanded: true };
+          }
+          if (current.children.length > 0) {
+            return { ...current, children: updateNodes(current.children) };
+          }
+          return current;
+        });
+      };
+      return updateNodes(prev);
+    });
+    if (node.type === 'project') {
+      void loadRequirementsForNode(node);
+    }
+  };
+
   const selectNode = (node: TreeNode) => {
     setTopView('files');
+    // Row click selects and expands. It does not collapse an open directory.
+    expandNode(node);
     
-    // For project nodes, toggle expand/collapse on click
     if (node.type === 'project') {
-      toggleNode(node);
       setCurrentLocation({
         type: 'project',
         projectId: node.projectId,
@@ -1271,9 +1293,11 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         {
           label: node.type === 'project' && !node.expanded ? '展开' : node.expanded ? '收起' : '打开',
           onClick: () => {
-            // For project nodes, selectNode already calls toggleNode
-            // For other nodes, just select them
-            selectNode(node);
+            if (node.expanded) {
+              toggleNode(node);
+            } else {
+              selectNode(node);
+            }
             setContextMenu(null);
           }
         },
@@ -1562,101 +1586,42 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     return 'text';
   }
 
-  function getFileIcon(item: FileItem): string {
-    // Folders get a folder icon
+  function getFileIconKind(item: FileItem): FileIconKind {
     if (item.itemType === 'folder') {
-      return '📁';
+      return 'folder';
     }
-    
-    // Extract extension from filename - only if it's a known type
+
     const filename = item.name;
     const parts = filename.split('.');
     const possibleExt = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-    
-    // Define all known extensions
     const knownExtensions = [
-      // Images
       'jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico',
-      // Office
       'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-      // PDF
       'pdf',
-      // Text
       'txt', 'log', 'csv',
-      // Code
       'js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php',
-      // Config
       'json', 'yaml', 'yml', 'xml', 'toml',
-      // Archives
       'zip', 'tar', 'gz', '7z', 'rar',
-      // Markdown
+      'mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv',
       'md'
     ];
-    
-    // Only treat as extension if it's a known type
     const ext = knownExtensions.includes(possibleExt) ? possibleExt : '';
-    
-    // No extension or .md = treat as Markdown
-    if (!ext || ext === 'md') {
-      return '📝';
-    }
-    
-    // Images
-    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) {
-      return '🖼️';
-    }
-    
-    // Office documents
-    if (['doc', 'docx'].includes(ext)) {
-      return '📄';
-    }
-    if (['xls', 'xlsx'].includes(ext)) {
-      return '📊';
-    }
-    if (['ppt', 'pptx'].includes(ext)) {
-      return '📈';  // Different from Excel
-    }
-    
-    // PDFs
-    if (ext === 'pdf') {
-      return '📕';
-    }
-    
-    // Text files
-    if (['txt', 'log', 'csv'].includes(ext)) {
-      return '📄';
-    }
-    
-    // Code files
-    if (['js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php'].includes(ext)) {
-      return '💻';
-    }
-    
-    // JSON/YAML/XML
-    if (['json', 'yaml', 'yml', 'xml', 'toml'].includes(ext)) {
-      return '⚙️';
-    }
-    
-    // Archives
-    if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) {
-      return '📦';
-    }
-    
-    // Default for unknown types
-    return '📄';
-  }
 
-  function getTreeNodeIcon(node: TreeNode): string {
-    if (node.type === 'project') return '📁';
-    if (node.type === 'global') return '📁';
-    if (node.type === 'requirement') return '📁';
-    if (node.type === 'stage') return '📁';
-    if (node.type === 'folder') return '📁';
-    return '📄';
+    if (!ext || ext === 'md') return 'markdown';
+    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) return 'image';
+    if (['doc', 'docx'].includes(ext)) return 'word';
+    if (['xls', 'xlsx'].includes(ext)) return 'excel';
+    if (['ppt', 'pptx'].includes(ext)) return 'ppt';
+    if (ext === 'pdf') return 'pdf';
+    if (['txt', 'log', 'csv'].includes(ext)) return 'text';
+    if (['js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php'].includes(ext)) return 'code';
+    if (['json', 'yaml', 'yml', 'xml', 'toml'].includes(ext)) return 'config';
+    if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) return 'archive';
+    if (['mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv'].includes(ext)) return 'video';
+    return 'unknown';
   }
 
   const renderTreeNode = (node: TreeNode, depth: number = 0): JSX.Element => {
-    const hasChildren = node.children.length > 0 || node.type === 'project';
     const isSelected = currentLocation &&
       ((node.type === 'project' && currentLocation.type === 'project' && currentLocation.projectId === node.projectId) ||
        (node.type === 'global' && currentLocation.type === 'global' && currentLocation.projectId === node.projectId) ||
@@ -1672,19 +1637,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           onClick={() => selectNode(node)}
           onContextMenu={(e) => handleTreeNodeContextMenu(e, node)}
         >
-          {hasChildren && (
-            <span
-              className="tree-disclosure"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleNode(node);
-              }}
-            >
-              {node.expanded ? '▾' : '▸'}
-            </span>
-          )}
-          {!hasChildren && <span className="tree-disclosure tree-disclosure-spacer"></span>}
-          <span className="tree-icon">{getTreeNodeIcon(node)}</span>
+          <span
+            className="tree-disclosure"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleNode(node);
+            }}
+          >
+            {node.expanded ? '▾' : '▸'}
+          </span>
+          <span className="tree-icon"><FileTypeIcon kind="folder" /></span>
           <span className="tree-label">{node.label}</span>
         </div>
         {node.expanded && node.children.map(child => renderTreeNode(child, depth + 1))}
@@ -1865,8 +1827,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     />
                   ) : (
                     <>
-                      <span className="file-icon-simple">{getFileIcon(file)}</span>
-                      {file.name}
+                      <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
+                      <span className="file-row-label">{file.name}</span>
                     </>
                   )}
                 </div>

@@ -829,9 +829,12 @@ body {
   display: grid;
   grid-template-columns: 2fr 1fr 1fr 1fr;
   gap: 8px;
-  padding: 5px 16px;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 16px;
   cursor: pointer;
   font-size: 13px;
+  line-height: 20px;
   transition: background-color 0.1s;
 }
 
@@ -848,9 +851,52 @@ body {
 .file-manager-file-col-kind,
 .file-manager-file-col-modified,
 .file-manager-file-col-author {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  line-height: 20px;
+}
+
+.file-manager-file-col-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.file-manager-file-col-name .file-icon-simple {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  background: none;
+  border-radius: 0;
+  line-height: 0;
+  overflow: hidden;
+}
+
+.file-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 20px;
+}
+
+.file-type-svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .file-manager-empty {
@@ -1191,9 +1237,12 @@ body {
 .tree-node {
   display: flex;
   align-items: center;
-  padding: 5px 8px;
+  gap: 6px;
+  min-height: 26px;
+  padding: 3px 8px;
   cursor: pointer;
   font-size: 13px;
+  line-height: 20px;
   transition: background-color 0.1s;
 }
 
@@ -1210,10 +1259,11 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 16px;
   width: 16px;
   height: 16px;
-  margin-right: 4px;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 16px;
   cursor: pointer;
   user-select: none;
 }
@@ -1223,15 +1273,24 @@ body {
 }
 
 .tree-icon {
-  margin-right: 4px;
-  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  line-height: 0;
+  overflow: hidden;
 }
 
 .tree-label {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  line-height: 20px;
 }
 
 .file-manager-list {
