@@ -1442,10 +1442,24 @@ body {
 
 .transfer-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(72px, auto);
+  grid-template-columns: minmax(0, 1fr) minmax(72px, auto) auto;
   gap: 8px;
   align-items: center;
   padding: 2px 12px 6px;
+}
+
+.transfer-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.transfer-actions button {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
 }
 
 .transfer-row.error {

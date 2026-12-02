@@ -167,7 +167,7 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
                   setError('');
                   void fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
                     setDownloadPercent(transferPercent(progress));
-                  })
+                  }, { size: typeof document.size === 'number' ? document.size : undefined })
                     .then((blob) => saveBlob(blob, document.fileName || document.title || 'file'))
                     .catch((err) => setError(getApiErrorMessage(err, '下载失败')))
                     .finally(() => setDownloading(false));

@@ -685,7 +685,7 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
       try {
         const blob = await fetchDocumentBytes(connection, document.id, undefined, (progress) => {
           if (!cancelled) setLoadPercent(transferPercent(progress));
-        });
+        }, { size: typeof document.size === 'number' ? document.size : undefined });
         if (cancelled) return;
         if (kind === 'text') {
           setText(await blob.text());
@@ -716,7 +716,7 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
     try {
       const blob = await fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
         setSavePercent(transferPercent(progress));
-      });
+      }, { size: typeof document.size === 'number' ? document.size : undefined });
       saveBlob(blob, document.fileName || document.title || 'file');
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载失败');

@@ -20,10 +20,14 @@ import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeS
 import { reloadProjects } from '../lib/teamData';
 import {
   LibraryParent,
+  cancelUploadSession,
   filesFromDataTransfer,
   libraryListPath,
+  rejectUploadLocally,
   transferPercent,
-  uploadLibraryFile
+  uploadLibraryFile,
+  uploadLibrarySession,
+  usesUploadSession
 } from '../lib/libraryFiles';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
@@ -232,11 +236,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [transfers, setTransfers] = useState<Array<{
     id: string;
     name: string;
-    status: 'queued' | 'active' | 'done' | 'error';
+    status: 'queued' | 'active' | 'done' | 'error' | 'cancelled';
     loaded: number;
     total?: number;
     error?: string;
+    sessionId?: string;
+    resumable?: boolean;
   }>>([]);
+  const uploadJobs = useRef(new Map<string, {
+    file: File;
+    projectId: string;
+    parent: LibraryParent;
+    location: Location;
+    sessionId?: string;
+  }>());
+  const uploadAborts = useRef(new Map<string, AbortController>());
+  const cancelledTransfers = useRef(new Set<string>());
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -1759,24 +1774,77 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       const file = incoming[index];
       const id = rows[index].id;
       const label = file.name || '未命名文件';
+      if (cancelledTransfers.current.has(id)) {
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
+        )));
+        continue;
+      }
+      const rejected = rejectUploadLocally(file);
+      if (rejected) {
+        errors.push(rejected);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'error', error: rejected } : item
+        )));
+        continue;
+      }
+      uploadJobs.current.set(id, { file, projectId: location.projectId, parent, location });
+      const controller = new AbortController();
+      uploadAborts.current.set(id, controller);
+      if (cancelledTransfers.current.has(id)) {
+        controller.abort();
+        uploadJobs.current.delete(id);
+        uploadAborts.current.delete(id);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
+        )));
+        continue;
+      }
       setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'active' } : item)));
       try {
-        await uploadLibraryFile(connection, file, location.projectId, parent, (progress) => {
+        const onProgress = (progress: { loaded: number; total?: number }) => {
           setTransfers((prev) => prev.map((item) => (
             item.id === id
               ? { ...item, status: 'active', loaded: progress.loaded, total: progress.total ?? item.total }
               : item
           )));
-        });
+        };
+        if (usesUploadSession(file)) {
+          await uploadLibrarySession(connection, file, location.projectId, parent, {
+            signal: controller.signal,
+            onProgress,
+            onSession: (sessionId) => {
+              const job = uploadJobs.current.get(id);
+              if (job) job.sessionId = sessionId;
+              setTransfers((prev) => prev.map((item) => (
+                item.id === id ? { ...item, sessionId, resumable: true } : item
+              )));
+            }
+          });
+        } else {
+          await uploadLibraryFile(connection, file, location.projectId, parent, onProgress, controller.signal);
+        }
+        uploadJobs.current.delete(id);
+        uploadAborts.current.delete(id);
         setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded } : item
+          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded, resumable: false } : item
         )));
       } catch (err) {
         const message = err instanceof Error ? err.message : '上传失败';
+        uploadAborts.current.delete(id);
+        if (message === '已取消') {
+          uploadJobs.current.delete(id);
+          setTransfers((prev) => prev.map((item) => (
+            item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
+          )));
+          continue;
+        }
         const detail = message.startsWith(label) ? message : `${label}：${message}`;
         errors.push(detail);
+        const resumable = Boolean(uploadJobs.current.get(id)?.sessionId);
+        if (!resumable) uploadJobs.current.delete(id);
         setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'error', error: detail } : item
+          item.id === id ? { ...item, status: 'error', error: detail, resumable } : item
         )));
       }
     }
@@ -1784,6 +1852,67 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       await loadLocation(location);
     }
     if (errors.length > 0) setError(errors.join('；'));
+  };
+
+  const patchTransfer = (id: string, patch: Partial<(typeof transfers)[number]>) => {
+    setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  };
+
+  const cancelTransfer = async (id: string) => {
+    cancelledTransfers.current.add(id);
+    uploadAborts.current.get(id)?.abort();
+    const job = uploadJobs.current.get(id);
+    uploadJobs.current.delete(id);
+    if (job?.sessionId) {
+      try {
+        await cancelUploadSession(connection, job.sessionId);
+      } catch (err) {
+        setError(getApiErrorMessage(err, '取消上传失败'));
+      }
+    }
+    patchTransfer(id, { status: 'cancelled', error: '已取消', resumable: false });
+  };
+
+  const retryTransfer = async (id: string) => {
+    const job = uploadJobs.current.get(id);
+    if (!job) return;
+    const controller = new AbortController();
+    uploadAborts.current.set(id, controller);
+    patchTransfer(id, { status: 'active', error: undefined });
+    try {
+      const onProgress = (progress: { loaded: number; total?: number }) => {
+        patchTransfer(id, { status: 'active', loaded: progress.loaded, total: progress.total, error: undefined });
+      };
+      if (job.sessionId) {
+        await uploadLibrarySession(connection, job.file, job.projectId, job.parent, {
+          sessionId: job.sessionId,
+          signal: controller.signal,
+          onProgress
+        });
+      } else {
+        await uploadLibraryFile(connection, job.file, job.projectId, job.parent, onProgress, controller.signal);
+      }
+      uploadJobs.current.delete(id);
+      uploadAborts.current.delete(id);
+      patchTransfer(id, { status: 'done', resumable: false });
+      if (samePlace(currentLocationRef.current, job.location)) {
+        await loadLocation(job.location);
+      }
+    } catch (err) {
+      uploadAborts.current.delete(id);
+      const message = err instanceof Error ? err.message : '上传失败';
+      if (message === '已取消') {
+        uploadJobs.current.delete(id);
+        patchTransfer(id, { status: 'cancelled', error: '已取消', resumable: false });
+        return;
+      }
+      const label = job.file.name || '未命名文件';
+      const detail = message.startsWith(label) ? message : `${label}：${message}`;
+      const gone = detail.includes('上传会话不存在');
+      if (gone) uploadJobs.current.delete(id);
+      setError(detail);
+      patchTransfer(id, { status: 'error', error: detail, resumable: gone ? false : Boolean(job.sessionId) });
+    }
   };
 
   useEffect(() => {
@@ -2169,7 +2298,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 <span>传输</span>
                 <button
                   type="button"
-                  onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active'))}
+                  onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active' || item.status === 'error'))}
                 >
                   清除已完成
                 </button>
@@ -2180,15 +2309,28 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   ? '等待'
                   : item.status === 'done'
                     ? '完成'
-                    : item.status === 'error'
-                      ? (item.error || '失败')
-                      : percent == null
-                        ? '上传中'
-                        : `${percent}%`;
+                    : item.status === 'cancelled'
+                      ? '已取消'
+                      : item.status === 'error'
+                        ? (item.error || '失败')
+                        : percent == null
+                          ? '上传中'
+                          : `${percent}%`;
                 return (
                   <div key={item.id} className={`transfer-row ${item.status}`}>
                     <span className="transfer-name">{item.name}</span>
                     <span className="transfer-status">{statusText}</span>
+                    <span className="transfer-actions">
+                      {(item.status === 'active' || item.status === 'queued') && (
+                        <button type="button" onClick={() => void cancelTransfer(item.id)}>取消</button>
+                      )}
+                      {item.status === 'error' && item.resumable && (
+                        <button type="button" onClick={() => void retryTransfer(item.id)}>重试</button>
+                      )}
+                      {item.status === 'error' && item.sessionId && (
+                        <button type="button" onClick={() => void cancelTransfer(item.id)}>取消</button>
+                      )}
+                    </span>
                     {item.status === 'active' && percent != null && (
                       <span className="transfer-bar" aria-hidden="true">
                         <span style={{ width: `${percent}%` }} />
