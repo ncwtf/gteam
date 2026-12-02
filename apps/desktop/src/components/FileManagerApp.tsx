@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Issue,
+  Project,
   Requirement,
   RequirementStage,
   StageTodo,
@@ -12,11 +13,13 @@ import {
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
+import { reloadProjects } from '../lib/teamData';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
 import SettingsView from './SettingsView';
 import ReconnectPrompt from './ReconnectPrompt';
+import CreateProjectModal from './CreateProjectModal';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -150,6 +153,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   
   const [renaming, setRenaming] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
+  const [showCreateProject, setShowCreateProject] = useState(false);
   
   // Resizable panes
   const [treeWidth, setTreeWidth] = useState(() => {
@@ -175,6 +179,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }));
     setTreeNodes(nodes);
   }, [projects]);
+  
+  // Handle project creation
+  const handleProjectCreated = async (project: Project) => {
+    // Reload projects to get the new one
+    await reloadProjects(connection);
+    
+    // Select the new project
+    const newLocation: Location = {
+      type: 'project',
+      projectId: project.id,
+      projectName: project.name
+    };
+    setCurrentLocation(newLocation);
+    setLastFileLocation(newLocation);
+    setTopView('files');
+  };
   
   // Handle resizing
   useEffect(() => {
@@ -1027,9 +1047,32 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         {topView === 'files' && (
           <>
             <div className="file-manager-tree" style={{ width: `${treeWidth}px` }}>
-              <div className="tree-header">项目组</div>
+              <div className="tree-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>项目组</span>
+                <button
+                  onClick={() => setShowCreateProject(true)}
+                  className="btn-secondary"
+                  style={{ fontSize: '12px', padding: '4px 8px' }}
+                  title="新建项目组"
+                >
+                  +
+                </button>
+              </div>
               <div className="tree-content">
-                {treeNodes.map(node => renderTreeNode(node))}
+                {treeNodes.length === 0 ? (
+                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
+                    <div style={{ fontSize: '13px', marginBottom: '12px' }}>还没有项目组</div>
+                    <button
+                      onClick={() => setShowCreateProject(true)}
+                      className="btn"
+                      style={{ fontSize: '13px', padding: '6px 12px' }}
+                    >
+                      新建项目组
+                    </button>
+                  </div>
+                ) : (
+                  treeNodes.map(node => renderTreeNode(node))
+                )}
               </div>
             </div>
             <div
@@ -1206,6 +1249,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   }
                 ]
           }
+        />
+      )}
+      
+      {showCreateProject && (
+        <CreateProjectModal
+          connection={connection}
+          onClose={() => setShowCreateProject(false)}
+          onCreated={handleProjectCreated}
         />
       )}
     </div>
