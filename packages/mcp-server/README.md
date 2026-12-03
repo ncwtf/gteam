@@ -76,6 +76,14 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`write_doc`** - 创建/更新文档 (尊重权限)
   - 参数: `projectId`, `title`, `content`, `partition`, `metadata?`, `team?`
 
+- **`create_folder`** - 在项目组中创建文件夹，可指定父级
+  - 参数: `projectId`, `name`, `parentType?`, `parentId?`, `stage?`, `team?`
+  - 调用现有 `POST /api/projects/:projectId/folders`，成功返回 `{ success: true, data }`
+
+- **`upload_file`** - 把本地文件上传到项目组指定目录
+  - 参数: `projectId`, `filePath`, `parentType?`, `parentId?`, `stage?`, `title?`, `fileName?`, `mimeType?`, `partition?`, `metadata?`, `team?`
+  - 不超过 100MB 走现有 `POST /api/documents/upload`；大于 100MB 且不超过 1GB 走现有分片上传会话（5MB 一片，最后一片可以更短）
+
 ### 需求管理
 
 - **`list_requirements`** - 列出需求

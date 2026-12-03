@@ -19,6 +19,13 @@ import {
   repoRoot,
   restErrorMessage
 } from './specTools.js';
+import {
+  createFolder,
+  createFolderTool,
+  toolTextResult,
+  uploadFile,
+  uploadFileTool
+} from './fileTools.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -157,6 +164,12 @@ class GteamMCPServer {
           
           case 'write_doc':
             return await this.writeDoc(args as any);
+
+          case 'create_folder':
+            return await this.createFolder(args as any);
+
+          case 'upload_file':
+            return await this.uploadFile(args as any);
           
           case 'list_requirements':
             return await this.listRequirements(args as any);
@@ -366,6 +379,30 @@ class GteamMCPServer {
             ...teamParam
           },
           required: ['projectId', 'title', 'content', 'partition']
+        }
+      },
+      {
+        name: createFolderTool.name,
+        description: createFolderTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...createFolderTool.inputProperties,
+            ...teamParam
+          },
+          required: [...createFolderTool.required]
+        }
+      },
+      {
+        name: uploadFileTool.name,
+        description: uploadFileTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...uploadFileTool.inputProperties,
+            ...teamParam
+          },
+          required: [...uploadFileTool.required]
         }
       },
       {
@@ -648,6 +685,35 @@ class GteamMCPServer {
         }
       ]
     };
+  }
+
+  private async createFolder(args: {
+    projectId: string;
+    name: string;
+    parentType?: string;
+    parentId?: string;
+    stage?: string;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    return toolTextResult(await createFolder(api, args));
+  }
+
+  private async uploadFile(args: {
+    projectId: string;
+    filePath?: string;
+    parentType?: string;
+    parentId?: string;
+    stage?: string;
+    title?: string;
+    fileName?: string;
+    mimeType?: string;
+    partition?: string;
+    metadata?: unknown;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    return toolTextResult(await uploadFile(api, args));
   }
 
   private async listRequirements(args: { projectId: string; team?: string }) {
