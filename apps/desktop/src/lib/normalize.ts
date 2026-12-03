@@ -51,7 +51,14 @@ export function normalizeProject(raw: any): Project {
   };
 }
 
-export function normalizeDocument(raw: any): Document {
+export type DocumentAuthorFields = {
+  authorName?: string | null;
+  authorEmail?: string | null;
+  ownerName?: string | null;
+};
+
+/** 列表接口目前通常只有 ownerId；若服务端日后带出昵称，这里一并保留。 */
+export function normalizeDocument(raw: any): Document & DocumentAuthorFields {
   return {
     id: String(raw?.id ?? ''),
     projectId: raw?.projectId ?? raw?.project_id,
@@ -69,7 +76,10 @@ export function normalizeDocument(raw: any): Document {
     fileName: raw?.fileName ?? raw?.file_name ?? null,
     mimeType: raw?.mimeType ?? raw?.mime_type ?? null,
     size: raw?.size ?? null,
-    contentUrl: raw?.contentUrl ?? raw?.content_url
+    contentUrl: raw?.contentUrl ?? raw?.content_url,
+    authorName: raw?.authorName ?? raw?.author_name ?? null,
+    authorEmail: raw?.authorEmail ?? raw?.author_email ?? null,
+    ownerName: raw?.ownerName ?? raw?.owner_name ?? null
   };
 }
 

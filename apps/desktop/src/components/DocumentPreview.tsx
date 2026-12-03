@@ -746,7 +746,11 @@ function StoredFilePreview({ document, connection }: { document: Document; conne
       )}
       {kind === 'text' && !loading && <pre className="preview-body">{text}</pre>}
       {(kind === 'office' || kind === 'download') && (
-        <div className="preview-placeholder">此文件请下载后查看。</div>
+        <div className="preview-placeholder">
+          {kind === 'office'
+            ? 'Office 文档暂不支持在应用内预览（需要转码服务），请另存后用本地软件打开。'
+            : '此文件请下载后查看。'}
+        </div>
       )}
       <div className="detail-actions">
         <button type="button" className="btn btn-secondary btn-sm" onClick={() => void save()} disabled={saving}>

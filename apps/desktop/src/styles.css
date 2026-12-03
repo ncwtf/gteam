@@ -1527,3 +1527,81 @@ body {
   min-width: 18px;
   text-align: center;
 }
+
+.file-sync-mark {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: #16a34a;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+}
+
+.file-manager-file-row.selected .file-sync-mark,
+.file-grid-card.selected .file-sync-mark {
+  background: #bbf7d0;
+  color: #166534;
+}
+
+.batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  margin-right: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.batch-actions button {
+  border: 1px solid var(--border-color);
+  background: white;
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.preview-video,
+.preview-pdf {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  margin: 12px 0;
+  background: #000;
+}
+
+.preview-pdf {
+  min-height: 360px;
+  background: #fff;
+  border: 1px solid var(--border-color);
+}
+
+.sync-path-row,
+.role-prompt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-color);
+}
+
+.sync-path-name,
+.role-prompt-name {
+  font-weight: 600;
+}
+
+.sync-path-value {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}

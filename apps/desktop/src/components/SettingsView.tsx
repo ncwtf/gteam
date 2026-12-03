@@ -1,7 +1,7 @@
 import { useState, useEffect, type CSSProperties } from 'react';
 import type { Update } from '@tauri-apps/plugin-updater';
 import { normalizeServerUrl } from '@gteam/shared';
-import { useStore } from '../store';
+import { createApiClient, useStore } from '../store';
 import InviteCard from './InviteCard';
 import GitMonitorPanel from './GitMonitorPanel';
 import {
@@ -22,11 +22,24 @@ import {
   installAndRelaunch,
 } from '../lib/updater';
 import { rememberToken, forgetToken } from '../lib/session';
+import {
+  changeProjectSyncRoot,
+  chooseLocalDirectory,
+  loadSyncRoots,
+  type LocalSyncRoots
+} from '../lib/localSyncUi';
+import { ROLE_PROMPT_ROLES, fetchRoleInitialPrompt } from '../lib/rolePrompts';
 
-function SettingsView() {
+function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: LocalSyncRoots) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
-  const [activeTab, setActiveTab] = useState<'team' | 'ide' | 'git' | 'about'>('team');
+  const [activeTab, setActiveTab] = useState<'team' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
+  const [syncRoots, setSyncRoots] = useState<LocalSyncRoots>({});
+  const [syncMessage, setSyncMessage] = useState('');
+  const [syncMessageOk, setSyncMessageOk] = useState(true);
+  const [syncBusy, setSyncBusy] = useState<string | null>(null);
+  const [promptMessage, setPromptMessage] = useState('');
+  const [promptSource, setPromptSource] = useState('');
   const [ideMessage, setIdeMessage] = useState('');
   const [ideMessageOk, setIdeMessageOk] = useState(true);
   const [ideInspections, setIdeInspections] = useState<IdeInspection[]>([]);
@@ -61,6 +74,14 @@ function SettingsView() {
     if (activeTab !== 'ide') return;
     refreshIdes();
   }, [activeTab, connections, activeConnectionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadSyncRoots().then((roots) => {
+      if (!cancelled) setSyncRoots(roots);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [activeTab, activeConnectionId]);
 
   const showIdeResult = (success: boolean, message: string) => {
     setIdeMessageOk(success);
@@ -157,6 +178,18 @@ function SettingsView() {
           onClick={() => setActiveTab('git')}
         >
           Git 监控
+        </button>
+        <button
+          className={activeTab === 'sync' ? 'btn' : 'btn btn-secondary'}
+          onClick={() => setActiveTab('sync')}
+        >
+          本地同步
+        </button>
+        <button
+          className={activeTab === 'prompts' ? 'btn' : 'btn btn-secondary'}
+          onClick={() => setActiveTab('prompts')}
+        >
+          角色提示词
         </button>
         <button
           className={activeTab === 'about' ? 'btn' : 'btn btn-secondary'}
@@ -440,6 +473,118 @@ function SettingsView() {
       )}
 
       {activeTab === 'git' && <GitMonitorPanel />}
+
+      {activeTab === 'sync' && (
+        <div>
+          {syncMessage && (
+            <div className="card" style={{ marginBottom: '16px', backgroundColor: syncMessageOk ? 'var(--bg-secondary)' : '#fee', color: syncMessageOk ? 'var(--text-primary)' : '#c00' }}>
+              {syncMessage}
+            </div>
+          )}
+          <div className="card">
+            <div className="card-title">项目组本地路径</div>
+            <div className="card-content" style={{ color: 'var(--text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
+              为每个项目组选择一个本地目录。已经同步过的文件会显示绿色对号，右键可以打开对应的本地文件夹。修改路径后，会把原目录里已有的同步文件搬到新位置；如遇同名文件，不会覆盖，而是另存为「来自旧目录」。
+            </div>
+            {!activeConnection ? (
+              <div className="card-content">请先加入或选择一个团队。</div>
+            ) : (teamData[activeConnection.id]?.projects || []).length === 0 ? (
+              <div className="card-content">当前团队还没有项目组。</div>
+            ) : (
+              (teamData[activeConnection.id]?.projects || []).map((project) => (
+                <div key={project.id} className="sync-path-row">
+                  <div>
+                    <div className="sync-path-name">{project.name}</div>
+                    <div className="sync-path-value">{syncRoots[project.id] || '尚未设置本地路径'}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={syncBusy === project.id}
+                    onClick={async () => {
+                      setSyncMessage('');
+                      try {
+                        const selected = await chooseLocalDirectory(`选择「${project.name}」的本地同步目录`);
+                        if (!selected) return;
+                        setSyncBusy(project.id);
+                        const result = await changeProjectSyncRoot(project.id, selected);
+                        setSyncRoots(result.roots);
+                        onSyncRootsChange?.(result.roots);
+                        setSyncMessageOk(true);
+                        if (result.moved) {
+                          setSyncMessage(result.warning ? `已改到新路径，并搬移已有文件。${result.warning}` : '已改到新路径，并把已同步文件搬了过去。');
+                        } else {
+                          setSyncMessage(result.warning || '已保存本地路径。');
+                        }
+                      } catch (error) {
+                        setSyncMessageOk(false);
+                        setSyncMessage(error instanceof Error ? error.message : '设置本地路径失败');
+                      } finally {
+                        setSyncBusy(null);
+                      }
+                    }}
+                  >
+                    {syncBusy === project.id ? '处理中...' : (syncRoots[project.id] ? '修改路径' : '选择路径')}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'prompts' && (
+        <div>
+          {promptMessage && (
+            <div className="card" style={{ marginBottom: '16px', backgroundColor: 'var(--bg-secondary)' }}>
+              {promptMessage}{promptSource ? `（${promptSource}）` : ''}
+            </div>
+          )}
+          <div className="card">
+            <div className="card-title">按角色复制初始提示词</div>
+            <div className="card-content" style={{ color: 'var(--text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
+              复制后可以贴到 Cursor 或其他 AI 工具里，作为该角色的初始约定，包括用 MCP 创建文档和目录、往指定目录上传文件，以及在项目里为 AGENTS.md 建软链接并写入 gitignore 排除。单篇文档仍可在预览里使用「复制 AI 提示词」。
+            </div>
+            {ROLE_PROMPT_ROLES.map((role) => (
+              <div key={role} className="role-prompt-row">
+                <div className="role-prompt-name">{role}</div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={async () => {
+                    const project = activeConnection ? (teamData[activeConnection.id]?.projects || [])[0] : undefined;
+                    let source: 'server' | 'local' = 'local';
+                    let text = '';
+                    if (activeConnection && project) {
+                      const api = createApiClient(activeConnection);
+                      const result = await fetchRoleInitialPrompt(
+                        (path) => api.get(path),
+                        project.id,
+                        role,
+                        { teamName: activeConnection.teamName, projectName: project.name }
+                      );
+                      text = result.text;
+                      source = result.source;
+                    } else {
+                      text = (await fetchRoleInitialPrompt(async () => ({ data: null }), 'local', role)).text;
+                    }
+                    try {
+                      await navigator.clipboard.writeText(text);
+                      setPromptMessage(`已复制「${role}」初始提示词`);
+                      setPromptSource(source === 'server' ? '来自团队接口' : '本地模板');
+                    } catch (error) {
+                      setPromptMessage(error instanceof Error ? error.message : '复制失败');
+                      setPromptSource('');
+                    }
+                  }}
+                >
+                  复制提示词
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {activeTab === 'about' && (
         <div>

@@ -16,14 +16,29 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification } from '../lib/normalize';
+import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
+import { authorLabel, membersByUserId } from '../lib/authorLabel';
+import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
+import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
+import {
+  loadSyncRoots,
+  localFolderToOpen,
+  localItemPath,
+  localPathExists,
+  openLocalFolder,
+  relativeSyncSegments,
+  type LocalSyncRoots,
+  type SyncLocationKind
+} from '../lib/localSyncUi';
 import { reloadProjects } from '../lib/teamData';
 import {
   LibraryParent,
   cancelUploadSession,
   filesFromDataTransfer,
   libraryListPath,
+  fetchDocumentBytes,
   rejectUploadLocally,
+  saveBlob,
   transferPercent,
   uploadLibraryFile,
   uploadLibrarySession,
@@ -159,7 +174,7 @@ function formatTime(dateStr: Date | string | null): string {
 function getDocumentPath(location: Location, fileName?: string): string {
   const parts: string[] = [];
   
-  if (location.type === 'project' || location.type === 'global' || location.type === 'requirement' || location.type === 'stage') {
+  if (location.type === 'project' || location.type === 'global' || location.type === 'requirement' || location.type === 'stage' || location.type === 'folder') {
     parts.push(location.projectName);
     
     if (location.type === 'global') {
@@ -170,6 +185,8 @@ function getDocumentPath(location: Location, fileName?: string): string {
       if (location.type === 'stage') {
         parts.push(location.stageName);
       }
+    } else if (location.type === 'folder') {
+      parts.push(location.folder.name);
     }
   } else if (location.type === 'messages') {
     parts.push('消息');
@@ -186,18 +203,34 @@ function getDocumentPath(location: Location, fileName?: string): string {
   return parts.join(' / ');
 }
 
-function formatAuthor(doc: VersionedDocument, connection: TeamConnection): string {
-  // Prefer authorName/authorEmail from API
-  if (doc.authorName) return doc.authorName;
-  if (doc.authorEmail) return doc.authorEmail;
-  
-  // Fallback: if it's the current user, use connection info
-  if (doc.authorId === connection.userId) {
-    return connection.userName || connection.email || '—';
-  }
-  
-  // Last resort: show placeholder instead of UUID
-  return '—';
+function formatAuthor(
+  doc: VersionedDocument,
+  connection: TeamConnection,
+  members?: Record<string, string>
+): string {
+  return authorLabel({
+    authorName: doc.authorName,
+    authorId: doc.authorId,
+    members,
+    currentUserId: connection.userId,
+    currentUserName: connection.userName
+  });
+}
+
+function isUserFolder(file: FileItem): boolean {
+  return file.itemType === 'folder' && file.id.startsWith('folder-');
+}
+
+function isDeletableFile(file: FileItem): boolean {
+  return file.itemType === 'completed' || file.itemType === 'draft' || file.itemType === 'library' || file.itemType === 'issue' || isUserFolder(file);
+}
+
+function isDownloadableFile(file: FileItem): boolean {
+  return file.itemType === 'library';
+}
+
+function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Record<string, string> {
+  return Object.assign({}, ...maps.filter(Boolean));
 }
 
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
@@ -211,6 +244,11 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const libraryRequestSeq = useRef(0);
   const [lastFileLocation, setLastFileLocation] = useState<Location | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
+  const [projectMembers, setProjectMembers] = useState<Record<string, Record<string, string>>>({});
+  const [syncRoots, setSyncRoots] = useState<LocalSyncRoots>({});
+  const [syncedIds, setSyncedIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings'>('files');
@@ -618,6 +656,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     setLoading(true);
     setError('');
     setSelectedFile(null);
+    setSelectedIds([]);
+    setSelectionAnchor(null);
+    setSyncedIds([]);
     
     try {
       if (location.type === 'messages') {
@@ -639,10 +680,11 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const loadProjectLocation = async (location: Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>) => {
     const api = createApiClient(connection);
     
-    const [requirementRes, todoRes, foldersRes] = await Promise.all([
+    const [requirementRes, todoRes, foldersRes, memberRes] = await Promise.all([
       api.get(`/api/projects/${location.projectId}/requirements`),
       api.get(`/api/projects/${location.projectId}/todos`),
-      api.get(`/api/projects/${location.projectId}/folders`)
+      api.get(`/api/projects/${location.projectId}/folders`),
+      api.get(`/api/projects/${location.projectId}/members`).catch(() => null)
     ]);
     
     if (requirementRes.data?.success === false) throw new Error(requirementRes.data.error);
@@ -651,6 +693,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     
     setTodos((todoRes.data?.data || []).map(normalizeStageTodo));
     setAllFolders(foldersRes.data?.data || []);
+    if (memberRes && memberRes.data?.success !== false) {
+      const names = membersByUserId(memberRes.data?.data || []);
+      setProjectMembers((prev) => ({ ...prev, [location.projectId]: names }));
+    }
     
     await loadDocs(location.projectId, location);
   };
@@ -769,16 +815,26 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const loadAllIssues = async () => {
     const allProjectIssues: Issue[] = [];
+    const memberUpdates: Record<string, Record<string, string>> = {};
     for (const project of projects) {
       try {
         const api = createApiClient(connection);
-        const res = await api.get(`/api/issues?projectId=${project.id}`);
+        const [res, memberRes] = await Promise.all([
+          api.get(`/api/issues?projectId=${project.id}`),
+          api.get(`/api/projects/${project.id}/members`).catch(() => null)
+        ]);
         if (res.data?.success !== false) {
           allProjectIssues.push(...(res.data?.data || []));
+        }
+        if (memberRes && memberRes.data?.success !== false) {
+          memberUpdates[project.id] = membersByUserId(memberRes.data?.data || []);
         }
       } catch {
         // Continue loading other projects
       }
+    }
+    if (Object.keys(memberUpdates).length > 0) {
+      setProjectMembers((prev) => ({ ...prev, ...memberUpdates }));
     }
     setAllIssues(allProjectIssues);
   };
@@ -791,6 +847,35 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       (folder.stage ?? null) === stage
     );
   };
+
+  const namesForProject = (projectId?: string | null): Record<string, string> => {
+    if (projectId && projectMembers[projectId]) return projectMembers[projectId];
+    return mergeMemberMaps(Object.values(projectMembers));
+  };
+
+  const authorFromUserId = (userId: string | null | undefined, projectId?: string | null): string => {
+    return authorLabel({
+      createdBy: userId,
+      members: namesForProject(projectId),
+      currentUserId: connection.userId,
+      currentUserName: connection.userName
+    });
+  };
+
+  const libraryAuthor = (doc: Document & DocumentAuthorFields): string => {
+    return authorLabel({
+      authorName: doc.authorName,
+      ownerName: doc.ownerName,
+      ownerId: doc.ownerId,
+      members: namesForProject(doc.projectId),
+      currentUserId: connection.userId,
+      currentUserName: connection.userName
+    });
+  };
+
+  const currentProjectId = currentLocation && 'projectId' in currentLocation ? currentLocation.projectId : null;
+  const currentMembers = namesForProject(currentProjectId);
+  const currentSyncRoot = currentProjectId ? (syncRoots[currentProjectId] || null) : null;
 
   const getFilesForLocation = (location: Location | null): FileItem[] => {
     if (!location) return [];
@@ -833,7 +918,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: issue.title,
           kind: '问题',
           modified: formatTime(issue.updatedAt),
-          author: '-',
+          author: authorFromUserId(issue.createdBy, issue.projectId),
           data: issue,
           itemType: 'issue'
         });
@@ -844,8 +929,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         id: `global-${location.projectId}`,
         name: '全局文档',
         kind: '文件夹',
-        modified: '-',
-        author: '-',
+        modified: '—',
+        author: '—',
         data: { type: 'global', projectId: location.projectId, projectName: location.projectName },
         itemType: 'folder'
       });
@@ -857,7 +942,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: req.title,
           kind: '需求',
           modified: formatTime(req.updatedAt),
-          author: '-',
+          author: authorFromUserId(req.createdBy, req.projectId),
           data: req,
           itemType: 'folder'
         });
@@ -871,7 +956,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: folder.name,
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
-          author: '-',
+          author: authorFromUserId(folder.createdBy, folder.projectId),
           data: folder,
           itemType: 'folder'
         });
@@ -885,7 +970,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: folder.name,
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
-          author: '-',
+          author: authorFromUserId(folder.createdBy, folder.projectId),
           data: folder,
           itemType: 'folder'
         });
@@ -898,7 +983,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'completed'
         });
@@ -910,7 +995,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'draft'
         });
@@ -937,7 +1022,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: folder.name,
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
-          author: '-',
+          author: authorFromUserId(folder.createdBy, folder.projectId),
           data: folder,
           itemType: 'folder'
         });
@@ -950,7 +1035,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'completed'
         });
@@ -962,7 +1047,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'draft'
         });
@@ -976,7 +1061,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: folder.name,
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
-          author: '-',
+          author: authorFromUserId(folder.createdBy, folder.projectId),
           data: folder,
           itemType: 'folder'
         });
@@ -992,7 +1077,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '已完成',
           modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'completed'
         });
@@ -1007,7 +1092,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.title,
           kind: '草稿',
           modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection),
+          author: formatAuthor(doc, connection, currentMembers),
           data: doc,
           itemType: 'draft'
         });
@@ -1021,7 +1106,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: folder.name,
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
-          author: '-',
+          author: authorFromUserId(folder.createdBy, folder.projectId),
           data: folder,
           itemType: 'folder'
         });
@@ -1035,7 +1120,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           name: doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title,
           kind: doc.kind === 'file' ? '文件' : '文档',
           modified: formatTime(doc.updatedAt),
-          author: '-',
+          author: libraryAuthor(doc),
           data: doc,
           itemType: 'library'
         });
@@ -1049,6 +1134,175 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     if (!searchQuery) return true;
     return file.name.toLowerCase().includes(searchQuery.toLowerCase());
   });
+
+  const selectedFileMap = new Map(filteredFiles.map((file) => [file.id, file]));
+  const selectedFiles = selectedIds.map((id) => selectedFileMap.get(id)).filter((file): file is FileItem => !!file);
+
+  const syncSegmentsFor = (location: Location | null, file?: FileItem | null): string[] | null => {
+    if (!location || !('projectName' in location)) {
+      return null;
+    }
+    let locationType: SyncLocationKind = location.type;
+    let folder = location.type === 'folder' ? location.folder : null;
+    let requirementTitle = location.type === 'requirement' || location.type === 'stage' ? location.requirement.title : undefined;
+    let stageName = location.type === 'stage' ? location.stageName : undefined;
+    let itemName: string | undefined;
+    if (file) {
+      if (isUserFolder(file)) {
+        folder = file.data as ProjectFolder;
+        locationType = 'folder';
+        itemName = undefined;
+      } else if (file.id.startsWith('global-')) {
+        locationType = 'global';
+      } else if (file.kind === '需求') {
+        locationType = 'requirement';
+        requirementTitle = file.name;
+      } else if (file.kind === '阶段') {
+        locationType = 'stage';
+        stageName = file.name;
+        if (location.type === 'requirement') requirementTitle = location.requirement.title;
+      } else if (file.itemType !== 'folder') {
+        itemName = file.name;
+      }
+    }
+    return relativeSyncSegments({
+      projectName: location.projectName,
+      locationType,
+      requirementTitle,
+      stageName,
+      folder,
+      folders: allFolders,
+      itemName
+    });
+  };
+
+  const itemIsFileForSync = (file: FileItem) => file.itemType !== 'folder';
+
+  useEffect(() => {
+    let cancelled = false;
+    loadSyncRoots().then((roots) => {
+      if (!cancelled) setSyncRoots(roots);
+    }).catch(() => {
+      if (!cancelled) setSyncRoots({});
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connection.id]);
+
+  useEffect(() => {
+    const root = currentSyncRoot;
+    if (!root || !currentLocation || currentLocation.type === 'settings') {
+      setSyncedIds([]);
+      return;
+    }
+    let cancelled = false;
+    const files = filteredFiles;
+    (async () => {
+      const found: string[] = [];
+      for (const file of files) {
+        const segments = syncSegmentsFor(currentLocation, file);
+        if (!segments) continue;
+        const path = localItemPath(root, segments);
+        if (await localPathExists(path)) found.push(file.id);
+      }
+      if (!cancelled) setSyncedIds(found);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentSyncRoot, currentLocation, filteredFiles.map((file) => file.id).join('|')]);
+
+  const applySelection = (next: { selectedIds: string[]; anchorId: string | null }, files = filteredFiles) => {
+    setSelectedIds(next.selectedIds);
+    setSelectionAnchor(next.anchorId);
+    const previewId = next.selectedIds.length ? next.selectedIds[next.selectedIds.length - 1] : null;
+    setSelectedFile(files.find((file) => file.id === previewId) || null);
+  };
+
+  const handleFileClick = (file: FileItem, event: React.MouseEvent) => {
+    event.stopPropagation();
+    const next = nextSelection({
+      ids: filteredFiles.map((item) => item.id),
+      current: selectedIds,
+      anchorId: selectionAnchor,
+      targetId: file.id,
+      mode: selectionModeFromEvent(event)
+    });
+    applySelection(next);
+  };
+
+  const handleListBackgroundClick = (event: React.MouseEvent) => {
+    const target = event.target as HTMLElement;
+    if (
+      target.classList.contains('file-manager-file-list-body') ||
+      target.classList.contains('file-grid-body') ||
+      target.classList.contains('file-manager-empty')
+    ) {
+      applySelection({ selectedIds: [], anchorId: null });
+    }
+  };
+
+  const handleOpenLocal = async (file: FileItem | null, location = currentLocation) => {
+    const root = location && 'projectId' in location ? (syncRoots[location.projectId] || null) : currentSyncRoot;
+    if (!root) {
+      setError('请先在设置中选择该项目组的本地同步路径');
+      return;
+    }
+    const segments = syncSegmentsFor(location, file);
+    if (!segments) {
+      setError('无法确定本地路径');
+      return;
+    }
+    try {
+      const folderPath = localFolderToOpen(root, segments, !!(file && itemIsFileForSync(file)));
+      if (!(await localPathExists(folderPath))) {
+        setError('本地还没有这个文件夹，请确认已同步或路径是否正确');
+        return;
+      }
+      await openLocalFolder(folderPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '打开本地文件夹失败');
+    }
+  };
+
+  const handleBatchDelete = async (files: FileItem[]) => {
+    const targets = files.filter(isDeletableFile);
+    if (targets.length === 0) {
+      if (files.some((file) => file.itemType === 'folder')) setError('不支持删除系统文件夹');
+      return;
+    }
+    const errors: string[] = [];
+    for (const file of targets) {
+      try {
+        await handleDelete(file);
+      } catch (err) {
+        errors.push(`${file.name}: ${getApiErrorMessage(err, '删除失败')}`);
+      }
+    }
+    if (errors.length) setError(errors.join('；'));
+  };
+
+  const handleBatchDownload = async (files: FileItem[]) => {
+    const targets = files.filter(isDownloadableFile);
+    if (targets.length === 0) {
+      setError('选中的项目没有可下载的文件');
+      return;
+    }
+    const errors: string[] = [];
+    for (const file of targets) {
+      const doc = file.data as Document;
+      try {
+        const blob = await fetchDocumentBytes(connection, doc.id, 'attachment', undefined, {
+          size: typeof doc.size === 'number' ? doc.size : undefined
+        });
+        saveBlob(blob, doc.fileName || doc.title || file.name);
+      } catch (err) {
+        errors.push(`${file.name}: ${getApiErrorMessage(err, '下载失败')}`);
+      }
+    }
+    if (errors.length) setError(errors.join('；'));
+  };
 
   const handleFileDoubleClick = (file: FileItem) => {
     if (!currentLocation) return;
@@ -1108,6 +1362,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const handleContextMenu = (e: React.MouseEvent, file: FileItem | null) => {
     e.preventDefault();
+    if (file && !selectedIds.includes(file.id)) {
+      applySelection({ selectedIds: [file.id], anchorId: file.id });
+    }
     
     // If right-clicking a folder, derive the location that folder represents
     let contextLocation = currentLocation;
@@ -1199,16 +1456,48 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   };
 
+  const deleteUserFolderCascade = async (folder: ProjectFolder) => {
+    const api = createApiClient(connection);
+    const [foldersRes, docsRes] = await Promise.all([
+      api.get(`/api/projects/${folder.projectId}/folders`),
+      api.get(`/api/documents?projectId=${encodeURIComponent(folder.projectId)}`)
+    ]);
+    if (foldersRes.data?.success === false) throw new Error(foldersRes.data.error || '加载文件夹失败');
+    if (docsRes.data?.success === false) throw new Error(docsRes.data.error || '加载文档失败');
+    const folders = (foldersRes.data?.data || []) as ProjectFolder[];
+    const documents = (Array.isArray(docsRes.data?.data) ? docsRes.data.data : []).map(normalizeDocument);
+    const ops = planFolderCascade(folder, folders, documents);
+    await runFolderCascade(ops, {
+      deleteDocument: async (id) => {
+        const response = await api.delete(`/api/documents/${id}`);
+        if (response.data?.success === false) throw new Error(response.data.error || '删除失败');
+      },
+      deleteFolder: async (projectId, folderId) => {
+        const response = await api.delete(`/api/projects/${projectId}/folders/${folderId}`);
+        if (response.data?.success === false) throw new Error(response.data.error || '删除文件夹失败');
+      }
+    });
+    setAllFolders(folders.filter((item) => !ops.some((op) => op.type === 'folder' && op.folderId === item.id)));
+  };
+
   const handleDelete = async (file: FileItem) => {
     // Handle user-created folder deletion
     if (file.itemType === 'folder' && file.id.startsWith('folder-')) {
       const folder = file.data as ProjectFolder;
-      const confirmed = window.confirm(`确定要删除文件夹「${folder.name}」吗？如果文件夹不为空将无法删除。`);
-      if (!confirmed) return;
-      
       try {
         const api = createApiClient(connection);
-        await api.delete(`/api/projects/${folder.projectId}/folders/${folder.id}`);
+        try {
+          const response = await api.delete(`/api/projects/${folder.projectId}/folders/${folder.id}`);
+          if (response.data?.success === false) {
+            const message = response.data.error || '删除文件夹失败';
+            if (!isFolderNotEmptyError(message) && !message.includes('HTTP 409')) throw new Error(message);
+            await deleteUserFolderCascade(folder);
+          }
+        } catch (err) {
+          const message = getApiErrorMessage(err, '删除文件夹失败');
+          if (!isFolderNotEmptyError(message) && !message.includes('HTTP 409')) throw err;
+          await deleteUserFolderCascade(folder);
+        }
 
         const projectName =
           projects.find(project => project.id === folder.projectId)?.name ||
@@ -1253,8 +1542,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       setError('不支持删除系统文件夹');
       return;
     }
-    
-    if (!confirm(`确认删除「${file.name}」？`)) return;
     
     try {
       const api = createApiClient(connection);
@@ -1527,6 +1814,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           )
         }
       ];
+      const treeProjectId = node.projectId;
+      items.push({
+        label: '打开本地文件夹',
+        onClick: () => {
+          void handleOpenLocal(null, contextMenu.location);
+          setContextMenu(null);
+        },
+        disabled: !syncRoots[treeProjectId]
+      });
       if (node.type === 'folder' && node.id.startsWith('folder-') && node.folderData) {
         const folder = node.folderData;
         items.push({
@@ -1582,8 +1878,25 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           }
         ];
         
-        // Add delete option for user-created folders
-        if (isUserFolder) {
+        menuItems.push({
+          label: '打开本地文件夹',
+          onClick: () => {
+            void handleOpenLocal(item, contextMenu.location || currentLocation);
+            setContextMenu(null);
+          },
+          disabled: !(contextMenu.location && 'projectId' in contextMenu.location && syncRoots[contextMenu.location.projectId])
+        });
+
+        const folderBatch = selectedIds.includes(item.id) ? selectedFiles : [item];
+        if (folderBatch.filter(isDeletableFile).length > 1) {
+          menuItems.push({
+            label: `删除所选（${folderBatch.filter(isDeletableFile).length}）`,
+            onClick: () => {
+              void handleBatchDelete(folderBatch);
+              setContextMenu(null);
+            }
+          });
+        } else if (isUserFolder) {
           menuItems.push({
             label: '删除',
             onClick: () => {
@@ -1597,6 +1910,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       }
       
       // Document context menu
+      const batch = selectedIds.includes(item.id) && selectedFiles.length > 1 ? selectedFiles : [item];
+      const downloadCount = batch.filter(isDownloadableFile).length;
+      const deleteCount = batch.filter(isDeletableFile).length;
       return [
         {
           label: '打开',
@@ -1612,7 +1928,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             setContextMenu(null);
           }
         },
-        ...(item.itemType === 'draft' ? [{
+        {
+          label: '打开本地文件夹',
+          onClick: () => {
+            void handleOpenLocal(item, contextMenu.location || currentLocation);
+            setContextMenu(null);
+          },
+          disabled: !(currentLocation && 'projectId' in currentLocation && syncRoots[currentLocation.projectId])
+        },
+        ...(item.itemType === 'draft' && batch.length === 1 ? [{
           label: '发布为已完成',
           onClick: () => {
             void handlePublishDraft(item);
@@ -1625,11 +1949,21 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           onClick: () => {
             handleRename(item);
             setContextMenu(null);
-          }
-        }, {
-          label: '删除',
+          },
+          disabled: batch.length > 1
+        }] : []),
+        ...(downloadCount ? [{
+          label: downloadCount > 1 ? `下载所选（${downloadCount}）` : '下载',
           onClick: () => {
-            void handleDelete(item);
+            void handleBatchDownload(batch);
+            setContextMenu(null);
+          }
+        }] : []),
+        ...(deleteCount ? [{
+          label: deleteCount > 1 ? `删除所选（${deleteCount}）` : '删除',
+          onClick: () => {
+            if (deleteCount > 1) void handleBatchDelete(batch);
+            else void handleDelete(item);
             setContextMenu(null);
           }
         }] : [])
@@ -2167,6 +2501,24 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         <div
           className={`file-manager-list${dragOver ? ' drag-over' : ''}`}
           tabIndex={0}
+          onClick={handleListBackgroundClick}
+          onKeyDown={(event) => {
+            if (renaming) return;
+            const key = event.key;
+            if ((event.metaKey || event.ctrlKey) && (key === 'a' || key === 'A')) {
+              event.preventDefault();
+              applySelection({
+                selectedIds: filteredFiles.map((file) => file.id),
+                anchorId: filteredFiles[0]?.id || null
+              });
+              return;
+            }
+            if (key === 'Delete' || key === 'Backspace') {
+              if (selectedFiles.length === 0) return;
+              event.preventDefault();
+              void handleBatchDelete(selectedFiles);
+            }
+          }}
           onDragEnter={(event) => {
             if (!currentLocation || !libraryParentOf(currentLocation)) return;
             if (filesFromDataTransfer(event.dataTransfer).length === 0 && !event.dataTransfer.types.includes('Files')) return;
@@ -2193,6 +2545,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             <span className="file-manager-breadcrumb-path">
               {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
             </span>
+            {selectedFiles.length > 1 && (
+              <div className="batch-actions">
+                <span>已选 {selectedFiles.length} 项</span>
+                {selectedFiles.some(isDownloadableFile) && (
+                  <button type="button" onClick={() => void handleBatchDownload(selectedFiles)}>下载</button>
+                )}
+                {selectedFiles.some(isDeletableFile) && (
+                  <button type="button" onClick={() => void handleBatchDelete(selectedFiles)}>删除</button>
+                )}
+              </div>
+            )}
             <div className="pane-view-toggle" role="group" aria-label="中栏视图">
               <button
                 type="button"
@@ -2240,7 +2603,11 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               <div className="file-manager-empty">此位置为空</div>
             )}
             {!loading && filteredFiles.map((file) => {
-              const selected = selectedFile?.id === file.id;
+              const selected = selectedIds.includes(file.id) || selectedFile?.id === file.id;
+              const synced = syncedIds.includes(file.id);
+              const syncMark = synced ? (
+                <span className="file-sync-mark" title="已同步到本地" aria-label="已同步到本地">✓</span>
+              ) : null;
               const nameNode = renaming === file.id ? (
                 <input
                   type="text"
@@ -2264,12 +2631,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   <div
                     key={file.id}
                     className={`file-grid-card${selected ? ' selected' : ''}`}
-                    onClick={() => setSelectedFile(file)}
+                    onClick={(event) => handleFileClick(file, event)}
                     onDoubleClick={() => handleFileDoubleClick(file)}
                     onContextMenu={(e) => handleContextMenu(e, file)}
+                    onMouseDown={(event) => {
+                      if (event.shiftKey || event.ctrlKey || event.metaKey) event.preventDefault();
+                    }}
                   >
                     <span className="file-grid-icon"><FileTypeIcon kind={getFileIconKind(file)} /></span>
                     {nameNode}
+                    {syncMark}
                   </div>
                 );
               }
@@ -2277,13 +2648,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 <div
                   key={file.id}
                   className={`file-manager-file-row${selected ? ' selected' : ''}`}
-                  onClick={() => setSelectedFile(file)}
+                  onClick={(event) => handleFileClick(file, event)}
                   onDoubleClick={() => handleFileDoubleClick(file)}
                   onContextMenu={(e) => handleContextMenu(e, file)}
+                  onMouseDown={(event) => {
+                    if (event.shiftKey || event.ctrlKey || event.metaKey) event.preventDefault();
+                  }}
                 >
                   <div className="file-manager-file-col-name">
                     <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
                     {nameNode}
+                    {syncMark}
                   </div>
                   <div className="file-manager-file-col-kind">{file.kind}</div>
                   <div className="file-manager-file-col-modified">{file.modified}</div>
@@ -2351,7 +2726,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
           {currentLocation?.type === 'settings' ? (
             <div className="settings-container">
-              <SettingsView />
+              <SettingsView onSyncRootsChange={setSyncRoots} />
             </div>
           ) : selectedFile && currentLocation ? (
             <DocumentPreview

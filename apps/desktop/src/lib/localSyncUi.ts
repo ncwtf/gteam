@@ -1,0 +1,361 @@
+/**
+ * 本地同步的桌面 UI 接口：读写每个项目组的本地根路径、判断条目是否已出现在本地、打开对应文件夹。
+ * 不负责实际上传下载或改路径后搬文件；同步引擎由服务端/桌面运行时另行实现。
+ */
+
+export type LocalSyncRoots = Record<string, string>;
+
+const STORAGE_KEY = 'gteam.localSync.roots';
+const STORE_FILE = 'gteam-desktop.json';
+const STORE_FIELD = 'localSyncRoots';
+
+export function pathSeparator(root: string): '\\' | '/' {
+  return /\\/.test(root) && !/\//.test(root) ? '\\' : '/';
+}
+
+export function sanitizePathSegment(name: string): string {
+  const text = name.replace(/[\\/:*?"<>|]/g, '_').trim();
+  return text || '_';
+}
+
+export function joinLocalPath(root: string, ...segments: string[]): string {
+  const sep = pathSeparator(root);
+  const trimmedRoot = root.replace(/[\\/]+$/, '');
+  const parts = segments
+    .map((segment) => sanitizePathSegment(String(segment || '').replace(/[\\/]+/g, ' ')))
+    .filter(Boolean);
+  if (!trimmedRoot) return parts.join(sep);
+  return [trimmedRoot, ...parts].join(sep);
+}
+
+export type SyncLocationKind = 'project' | 'global' | 'requirement' | 'stage' | 'folder';
+
+export type FolderPathInfo = {
+  id: string;
+  name: string;
+  parentType: string;
+  parentId: string | null;
+  stage?: string | null;
+};
+
+function folderChain(folder: FolderPathInfo, folders: FolderPathInfo[]): FolderPathInfo[] {
+  const byId = new Map(folders.map((item) => [item.id, item]));
+  const chain: FolderPathInfo[] = [];
+  const seen = new Set<string>();
+  let current: FolderPathInfo | undefined = folder;
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    chain.unshift(current);
+    if (current.parentType !== 'folder' || !current.parentId) break;
+    current = byId.get(current.parentId);
+  }
+  return chain;
+}
+
+export function relativeSyncSegments(input: {
+  projectName: string;
+  locationType: SyncLocationKind;
+  requirementTitle?: string | null;
+  stageName?: string | null;
+  folder?: FolderPathInfo | null;
+  folders?: FolderPathInfo[];
+  itemName?: string | null;
+}): string[] {
+  const segments: string[] = [sanitizePathSegment(input.projectName || '项目组')];
+  const folders = input.folders || [];
+
+  const appendFolderTail = (folder: FolderPathInfo | null | undefined) => {
+    if (!folder) return;
+    const chain = folderChain(folder, folders);
+    const top = chain[0];
+    if (top?.parentType === 'global') segments.push('全局文档');
+    if (top?.parentType === 'requirement' || top?.parentType === 'stage') {
+      if (input.requirementTitle) segments.push(sanitizePathSegment(input.requirementTitle));
+    }
+    if (top?.parentType === 'stage' && (top.stage || input.stageName)) {
+      segments.push(sanitizePathSegment(top.stage || input.stageName || '阶段'));
+    }
+    for (const item of chain) segments.push(sanitizePathSegment(item.name));
+  };
+
+  if (input.locationType === 'global') segments.push('全局文档');
+  if (input.locationType === 'requirement' && input.requirementTitle) {
+    segments.push(sanitizePathSegment(input.requirementTitle));
+  }
+  if (input.locationType === 'stage') {
+    if (input.requirementTitle) segments.push(sanitizePathSegment(input.requirementTitle));
+    if (input.stageName) segments.push(sanitizePathSegment(input.stageName));
+  }
+  if (input.locationType === 'folder') appendFolderTail(input.folder);
+
+  if (input.itemName) segments.push(sanitizePathSegment(input.itemName));
+  return segments;
+}
+
+export function localItemPath(root: string, segments: string[]): string {
+  return joinLocalPath(root, ...segments);
+}
+
+export function parentPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx <= 0) return trimmed;
+  return trimmed.slice(0, idx);
+}
+
+/** 文件打开其父文件夹；文件夹打开自身路径。 */
+export function localFolderToOpen(root: string, segments: string[], isFile: boolean): string {
+  if (!isFile) return localItemPath(root, segments);
+  if (segments.length <= 1) return joinLocalPath(root, ...segments.slice(0, 1)) || root;
+  return localItemPath(root, segments.slice(0, -1));
+}
+
+function readLocalStorage(): LocalSyncRoots {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const roots: LocalSyncRoots = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string' && value.trim()) roots[key] = value;
+    }
+    return roots;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalStorage(roots: LocalSyncRoots) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(roots));
+  } catch {
+    // 测试环境或隐私模式可能没有 localStorage。
+  }
+}
+
+async function tauriStore(): Promise<{
+  get: (key: string) => Promise<LocalSyncRoots | undefined>;
+  set: (key: string, value: LocalSyncRoots) => Promise<void>;
+  save: () => Promise<void>;
+} | null> {
+  try {
+    const mod = await import('@tauri-apps/plugin-store');
+    return await mod.Store.load(STORE_FILE, { autoSave: true });
+  } catch {
+    return null;
+  }
+}
+
+export async function loadSyncRoots(): Promise<LocalSyncRoots> {
+  const store = await tauriStore();
+  if (store) {
+    const fromStore = await store.get(STORE_FIELD);
+    if (fromStore && typeof fromStore === 'object') {
+      writeLocalStorage(fromStore);
+      return fromStore;
+    }
+  }
+  return readLocalStorage();
+}
+
+export async function getProjectSyncRoot(projectId: string): Promise<string | null> {
+  const roots = await loadSyncRoots();
+  const path = roots[projectId];
+  return path && path.trim() ? path : null;
+}
+
+export async function setProjectSyncRoot(projectId: string, path: string | null): Promise<LocalSyncRoots> {
+  const roots = await loadSyncRoots();
+  if (path && path.trim()) roots[projectId] = path.trim();
+  else delete roots[projectId];
+  const store = await tauriStore();
+  if (store) {
+    await store.set(STORE_FIELD, roots);
+    await store.save();
+  }
+  writeLocalStorage(roots);
+  return roots;
+}
+
+export async function localPathExists(path: string): Promise<boolean> {
+  if (!path) return false;
+  try {
+    const { exists } = await import('@tauri-apps/plugin-fs');
+    return Boolean(await exists(path));
+  } catch {
+    return false;
+  }
+}
+
+export async function chooseLocalDirectory(title = '选择本地同步目录'): Promise<string | null> {
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({ directory: true, multiple: false, title });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function openLocalFolder(path: string): Promise<void> {
+  if (!path) throw new Error('未设置本地路径');
+  const { open } = await import('@tauri-apps/plugin-shell');
+  await open(path);
+}
+
+
+export function pathsEqual(a: string, b: string): boolean {
+  const norm = (value: string) => value.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  return norm(a.trim()) === norm(b.trim());
+}
+
+/** child 是否位于 parent 之内（含相等时返回 false）。 */
+export function isNestedPath(parent: string, child: string): boolean {
+  const sep = '/';
+  const norm = (value: string) => value.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  const from = norm(parent);
+  const to = norm(child);
+  if (!from || !to || from === to) return false;
+  return to.startsWith(from + sep);
+}
+
+export function conflictCopyName(name: string, existing: Set<string>): string {
+  const suffix = '（来自旧目录）';
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let candidate = `${stem}${suffix}${ext}`;
+  let n = 2;
+  while (existing.has(candidate)) {
+    candidate = `${stem}${suffix}${n}${ext}`;
+    n += 1;
+  }
+  return candidate;
+}
+
+type FsApi = {
+  exists: (path: string) => Promise<boolean>;
+  mkdir: (path: string, opts?: { recursive?: boolean }) => Promise<void>;
+  readDir: (path: string) => Promise<Array<{ name: string; isDirectory: boolean }>>;
+  rename: (from: string, to: string) => Promise<void>;
+  copyFile: (from: string, to: string) => Promise<void>;
+  remove: (path: string, opts?: { recursive?: boolean }) => Promise<void>;
+};
+
+async function listNames(fs: FsApi, dir: string): Promise<Set<string>> {
+  try {
+    const entries = await fs.readDir(dir);
+    return new Set(entries.map((entry) => entry.name).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+async function isDirectory(fs: FsApi, path: string): Promise<boolean> {
+  try {
+    await fs.readDir(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function moveEntry(fs: FsApi, from: string, to: string): Promise<string[]> {
+  const warnings: string[] = [];
+  const destExists = await fs.exists(to);
+  if (!destExists) {
+    try {
+      await fs.rename(from, to);
+      return warnings;
+    } catch {
+      const parent = parentPath(to);
+      if (parent && parent !== to) await fs.mkdir(parent, { recursive: true }).catch(() => undefined);
+      try {
+        await fs.rename(from, to);
+        return warnings;
+      } catch {
+        // 跨盘时 rename 可能失败，后面按目录或文件复制。
+      }
+    }
+  }
+
+  const fromIsDir = await isDirectory(fs, from);
+  if (fromIsDir) {
+    if (!destExists) await fs.mkdir(to, { recursive: true });
+    const destIsDir = await isDirectory(fs, to);
+    if (!destIsDir) {
+      const existing = await listNames(fs, parentPath(to));
+      const renamed = joinLocalPath(parentPath(to), conflictCopyName(to.split(/[\\/]/).pop() || 'folder', existing));
+      warnings.push(`目标处已有同名文件，目录改名为 ${renamed}`);
+      await moveEntry(fs, from, renamed);
+      return warnings;
+    }
+    const entries = await fs.readDir(from);
+    for (const entry of entries) {
+      if (!entry.name) continue;
+      warnings.push(...await moveEntry(fs, joinLocalPath(from, entry.name), joinLocalPath(to, entry.name)));
+    }
+    try {
+      const leftover = await fs.readDir(from);
+      if (leftover.length === 0) await fs.remove(from, { recursive: true });
+    } catch {
+      // 原目录不必强行删干净。
+    }
+    return warnings;
+  }
+
+  if (destExists) {
+    const parent = parentPath(to);
+    const existing = await listNames(fs, parent);
+    const name = conflictCopyName(to.split(/[\\/]/).pop() || 'file', existing);
+    const renamed = joinLocalPath(parent, name);
+    warnings.push(`未覆盖已有文件，改为保存为 ${name}`);
+    await moveFile(fs, from, renamed);
+    return warnings;
+  }
+
+  await moveFile(fs, from, to);
+  return warnings;
+}
+
+async function moveFile(fs: FsApi, from: string, to: string): Promise<void> {
+  try {
+    await fs.rename(from, to);
+    return;
+  } catch {
+    await fs.copyFile(from, to);
+    await fs.remove(from);
+  }
+}
+
+export async function moveSyncRoot(oldPath: string, newPath: string, fs?: FsApi): Promise<{ moved: boolean; warning?: string }> {
+  const from = oldPath.trim();
+  const to = newPath.trim();
+  if (!from || !to || pathsEqual(from, to)) return { moved: false };
+  if (isNestedPath(from, to) || isNestedPath(to, from)) {
+    throw new Error('新路径不能位于原路径之内，原路径也不能位于新路径之内');
+  }
+  const api = fs || await import('@tauri-apps/plugin-fs') as unknown as FsApi;
+  if (!(await api.exists(from))) return { moved: false, warning: '原路径不存在，已保存新路径' };
+  const warnings = await moveEntry(api, from, to);
+  return { moved: true, warning: warnings.length ? warnings.join('；') : undefined };
+}
+
+/** 修改项目组本地根路径。若原目录里已有同步文件，先搬到新路径，再保存设置。冲突时不覆盖已有文件。 */
+export async function changeProjectSyncRoot(projectId: string, nextPath: string): Promise<{
+  roots: LocalSyncRoots;
+  moved: boolean;
+  warning?: string;
+}> {
+  const previous = await getProjectSyncRoot(projectId);
+  const target = nextPath.trim();
+  if (!target) throw new Error('请选择本地路径');
+  let moved = false;
+  let warning: string | undefined;
+  if (previous && !pathsEqual(previous, target)) {
+    const result = await moveSyncRoot(previous, target);
+    moved = result.moved;
+    warning = result.warning;
+  }
+  const roots = await setProjectSyncRoot(projectId, target);
+  return { roots, moved, warning };
+}
