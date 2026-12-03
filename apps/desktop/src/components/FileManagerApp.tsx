@@ -23,13 +23,17 @@ import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
 import {
   loadSyncRoots,
   localFolderToOpen,
-  localItemPath,
   localPathExists,
   openLocalFolder,
   relativeSyncSegments,
   type LocalSyncRoots,
   type SyncLocationKind
 } from '../lib/localSyncUi';
+import {
+  getSyncedItemIds,
+  startProjectSync,
+  subscribeSyncEngine
+} from '../lib/localSyncRuntime';
 import { reloadProjects } from '../lib/teamData';
 import {
   LibraryParent,
@@ -1191,27 +1195,39 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   }, [connection.id]);
 
   useEffect(() => {
-    const root = currentSyncRoot;
-    if (!root || !currentLocation || currentLocation.type === 'settings') {
-      setSyncedIds([]);
-      return;
-    }
+    const jobs = projects.filter((project) => syncRoots[project.id]);
     let cancelled = false;
-    const files = filteredFiles;
-    (async () => {
-      const found: string[] = [];
-      for (const file of files) {
-        const segments = syncSegmentsFor(currentLocation, file);
-        if (!segments) continue;
-        const path = localItemPath(root, segments);
-        if (await localPathExists(path)) found.push(file.id);
+    const run = () => {
+      if (cancelled) return;
+      for (const project of jobs) {
+        void startProjectSync({
+          connection,
+          projectId: project.id,
+          projectName: project.name,
+          root: syncRoots[project.id],
+          folders: allFolders.filter((folder) => folder.projectId === project.id),
+          requirements: projectRequirements[project.id] || []
+        }).then(() => {
+          if (!cancelled && currentProjectId === project.id) {
+            setSyncedIds(getSyncedItemIds(project.id));
+          }
+        }).catch(() => undefined);
       }
-      if (!cancelled) setSyncedIds(found);
-    })();
+    };
+    run();
+    const timer = window.setInterval(run, 20000);
+    const unsubscribe = subscribeSyncEngine((event) => {
+      if (event.type === 'status' && event.projectId === currentProjectId) {
+        setSyncedIds(event.syncedIds);
+      }
+    });
+    if (currentProjectId) setSyncedIds(getSyncedItemIds(currentProjectId));
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      unsubscribe();
     };
-  }, [currentSyncRoot, currentLocation, filteredFiles.map((file) => file.id).join('|')]);
+  }, [connection.id, connection.token, currentProjectId, projects.map((project) => project.id).join('|'), JSON.stringify(syncRoots), allFolders.length, Object.keys(projectRequirements).join('|')]);
 
   const applySelection = (next: { selectedIds: string[]; anchorId: string | null }, files = filteredFiles) => {
     setSelectedIds(next.selectedIds);

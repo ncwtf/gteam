@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 import { WSEventType } from '@gteam/shared';
 import Login from './components/Login';
 import FileManagerApp from './components/FileManagerApp';
+import McpBootstrapConsentModal from './components/McpBootstrapConsentModal';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
 import { reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
+import { answerMcpBootstrap, listPendingMcpBootstraps, type PendingBootstrap } from './lib/mcpBootstrapConsent';
 import { legacyTokenSnapshot, useStore } from './store';
 
 function App() {
@@ -25,6 +27,31 @@ function App() {
   } = useStore();
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
+  const [bootstrapRequest, setBootstrapRequest] = useState<PendingBootstrap | null>(null);
+
+  useEffect(() => {
+    if (connections.length === 0) {
+      setBootstrapRequest(null);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      listPendingMcpBootstraps()
+        .then((pending) => {
+          if (!cancelled) setBootstrapRequest(pending[0] || null);
+        })
+        .catch(() => {
+          if (!cancelled) setBootstrapRequest(null);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [connections.length]);
+
 
   // 禁用浏览器默认右键菜单
   useEffect(() => {
@@ -160,6 +187,20 @@ function App() {
         )}
       </div>
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
+      {bootstrapRequest && (
+        <McpBootstrapConsentModal
+          request={bootstrapRequest}
+          onAgree={() => {
+            const root = bootstrapRequest.root;
+            void answerMcpBootstrap(root, 'granted').finally(() => setBootstrapRequest(null));
+          }}
+          onDecline={() => {
+            const root = bootstrapRequest.root;
+            void answerMcpBootstrap(root, 'denied').finally(() => setBootstrapRequest(null));
+          }}
+          onDismiss={() => setBootstrapRequest(null)}
+        />
+      )}
     </div>
   );
 }

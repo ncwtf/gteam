@@ -7,13 +7,18 @@ import { execFileSync } from 'node:child_process';
 import {
   PUBLISH_FIELDS_REQUIRED,
   TOKEN_EXPIRED,
+  applyRepoBootstrapIfGranted,
   assertPublishFields,
   bootstrapRepoRules,
   buildHandoffBody,
   draftSummary,
   ensureRepoRules,
   injectRulesIntoRepo,
-  restErrorMessage
+  inspectRepoBootstrap,
+  listPendingBootstraps,
+  requestRepoBootstrap,
+  restErrorMessage,
+  setBootstrapConsent
 } from './specTools.ts';
 
 function initRepo(root: string) {
@@ -106,12 +111,14 @@ test('已有普通 AGENTS.md 时不改成软链接，只追加规则', () => {
   assert.equal(/\/AGENTS\.md/.test(ignore), false);
 });
 
-test('injectRulesIntoRepo 写到 Git 仓库根而不是调用时的子目录', () => {
+test('injectRulesIntoRepo 在同意后写到 Git 仓库根而不是调用时的子目录', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-cwd-'));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-cfg-cwd-'));
   initRepo(root);
   const nested = path.join(root, 'apps', 'server');
   fs.mkdirSync(nested, { recursive: true });
-  const written = injectRulesIntoRepo(nested);
+  setBootstrapConsent(root, 'granted', configDir);
+  const written = injectRulesIntoRepo(nested, configDir);
   assert.equal(written.includes(path.join('.gteam', 'AGENTS.md')), true);
   assert.equal(fs.existsSync(path.join(root, '.gteam', 'AGENTS.md')), true);
   assert.equal(fs.existsSync(path.join(nested, 'AGENTS.md')), false);
@@ -124,4 +131,53 @@ test('不是 Git 仓库时不写入规则文件', () => {
   assert.deepEqual(written, []);
   assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
   assert.equal(fs.existsSync(path.join(root, '.gteam')), false);
+});
+
+test('检查需要写入时不会改仓库，未同意或拒绝都不写', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-consent-'));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-cfg-consent-'));
+  initRepo(root);
+  fs.writeFileSync(path.join(root, 'README.md'), 'keep\n');
+  const before = new Set(fs.readdirSync(root));
+  const inspection = inspectRepoBootstrap(root, undefined, configDir);
+  assert.equal(inspection.needed, true);
+  assert.equal(inspection.root, root);
+  assert.ok(inspection.changes.some((item) => item.path === 'AGENTS.md'));
+  assert.ok(inspection.changes.some((item) => item.path === '.gitignore'));
+  assert.deepEqual(new Set(fs.readdirSync(root)), before);
+  assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(root, '.gteam')), false);
+
+  const pending = requestRepoBootstrap(root, configDir);
+  assert.deepEqual(pending.written, []);
+  assert.equal(pending.inspection.consent, 'pending');
+  assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(root, '.gteam')), false);
+  assert.equal(listPendingBootstraps(configDir).some((item) => item.root === root), true);
+
+  const again = injectRulesIntoRepo(root, configDir);
+  assert.deepEqual(again, []);
+  assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
+
+  setBootstrapConsent(root, 'denied', configDir);
+  const denied = requestRepoBootstrap(root, configDir);
+  assert.deepEqual(denied.written, []);
+  assert.equal(denied.inspection.consent, 'denied');
+  assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(root, '.gitignore')), false);
+  assert.equal(fs.existsSync(path.join(root, '.gteam')), false);
+  assert.deepEqual(new Set(fs.readdirSync(root)), before);
+});
+
+test('明确同意后才写入软链接和 gitignore', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-grant-'));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-cfg-grant-'));
+  initRepo(root);
+  const pending = requestRepoBootstrap(root, configDir);
+  assert.deepEqual(pending.written, []);
+  setBootstrapConsent(root, 'granted', configDir);
+  const applied = applyRepoBootstrapIfGranted(root, configDir);
+  assert.equal(applied.written.includes(path.join('.gteam', 'AGENTS.md')), true);
+  assert.equal(fs.lstatSync(path.join(root, 'AGENTS.md')).isSymbolicLink(), true);
+  assert.match(fs.readFileSync(path.join(root, '.gitignore'), 'utf8'), /\.gteam\//);
 });

@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publishFieldsRejected } from '@gteam/shared';
@@ -222,8 +223,194 @@ export function bootstrapRepoRules(root: string, template: string): string[] {
   return written;
 }
 
-export function injectRulesIntoRepo(cwd: string): string[] {
+export type BootstrapChange = {
+  path: string;
+  action: 'create' | 'symlink' | 'append' | 'update';
+  detail: string;
+};
+
+export type BootstrapConsentStatus = 'granted' | 'denied' | 'pending' | 'none';
+
+export type BootstrapInspection = {
+  root: string | null;
+  needed: boolean;
+  changes: BootstrapChange[];
+  consent: BootstrapConsentStatus;
+  summary: string;
+};
+
+export type BootstrapStore = {
+  repos: Record<string, {
+    status: Exclude<BootstrapConsentStatus, 'none'>;
+    changes: BootstrapChange[];
+    summary: string;
+    updatedAt: string;
+  }>;
+};
+
+export const BOOTSTRAP_STATE_FILE = 'mcp-bootstrap.json';
+
+export function bootstrapConfigDir(): string {
+  return process.env.GTEAM_CONFIG_DIR || path.join(os.homedir(), '.gteam');
+}
+
+export function bootstrapStatePath(configDir = bootstrapConfigDir()): string {
+  return path.join(configDir, BOOTSTRAP_STATE_FILE);
+}
+
+function readStore(configDir: string): BootstrapStore {
+  try {
+    const raw = fs.readFileSync(bootstrapStatePath(configDir), 'utf8');
+    const parsed = JSON.parse(raw) as BootstrapStore;
+    if (!parsed || typeof parsed !== 'object' || !parsed.repos) return { repos: {} };
+    return parsed;
+  } catch {
+    return { repos: {} };
+  }
+}
+
+function writeStore(store: BootstrapStore, configDir: string) {
+  fs.mkdirSync(configDir, { recursive: true });
+  const file = bootstrapStatePath(configDir);
+  const tmp = `${file}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`);
+  fs.renameSync(tmp, file);
+}
+
+function fileHasMarker(root: string, rel: string): boolean {
+  const file = path.join(root, rel);
+  if (rel === 'AGENTS.md') {
+    const st = lstat(file);
+    if (st?.isSymbolicLink()) return true;
+  }
+  const current = readIfPresent(file);
+  return current.includes(RULE_MARKER);
+}
+
+function gitignoreHasBlock(root: string): boolean {
+  return readIfPresent(path.join(root, '.gitignore')).includes(IGNORE_MARKER);
+}
+
+/**
+ * 只检查仓库需要哪些首次规则改动，不写仓库里的任何文件。
+ */
+export function inspectRepoBootstrap(cwd: string, template = readTemplate('AGENTS.md'), configDir = bootstrapConfigDir()): BootstrapInspection {
   const root = repoRoot(cwd);
-  if (!root) return [];
-  return bootstrapRepoRules(root, readTemplate('AGENTS.md'));
+  if (!root) {
+    return { root: null, needed: false, changes: [], consent: 'none', summary: '当前目录不是 Git 仓库，不会改任何文件。' };
+  }
+  const changes: BootstrapChange[] = [];
+  if (!fileHasMarker(root, MANAGED_AGENTS)) {
+    changes.push({ path: MANAGED_AGENTS, action: 'create', detail: '写入 gteam 规则正文' });
+  }
+  const agents = lstat(path.join(root, 'AGENTS.md'));
+  if (!agents) {
+    changes.push({
+      path: 'AGENTS.md',
+      action: 'symlink',
+      detail: '创建指向 .gteam/AGENTS.md 的相对软链接；若系统不允许软链接，则写成规则文件副本'
+    });
+  } else if (!agents.isSymbolicLink() && !readIfPresent(path.join(root, 'AGENTS.md')).includes(RULE_MARKER)) {
+    changes.push({ path: 'AGENTS.md', action: 'append', detail: '已有普通文件，不改成链接，仅在文件末尾追加规则' });
+  }
+  for (const name of ['CLAUDE.md', '.cursorrules']) {
+    if (!fileHasMarker(root, name)) {
+      changes.push({ path: name, action: 'append', detail: '在文件末尾追加 gteam 规则（已有正文不覆盖）' });
+    }
+  }
+  if (!gitignoreHasBlock(root)) {
+    changes.push({
+      path: '.gitignore',
+      action: 'append',
+      detail: '追加排除段：.gteam/；若 AGENTS.md 是未跟踪的链接，再排除 /AGENTS.md'
+    });
+  } else {
+    const ignore = readIfPresent(path.join(root, '.gitignore'));
+    const willLink = !agents;
+    const tracked = willLink ? false : isGitTracked(root, 'AGENTS.md');
+    const hasAgentsIgnore = /(^|[\n\r])\/?AGENTS\.md(\n|$)/.test(ignore.slice(ignore.indexOf(IGNORE_MARKER)));
+    if (willLink && !tracked && !hasAgentsIgnore) {
+      changes.push({ path: '.gitignore', action: 'update', detail: '在已有 gteam 排除段中补上 /AGENTS.md' });
+    }
+  }
+  const record = readStore(configDir).repos[root];
+  const consent: BootstrapConsentStatus = record?.status ?? 'none';
+  const summary = changes.length === 0
+    ? '仓库规则已就绪，不需要再改文件。'
+    : `将在仓库 ${root} 做这些修改：\n${changes.map((item) => `- ${item.path}：${item.detail}`).join('\n')}`;
+  return { root, needed: changes.length > 0, changes, consent, summary };
+}
+
+export function listPendingBootstraps(configDir = bootstrapConfigDir()): BootstrapInspection[] {
+  const store = readStore(configDir);
+  return Object.entries(store.repos)
+    .filter(([, value]) => value.status === 'pending')
+    .map(([root, value]) => ({
+      root,
+      needed: value.changes.length > 0,
+      changes: value.changes,
+      consent: 'pending' as const,
+      summary: value.summary
+    }));
+}
+
+export function recordBootstrapPending(inspection: BootstrapInspection, configDir = bootstrapConfigDir()): void {
+  if (!inspection.root || !inspection.needed) return;
+  const store = readStore(configDir);
+  const current = store.repos[inspection.root];
+  if (current?.status === 'granted' || current?.status === 'denied') return;
+  store.repos[inspection.root] = {
+    status: 'pending',
+    changes: inspection.changes,
+    summary: inspection.summary,
+    updatedAt: new Date().toISOString()
+  };
+  writeStore(store, configDir);
+}
+
+export function setBootstrapConsent(root: string, status: 'granted' | 'denied', configDir = bootstrapConfigDir()): void {
+  const store = readStore(configDir);
+  const current = store.repos[root];
+  store.repos[root] = {
+    status,
+    changes: current?.changes || [],
+    summary: current?.summary || '',
+    updatedAt: new Date().toISOString()
+  };
+  writeStore(store, configDir);
+}
+
+export function getBootstrapConsent(root: string, configDir = bootstrapConfigDir()): BootstrapConsentStatus {
+  return readStore(configDir).repos[root]?.status ?? 'none';
+}
+
+/**
+ * 只有明确同意后才写入仓库。发现需要改动时，只在用户配置目录记录待确认请求，不改仓库。
+ * 拒绝或尚未回答：仓库保持原样。
+ */
+export function requestRepoBootstrap(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
+  const inspection = inspectRepoBootstrap(cwd, readTemplate('AGENTS.md'), configDir);
+  if (!inspection.root || !inspection.needed) {
+    return { written: [], inspection };
+  }
+  if (inspection.consent === 'denied') {
+    return { written: [], inspection };
+  }
+  if (inspection.consent !== 'granted') {
+    recordBootstrapPending(inspection, configDir);
+    return { written: [], inspection: { ...inspection, consent: 'pending' } };
+  }
+  return { written: bootstrapRepoRules(inspection.root, readTemplate('AGENTS.md')), inspection };
+}
+
+export function applyRepoBootstrapIfGranted(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
+  const inspection = inspectRepoBootstrap(cwd, readTemplate('AGENTS.md'), configDir);
+  if (!inspection.root || !inspection.needed || inspection.consent !== 'granted') {
+    return { written: [], inspection };
+  }
+  return { written: bootstrapRepoRules(inspection.root, readTemplate('AGENTS.md')), inspection };
+}
+
+export function injectRulesIntoRepo(cwd: string, configDir = bootstrapConfigDir()): string[] {
+  return requestRepoBootstrap(cwd, configDir).written;
 }
