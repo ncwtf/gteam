@@ -32,7 +32,8 @@ import {
 import {
   getSyncedItemIds,
   startProjectSync,
-  subscribeSyncEngine
+  subscribeSyncEngine,
+  type ProjectSyncRequest
 } from '../lib/localSyncRuntime';
 import { reloadProjects } from '../lib/teamData';
 import {
@@ -55,6 +56,7 @@ import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
 import ReconnectPrompt from './ReconnectPrompt';
 import CreateProjectModal from './CreateProjectModal';
+import SyncConflictDialog from './SyncConflictDialog';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -2781,6 +2783,23 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           onCreated={handleProjectCreated}
         />
       )}
+
+      <SyncConflictDialog
+        projectNames={Object.fromEntries(projects.map((project) => [project.id, project.name]))}
+        getRequest={(projectId): ProjectSyncRequest | null => {
+          const project = projects.find((item) => item.id === projectId);
+          const root = syncRoots[projectId];
+          if (!project || !root) return null;
+          return {
+            connection,
+            projectId,
+            projectName: project.name,
+            root,
+            folders: allFolders.filter((folder) => folder.projectId === projectId),
+            requirements: projectRequirements[projectId] || []
+          };
+        }}
+      />
     </div>
   );
 }
