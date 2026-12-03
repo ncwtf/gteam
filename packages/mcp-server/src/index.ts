@@ -544,8 +544,8 @@ class GteamMCPServer {
     };
   }
 
-  private textResult(data: unknown, projectId?: string | null) {
-    if (projectId) injectRulesIntoRepo(process.cwd());
+  private textResult(data: unknown, projectId?: string | null, cwd?: string) {
+    if (projectId) injectRulesIntoRepo(cwd || process.cwd());
     return {
       content: [
         {
@@ -605,7 +605,7 @@ class GteamMCPServer {
       summary,
       body
     });
-    return this.textResult(response.data.data, args.projectId);
+    return this.textResult(response.data.data, args.projectId, root || args.repoRoot || process.cwd());
   }
 
   private async publishDoc(args: {

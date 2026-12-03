@@ -6,6 +6,7 @@ mod git_watcher;
 mod keyring_store;
 mod mcp_runtime;
 mod mcp_sidecar_path;
+mod mcp_sidecar_stop;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -43,8 +44,16 @@ fn main() {
             setup_tray(app)?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                mcp_runtime::stop_mcp_sidecars(app);
+            }
+        });
 }
 
 #[cfg(desktop)]
@@ -75,7 +84,10 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 reveal_main(app);
                 let _ = app.emit("gteam-check-update", ());
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                mcp_runtime::stop_mcp_sidecars(app);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

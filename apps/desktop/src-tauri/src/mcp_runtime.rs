@@ -41,3 +41,10 @@ fn mcp_sidecar_path_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::mcp_sidecar_path::first_existing(&candidates)
         .ok_or_else(|| crate::mcp_sidecar_path::missing_message(triple, windows))
 }
+
+/// 客户端退出时停止本应用附带的 gteam-mcp sidecar。
+/// IDE 自行拉起的、路径与本安装一致的进程也会被停掉，避免退出后仍留在后台。
+pub fn stop_mcp_sidecars(app: &tauri::AppHandle) {
+    let path = mcp_sidecar_path_for(app).ok();
+    crate::mcp_sidecar_stop::stop_sidecar_processes(path.as_deref());
+}

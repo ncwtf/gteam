@@ -3,15 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   PUBLISH_FIELDS_REQUIRED,
   TOKEN_EXPIRED,
   assertPublishFields,
+  bootstrapRepoRules,
   buildHandoffBody,
   draftSummary,
   ensureRepoRules,
+  injectRulesIntoRepo,
   restErrorMessage
 } from './specTools.ts';
+
+function initRepo(root: string) {
+  execFileSync('git', ['init'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'dev@example.com'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'dev'], { cwd: root, stdio: 'ignore' });
+}
 
 test('401 使用规定的令牌失效文案', () => {
   assert.equal(restErrorMessage({ response: { status: 401, data: { error: '令牌无效' } } }), TOKEN_EXPIRED);
@@ -57,4 +66,62 @@ test('规则标记只追加一次，不覆盖原文', () => {
   assert.deepEqual(second, []);
   const text = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
   assert.equal(text.split('<!-- gteam-rules -->').length, 2);
+});
+
+test('首次写入创建 AGENTS.md 软链接、规则副本和 gitignore 排除', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-link-'));
+  initRepo(root);
+  const template = '<!-- gteam-rules -->\n规则\n<!-- /gteam-rules -->\n';
+  const first = bootstrapRepoRules(root, template);
+  assert.equal(first.includes(path.join('.gteam', 'AGENTS.md')), true);
+  assert.equal(first.includes('CLAUDE.md'), true);
+  assert.equal(first.includes('.cursorrules'), true);
+  assert.equal(first.includes('.gitignore'), true);
+  const agents = path.join(root, 'AGENTS.md');
+  assert.equal(fs.lstatSync(agents).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(agents), path.join('.gteam', 'AGENTS.md'));
+  assert.match(fs.readFileSync(path.join(root, '.gteam', 'AGENTS.md'), 'utf8'), /gteam-rules/);
+  assert.match(fs.readFileSync(agents, 'utf8'), /gteam-rules/);
+  const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+  assert.match(ignore, /gteam-ignore/);
+  assert.match(ignore, /\.gteam\//);
+  assert.match(ignore, /\/AGENTS\.md/);
+  const second = bootstrapRepoRules(root, template);
+  assert.deepEqual(second, []);
+  assert.equal(fs.readFileSync(path.join(root, '.gitignore'), 'utf8').split('<!-- gteam-ignore -->').length, 2);
+});
+
+test('已有普通 AGENTS.md 时不改成软链接，只追加规则', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-keep-'));
+  initRepo(root);
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), '# 已有说明\n');
+  const template = '<!-- gteam-rules -->\n规则\n<!-- /gteam-rules -->\n';
+  bootstrapRepoRules(root, template);
+  assert.equal(fs.lstatSync(path.join(root, 'AGENTS.md')).isSymbolicLink(), false);
+  const text = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+  assert.match(text, /^# 已有说明\n/);
+  assert.match(text, /gteam-rules/);
+  const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+  assert.match(ignore, /\.gteam\//);
+  assert.equal(/\/AGENTS\.md/.test(ignore), false);
+});
+
+test('injectRulesIntoRepo 写到 Git 仓库根而不是调用时的子目录', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-cwd-'));
+  initRepo(root);
+  const nested = path.join(root, 'apps', 'server');
+  fs.mkdirSync(nested, { recursive: true });
+  const written = injectRulesIntoRepo(nested);
+  assert.equal(written.includes(path.join('.gteam', 'AGENTS.md')), true);
+  assert.equal(fs.existsSync(path.join(root, '.gteam', 'AGENTS.md')), true);
+  assert.equal(fs.existsSync(path.join(nested, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(nested, '.gteam')), false);
+});
+
+test('不是 Git 仓库时不写入规则文件', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-nongit-'));
+  const written = injectRulesIntoRepo(root);
+  assert.deepEqual(written, []);
+  assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
+  assert.equal(fs.existsSync(path.join(root, '.gteam')), false);
 });
