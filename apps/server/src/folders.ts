@@ -169,6 +169,42 @@ export async function syncFoldersForStageChange(
   return { ok: true };
 }
 
+const FOLDER_TREE = `
+  WITH RECURSIVE doomed AS (
+    SELECT id, project_id
+    FROM folders
+    WHERE id = $1 AND project_id = $2
+    UNION ALL
+    SELECT f.id, f.project_id
+    FROM folders f
+    JOIN doomed d ON f.parent_type = 'folder' AND f.parent_id = d.id AND f.project_id = d.project_id
+  )
+`;
+
+/** 删除一个文件夹时，连同下面的子文件夹和文档、已上传文件一起删掉。 */
+export async function cascadeDeleteFolder(db: Queryable, projectId: string, folderId: string) {
+  const documents = await db.query(
+    `${FOLDER_TREE}
+     DELETE FROM documents
+     WHERE author_id IS NULL
+       AND parent_type = 'folder'
+       AND parent_id IN (SELECT id FROM doomed)
+     RETURNING id, storage_path`,
+    [folderId, projectId]
+  );
+  const folders = await db.query(
+    `${FOLDER_TREE}
+     DELETE FROM folders WHERE id IN (SELECT id FROM doomed) AND project_id = $2
+     RETURNING id`,
+    [folderId, projectId]
+  );
+  await removeStoredFiles(documents.rows.map((row) => row.storage_path));
+  return {
+    folderIds: folders.rows.map((row) => row.id as string),
+    documentIds: documents.rows.map((row) => row.id as string)
+  };
+}
+
 const DOOMED_FOLDERS = `
   WITH RECURSIVE doomed AS (
     SELECT id, project_id

@@ -4,7 +4,7 @@ import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectFolder } from '../serialize';
-import { normalizeFolderName, resolveFolderParent } from '../folders';
+import { cascadeDeleteFolder, normalizeFolderName, resolveFolderParent } from '../folders';
 
 const router = Router();
 
@@ -123,7 +123,7 @@ router.post('/:projectId/folders', async (req, res) => {
   }
 });
 
-// 只删除空文件夹。里面还有子文件夹或文档时拒绝，调用方要先移走或删掉内容。
+// 删除文件夹时默认级联删掉下面的子文件夹和文档，不再因为非空而返回 409。
 router.delete('/:projectId/folders/:folderId', async (req, res) => {
   try {
     const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
@@ -141,34 +141,11 @@ router.delete('/:projectId/folders/:folderId', async (req, res) => {
       return res.status(404).json({ success: false, error: '文件夹不存在' });
     }
 
-    const children = await query(
-      `SELECT id FROM folders
-       WHERE project_id = $1 AND parent_type = 'folder' AND parent_id = $2
-       LIMIT 1`,
-      [access.access.projectId, folderId]
-    );
-    if (children.rows.length > 0) {
-      return res.status(409).json({ success: false, error: '文件夹不为空，请先移走或删除其中的内容' });
-    }
-
-    const documents = await query(
-      `SELECT id FROM documents
-       WHERE project_id = $1 AND author_id IS NULL AND parent_type = 'folder' AND parent_id = $2
-       LIMIT 1`,
-      [access.access.projectId, folderId]
-    );
-    if (documents.rows.length > 0) {
-      return res.status(409).json({ success: false, error: '文件夹不为空，请先移走或删除其中的内容' });
-    }
-
-    const removed = await query(
-      'DELETE FROM folders WHERE id = $1 AND project_id = $2 RETURNING id',
-      [folderId, access.access.projectId]
-    );
-    if (removed.rows.length === 0) {
+    const data = await cascadeDeleteFolder({ query }, access.access.projectId, folderId);
+    if (data.folderIds.length === 0) {
       return res.status(404).json({ success: false, error: '文件夹不存在' });
     }
-    res.json({ success: true, message: '文件夹已删除' });
+    res.json({ success: true, data });
   } catch (error) {
     console.error('删除文件夹错误:', error);
     res.status(500).json({ success: false, error: '删除文件夹失败' });

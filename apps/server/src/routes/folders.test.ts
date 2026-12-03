@@ -170,6 +170,35 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: [{ project_id: row.project_id, title: row.title }] };
   }
 
+
+  if (text.includes('WITH RECURSIVE doomed') && text.includes('id = $1 AND project_id = $2')) {
+    const [folderId, projectId] = params;
+    const doomed = new Set<string>();
+    const root = db.folders.find((folder) => folder.id === folderId && folder.project_id === projectId);
+    if (root) doomed.add(root.id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const folder of db.folders) {
+        if (doomed.has(folder.id) || folder.parent_type !== 'folder' || !folder.parent_id) continue;
+        if (doomed.has(folder.parent_id) && folder.project_id === projectId) {
+          doomed.add(folder.id);
+          grew = true;
+        }
+      }
+    }
+    if (text.includes('DELETE FROM documents')) {
+      const removed = db.documents.filter((doc) => (
+        !doc.author_id && doc.parent_type === 'folder' && doc.parent_id && doomed.has(doc.parent_id)
+      ));
+      db.documents = db.documents.filter((doc) => !removed.includes(doc));
+      return { rows: removed.map((doc) => ({ id: doc.id, storage_path: doc.storage_path ?? null })) };
+    }
+    const removedFolders = db.folders.filter((folder) => doomed.has(folder.id));
+    db.folders = db.folders.filter((folder) => !doomed.has(folder.id));
+    return { rows: removedFolders.map((folder) => ({ id: folder.id })) };
+  }
+
   if (text.includes('WITH RECURSIVE doomed')) {
     const requirementId = params[0];
     const doomed = new Set<string>();
@@ -643,7 +672,7 @@ describe('用户文件夹', () => {
     expect(badFolderId.body.error).toBe('文件夹 ID 无效');
   });
 
-  it('只删除空文件夹，有子文件夹时拒绝', async () => {
+  it('删除非空文件夹时级联删掉子文件夹，并返回删除的 ID', async () => {
     const parent = await call('POST', foldersPath(), { name: '资料' }, otherToken);
     const child = await call('POST', foldersPath(), {
       name: '子目录',
@@ -655,24 +684,22 @@ describe('用户文件夹', () => {
       parentType: 'folder',
       parentId: child.body.data.id
     }, token);
+    const sibling = await call('POST', foldersPath(), { name: '旁边' }, token);
 
-    const blocked = await call('DELETE', `${foldersPath()}/${parent.body.data.id}`, undefined, otherToken);
-    expect(blocked.status).toBe(409);
-    expect(blocked.body.error).toBe('文件夹不为空，请先移走或删除其中的内容');
-    expect(db.folders).toHaveLength(3);
+    const removed = await call('DELETE', `${foldersPath()}/${parent.body.data.id}`, undefined, otherToken);
+    expect(removed.status).toBe(200);
+    expect(removed.body.success).toBe(true);
+    expect(removed.body.data.folderIds.sort()).toEqual([
+      parent.body.data.id,
+      child.body.data.id,
+      grandchild.body.data.id
+    ].sort());
+    expect(removed.body.data.documentIds).toEqual([]);
+    expect(db.folders.map((folder) => folder.id)).toEqual([sibling.body.data.id]);
 
-    const middleBlocked = await call('DELETE', `${foldersPath()}/${child.body.data.id}`, undefined, token);
-    expect(middleBlocked.status).toBe(409);
-
-    const removedLeaf = await call('DELETE', `${foldersPath()}/${grandchild.body.data.id}`, undefined, otherToken);
-    expect(removedLeaf.status).toBe(200);
-    expect(removedLeaf.body.message).toBe('文件夹已删除');
-
-    const removedChild = await call('DELETE', `${foldersPath()}/${child.body.data.id}`, undefined, otherToken);
-    expect(removedChild.status).toBe(200);
-    const removedParent = await call('DELETE', `${foldersPath()}/${parent.body.data.id}`, undefined, otherToken);
-    expect(removedParent.status).toBe(200);
-    expect(db.folders).toHaveLength(0);
+    const alreadyGone = await call('DELETE', `${foldersPath()}/${child.body.data.id}`, undefined, token);
+    expect(alreadyGone.status).toBe(404);
+    expect(alreadyGone.body.error).toBe('文件夹不存在');
 
     const missing = await call('DELETE', `${foldersPath()}/${MISSING}`, undefined, token);
     expect(missing.status).toBe(404);
