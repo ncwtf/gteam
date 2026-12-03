@@ -7,12 +7,12 @@ import type { ProjectFolder, Requirement, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
 import {
   fetchDocumentBytes,
-  parentFormFields,
   type LibraryParent,
   uploadLibraryFile,
   uploadLibrarySession,
   usesUploadSession
 } from './libraryFiles';
+import { replaceBinaryDocument } from './localSyncReplace';
 import {
   documentRelativePath,
   folderRelativePath,
@@ -246,6 +246,21 @@ function parentForRelative(
   return { type: 'project' };
 }
 
+async function uploadNewFile(
+  connection: TeamConnection,
+  projectId: string,
+  parent: LibraryParent,
+  name: string,
+  bytes: Uint8Array,
+  title?: string
+) {
+  const file = new File([bytes as BlobPart], name);
+  if (usesUploadSession(file)) {
+    return uploadLibrarySession(connection, file, projectId, parent, title ? { title } : undefined);
+  }
+  return uploadLibraryFile(connection, file, projectId, parent, undefined, undefined, title ? { title } : undefined);
+}
+
 async function uploadBytes(
   connection: TeamConnection,
   projectId: string,
@@ -262,27 +277,33 @@ async function uploadBytes(
     const data = response.data?.data;
     return { id: data?.id || documentId, updatedAt: data?.updatedAt, size: data?.size ?? bytes.byteLength };
   }
+  // 二进制无法原地覆盖：必须先上传新文件，成功后再删旧文档。上传失败则保留原件。
   if (kind !== 'text' && documentId) {
-    try {
-      await api.delete(`/api/documents/${documentId}`);
-    } catch {
-      // 若旧文件删不掉，后面的同名上传会 409，由调用方记录错误。
-    }
+    return replaceBinaryDocument({
+      oldDocumentId: documentId,
+      finalTitle: name,
+      upload: (tempTitle) => uploadNewFile(connection, projectId, parent, name, bytes, tempTitle),
+      deleteDocument: async (id) => {
+        await api.delete(`/api/documents/${id}`);
+      },
+      renameDocument: async (id, title) => {
+        const response = await api.put(`/api/documents/${id}`, { title });
+        const data = response.data?.data;
+        return {
+          id: data?.id || id,
+          title: data?.title || title,
+          fileName: data?.fileName,
+          updatedAt: data?.updatedAt,
+          size: data?.size ?? bytes.byteLength
+        };
+      }
+    });
   }
-  const file = new File([bytes as BlobPart], name);
-  if (usesUploadSession(file)) {
-    await uploadLibrarySession(connection, file, projectId, parent);
-  } else {
-    await uploadLibraryFile(connection, file, projectId, parent);
-  }
-  const params = new URLSearchParams({ projectId, ...parentFormFields(parent) });
-  const listed = await api.get(`/api/documents?${params.toString()}`);
-  const rows = Array.isArray(listed.data?.data) ? listed.data.data : [];
-  const found = rows.find((row: { fileName?: string; title?: string; id: string }) => (row.fileName || row.title) === name) || rows[0];
+  const uploaded = await uploadNewFile(connection, projectId, parent, name, bytes);
   return {
-    id: found?.id || documentId || name,
-    updatedAt: found?.updatedAt,
-    size: found?.size ?? bytes.byteLength
+    id: uploaded.id,
+    updatedAt: uploaded.updatedAt,
+    size: uploaded.size ?? bytes.byteLength
   };
 }
 

@@ -120,6 +120,26 @@ export function usesUploadSession(file: File): boolean {
   return file.size > MAX_UPLOAD_BYTES && file.size <= MAX_UPLOAD_SESSION_BYTES;
 }
 
+export type UploadedLibraryDocument = {
+  id: string;
+  title?: string;
+  fileName?: string | null;
+  updatedAt?: string | null;
+  size?: number | null;
+};
+
+export function readUploadedDocument(data: unknown, fallbackError = '上传成功但未返回文档'): UploadedLibraryDocument {
+  const row = data as { id?: unknown; title?: unknown; fileName?: unknown; updatedAt?: unknown; size?: unknown } | null;
+  if (!row || typeof row.id !== 'string' || !row.id.trim()) throw new Error(fallbackError);
+  return {
+    id: row.id,
+    title: typeof row.title === 'string' ? row.title : undefined,
+    fileName: typeof row.fileName === 'string' ? row.fileName : null,
+    updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : null,
+    size: typeof row.size === 'number' ? row.size : null
+  };
+}
+
 /** multipart 上传。不设置 Content-Type，让浏览器自己带 boundary。 */
 export async function uploadLibraryFile(
   connection: TeamConnection,
@@ -127,8 +147,9 @@ export async function uploadLibraryFile(
   projectId: string,
   parent: LibraryParent,
   onProgress?: (progress: ByteProgress) => void,
-  signal?: AbortSignal
-): Promise<void> {
+  signal?: AbortSignal,
+  options?: { title?: string }
+): Promise<UploadedLibraryDocument> {
   const label = file.name || '未命名文件';
   if (file.size === 0) throw new Error(`${label}：文件内容为空`);
   if (file.size > MAX_UPLOAD_BYTES) throw new Error(`${label}：文件超过大小限制（最大 100MB）`);
@@ -140,6 +161,7 @@ export async function uploadLibraryFile(
     form.append('filename', file.name);
     form.append('fileName', file.name);
   }
+  if (options?.title) form.append('title', options.title);
   if (file.type) form.append('mimeType', file.type);
   for (const [key, value] of Object.entries(parentFormFields(parent))) {
     form.append(key, value);
@@ -154,6 +176,7 @@ export async function uploadLibraryFile(
     if (response.data?.success === false) {
       throw new Error(response.data.error || '上传失败');
     }
+    return readUploadedDocument(response.data?.data, '上传成功但未返回文档');
   } catch (err) {
     if (isAborted(err, signal)) throw new Error('已取消');
     if (err instanceof Error && !axios.isAxiosError(err)) throw err;
@@ -208,8 +231,9 @@ export async function uploadLibrarySession(
     signal?: AbortSignal;
     sessionId?: string;
     onSession?: (sessionId: string) => void;
+    title?: string;
   }
-): Promise<void> {
+): Promise<UploadedLibraryDocument> {
   const rejected = rejectUploadLocally(file);
   if (rejected) throw new Error(rejected);
   if (file.size <= MAX_UPLOAD_BYTES) {
@@ -229,6 +253,7 @@ export async function uploadLibrarySession(
         fileName: file.name || 'file',
         mimeType: file.type || undefined,
         size: file.size,
+        ...(options?.title ? { title: options.title } : {}),
         ...parentFormFields(parent)
       }, { headers: bearer(connection), signal });
       session = await sessionData(response);
@@ -302,6 +327,7 @@ export async function uploadLibrarySession(
     );
     if (response.data?.success === false) throw new Error(response.data.error || '上传失败');
     report(total, total);
+    return readUploadedDocument(response.data?.data, '上传成功但未返回文档');
   } catch (err) {
     if (isAborted(err, signal)) await stop();
     if (err instanceof Error && !axios.isAxiosError(err)) throw err;
