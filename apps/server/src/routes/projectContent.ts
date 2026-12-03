@@ -10,6 +10,8 @@ import { syncStageTodoLabels } from '../stageTodos';
 import { abandonStaleDrafts } from '../drafts';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
 import { syncFoldersForStageChange } from '../folders';
+import { buildRoleInitialPrompt, normalizeRolePromptRole } from '../rolePrompt';
+import { mapSyncDocumentNode, mapSyncFolderNode } from '../syncTree';
 
 const router = Router();
 
@@ -329,6 +331,66 @@ router.get('/:projectId/docs', async (req, res) => {
   } catch (error) {
     console.error('列出文档错误:', error);
     res.status(500).json({ success: false, error: '列出文档失败' });
+  }
+});
+
+
+router.get('/:projectId/role-prompt', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+
+    const role = normalizeRolePromptRole(asString(req.query.role));
+    const names = await query(
+      `SELECT p.name AS project_name, t.name AS team_name
+       FROM projects p
+       JOIN teams t ON t.id = p.team_id
+       WHERE p.id = $1`,
+      [access.access.projectId]
+    );
+    const row = names.rows[0];
+    const prompt = buildRoleInitialPrompt(role, {
+      teamName: row?.team_name ?? null,
+      projectName: row?.project_name ?? null
+    });
+    res.json({ success: true, data: { prompt } });
+  } catch (error) {
+    console.error('获取角色提示词错误:', error);
+    res.status(500).json({ success: false, error: '获取角色提示词失败' });
+  }
+});
+
+// 图书馆文档和文件夹的扁平树，供桌面端双向同步使用。
+// 文档不存 checksum，这里也不现场计算，避免每次同步读全部文件。
+router.get('/:projectId/sync-tree', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+
+    const folders = await query(
+      `SELECT id, name, parent_type, parent_id, stage, updated_at, created_at
+       FROM folders
+       WHERE project_id = $1
+       ORDER BY created_at ASC, name ASC`,
+      [access.access.projectId]
+    );
+    const documents = await query(
+      `SELECT id, title, kind, file_name, parent_type, parent_id, parent_stage, file_size, updated_at
+       FROM documents
+       WHERE project_id = $1
+         AND author_id IS NULL
+       ORDER BY updated_at DESC`,
+      [access.access.projectId]
+    );
+
+    const data = [
+      ...folders.rows.map(mapSyncFolderNode),
+      ...documents.rows.map(mapSyncDocumentNode)
+    ];
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('获取同步目录树错误:', error);
+    res.status(500).json({ success: false, error: '获取同步目录树失败' });
   }
 });
 
