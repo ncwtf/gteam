@@ -38,6 +38,12 @@ export function setupWebSocket(wss: WebSocketServer) {
             ws.close();
             return;
           }
+          const { isTokenRevoked } = await import('./tokenRevocation');
+          if (await isTokenRevoked(String(message.token))) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: '令牌已作废' }));
+            ws.close();
+            return;
+          }
           const { query } = await import('./db');
           const result = await query(
             'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',

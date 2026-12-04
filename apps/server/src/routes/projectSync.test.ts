@@ -119,6 +119,7 @@ function seedLibrary() {
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('revoked_tokens')) return { rows: [] };
 
   if (text.includes('FROM projects p') && text.includes('LEFT JOIN team_members')) {
     const project = db.projects.find((row) => row.id === params[0]);

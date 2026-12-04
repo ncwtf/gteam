@@ -2,6 +2,7 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { deflateRawSync } from 'zlib';
 import { tmpdir } from 'os';
 import path from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -82,6 +83,7 @@ function byUpdated(a: Row, b: Row) {
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('revoked_tokens')) return { rows: [] };
   if (/^BEGIN/i.test(text)) {
     snapshot = JSON.stringify(db);
     return { rows: [] };
@@ -462,6 +464,18 @@ async function interpret(sql: string, params: any[] = []) {
     row.updated_at = stamp();
     return { rows: [{ ...row }] };
   }
+  if (text.startsWith('DELETE FROM documents WHERE id = ANY')) {
+    const ids = new Set(params[0] as string[]);
+    const removed = db.documents.filter((doc) => ids.has(doc.id) && doc.author_id == null);
+    db.documents = db.documents.filter((doc) => !removed.includes(doc));
+    return { rows: removed.map((doc) => ({ id: doc.id, storage_path: doc.storage_path })) };
+  }
+  if (text.startsWith('DELETE FROM folders WHERE id = ANY')) {
+    const ids = new Set(params[0] as string[]);
+    const removed = db.folders.filter((folder) => ids.has(folder.id));
+    db.folders = db.folders.filter((folder) => !removed.includes(folder));
+    return { rows: removed.map((folder) => ({ id: folder.id })) };
+  }
   if (text.startsWith('DELETE FROM documents')) {
     const index = db.documents.findIndex((doc) => doc.id === params[0] && doc.author_id == null);
     if (index < 0) return { rows: [] };
@@ -568,6 +582,62 @@ async function upload(fields: Record<string, string>, file: { name: string; type
     body = { raw: response.body.toString('utf8') };
   }
   return { status: response.status, body };
+}
+
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries: Array<{ name: string; data?: Buffer; method?: 'store' | 'deflate' }>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, 'utf8');
+    const data = entry.data ?? Buffer.alloc(0);
+    const compressed = entry.method === 'deflate' ? deflateRawSync(data) : data;
+    const method = entry.method === 'deflate' ? 8 : 0;
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x800, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const localFull = Buffer.concat([local, name, compressed]);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x800, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(localFull);
+    centrals.push(Buffer.concat([central, name]));
+    offset += localFull.length;
+  }
+  const localBuf = Buffer.concat(locals);
+  const centralBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(localBuf.length, 16);
+  return Buffer.concat([localBuf, centralBuf, eocd]);
 }
 
 let baseUrl = '';
@@ -1566,5 +1636,67 @@ describe('断点下载', () => {
     expect(wholeText.status).toBe(200);
     expect(wholeText.headers['accept-ranges']).toBe('bytes');
     expect(wholeText.body.toString('utf8')).toBe('hello');
+  });
+
+  it('能把 zip 解压到指定目录，并拒绝非压缩包和路径穿越', async () => {
+    const folder = await createFolder('解压到这');
+    expect(folder.status).toBe(200);
+    const packed = buildZip([
+      { name: 'readme.txt', data: Buffer.from('hello zip', 'utf8') },
+      { name: 'docs/', directory: true } as any,
+      { name: 'docs/note.md', data: Buffer.from('# 说明', 'utf8'), method: 'deflate' }
+    ]);
+    const uploaded = await upload(
+      { projectId: PROJECT, parentType: 'project', title: '材料.zip' },
+      { name: '材料.zip', type: 'application/zip', bytes: packed },
+      token
+    );
+    expect(uploaded.status).toBe(200);
+
+    const extracted = await call('POST', `/api/documents/${uploaded.body.data.id}/extract`, {
+      parentType: 'folder',
+      parentId: folder.body.data.id
+    }, token);
+    expect(extracted.status).toBe(200);
+    expect(extracted.body.data.documentIds).toHaveLength(2);
+    expect(extracted.body.data.folderIds).toHaveLength(1);
+    const note = db.documents.find((doc) => doc.title === 'note.md');
+    expect(note).toBeDefined();
+    expect(note?.parent_type).toBe('folder');
+    const stored = readFileSync(path.join(dataRoot, String(note?.storage_path)));
+    expect(stored.toString('utf8')).toBe('# 说明');
+
+    const empty = await upload(
+      { projectId: PROJECT, parentType: 'project', title: '空包.zip' },
+      { name: 'empty.zip', type: 'application/zip', bytes: buildZip([]) },
+      token
+    );
+    const emptyExtract = await call('POST', `/api/documents/${empty.body.data.id}/extract`, {
+      parentType: 'project'
+    }, token);
+    expect(emptyExtract.status).toBe(200);
+    expect(emptyExtract.body.data).toEqual({ folderIds: [], documentIds: [] });
+
+    const textDoc = await createText({ title: '不是压缩包', parentType: 'project' });
+    const notZip = await call('POST', `/api/documents/${textDoc.body.data.id}/extract`, { parentType: 'project' }, token);
+    expect(notZip.status).toBe(400);
+    expect(notZip.body.error).toBe('不是可解压的压缩包');
+
+    const missing = await call('POST', `/api/documents/${MISSING}/extract`, { parentType: 'project' }, token);
+    expect(missing.status).toBe(404);
+
+    const slip = buildZip([{ name: '../escape.txt', data: Buffer.from('nope', 'utf8') }]);
+    const slipped = await upload(
+      { projectId: PROJECT, parentType: 'project', title: 'slip.zip' },
+      { name: 'slip.zip', type: 'application/zip', bytes: slip },
+      token
+    );
+    const rejected = await call('POST', `/api/documents/${slipped.body.data.id}/extract`, { parentType: 'project' }, token);
+    expect(rejected.status).toBe(400);
+    expect(rejected.body.error).toBe('压缩包包含非法路径');
+    expect(existsSync(path.join(dataRoot, 'escape.txt'))).toBe(false);
+
+    const outsider = await call('POST', `/api/documents/${uploaded.body.data.id}/extract`, { parentType: 'project' }, outsiderToken);
+    expect(outsider.status).toBe(403);
   });
 });

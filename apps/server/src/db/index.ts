@@ -380,6 +380,16 @@ export const initDatabase = async () => {
       END $$;
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS revoked_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMP NOT NULL,
+        revoked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires_at ON revoked_tokens(expires_at);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

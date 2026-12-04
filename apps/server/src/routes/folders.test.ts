@@ -79,6 +79,7 @@ function stamp() {
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('revoked_tokens')) return { rows: [] };
   if (/^BEGIN/i.test(text)) {
     snapshot = JSON.stringify(db);
     return { rows: [] };

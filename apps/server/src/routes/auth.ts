@@ -1,14 +1,28 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { query, getClient } from '../db';
 import { mapInvite, mapTeam, mapUser } from '../serialize';
+import { isTokenRevoked, revokeToken } from '../tokenRevocation';
 
 const router = Router();
 
 const JWT_SECRET: string = process.env.JWT_SECRET || 'dev-secret-change-in-production';
 const JWT_EXPIRES_IN: string = process.env.JWT_EXPIRES_IN || '7d';
+
+export function signUserToken(user: { id: string; email: string }): string {
+  return jwt.sign(
+    { userId: user.id, email: user.email },
+    JWT_SECRET,
+    { expiresIn: JWT_EXPIRES_IN, jwtid: randomUUID() } as jwt.SignOptions
+  );
+}
+
+function bearerToken(req: any): string | undefined {
+  const authHeader = req.headers?.['authorization'];
+  return authHeader && String(authHeader).split(' ')[1];
+}
 
 // 服务器初始化状态：全新服务器（还没有任何用户）需要先创建团队
 router.get('/setup-status', async (_req, res) => {
@@ -54,11 +68,7 @@ router.post('/setup', async (req, res) => {
     );
     await client.query('COMMIT');
 
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions
-    );
+    const token = signUserToken(user);
     res.json({
       success: true,
       data: { user: mapUser(user), token, teamName: team.name, teamId: team.id, isAdmin: true }
@@ -105,11 +115,7 @@ router.post('/register', async (req, res) => {
     const user = result.rows[0];
 
     // 生成 JWT
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions
-    );
+    const token = signUserToken(user);
 
     res.json({
       success: true,
@@ -145,11 +151,7 @@ router.post('/login', async (req, res) => {
     }
 
     // 生成 JWT
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions
-    );
+    const token = signUserToken(user);
 
     res.json({
       success: true,
@@ -317,11 +319,7 @@ router.post('/join-invite', async (req, res) => {
     const teamName = teamResult.rows[0]?.name || 'Team';
 
     // 生成 JWT
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions
-    );
+    const token = signUserToken(user);
 
     res.json({
       success: true,
@@ -367,22 +365,53 @@ router.get('/team-info', authenticateToken, async (req, res) => {
   }
 });
 
-// 认证中间件
-export function authenticateToken(req: any, res: any, next: any) {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
 
+// 作废当前请求使用的令牌。已作废的令牌再调用仍然成功。
+router.post('/revoke', async (req, res) => {
+  try {
+    const token = bearerToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, error: '未提供认证令牌' });
+    }
+    let payload: any;
+    try {
+      payload = jwt.verify(token, JWT_SECRET);
+    } catch {
+      return res.status(401).json({ success: false, error: '令牌无效' });
+    }
+    await revokeToken(token, payload);
+    res.json({ success: true, data: { revoked: true } });
+  } catch (error) {
+    console.error('作废令牌错误:', error);
+    res.status(500).json({ success: false, error: '作废令牌失败' });
+  }
+});
+
+// 认证中间件
+export async function authenticateToken(req: any, res: any, next: any) {
+  const token = bearerToken(req);
   if (!token) {
     return res.status(401).json({ success: false, error: '未提供认证令牌' });
   }
 
-  jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
-    if (err) {
-      return res.status(401).json({ success: false, error: '令牌无效' });
+  let user: any;
+  try {
+    user = jwt.verify(token, JWT_SECRET);
+  } catch {
+    return res.status(401).json({ success: false, error: '令牌无效' });
+  }
+
+  try {
+    if (await isTokenRevoked(token)) {
+      return res.status(401).json({ success: false, error: '令牌已作废' });
     }
-    req.user = user;
-    next();
-  });
+  } catch (error) {
+    console.error('检查令牌作废状态错误:', error);
+    return res.status(500).json({ success: false, error: '认证失败' });
+  }
+
+  req.user = user;
+  next();
 }
 
 export default router;

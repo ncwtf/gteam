@@ -165,6 +165,78 @@ router.put('/:id', async (req, res) => {
   }
 });
 
+// 把项目组迁到另一个空间（团队）。内容记录仍挂在原项目组 ID 上。
+router.post('/:id/migrate', async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const projectId = req.params.id;
+    if (!isUuid(projectId)) {
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
+    }
+    const teamId = field(req.body, 'teamId', 'team_id');
+    if (!teamId) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    if (!isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '团队 ID 无效' });
+    }
+
+    const projectResult = await query('SELECT * FROM projects WHERE id = $1', [projectId]);
+    if (projectResult.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '项目组不存在' });
+    }
+    const current = projectResult.rows[0];
+    if (String(current.team_id) === String(teamId)) {
+      return res.status(400).json({ success: false, error: '不能迁移到当前空间' });
+    }
+
+    const currentAdmin = await query(
+      'SELECT is_admin FROM team_members WHERE team_id = $1 AND user_id = $2',
+      [current.team_id, userId]
+    );
+    if (!currentAdmin.rows[0]?.is_admin) {
+      return res.status(403).json({ success: false, error: '需要管理员权限' });
+    }
+
+    const targetTeam = await query('SELECT id FROM teams WHERE id = $1', [teamId]);
+    if (targetTeam.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '目标空间不存在' });
+    }
+
+    const targetAdmin = await query(
+      'SELECT is_admin FROM team_members WHERE team_id = $1 AND user_id = $2',
+      [teamId, userId]
+    );
+    if (!targetAdmin.rows[0]?.is_admin) {
+      return res.status(403).json({ success: false, error: '需要管理员权限' });
+    }
+
+    const clash = await query(
+      'SELECT id FROM projects WHERE team_id = $1 AND name = $2 AND id <> $3 LIMIT 1',
+      [teamId, current.name, projectId]
+    );
+    if (clash.rows.length > 0) {
+      return res.status(409).json({ success: false, error: '目标空间已有同名项目组' });
+    }
+
+    const result = await query(
+      'UPDATE projects SET team_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
+      [teamId, projectId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '项目组不存在' });
+    }
+
+    const project = mapProject(result.rows[0]);
+    emitProject(current.team_id, project.id, WSEventType.ProjectDeleted, { id: project.id, name: project.name }, userId);
+    emitProject(String(teamId), project.id, WSEventType.ProjectCreated, project, userId);
+    res.json({ success: true, data: project });
+  } catch (error) {
+    console.error('迁移项目组错误:', error);
+    res.status(500).json({ success: false, error: '迁移项目组失败' });
+  }
+});
+
 // 删除项目（团队管理员）
 router.delete('/:id', async (req, res) => {
   try {

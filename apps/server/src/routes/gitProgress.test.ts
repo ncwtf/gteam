@@ -58,6 +58,7 @@ describe('没有需求 ID 的 Git 提交', () => {
   beforeEach(() => {
     mockQuery.mockReset();
     mockQuery.mockImplementation(async (text: string) => {
+      if (String(text).includes('revoked_tokens')) return { rows: [] } as any;
       if (text.includes('FROM project_repos')) {
         return { rows: [{ id: PROJECT }] } as any;
       }
@@ -88,6 +89,7 @@ describe('没有需求 ID 的 Git 提交', () => {
 
   it('地址对不上且没有项目组时返回 400，不写入', async () => {
     mockQuery.mockImplementation(async (text: string) => {
+      if (String(text).includes('revoked_tokens')) return { rows: [] } as any;
       if (text.includes('FROM project_repos')) return { rows: [] } as any;
       throw new Error(`未模拟的 SQL: ${text}`);
     });

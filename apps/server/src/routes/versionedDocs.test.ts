@@ -116,6 +116,7 @@ function insertVersion(text: string, params: any[] = []) {
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('revoked_tokens')) return { rows: [] };
   if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(text)) return { rows: [] };
 
   if (text.startsWith('SELECT id, name, team_id FROM projects WHERE id')) {
@@ -341,6 +342,13 @@ async function interpret(sql: string, params: any[] = []) {
         .filter((row) => (
           row.project_id === params[0] && row.author_id && row.requirement_id == null && row.stage == null
         ))
+        .map((row) => withAuthor(row, text))
+    };
+  }
+  if (text.includes('author_id IS NOT NULL') && text.includes('d.project_id = $1') && !text.includes('requirement_id')) {
+    return {
+      rows: db.documents
+        .filter((row) => row.project_id === params[0] && row.author_id)
         .map((row) => withAuthor(row, text))
     };
   }
@@ -1133,5 +1141,45 @@ describe('项目组 Git 登记、需求阶段和发布版本', () => {
     const noEmail = await call('GET', `/api/docs/${documentId}`, undefined, otherToken);
     expect(noEmail.body.data.authorName).toBeNull();
     expect(noEmail.body.data.authorEmail).toBeNull();
+  });
+
+  it('scope=all 列出全局和需求文档，不必带 requirementId', async () => {
+    const requirement = await createRequirement();
+    const requirementId = requirement.body.data.id as string;
+    const globalDraft = await call('POST', '/api/docs', { projectId: PROJECT, title: '术语表' }, token);
+    await call('POST', `/api/docs/${globalDraft.body.data.id}/publish`, publishBody({ summary: '全局术语' }), token);
+    const reqDraft = await call('POST', '/api/docs', {
+      projectId: PROJECT,
+      requirementId,
+      stage: '产品原型',
+      title: '原型说明'
+    }, token);
+    await call('POST', `/api/docs/${reqDraft.body.data.id}/publish`, publishBody({
+      summary: '原型正文',
+      body: '包含登录流程'
+    }), token);
+
+    const missing = await call('GET', `/api/projects/${PROJECT}/docs`, undefined, token);
+    expect(missing.status).toBe(400);
+    expect(missing.body.error).toBe('缺少必要字段');
+
+    const invalid = await call('GET', `/api/projects/${PROJECT}/docs?scope=everything`, undefined, token);
+    expect(invalid.status).toBe(400);
+
+    const all = await call('GET', `/api/projects/${PROJECT}/docs?scope=all`, undefined, token);
+    expect(all.status).toBe(200);
+    expect(all.body.data.map((row: any) => row.title).sort()).toEqual(['原型说明', '术语表']);
+
+    const byTitle = await call('GET', `/api/projects/${PROJECT}/docs?scope=all&q=${encodeURIComponent('术语')}`, undefined, token);
+    expect(byTitle.body.data).toHaveLength(1);
+    expect(byTitle.body.data[0].title).toBe('术语表');
+
+    const byBody = await call('GET', `/api/projects/${PROJECT}/docs?scope=requirement&requirementId=${requirementId}&q=${encodeURIComponent('登录流程')}`, undefined, token);
+    expect(byBody.status).toBe(200);
+    expect(byBody.body.data).toHaveLength(1);
+    expect(byBody.body.data[0].title).toBe('原型说明');
+
+    const none = await call('GET', `/api/projects/${PROJECT}/docs?scope=global&q=no-such`, undefined, token);
+    expect(none.body.data).toEqual([]);
   });
 });

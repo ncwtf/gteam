@@ -10,6 +10,8 @@ import { mapDocument } from '../serialize';
 import { asString, buildPatch, field, isUuid, sendPermission } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { documentTitleTaken, normalizeDocumentTitle, parentFromRow, resolveDocumentParent } from '../documents';
+import { resolveFolderParent } from '../folders';
+import { archiveSourceError, extractZipDocument } from '../extractArchive';
 import {
   UPLOAD_CHUNK_BYTES,
   contentDisposition,
@@ -480,6 +482,51 @@ async function handleUpload(req: any, res: any) {
     res.status(500).json({ success: false, error: '上传文件失败' });
   }
 }
+
+// 把图书馆里的压缩包解压到指定目录，生成文件夹和图书馆文件。
+router.post('/:id/extract', async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const documentId = req.params.id;
+    if (!isUuid(documentId)) {
+      return res.status(400).json({ success: false, error: '文档 ID 无效' });
+    }
+
+    const row = await loadRow(documentId);
+    const sourceError = archiveSourceError(row);
+    if (sourceError) return res.status(sourceError.status).json({ success: false, error: sourceError.error });
+    if (!(await authorize(userId, row, 'write', res))) return;
+
+    const parent = await resolveFolderParent(
+      { query },
+      row.project_id,
+      {
+        parentType: field(req.body, 'parentType', 'parent_type'),
+        parentId: field(req.body, 'parentId', 'parent_id'),
+        stage: field(req.body, 'stage')
+      },
+      { defaultToProject: true }
+    );
+    if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+
+    const extracted = await extractZipDocument({
+      row,
+      projectId: row.project_id,
+      userId,
+      destination: parent.parent
+    });
+    if (!extracted.ok) {
+      return res.status(extracted.status).json({ success: false, error: extracted.error });
+    }
+    for (const created of extracted.rows) {
+      await emitDocument(created.project_id, WSEventType.DocumentCreated, mapDocument(created), userId);
+    }
+    res.json({ success: true, data: extracted.data });
+  } catch (error) {
+    console.error('解压文件错误:', error);
+    res.status(500).json({ success: false, error: '解压文件失败' });
+  }
+});
 
 // 更新文档
 router.put('/:id', async (req, res) => {

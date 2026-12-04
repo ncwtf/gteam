@@ -106,6 +106,37 @@ export function extensionForMime(mime: string): string {
   return cleaned.slice(0, 8) || 'bin';
 }
 
+const EXT_MIME = Object.fromEntries(Object.entries(MIME_EXT).map(([mime, ext]) => [ext, mime]));
+EXT_MIME.jpg = 'image/jpeg';
+EXT_MIME.svg = 'image/svg+xml';
+EXT_MIME.md = 'text/markdown';
+EXT_MIME.csv = 'text/csv';
+EXT_MIME.json = 'application/json';
+EXT_MIME.txt = 'text/plain';
+EXT_MIME.doc = 'application/msword';
+EXT_MIME.xls = 'application/vnd.ms-excel';
+EXT_MIME.ppt = 'application/vnd.ms-powerpoint';
+EXT_MIME.docx = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+EXT_MIME.xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+EXT_MIME.pptx = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+
+export function mimeFromFilename(name: string): string {
+  const base = name.replace(/^.*[\\/]/, '');
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return 'application/octet-stream';
+  const ext = base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+  return EXT_MIME[ext] || 'application/octet-stream';
+}
+
+export function isZipArchive(fileName: unknown, mimeType: unknown): boolean {
+  const mime = normalizeMime(mimeType);
+  if (mime === 'application/zip' || mime === 'application/x-zip-compressed' || mime === 'application/x-zip') {
+    return true;
+  }
+  const name = typeof fileName === 'string' ? fileName.replace(/^.*[\\/]/, '').toLowerCase() : '';
+  return name.endsWith('.zip');
+}
+
 function pad(value: number): string {
   return String(value).padStart(2, '0');
 }

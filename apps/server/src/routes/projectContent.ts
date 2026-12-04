@@ -3,6 +3,7 @@ import { DEFAULT_REQUIREMENT_STAGES, normalizeRequirementStages } from '@gteam/s
 import { query, getClient } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
+import { gitUrlsMatch } from '../gitUrl';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectRepo, mapRequirement, mapStageTodo, mapVersionedDocument, versionedDocumentsSql } from '../serialize';
 import { parseStageInputs, planStageChange } from '../stages';
@@ -53,6 +54,29 @@ router.post('/:projectId/repos', async (req, res) => {
   } catch (error) {
     console.error('登记 Git 项目错误:', error);
     res.status(500).json({ success: false, error: '登记 Git 项目失败' });
+  }
+});
+
+router.post('/:projectId/repos/verify', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const gitUrl = field(req.body, 'gitUrl', 'git_url');
+    if (gitUrl == null || !String(gitUrl).trim()) {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    const result = await query(
+      'SELECT * FROM project_repos WHERE project_id = $1 ORDER BY created_at ASC, name ASC',
+      [access.access.projectId]
+    );
+    const repo = result.rows.find((row) => gitUrlsMatch(row.git_url, gitUrl));
+    if (!repo) {
+      return res.status(404).json({ success: false, error: '不是该项目组登记的仓库' });
+    }
+    res.json({ success: true, data: { matched: true, repo: mapProjectRepo(repo) } });
+  } catch (error) {
+    console.error('核对 Git 项目错误:', error);
+    res.status(500).json({ success: false, error: '核对 Git 项目失败' });
   }
 });
 
@@ -267,7 +291,8 @@ router.get('/:projectId/docs', async (req, res) => {
     const requirementId = asString(req.query.requirementId);
     const stage = asString(req.query.stage);
     const includeDrafts = asString(req.query.includeDrafts) === '1';
-    if (scope !== 'global' && scope !== 'requirement') {
+    const q = asString(req.query.q)?.trim() ?? '';
+    if (scope !== 'global' && scope !== 'requirement' && scope !== 'all') {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
     if (scope === 'requirement' && !requirementId) {
@@ -294,14 +319,22 @@ router.get('/:projectId/docs', async (req, res) => {
         ),
         [access.access.projectId]
       )
-      : await query(
-        versionedDocumentsSql(
-          `WHERE d.project_id = $1 AND d.author_id IS NOT NULL AND d.requirement_id = $2
-             AND ($3::text IS NULL OR d.stage = $3)
-           ORDER BY d.updated_at DESC`
-        ),
-        [access.access.projectId, requirementId, stage ?? null]
-      );
+      : scope === 'all'
+        ? await query(
+          versionedDocumentsSql(
+            `WHERE d.project_id = $1 AND d.author_id IS NOT NULL
+             ORDER BY d.updated_at DESC`
+          ),
+          [access.access.projectId]
+        )
+        : await query(
+          versionedDocumentsSql(
+            `WHERE d.project_id = $1 AND d.author_id IS NOT NULL AND d.requirement_id = $2
+               AND ($3::text IS NULL OR d.stage = $3)
+             ORDER BY d.updated_at DESC`
+          ),
+          [access.access.projectId, requirementId, stage ?? null]
+        );
 
     const ids = docs.rows.map((row) => row.id);
     const versions = ids.length === 0
@@ -325,6 +358,17 @@ router.get('/:projectId/docs', async (req, res) => {
       const draft = currentDraft(list);
       const showDraft = maySeeUnpublished(includeDrafts, access.access.isAdmin, row.author_id, userId) && draft;
       if (!completed && !showDraft) continue;
+      if (q) {
+        const needle = q.toLowerCase();
+        const title = String(row.title ?? '').toLowerCase();
+        const haystacks = [title];
+        for (const version of [completed, showDraft ? draft : null]) {
+          if (!version) continue;
+          haystacks.push(String(version.summary ?? '').toLowerCase());
+          haystacks.push(String(version.body ?? '').toLowerCase());
+        }
+        if (!haystacks.some((text) => text.includes(needle))) continue;
+      }
       data.push(mapVersionedDocument(row, completed, showDraft ? draft : undefined));
     }
     res.json({ success: true, data });
