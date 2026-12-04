@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publishFieldsRejected } from '@gteam/shared';
+import { EMBEDDED_TEMPLATES } from './embeddedTemplates.js';
 
 export const TOKEN_EXPIRED = '令牌已失效，请在 gteam 客户端重新连接';
 export const PUBLISH_FIELDS_REQUIRED = '没验证什么和需要确认的点需要填写';
@@ -29,6 +30,8 @@ export function templateFile(name: string): string {
 }
 
 export function readTemplate(name: string): string {
+  const embedded = EMBEDDED_TEMPLATES[name];
+  if (typeof embedded === 'string' && embedded.length > 0) return embedded;
   return fs.readFileSync(templateFile(name), 'utf8');
 }
 

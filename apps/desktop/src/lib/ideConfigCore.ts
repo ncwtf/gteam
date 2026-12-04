@@ -102,14 +102,23 @@ export function teamsForMcp(
   };
 }
 
-export function mcpEntry(launch: McpLaunch, teams: McpTeam[], defaultTeam: string): McpServerEntry {
+export function publicMcpTeams(teams: McpTeam[]): Array<{ serverUrl: string; teamName: string }> {
+  return teams.map((team) => ({
+    serverUrl: team.serverUrl.replace(/\/+$/, ''),
+    teamName: team.teamName || '',
+  }));
+}
+
+export function mcpEntry(launch: McpLaunch, teams: McpTeam[], defaultTeam: string, credentialsFile?: string): McpServerEntry {
+  const env: Record<string, string> = {
+    GTEAM_TEAMS: JSON.stringify(publicMcpTeams(teams)),
+    GTEAM_DEFAULT_TEAM: defaultTeam,
+  };
+  if (credentialsFile) env.GTEAM_CREDENTIALS_FILE = credentialsFile;
   return {
     command: launch.command,
     args: [...launch.args],
-    env: {
-      GTEAM_TEAMS: JSON.stringify(teams),
-      GTEAM_DEFAULT_TEAM: defaultTeam,
-    },
+    env,
   };
 }
 
@@ -157,10 +166,9 @@ export function normalizeEntry(value: unknown): McpServerEntry | null {
   };
 }
 
-function teamKey(team: { serverUrl?: string; token?: string; teamName?: string }): string {
+function teamKey(team: { serverUrl?: string; teamName?: string }): string {
   return JSON.stringify({
     serverUrl: String(team.serverUrl ?? '').replace(/\/+$/, ''),
-    token: String(team.token ?? ''),
     teamName: String(team.teamName ?? ''),
   });
 }

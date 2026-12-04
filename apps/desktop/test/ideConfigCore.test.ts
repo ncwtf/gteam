@@ -48,6 +48,23 @@ const expected: ExpectedMcpConfig = { launch, teams: teams.teams, defaultTeam: t
 const present = () => true;
 const missingScript = (filePath: string) => !filePath.includes('dist\\cli.js') && !filePath.includes('dist/cli.js');
 
+
+test('mcp.json 里的团队列表不含令牌，旧配置带令牌仍算匹配', () => {
+  const teams = JSON.parse(entry.env.GTEAM_TEAMS);
+  assert.equal(teams[0].serverUrl, 'http://192.168.1.200:3000');
+  assert.equal(teams[0].teamName, 'qkk.local');
+  assert.equal(Object.prototype.hasOwnProperty.call(teams[0], 'token'), false);
+  assert.equal(JSON.stringify(entry.env).includes('token'), false);
+  const legacy = {
+    ...entry,
+    env: {
+      ...entry.env,
+      GTEAM_TEAMS: JSON.stringify(expected.teams),
+    },
+  };
+  assert.equal(entryStatus(legacy, expected, present), 'configured');
+});
+
 test('config paths follow each IDE on macOS, Windows, and Linux', () => {
   const mac = Object.fromEntries(ideTargets('macos', '/Users/hunter').map((ide) => [ide.id, ide.paths]));
   const win = Object.fromEntries(ideTargets('windows', 'C:\\Users\\hunter').map((ide) => [ide.id, ide.paths]));

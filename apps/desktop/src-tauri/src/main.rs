@@ -44,6 +44,7 @@ fn main() {
             wsl_mcp::read_wsl_cursor_mcp,
             wsl_mcp::wsl_paths_exist,
             wsl_mcp::install_wsl_cursor_mcp,
+            wsl_mcp::write_restricted_file,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

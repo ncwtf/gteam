@@ -9,6 +9,12 @@ import {
   tokenFromSecureRecord
 } from './legacySession';
 import { getAllTokens, removeToken } from './secureStore';
+import { homeDir } from '@tauri-apps/api/path';
+import { exists, readTextFile } from '@tauri-apps/plugin-fs';
+import { invoke } from '@tauri-apps/api/core';
+import { platform } from '@tauri-apps/plugin-os';
+import { defaultMcpCredentialsPath, removeCredentialsTeam } from './mcpCredentials';
+import type { DesktopOs } from './ideConfigCore';
 
 export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
@@ -122,9 +128,46 @@ function isMissingEntry(error: unknown): boolean {
   return deletionFailure(error) === null;
 }
 
-/** 找不到条目视为已经删除。其他失败把原因返回给界面，但不应拦住断开团队。 */
-export async function forgetToken(serverUrl: string): Promise<string | null> {
+async function revokeServerToken(serverUrl: string, token: string): Promise<void> {
+  const base = canonicalServerUrl(serverUrl);
+  await fetch(`${base}/api/auth/revoke`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+}
+
+async function forgetCredentialsFile(serverUrl: string): Promise<void> {
+  const os = (platform() === 'windows' || platform() === 'macos' || platform() === 'linux' ? platform() : 'linux') as DesktopOs;
+  const filePath = defaultMcpCredentialsPath(await homeDir(), os);
+  if (!(await exists(filePath).catch(() => false))) return;
+  const current = await readTextFile(filePath);
+  const next = removeCredentialsTeam(current, serverUrl);
+  await invoke('write_restricted_file', { path: filePath, contents: next });
+}
+
+/** 先请求服务端作废令牌，再删密钥链和本地凭据。找不到条目视为已经删除。 */
+export async function forgetToken(serverUrl: string, token?: string): Promise<string | null> {
   if (!isTauri()) return null;
+  let access = (token || '').trim();
+  if (!access) {
+    try {
+      access = (await getTeamToken(serverUrl)).trim();
+    } catch {
+      access = '';
+    }
+  }
+  if (access) {
+    try {
+      await revokeServerToken(serverUrl, access);
+    } catch {
+      // 服务端还没有作废接口或暂时不可达时，仍然清掉本机凭据。
+    }
+  }
+  try {
+    await forgetCredentialsFile(serverUrl);
+  } catch {
+    // 凭据文件清不掉时继续删密钥链。
+  }
   try {
     await deleteTeamToken(serverUrl);
     return null;

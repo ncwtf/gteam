@@ -16,9 +16,10 @@ import {
   injectRulesIntoRepo,
   localDiffPaths,
   readTemplate,
-  repoRoot,
   restErrorMessage
 } from './specTools.js';
+import { assertRegisteredRepo } from './repoGuard.js';
+import { mergeTeamsWithCredentials } from './credentials.js';
 import {
   createFolder,
   createFolderTool,
@@ -325,10 +326,10 @@ class GteamMCPServer {
             stage: { type: 'string', description: '阶段名称' },
             summary: { type: 'string', description: '这次会话做了什么' },
             title: { type: 'string', description: '草稿标题' },
-            repoRoot: { type: 'string', description: '仓库根目录，默认当前目录' },
+            repoRoot: { type: 'string', description: '当前仓库根目录，必须由调用方传入，不能使用 MCP 进程目录' },
             ...teamParam
           },
-          required: ['projectId', 'requirementId', 'stage', 'summary']
+          required: ['projectId', 'requirementId', 'stage', 'summary', 'repoRoot']
         }
       },
       {
@@ -378,7 +379,7 @@ class GteamMCPServer {
             },
             ...teamParam
           },
-          required: ['projectId', 'title', 'content', 'partition']
+          required: ['projectId', 'title', 'content']
         }
       },
       {
@@ -535,8 +536,8 @@ class GteamMCPServer {
     
     const [project, docs, requirements] = await Promise.all([
       api.get(`/api/projects/${args.projectId}`),
-      api.get(`/api/documents?projectId=${args.projectId}`),
-      api.get(`/api/requirements?projectId=${args.projectId}`)
+      api.get(`/api/projects/${args.projectId}/docs?scope=all`),
+      api.get(`/api/projects/${args.projectId}/requirements`)
     ]);
 
     const context = {
@@ -558,31 +559,12 @@ class GteamMCPServer {
 
   private async searchDocs(args: { projectId: string; query: string; partition?: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
-    const params = new URLSearchParams({ projectId: args.projectId });
-    if (args.partition) {
-      params.append('partition', args.partition);
-    }
-
-    const response = await api.get(`/api/documents?${params}`);
-    const docs = response.data.data;
-
-    const filtered = docs.filter((doc: any) => 
-      doc.title.toLowerCase().includes(args.query.toLowerCase()) ||
-      doc.content.toLowerCase().includes(args.query.toLowerCase())
-    );
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(filtered, null, 2)
-        }
-      ]
-    };
+    const params = new URLSearchParams({ scope: 'all', q: args.query });
+    const response = await api.get(`/api/projects/${args.projectId}/docs?${params}`);
+    return this.textResult(response.data.data);
   }
 
-  private textResult(data: unknown, projectId?: string | null, cwd?: string) {
-    if (projectId) injectRulesIntoRepo(cwd || process.cwd());
+  private textResult(data: unknown) {
     return {
       content: [
         {
@@ -597,13 +579,13 @@ class GteamMCPServer {
     const { api } = this.getApiClient(args.team);
     const version = args.version == null ? '' : `?version=${encodeURIComponent(String(args.version))}`;
     const response = await api.get(`/api/docs/${args.documentId}${version}`);
-    return this.textResult(response.data.data, response.data.data?.projectId || args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async listGlobalDocs(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/projects/${args.projectId}/docs?scope=global`);
-    return this.textResult(response.data.data, args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async listRequirementDocs(args: { projectId: string; requirementId: string; stage?: string; team?: string }) {
@@ -611,13 +593,13 @@ class GteamMCPServer {
     const params = new URLSearchParams({ scope: 'requirement', requirementId: args.requirementId });
     if (args.stage) params.set('stage', args.stage);
     const response = await api.get(`/api/projects/${args.projectId}/docs?${params}`);
-    return this.textResult(response.data.data, args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async listMyTodos(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/projects/${args.projectId}/todos`);
-    return this.textResult(response.data.data, args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async createDraft(args: {
@@ -630,8 +612,8 @@ class GteamMCPServer {
     team?: string;
   }) {
     const { api } = this.getApiClient(args.team);
-    const root = repoRoot(args.repoRoot || process.cwd());
-    const paths = root ? localDiffPaths(root) : [];
+    const root = await assertRegisteredRepo(api, args.projectId, args.repoRoot);
+    const paths = localDiffPaths(root);
     const summary = draftSummary(args.summary, paths);
     const body = buildHandoffBody(readTemplate('handoff.md'), args.summary, paths);
     const response = await api.post('/api/docs', {
@@ -642,7 +624,8 @@ class GteamMCPServer {
       summary,
       body
     });
-    return this.textResult(response.data.data, args.projectId, root || args.repoRoot || process.cwd());
+    injectRulesIntoRepo(root);
+    return this.textResult(response.data.data);
   }
 
   private async publishDoc(args: {
@@ -658,33 +641,27 @@ class GteamMCPServer {
       unverified: args.unverified,
       needsConfirmation: args.needsConfirmation
     });
-    return this.textResult(response.data.data, response.data.data?.projectId || args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async listMessages(args: { projectId?: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     const response = await api.get('/api/notifications');
-    return this.textResult(response.data.data, args.projectId);
+    return this.textResult(response.data.data);
   }
 
   private async writeDoc(args: any) {
     const { api } = this.getApiClient(args.team);
-    const response = await api.post('/api/documents', {
+    const response = await api.post('/api/docs', {
       projectId: args.projectId,
       title: args.title,
-      content: args.content,
-      partition: args.partition,
-      metadata: args.metadata || {}
+      body: args.content ?? args.body,
+      summary: args.summary,
+      requirementId: args.requirementId,
+      stage: args.stage,
+      documentId: args.documentId
     });
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(response.data.data, null, 2)
-        }
-      ]
-    };
+    return this.textResult(response.data.data);
   }
 
   private async createFolder(args: {
@@ -718,7 +695,7 @@ class GteamMCPServer {
 
   private async listRequirements(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
-    const response = await api.get(`/api/requirements?projectId=${args.projectId}`);
+    const response = await api.get(`/api/projects/${args.projectId}/requirements`);
     return {
       content: [
         {
@@ -831,7 +808,11 @@ export async function main() {
 
   let config: ServerConfig;
   try {
-    const teams = JSON.parse(teamsConfig);
+    const teams = mergeTeamsWithCredentials(JSON.parse(teamsConfig));
+    if (teams.some((team) => !team.token)) {
+      console.error('错误: 未找到团队令牌，请在 gteam 客户端重新连接，或检查 ~/.gteam/mcp-credentials.json');
+      process.exit(1);
+    }
     config = {
       teams,
       defaultTeam: process.env.GTEAM_DEFAULT_TEAM || teams[0]?.serverUrl

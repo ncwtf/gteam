@@ -502,7 +502,7 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
             <div className="card" style={{ marginTop: '16px' }}>
               <div className="card-title">WSL 中的 Cursor</div>
               <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                把同一套 MCP 工具写进 WSL 发行版的 ~/.cursor/mcp.json，并安装 Linux 版 gteam-mcp。服务地址会写成 WSL 能解析的 IP，不只写 qkk.local。令牌仍按现有 Windows 方式写入配置文件，不在这里展示。
+                把同一套 MCP 工具写进 WSL 发行版的 ~/.cursor/mcp.json，并安装 Linux 版 gteam-mcp。服务地址会写成 WSL 能解析的 IP，不只写 qkk.local。mcp.json 里不写令牌，令牌写在该发行版的 ~/.gteam/mcp-credentials.json。
               </div>
               {wslInspections.length === 0 ? (
                 <div className="card-content">没有发现 WSL 发行版。若已安装 WSL，请确认本机可以运行 wsl.exe。</div>

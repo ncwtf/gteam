@@ -37,7 +37,9 @@ import {
   parseWslListOutput,
   wslMcpEntry,
   type WslDistro,
+  rewriteTeamsForWsl,
 } from './wslMcp';
+import { defaultMcpCredentialsPath, mcpCredentialsJson } from './mcpCredentials';
 
 export type { IdeConfigStatus, IdeId, IdeTarget };
 
@@ -215,6 +217,24 @@ function collectCommandPaths(id: IdeId, texts: Array<string | null>): string[] {
   return paths;
 }
 
+
+async function writeLocalCredentials(
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+  home: string,
+  os: DesktopOs,
+): Promise<void> {
+  const { teams } = teamsForMcp(connections, activeConnectionId);
+  const filePath = defaultMcpCredentialsPath(home, os);
+  const contents = mcpCredentialsJson(teams);
+  try {
+    await invoke('write_restricted_file', { path: filePath, contents });
+  } catch {
+    await mkdir(parentDir(filePath), { recursive: true });
+    await writeTextFile(filePath, contents);
+  }
+}
+
 async function writeConfig(filePath: string, contents: string): Promise<void> {
   await mkdir(parentDir(filePath), { recursive: true });
   await writeTextFile(filePath, contents);
@@ -255,6 +275,7 @@ export async function configureIde(
         if (!file.text.includes('"gteam"')) continue;
         await writeConfig(file.path, removeJsonMcp(file.text));
       }
+      await writeLocalCredentials(connections, activeConnectionId, home, os);
       return { success: true, message: `已写入 ${destination}` };
     }
 
@@ -267,6 +288,7 @@ export async function configureIde(
           ? upsertCodexConfig(current, entry)
           : upsertJsonMcp(current, entry);
     await writeConfig(filePath, next);
+    await writeLocalCredentials(connections, activeConnectionId, home, os);
     return { success: true, message: `已写入 ${filePath}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -436,6 +458,8 @@ export async function configureWslCursor(
       }
     }
     const entry = wslMcpEntry(connections, activeConnectionId, resolve);
+    const { teams } = teamsForMcp(connections, activeConnectionId);
+    const credentialsJson = mcpCredentialsJson(rewriteTeamsForWsl(teams, resolve));
     let existing: string | null = null;
     try {
       existing = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distroName });
@@ -446,6 +470,7 @@ export async function configureWslCursor(
     const message = await invoke<string>('install_wsl_cursor_mcp', {
       distro: distroName,
       mcpJson,
+      credentialsJson,
     });
     return { success: true, message };
   } catch (error) {
