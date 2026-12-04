@@ -13,7 +13,7 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/gteam-mcp", "binaries/gteam-cred"],
+    "externalBin": ["binaries/gteam-mcp"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
