@@ -5,6 +5,7 @@ description = "gteam (God Team): AI-first team context hub"
 authors = ["Hunter (ncwtf)"]
 license = "Apache-2.0"
 edition = "2021"
+default-run = "gteam"
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
