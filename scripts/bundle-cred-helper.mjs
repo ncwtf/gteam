@@ -55,7 +55,7 @@ function buildOne(triple) {
   const result = spawnSync(
     'cargo',
     ['build', '--release', '--bin', 'gteam-cred', '--target', triple, '--manifest-path', path.join(tauriDir, 'Cargo.toml')],
-    { stdio: 'inherit', env: process.env, cwd: tauriDir },
+    { stdio: 'inherit', env: { ...process.env, GTEAM_SKIP_TAURI_BUILD: '1' }, cwd: tauriDir },
   );
   if (result.status !== 0) {
     throw new Error(`cargo build --bin gteam-cred --target ${triple} failed`);
