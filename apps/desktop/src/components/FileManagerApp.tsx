@@ -49,7 +49,7 @@ import {
   uploadLibrarySession,
   usesUploadSession
 } from '../lib/libraryFiles';
-import { bytesToFile, canExtractInApp, defaultExtractFolderName, unzipToPlan } from '../lib/archiveExtract';
+import { canExtractInApp, defaultExtractFolderName } from '../lib/archiveExtract';
 import {
   childParentFor,
   collectDataTransferTree,
@@ -66,6 +66,8 @@ import SettingsView from './SettingsView';
 import ReconnectPrompt from './ReconnectPrompt';
 import CreateProjectModal from './CreateProjectModal';
 import SyncConflictDialog from './SyncConflictDialog';
+import MigrateProjectModal from './MigrateProjectModal';
+import { projectsForSpace } from '../lib/projectMigration';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -251,7 +253,7 @@ function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Recor
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
-  const projects = bucket?.projects || [];
+  const projects = projectsForSpace(bucket?.projects || [], connection.teamId);
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
   const currentLocationRef = useRef<Location | null>(null);
@@ -319,6 +321,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [renaming, setRenaming] = useState<string | null>(null);
   const [newName, setNewName] = useState('');
   const [showCreateProject, setShowCreateProject] = useState(false);
+  const [migrateProjectTarget, setMigrateProjectTarget] = useState<{ id: string; name: string } | null>(null);
   const [lastViewedMessagesTime, setLastViewedMessagesTime] = useState<number>(Date.now());
   
   // Resizable panes
@@ -1859,6 +1862,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       });
       if (node.type === 'project') {
         items.push({
+          label: '迁移到其他空间',
+          onClick: () => {
+            setContextMenu(null);
+            setMigrateProjectTarget({ id: node.projectId, name: node.projectName });
+          },
+          disabled: connection.isAdmin !== true
+        });
+        items.push({
           label: '删除项目组',
           onClick: () => {
             setContextMenu(null);
@@ -2405,29 +2416,19 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     if (!folderName || !folderName.trim()) return;
     setError('');
     try {
-      const blob = await fetchDocumentBytes(connection, doc.id, 'attachment', undefined, {
-        size: typeof doc.size === 'number' ? doc.size : undefined
-      });
-      const plan = unzipToPlan(new Uint8Array(await blob.arrayBuffer()));
       const rootParent = libraryParentOf(currentLocation)!;
       const dest = await ensureLibraryFolder(connection, currentLocation.projectId, folderName.trim(), rootParent);
-      const destParent = folderToParent(dest);
-      const created: Record<string, LibraryParent> = {};
-      for (const folder of plan.folders) {
-        const parent = childParentFor(folder.parentRelativePath, destParent, created);
-        const row = await ensureLibraryFolder(connection, currentLocation.projectId, folder.name, parent);
-        created[folder.relativePath] = folderToParent(row);
-      }
-      const files = plan.files.map((entry) => ({
-        file: bytesToFile(entry.bytes, entry.name),
-        parent: childParentFor(entry.parentRelativePath, destParent, created)
-      }));
-      for (const entry of files) {
-        await uploadFilesToLocationWithParent(currentLocation, entry.parent, [entry.file]);
+      const api = createApiClient(connection);
+      const response = await api.post(`/api/documents/${doc.id}/extract`, {
+        parentType: 'folder',
+        parentId: dest.id
+      });
+      if (response.data?.success === false) {
+        throw new Error(response.data.error || '解压失败');
       }
       await loadLocation(currentLocation);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '解压失败');
+      setError(getApiErrorMessage(err, '解压失败'));
     }
   };
 
@@ -3036,6 +3037,21 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         />
       )}
       
+      {migrateProjectTarget && (
+        <MigrateProjectModal
+          connection={connection}
+          project={migrateProjectTarget}
+          onClose={() => setMigrateProjectTarget(null)}
+          onMigrated={() => {
+            if (currentLocation && 'projectId' in currentLocation && currentLocation.projectId === migrateProjectTarget.id) {
+              setCurrentLocation(null);
+              setSelectedFile(null);
+              setLastFileLocation(null);
+            }
+          }}
+        />
+      )}
+
       {showCreateProject && (
         <CreateProjectModal
           connection={connection}

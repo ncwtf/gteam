@@ -79,13 +79,14 @@ function App() {
 
   const activeConnection = getActiveConnection();
   const connectionKey = connections.map((connection) => `${connection.id}:${connection.token ? '1' : '0'}`).join('|');
-  const projectEvent = activeConnectionId
-    ? teamData[activeConnectionId]?.notifications?.find((event) =>
-      event.type === WSEventType.ProjectCreated ||
-      event.type === WSEventType.ProjectUpdated ||
-      event.type === WSEventType.ProjectDeleted
-    )
-    : undefined;
+  const projectEventKey = connections.map((connection) => {
+    const event = teamData[connection.id]?.notifications?.find((item) =>
+      item.type === WSEventType.ProjectCreated ||
+      item.type === WSEventType.ProjectUpdated ||
+      item.type === WSEventType.ProjectDeleted
+    );
+    return event ? `${connection.id}:${event.type}:${String(event.timestamp)}` : '';
+  }).join('|');
 
   useEffect(() => {
     connections.forEach((conn) => {
@@ -147,9 +148,12 @@ function App() {
   }, [connectionKey, hydrated]);
 
   useEffect(() => {
-    if (!activeConnection?.token) return;
-    reloadProjects(activeConnection);
-  }, [activeConnection?.id, activeConnection?.token, projectEvent?.type, projectEvent?.timestamp]);
+    // 项目组事件可能落在同一台服务器的任意连接上（迁移时旧空间 project:deleted、新空间 project:created）。
+    // 重新拉取每个已连接空间，列表才不会留下已迁走的项目组。
+    connections.forEach((connection) => {
+      if (connection.token) void reloadProjects(connection);
+    });
+  }, [connectionKey, projectEventKey]);
 
   if (!hydrated) {
     return <div className="loading">正在恢复登录状态...</div>;
