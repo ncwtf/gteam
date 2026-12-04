@@ -49,6 +49,15 @@ import {
   uploadLibrarySession,
   usesUploadSession
 } from '../lib/libraryFiles';
+import { bytesToFile, canExtractInApp, defaultExtractFolderName, unzipToPlan } from '../lib/archiveExtract';
+import {
+  childParentFor,
+  collectDataTransferTree,
+  planUploadTree,
+  treeNeedsFolders
+} from '../lib/folderDrop';
+import { ensureLibraryFolder, folderToParent } from '../lib/libraryFolders';
+import { isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import DocumentPreview from './DocumentPreview';
@@ -296,6 +305,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   }>());
   const uploadAborts = useRef(new Map<string, AbortController>());
   const cancelledTransfers = useRef(new Set<string>());
+  const [transfersCollapsed, setTransfersCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('fileManager.transfersCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -1841,6 +1857,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         },
         disabled: !syncRoots[treeProjectId]
       });
+      if (node.type === 'project') {
+        items.push({
+          label: '删除项目组',
+          onClick: () => {
+            setContextMenu(null);
+            void handleDeleteProject(node.projectId, node.projectName);
+          },
+          disabled: connection.isAdmin !== true
+        });
+      }
       if (node.type === 'folder' && node.id.startsWith('folder-') && node.folderData) {
         const folder = node.folderData;
         items.push({
@@ -1931,6 +1957,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       const batch = selectedIds.includes(item.id) && selectedFiles.length > 1 ? selectedFiles : [item];
       const downloadCount = batch.filter(isDownloadableFile).length;
       const deleteCount = batch.filter(isDeletableFile).length;
+      const archiveName = item.itemType === 'library'
+        ? (((item.data as Document).fileName || (item.data as Document).title || item.name))
+        : '';
+      const canUnzip = item.itemType === 'library' && storedPreviewKind(item.data as Document) === 'archive';
       return [
         {
           label: '打开',
@@ -1939,6 +1969,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             setContextMenu(null);
           }
         },
+        ...(canUnzip ? [{
+          label: isZipArchiveName(archiveName) ? '解压到…' : '解压（仅支持 zip）',
+          onClick: () => {
+            setContextMenu(null);
+            void handleExtractArchive(item);
+          }
+        }] : []),
         {
           label: '复制 AI 提示词',
           onClick: () => {
@@ -2206,7 +2243,221 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     if (errors.length > 0) setError(errors.join('；'));
   };
 
-  const patchTransfer = (id: string, patch: Partial<(typeof transfers)[number]>) => {
+
+  const chooseTransfersCollapsed = (collapsed: boolean) => {
+    setTransfersCollapsed(collapsed);
+    try {
+      localStorage.setItem('fileManager.transfersCollapsed', collapsed ? '1' : '0');
+    } catch {
+      // 记不住时仍切换当前这次。
+    }
+  };
+
+  const uploadPlanToLocation = async (
+    location: Location,
+    plan: ReturnType<typeof planUploadTree>
+  ) => {
+    const rootParent = libraryParentOf(location);
+    if (!rootParent || !('projectId' in location)) return;
+    const created: Record<string, LibraryParent> = {};
+    const errors: string[] = [];
+    for (const folder of plan.folders) {
+      try {
+        const parent = childParentFor(folder.parentRelativePath, rootParent, created);
+        const row = await ensureLibraryFolder(connection, location.projectId, folder.name, parent);
+        created[folder.relativePath] = folderToParent(row);
+      } catch (err) {
+        errors.push(`${folder.relativePath}：${err instanceof Error ? err.message : '创建文件夹失败'}`);
+      }
+    }
+    const pending = plan.files.filter((item) => {
+      if (!item.parentRelativePath) return true;
+      if (created[item.parentRelativePath]) return true;
+      errors.push(`${item.relativePath}：上级文件夹未能创建`);
+      return false;
+    });
+    for (const item of pending) {
+      const parent = childParentFor(item.parentRelativePath, rootParent, created);
+      const renamed = item.file.name === item.name
+        ? item.file
+        : new File([item.file], item.name, { type: item.file.type, lastModified: item.file.lastModified });
+      await uploadFilesToLocationWithParent(location, parent, [renamed]);
+    }
+    if (samePlace(currentLocationRef.current, location)) {
+      await loadLocation(location);
+    }
+    if (errors.length > 0) setError(errors.join('；'));
+  };
+
+  const uploadFilesToLocationWithParent = async (location: Location, parent: LibraryParent, incoming: File[]) => {
+    if (!('projectId' in location) || incoming.length === 0) return;
+    const stamp = Date.now();
+    const rows = incoming.map((file, index) => ({
+      id: `${stamp}-${index}`,
+      name: file.name || '未命名文件',
+      status: 'queued' as const,
+      loaded: 0,
+      total: file.size > 0 ? file.size : undefined
+    }));
+    setTransfers((prev) => [...rows, ...prev].slice(0, 30));
+    const errors: string[] = [];
+    for (let index = 0; index < incoming.length; index += 1) {
+      const file = incoming[index];
+      const id = rows[index].id;
+      const label = file.name || '未命名文件';
+      if (cancelledTransfers.current.has(id)) {
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
+        )));
+        continue;
+      }
+      const rejected = rejectUploadLocally(file);
+      if (rejected) {
+        errors.push(rejected);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'error', error: rejected } : item
+        )));
+        continue;
+      }
+      uploadJobs.current.set(id, { file, projectId: location.projectId, parent, location });
+      const controller = new AbortController();
+      uploadAborts.current.set(id, controller);
+      setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'active' } : item)));
+      try {
+        const onProgress = (progress: { loaded: number; total?: number }) => {
+          setTransfers((prev) => prev.map((item) => (
+            item.id === id
+              ? { ...item, status: 'active', loaded: progress.loaded, total: progress.total ?? item.total }
+              : item
+          )));
+        };
+        if (usesUploadSession(file)) {
+          await uploadLibrarySession(connection, file, location.projectId, parent, {
+            signal: controller.signal,
+            onProgress,
+            onSession: (sessionId) => {
+              const job = uploadJobs.current.get(id);
+              if (job) job.sessionId = sessionId;
+              setTransfers((prev) => prev.map((item) => (
+                item.id === id ? { ...item, sessionId, resumable: true } : item
+              )));
+            }
+          });
+        } else {
+          await uploadLibraryFile(connection, file, location.projectId, parent, onProgress, controller.signal);
+        }
+        uploadJobs.current.delete(id);
+        uploadAborts.current.delete(id);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded, resumable: false } : item
+        )));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '上传失败';
+        uploadAborts.current.delete(id);
+        if (message === '已取消') {
+          uploadJobs.current.delete(id);
+          setTransfers((prev) => prev.map((item) => (
+            item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
+          )));
+          continue;
+        }
+        const detail = message.startsWith(label) ? message : `${label}：${message}`;
+        errors.push(detail);
+        const resumable = Boolean(uploadJobs.current.get(id)?.sessionId);
+        if (!resumable) uploadJobs.current.delete(id);
+        setTransfers((prev) => prev.map((item) => (
+          item.id === id ? { ...item, status: 'error', error: detail, resumable } : item
+        )));
+      }
+    }
+    if (errors.length > 0) setError((prev) => prev ? `${prev}；${errors.join('；')}` : errors.join('；'));
+  };
+
+  const handleDropUpload = async (location: Location, data: DataTransfer | null) => {
+    const tree = await collectDataTransferTree(data);
+    const plan = planUploadTree(tree.files, tree.emptyDirs);
+    if (plan.files.length === 0 && plan.folders.length === 0) {
+      const fallback = filesFromDataTransfer(data);
+      if (fallback.length) await uploadFilesToLocation(location, fallback);
+      return;
+    }
+    if (!treeNeedsFolders(plan)) {
+      await uploadFilesToLocation(location, plan.files.map((item) => item.file));
+      return;
+    }
+    await uploadPlanToLocation(location, plan);
+  };
+
+  const handleExtractArchive = async (item: FileItem) => {
+    if (item.itemType !== 'library') return;
+    const doc = item.data as Document;
+    const name = doc.fileName || doc.title || 'archive.zip';
+    const verdict = canExtractInApp(name);
+    if (!verdict.ok) {
+      setError(verdict.reason);
+      return;
+    }
+    if (!currentLocation || !libraryParentOf(currentLocation) || !('projectId' in currentLocation)) {
+      setError('请先打开要解压到的文件夹');
+      return;
+    }
+    const folderName = window.prompt('解压到哪个文件夹？将在当前位置创建（已有同名文件夹则用已有的）。', defaultExtractFolderName(name));
+    if (!folderName || !folderName.trim()) return;
+    setError('');
+    try {
+      const blob = await fetchDocumentBytes(connection, doc.id, 'attachment', undefined, {
+        size: typeof doc.size === 'number' ? doc.size : undefined
+      });
+      const plan = unzipToPlan(new Uint8Array(await blob.arrayBuffer()));
+      const rootParent = libraryParentOf(currentLocation)!;
+      const dest = await ensureLibraryFolder(connection, currentLocation.projectId, folderName.trim(), rootParent);
+      const destParent = folderToParent(dest);
+      const created: Record<string, LibraryParent> = {};
+      for (const folder of plan.folders) {
+        const parent = childParentFor(folder.parentRelativePath, destParent, created);
+        const row = await ensureLibraryFolder(connection, currentLocation.projectId, folder.name, parent);
+        created[folder.relativePath] = folderToParent(row);
+      }
+      const files = plan.files.map((entry) => ({
+        file: bytesToFile(entry.bytes, entry.name),
+        parent: childParentFor(entry.parentRelativePath, destParent, created)
+      }));
+      for (const entry of files) {
+        await uploadFilesToLocationWithParent(currentLocation, entry.parent, [entry.file]);
+      }
+      await loadLocation(currentLocation);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '解压失败');
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string, projectName: string) => {
+    if (connection.isAdmin !== true) {
+      setError('需要管理员权限才能删除项目组');
+      return;
+    }
+    const confirmed = window.confirm(`确定删除项目组「${projectName}」？其中的文件夹、文档和记录也会一并删除，且无法恢复。`);
+    if (!confirmed) return;
+    setError('');
+    try {
+      const api = createApiClient(connection);
+      const response = await api.delete(`/api/projects/${projectId}`);
+      if (response.data?.success === false) {
+        throw new Error(response.data?.error || '删除项目组失败');
+      }
+      const current = useStore.getState().teamData[connection.id]?.projects || [];
+      useStore.getState().setProjects(connection.id, current.filter((item) => item.id !== projectId));
+      if (currentLocation && 'projectId' in currentLocation && currentLocation.projectId === projectId) {
+        setCurrentLocation(null);
+        setSelectedFile(null);
+        setLastFileLocation(null);
+      }
+    } catch (err) {
+      setError(getApiErrorMessage(err, '删除项目组失败'));
+    }
+  };
+
+    const patchTransfer = (id: string, patch: Partial<(typeof transfers)[number]>) => {
     setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   };
 
@@ -2556,7 +2807,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             if (!currentLocation || !libraryParentOf(currentLocation)) return;
             event.preventDefault();
             setDragOver(false);
-            void uploadFilesToLocation(currentLocation, filesFromDataTransfer(event.dataTransfer));
+            void handleDropUpload(currentLocation, event.dataTransfer);
           }}
         >
           <div className="file-manager-breadcrumb">
@@ -2686,15 +2937,23 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             })}
           </div>
           {transfers.length > 0 && (
-            <div className="transfer-panel" aria-live="polite">
+            <div className={`transfer-panel${transfersCollapsed ? ' collapsed' : ''}`} aria-live="polite">
               <div className="transfer-panel-head">
-                <span>传输</span>
-                <button
-                  type="button"
-                  onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active' || item.status === 'error'))}
-                >
-                  清除已完成
-                </button>
+                <span>传输（{transfers.length}）</span>
+                <div className="transfer-panel-head-actions">
+                  <button
+                    type="button"
+                    onClick={() => chooseTransfersCollapsed(!transfersCollapsed)}
+                  >
+                    {transfersCollapsed ? '展开' : '折叠'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active' || item.status === 'error'))}
+                  >
+                    清除已完成
+                  </button>
+                </div>
               </div>
               {transfers.map((item) => {
                 const percent = transferPercent(item);
@@ -2758,6 +3017,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               onRename={() => handleRename(selectedFile)}
               onDelete={() => void handleDelete(selectedFile)}
               onCopyContent={() => copyContent(selectedFile)}
+              onExtract={() => void handleExtractArchive(selectedFile)}
             />
           ) : (
             <div className="file-manager-preview-empty">

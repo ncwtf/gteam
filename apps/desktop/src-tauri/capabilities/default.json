@@ -3,10 +3,18 @@
   "identifier": "default",
   "description": "Default permissions for the gteam main window",
   "windows": [
-    "main"
+    "main",
+    "preview-*"
   ],
   "permissions": [
     "core:default",
+    "core:webview:allow-create-webview-window",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-unminimize",
+    "core:window:allow-close",
+    "core:window:allow-set-title",
     "notification:default",
     "shell:allow-open",
     "store:default",

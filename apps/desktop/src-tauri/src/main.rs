@@ -7,6 +7,7 @@ mod keyring_store;
 mod mcp_runtime;
 mod mcp_sidecar_path;
 mod mcp_sidecar_stop;
+mod wsl_mcp;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -37,7 +38,23 @@ fn main() {
             keyring_store::list_stored_teams,
             mcp_runtime::mcp_server_path,
             mcp_runtime::paths_exist,
+            wsl_mcp::list_wsl_distros_raw,
+            wsl_mcp::resolve_host_ips,
+            wsl_mcp::linux_mcp_sidecar_path,
+            wsl_mcp::read_wsl_cursor_mcp,
+            wsl_mcp::wsl_paths_exist,
+            wsl_mcp::install_wsl_cursor_mcp,
         ])
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // 关窗口只隐藏，托盘常驻；不要在这里停 sidecar。托盘「退出」仍会停。
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(|app| {
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]

@@ -31,6 +31,13 @@ import {
   type McpLaunch,
   type McpServerEntry,
 } from './ideConfigCore';
+import {
+  WSL_MCP_COMMAND,
+  mergeWslCursorConfig,
+  parseWslListOutput,
+  wslMcpEntry,
+  type WslDistro,
+} from './wslMcp';
 
 export type { IdeConfigStatus, IdeId, IdeTarget };
 
@@ -317,4 +324,132 @@ export function statusLabel(status: IdeConfigStatus): string {
   if (status === 'configured') return '已配置';
   if (status === 'needs_repair') return '需要修复';
   return '未配置';
+}
+
+
+export type { WslDistro };
+
+export interface WslCursorInspection {
+  distro: WslDistro;
+  status: IdeConfigStatus;
+  configPath: string;
+  command: string;
+}
+
+async function resolveHostIp(host: string): Promise<string | null> {
+  if (!host || !inTauri()) return null;
+  try {
+    const ips = await invoke<string[]>('resolve_host_ips', { host });
+    const usable = ips.find((ip) => ip && ip !== '127.0.0.1' && ip !== '::1' && ip !== '0.0.0.0');
+    return usable || ips[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveHosts(hosts: string[]): Promise<(host: string) => string | null> {
+  const unique = [...new Set(hosts.filter(Boolean))];
+  const found = new Map<string, string | null>();
+  await Promise.all(unique.map(async (host) => {
+    found.set(host, await resolveHostIp(host));
+  }));
+  return (host) => found.get(host) ?? null;
+}
+
+function teamHosts(connections: TeamConnection[]): string[] {
+  return connections.map((connection) => {
+    try {
+      return new URL(connection.serverUrl).hostname;
+    } catch {
+      return '';
+    }
+  }).filter(Boolean);
+}
+
+export async function listWslDistros(): Promise<WslDistro[]> {
+  if (!inTauri()) return [];
+  try {
+    const raw = await invoke<string>('list_wsl_distros_raw');
+    return parseWslListOutput(raw || '');
+  } catch {
+    return [];
+  }
+}
+
+export async function inspectWslCursor(
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+): Promise<WslCursorInspection[]> {
+  const distros = await listWslDistros();
+  if (distros.length === 0) return [];
+  const resolve = await resolveHosts(teamHosts(connections));
+  const expected = {
+    launch: { command: WSL_MCP_COMMAND, args: [] as string[] },
+    ...(() => {
+      const entry = wslMcpEntry(connections, activeConnectionId, resolve);
+      const { teams, defaultTeam } = { teams: JSON.parse(entry.env.GTEAM_TEAMS || '[]'), defaultTeam: entry.env.GTEAM_DEFAULT_TEAM || '' };
+      return { teams, defaultTeam };
+    })(),
+  };
+  const inspections: WslCursorInspection[] = [];
+  for (const distro of distros) {
+    let text: string | null = null;
+    try {
+      text = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distro.name });
+    } catch {
+      text = null;
+    }
+    const flags = await invoke<boolean[]>('wsl_paths_exist', {
+      distro: distro.name,
+      paths: [WSL_MCP_COMMAND],
+    }).catch(() => [false]);
+    const existsAt = (filePath: string) => filePath === WSL_MCP_COMMAND && Boolean(flags[0]);
+    const status = connections.length === 0
+      ? 'unconfigured'
+      : jsonStatus(text, expected, existsAt);
+    inspections.push({
+      distro,
+      status,
+      configPath: `${distro.name}: ~/.cursor/mcp.json`,
+      command: WSL_MCP_COMMAND,
+    });
+  }
+  return inspections;
+}
+
+export async function configureWslCursor(
+  distroName: string,
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+): Promise<{ success: boolean; message: string }> {
+  if (connections.length === 0) {
+    return { success: false, message: '请先添加团队，再配置 WSL 中的 Cursor' };
+  }
+  try {
+    const resolve = await resolveHosts(teamHosts(connections));
+    for (const connection of connections) {
+      let host = '';
+      try { host = new URL(connection.serverUrl).hostname; } catch { host = ''; }
+      const ip = resolve(host);
+      if (host && host !== 'localhost' && !/^(\d{1,3}\.){3}\d{1,3}$/.test(host) && !ip) {
+        return { success: false, message: `无法把 ${host} 解析成 WSL 能访问的 IP，请改用例如 192.168.1.200 这样的地址` };
+      }
+    }
+    const entry = wslMcpEntry(connections, activeConnectionId, resolve);
+    let existing: string | null = null;
+    try {
+      existing = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distroName });
+    } catch {
+      existing = null;
+    }
+    const mcpJson = mergeWslCursorConfig(existing, entry);
+    const message = await invoke<string>('install_wsl_cursor_mcp', {
+      distro: distroName,
+      mcpJson,
+    });
+    return { success: true, message };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { success: false, message: `写入失败: ${message}` };
+  }
 }

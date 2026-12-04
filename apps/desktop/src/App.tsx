@@ -10,6 +10,7 @@ import { reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { answerMcpBootstrap, listPendingMcpBootstraps, type PendingBootstrap } from './lib/mcpBootstrapConsent';
+import { requestTrayNotificationPermission } from './lib/trayNotifications';
 import { legacyTokenSnapshot, useStore } from './store';
 
 function App() {
@@ -28,6 +29,10 @@ function App() {
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   const [bootstrapRequest, setBootstrapRequest] = useState<PendingBootstrap | null>(null);
+
+  useEffect(() => {
+    void requestTrayNotificationPermission();
+  }, []);
 
   useEffect(() => {
     if (connections.length === 0) {

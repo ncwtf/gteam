@@ -1,0 +1,134 @@
+import type { McpServerEntry, McpTeam } from './ideConfigCore';
+import { mcpEntry, teamsForMcp, upsertJsonMcp, type McpLaunch } from './ideConfigCore';
+import type { TeamConnection } from '@gteam/shared';
+
+export const WSL_MCP_COMMAND = '~/.local/share/gteam/gteam-mcp';
+export const WSL_CURSOR_MCP_PATH = '~/.cursor/mcp.json';
+
+export type WslDistro = {
+  name: string;
+  running: boolean;
+  isDefault: boolean;
+  version?: string;
+};
+
+const SKIP_DISTROS = new Set(['docker-desktop', 'docker-desktop-data']);
+
+export function isIpAddress(host: string): boolean {
+  if (/^\[\s*[0-9a-fA-F:]+\s*\]$/.test(host)) return true;
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+    return host.split('.').every((part) => {
+      const n = Number(part);
+      return n >= 0 && n <= 255;
+    });
+  }
+  return false;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const value = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return value === 'localhost' || value === '127.0.0.1' || value === '::1' || value === '0.0.0.0';
+}
+
+/** 把服务地址写成 WSL 能访问的 IP，避免只写 qkk.local 这种在 WSL 里解析失败的名字。 */
+export function wslReachableServerUrl(serverUrl: string, resolvedIp?: string | null): string {
+  const trimmed = serverUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    const host = url.hostname;
+    if (isIpAddress(host) && !isLoopbackHost(host)) {
+      return url.toString().replace(/\/+$/, '');
+    }
+    const ip = resolvedIp?.trim();
+    if (ip && isIpAddress(ip) && !isLoopbackHost(ip)) {
+      url.hostname = ip;
+      return url.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // 非法 URL 保持原样，由调用方报错。
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function rewriteTeamsForWsl(teams: McpTeam[], resolveHost: (host: string) => string | null | undefined): McpTeam[] {
+  return teams.map((team) => {
+    let host = '';
+    try {
+      host = new URL(team.serverUrl).hostname;
+    } catch {
+      host = '';
+    }
+    const ip = host && !isIpAddress(host) ? resolveHost(host) : (isLoopbackHost(host) ? resolveHost(host) : host);
+    const serverUrl = wslReachableServerUrl(team.serverUrl, ip || null);
+    return { ...team, serverUrl };
+  });
+}
+
+export function wslMcpEntry(
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+  resolveHost: (host: string) => string | null | undefined
+): McpServerEntry {
+  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
+  const rewritten = rewriteTeamsForWsl(teams, resolveHost);
+  const launch: McpLaunch = { command: WSL_MCP_COMMAND, args: [] };
+  return mcpEntry(launch, rewritten, defaultTeam);
+}
+
+export function mergeWslCursorConfig(existing: string | null, entry: McpServerEntry): string {
+  return upsertJsonMcp(existing, entry);
+}
+
+export function stripUtf16Bom(text: string): string {
+  return text.replace(/^\uFEFF/, '');
+}
+
+export function decodeWslListBuffer(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] !== 0 && bytes[1] === 0))) {
+    const count = Math.floor(bytes.length / 2);
+    const units = new Uint16Array(count);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, count * 2);
+    for (let i = 0; i < count; i += 1) units[i] = view.getUint16(i * 2, true);
+    return stripUtf16Bom(String.fromCharCode(...units));
+  }
+  return stripUtf16Bom(new TextDecoder('utf-8').decode(bytes));
+}
+
+export function parseWslListOutput(text: string): WslDistro[] {
+  const lines = stripUtf16Bom(text).replace(/\r/g, '').split('\n');
+  const distros: WslDistro[] = [];
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^NAME\b/i.test(line) || /^Subscriptions/i.test(line)) continue;
+    if (/没有可分发|no (installed|registered)/i.test(line)) continue;
+    let isDefault = line.startsWith('*');
+    const body = (isDefault ? line.slice(1) : line).trim();
+    const parts = body.split(/\s+/);
+    if (parts.length === 0 || !parts[0]) continue;
+    const name = parts[0];
+    if (SKIP_DISTROS.has(name.toLowerCase())) continue;
+    if (/^wsl(?:\.exe)?$/i.test(name) && parts.length === 1) continue;
+    let running = false;
+    let version: string | undefined;
+    if (parts.length >= 2) {
+      const state = parts[1].toLowerCase();
+      running = state === 'running' || state === 'started';
+      if (parts[2]) version = parts[2];
+    }
+    distros.push({ name, running, isDefault, version });
+  }
+  return distros;
+}
+
+export function windowsPathToWsl(winPath: string): string {
+  const normalized = winPath.replace(/\\/g, '/').replace(/\/+/g, '/');
+  const match = /^([a-zA-Z]):(\/.*)?$/.exec(normalized);
+  if (!match) return normalized;
+  const rest = match[2] || '';
+  return `/mnt/${match[1].toLowerCase()}${rest}`;
+}
+
+export function wslInstallHomeFiles(): { binary: string; config: string } {
+  return { binary: WSL_MCP_COMMAND, config: WSL_CURSOR_MCP_PATH };
+}

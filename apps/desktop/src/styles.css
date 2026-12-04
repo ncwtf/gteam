@@ -1003,6 +1003,46 @@ body {
   margin: 12px 0;
 }
 
+.preview-html {
+  width: 100%;
+  min-height: 360px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: white;
+}
+
+.preview-source {
+  margin: 0;
+  padding: 12px;
+  background-color: var(--bg-secondary);
+  border-radius: 4px;
+  overflow: auto;
+  max-height: min(70vh, 640px);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.preview-source code {
+  background: transparent;
+  padding: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+}
+
+.preview-window-page {
+  min-height: 100vh;
+  padding: 16px 20px 24px;
+  box-sizing: border-box;
+  background: var(--bg-primary, #fff);
+}
+
+.preview-header-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .context-menu {
   position: fixed;
   background-color: white;
@@ -1438,6 +1478,22 @@ body {
   color: var(--text-secondary);
   cursor: pointer;
   font-size: 12px;
+}
+
+.transfer-panel-head-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.transfer-panel.collapsed {
+  max-height: none;
+  overflow: hidden;
+}
+
+.transfer-panel.collapsed .transfer-row,
+.transfer-panel.collapsed .transfer-bar {
+  display: none;
 }
 
 .transfer-row {

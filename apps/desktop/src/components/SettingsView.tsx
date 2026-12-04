@@ -8,12 +8,16 @@ import {
   configureIde,
   copyIdeConfig,
   inspectIdes,
+  inspectWslCursor,
+  configureWslCursor,
   removeIde,
   statusLabel,
   type IdeConfigStatus,
   type IdeId,
   type IdeInspection,
+  type WslCursorInspection,
 } from '../lib/ideConfig';
+import { platform } from '@tauri-apps/plugin-os';
 import {
   checkForUpdate,
   formatProgress,
@@ -44,6 +48,9 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
   const [ideMessageOk, setIdeMessageOk] = useState(true);
   const [ideInspections, setIdeInspections] = useState<IdeInspection[]>([]);
   const [ideBusy, setIdeBusy] = useState<IdeId | null>(null);
+  const [wslInspections, setWslInspections] = useState<WslCursorInspection[]>([]);
+  const [wslBusy, setWslBusy] = useState<string | null>(null);
+  const [showWsl, setShowWsl] = useState(false);
   const [appVersion, setAppVersion] = useState('…');
   const [updateMessage, setUpdateMessage] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -68,12 +75,33 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
     } catch (error) {
       console.warn('读取 IDE 配置失败', error);
     }
+    if (showWsl) {
+      try {
+        setWslInspections(await inspectWslCursor(connections, activeConnectionId));
+      } catch (error) {
+        console.warn('读取 WSL Cursor 配置失败', error);
+      }
+    }
   };
 
   useEffect(() => {
     if (activeTab !== 'ide') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const os = await platform();
+        if (!cancelled) setShowWsl(os === 'windows');
+      } catch {
+        if (!cancelled) setShowWsl(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (activeTab !== 'ide') return;
     refreshIdes();
-  }, [activeTab, connections, activeConnectionId]);
+  }, [activeTab, connections, activeConnectionId, showWsl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -469,6 +497,47 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
               </div>
             ))}
           </div>
+
+          {showWsl && (
+            <div className="card" style={{ marginTop: '16px' }}>
+              <div className="card-title">WSL 中的 Cursor</div>
+              <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                把同一套 MCP 工具写进 WSL 发行版的 ~/.cursor/mcp.json，并安装 Linux 版 gteam-mcp。服务地址会写成 WSL 能解析的 IP，不只写 qkk.local。令牌仍按现有 Windows 方式写入配置文件，不在这里展示。
+              </div>
+              {wslInspections.length === 0 ? (
+                <div className="card-content">没有发现 WSL 发行版。若已安装 WSL，请确认本机可以运行 wsl.exe。</div>
+              ) : wslInspections.map((item) => (
+                <div key={item.distro.name} style={{ marginBottom: '16px', padding: '16px', backgroundColor: 'var(--bg-secondary)', borderRadius: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', gap: '12px' }}>
+                    <div>
+                      <h3 style={{ marginBottom: '4px', fontSize: '16px', fontWeight: 600 }}>
+                        {item.distro.name}{item.distro.isDefault ? '（默认）' : ''}
+                        <span style={statusStyle(item.status)}>{statusLabel(item.status)}</span>
+                      </h3>
+                      <div style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
+                        {item.distro.running ? '正在运行' : '未运行'} · 配置文件: <code style={{ backgroundColor: 'white', padding: '2px 6px', borderRadius: '4px' }}>{item.configPath}</code>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ fontSize: '14px', padding: '8px 16px', flexShrink: 0 }}
+                      disabled={wslBusy !== null || connections.length === 0}
+                      onClick={async () => {
+                        setWslBusy(item.distro.name);
+                        const result = await configureWslCursor(item.distro.name, connections, activeConnectionId);
+                        showIdeResult(result.success, result.message);
+                        await refreshIdes();
+                        setWslBusy(null);
+                      }}
+                    >
+                      {wslBusy === item.distro.name ? '写入中...' : configureLabel(item.status)}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

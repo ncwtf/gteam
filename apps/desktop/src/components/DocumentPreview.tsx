@@ -10,9 +10,13 @@ import {
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { messageAuthorLabel } from '../lib/normalize';
-import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
-import SimpleMarkdown from './SimpleMarkdown';
+import { openPreviewWindow } from '../lib/previewWindow';
+import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
+import SimpleMarkdown from './SimpleMarkdown';
+import SourceCodeView from './SourceCodeView';
+import StoredFilePreview from './StoredFilePreview';
 
 interface FileItem {
   id: string;
@@ -35,6 +39,7 @@ interface DocumentPreviewProps {
   onRename?: () => void;
   onDelete?: () => void;
   onCopyContent?: () => void;
+  onExtract?: () => void;
 }
 
 function sourceLabel(todo: StageTodo) {
@@ -43,7 +48,7 @@ function sourceLabel(todo: StageTodo) {
   return `《${todo.sourceDocumentTitle}》版本 ${todo.sourceVersion}${replaced}${summary}`;
 }
 
-function detectFormat(title: string, content: string): 'markdown' | 'text' | 'image' | 'office' {
+function detectFormat(title: string, content: string): 'markdown' | 'html' | 'text' | 'image' | 'office' {
   const ext = title.split('.').pop()?.toLowerCase();
   
   if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp'].includes(ext || '')) {
@@ -53,15 +58,79 @@ function detectFormat(title: string, content: string): 'markdown' | 'text' | 'im
   if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext || '')) {
     return 'office';
   }
+
+  if (['html', 'htm', 'xhtml'].includes(ext || '')) {
+    return 'html';
+  }
   
-  if (ext === 'md' || content.includes('# ') || content.includes('## ')) {
+  if (ext === 'md' || ext === 'markdown' || content.includes('# ') || content.includes('## ')) {
     return 'markdown';
   }
   
   return 'text';
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent }: DocumentPreviewProps) {
+
+async function openTextPreviewWindow(
+  id: string,
+  title: string,
+  kind: string,
+  text: string,
+  connection: TeamConnection
+) {
+  await openPreviewWindow(id, {
+    title,
+    kind,
+    connectionId: connection.id,
+    text,
+    fileName: title,
+    itemType: 'text'
+  });
+}
+
+function RenderedOrSource({
+  format,
+  content,
+  title,
+  showSource,
+  onToggle
+}: {
+  format: 'markdown' | 'html' | 'text' | 'image' | 'office';
+  content: string;
+  title: string;
+  showSource: boolean;
+  onToggle: () => void;
+}) {
+  const canToggle = format === 'markdown' || format === 'html';
+  return (
+    <div className="preview-section">
+      <div className="preview-label">
+        正文
+        {canToggle && (
+          <button
+            type="button"
+            className="btn-link btn-sm"
+            onClick={onToggle}
+            style={{ marginLeft: 8 }}
+          >
+            {showSource ? '显示渲染' : '显示源码'}
+          </button>
+        )}
+      </div>
+      {format === 'html' && !showSource ? (
+        <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={sanitizeHtml(content)} />
+      ) : format === 'markdown' && !showSource ? (
+        <div className="preview-markdown">
+          <SimpleMarkdown>{content || ''}</SimpleMarkdown>
+        </div>
+      ) : (
+        <SourceCodeView code={content || ''} language={sourceLanguage(title)} />
+      )}
+    </div>
+  );
+}
+
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract }: DocumentPreviewProps) {
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
@@ -282,6 +351,19 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             {!editing && (
               <button
                 type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  void openTextPreviewWindow(doc.id, doc.title, format, content, connection).catch((err) => {
+                    setError(err instanceof Error ? err.message : '无法打开预览窗口');
+                  });
+                }}
+              >
+                在新窗口打开
+              </button>
+            )}
+            {!editing && (
+              <button
+                type="button"
                 className="btn btn-sm"
                 onClick={() => {
                   setEditing(true);
@@ -396,28 +478,13 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
         )}
         
         {!editing && (
-          <div className="preview-section">
-            <div className="preview-label">
-              正文
-              {format === 'markdown' && (
-                <button
-                  type="button"
-                  className="btn-link btn-sm"
-                  onClick={() => setShowMarkdownSource(!showMarkdownSource)}
-                  style={{ marginLeft: 8 }}
-                >
-                  {showMarkdownSource ? '显示渲染' : '显示源码'}
-                </button>
-              )}
-            </div>
-            {format === 'markdown' && !showMarkdownSource ? (
-              <div className="preview-markdown">
-                <SimpleMarkdown>{content}</SimpleMarkdown>
-              </div>
-            ) : (
-              <div className="preview-body">{content || '（正文为空）'}</div>
-            )}
-          </div>
+          <RenderedOrSource
+            format={format}
+            content={content}
+            title={file.name}
+            showSource={showMarkdownSource}
+            onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+          />
         )}
         {contextMenu && (
           <ContextMenu
@@ -466,6 +533,19 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             {textDocument && !editing && (
               <button
                 type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  void openTextPreviewWindow(doc.id, doc.title, detectFormat(doc.title, doc.content || ''), doc.content || '', connection).catch((err) => {
+                    setError(err instanceof Error ? err.message : '无法打开预览窗口');
+                  });
+                }}
+              >
+                在新窗口打开
+              </button>
+            )}
+            {textDocument && !editing && (
+              <button
+                type="button"
                 className="btn btn-sm"
                 onClick={() => {
                   setEditing(true);
@@ -507,28 +587,15 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             </div>
           </>
         ) : textDocument ? (
-          <div className="preview-section">
-            <div className="preview-label">
-              正文
-              <button
-                type="button"
-                className="btn-link btn-sm"
-                onClick={() => setShowMarkdownSource(!showMarkdownSource)}
-                style={{ marginLeft: 8 }}
-              >
-                {showMarkdownSource ? '显示渲染' : '显示源码'}
-              </button>
-            </div>
-            {showMarkdownSource ? (
-              <div className="preview-body">{doc.content || '（正文为空）'}</div>
-            ) : (
-              <div className="preview-markdown">
-                <SimpleMarkdown>{doc.content || ''}</SimpleMarkdown>
-              </div>
-            )}
-          </div>
+          <RenderedOrSource
+            format={detectFormat(doc.title, doc.content || '')}
+            content={doc.content || ''}
+            title={doc.title}
+            showSource={showMarkdownSource}
+            onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+          />
         ) : (
-          <StoredFilePreview document={doc} connection={connection} />
+          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} />
         )}
         {contextMenu && (
           <ContextMenu
@@ -560,6 +627,23 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           <button type="button" className="btn btn-secondary btn-sm" onClick={onCopyAIPrompt}>
             复制 AI 提示词
           </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              const title = file.name;
+              const body = file.itemType === 'draft'
+                ? ((file.data as VersionedDocument).draft?.body || '')
+                : file.itemType === 'completed'
+                  ? ((file.data as VersionedDocument).version?.body || '')
+                  : '';
+              void openTextPreviewWindow(file.id, title, detectFormat(title, body), body, connection).catch((err) => {
+                setError(err instanceof Error ? err.message : '无法打开预览窗口');
+              });
+            }}
+          >
+            在新窗口打开
+          </button>
         </div>
         
         <div className="preview-section">
@@ -587,28 +671,13 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           </div>
         )}
         
-        <div className="preview-section">
-          <div className="preview-label">
-            正文
-            {format === 'markdown' && (
-              <button
-                type="button"
-                className="btn-link btn-sm"
-                onClick={() => setShowMarkdownSource(!showMarkdownSource)}
-                style={{ marginLeft: 8 }}
-              >
-                {showMarkdownSource ? '显示渲染' : '显示源码'}
-              </button>
-            )}
-          </div>
-          {format === 'markdown' && !showMarkdownSource ? (
-            <div className="preview-markdown">
-              <SimpleMarkdown>{content}</SimpleMarkdown>
-            </div>
-          ) : (
-            <div className="preview-body">{content || '（正文为空）'}</div>
-          )}
-        </div>
+        <RenderedOrSource
+          format={format}
+          content={content}
+          title={doc.title}
+          showSource={showMarkdownSource}
+          onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+        />
         
         {version.unverified && (
           <div className="preview-section">
@@ -636,129 +705,6 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   }
 
   return null;
-}
-
-type StoredPreviewKind = 'image' | 'video' | 'pdf' | 'text' | 'office' | 'download';
-
-function storedPreviewKind(doc: Document): StoredPreviewKind {
-  const name = (doc.fileName || doc.title || '').toLowerCase();
-  const ext = name.includes('.') ? (name.split('.').pop() || '') : '';
-  const mime = (doc.mimeType || '').toLowerCase();
-  if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) return 'image';
-  if (mime.startsWith('video/') || ['mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv'].includes(ext)) return 'video';
-  if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
-  if (
-    ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext) ||
-    mime.includes('officedocument') ||
-    mime === 'application/msword' ||
-    mime === 'application/vnd.ms-excel' ||
-    mime === 'application/vnd.ms-powerpoint'
-  ) return 'office';
-  if (mime.startsWith('text/') || ['txt', 'md', 'csv', 'json', 'log', 'yaml', 'yml', 'xml'].includes(ext)) return 'text';
-  return 'download';
-}
-
-function StoredFilePreview({ document, connection }: { document: Document; connection: TeamConnection }) {
-  const kind = storedPreviewKind(document);
-  const needsBytes = kind === 'image' || kind === 'video' || kind === 'pdf' || kind === 'text';
-  const [url, setUrl] = useState<string | null>(null);
-  const [text, setText] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(needsBytes);
-  const [loadPercent, setLoadPercent] = useState<number | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [savePercent, setSavePercent] = useState<number | null>(null);
-
-  useEffect(() => {
-    if (!needsBytes) {
-      setLoading(false);
-      return;
-    }
-    let cancelled = false;
-    let objectUrl = '';
-    setLoading(true);
-    setLoadPercent(null);
-    setError('');
-    setUrl(null);
-    setText('');
-    (async () => {
-      try {
-        const blob = await fetchDocumentBytes(connection, document.id, undefined, (progress) => {
-          if (!cancelled) setLoadPercent(transferPercent(progress));
-        }, { size: typeof document.size === 'number' ? document.size : undefined });
-        if (cancelled) return;
-        if (kind === 'text') {
-          setText(await blob.text());
-        } else {
-          objectUrl = URL.createObjectURL(blob);
-          if (cancelled) {
-            URL.revokeObjectURL(objectUrl);
-            return;
-          }
-          setUrl(objectUrl);
-        }
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : '读取文件失败');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [connection.serverUrl, connection.token, document.id, kind, needsBytes]);
-
-  const save = async () => {
-    setSaving(true);
-    setSavePercent(null);
-    setError('');
-    try {
-      const blob = await fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
-        setSavePercent(transferPercent(progress));
-      }, { size: typeof document.size === 'number' ? document.size : undefined });
-      saveBlob(blob, document.fileName || document.title || 'file');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '下载失败');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="preview-section">
-      <div className="preview-label">
-        {document.fileName || document.title}
-        {document.size != null ? ` · ${document.size} 字节` : ''}
-      </div>
-      {error && <div className="error" role="alert">{error}</div>}
-      {loading && <div className="loading">{loadPercent == null ? '下载中...' : `下载 ${loadPercent}%`}</div>}
-      {kind === 'image' && url && (
-        <div className="preview-image-container">
-          <img src={url} alt={document.title} className="preview-image" />
-        </div>
-      )}
-      {kind === 'video' && url && (
-        <video src={url} controls className="preview-video" />
-      )}
-      {kind === 'pdf' && url && (
-        <iframe src={url} title={document.title} className="preview-pdf" />
-      )}
-      {kind === 'text' && !loading && <pre className="preview-body">{text}</pre>}
-      {(kind === 'office' || kind === 'download') && (
-        <div className="preview-placeholder">
-          {kind === 'office'
-            ? 'Office 文档暂不支持在应用内预览（需要转码服务），请另存后用本地软件打开。'
-            : '此文件请下载后查看。'}
-        </div>
-      )}
-      <div className="detail-actions">
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void save()} disabled={saving}>
-          {saving ? (savePercent == null ? '下载中...' : `另存 ${savePercent}%`) : '另存'}
-        </button>
-      </div>
-    </div>
-  );
 }
 
 export default DocumentPreview;

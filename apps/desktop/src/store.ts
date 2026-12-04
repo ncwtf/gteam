@@ -13,6 +13,7 @@ import {
 import { captureLegacyTokens, safeLocalStorage } from './lib/legacySession';
 import { toWebSocketUrl } from './lib/serverUrl';
 import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement, notificationSystemTitle } from './lib/normalize';
+import { showTrayNotification } from './lib/trayNotifications';
 import { forgetToken } from './lib/session';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
@@ -373,24 +374,14 @@ export const useStore = create<AppState>()(
               if (wsEvent.type === WSEventType.NotificationCreated) {
                 const payload = wsEvent.payload || {};
                 const title = notificationSystemTitle(payload);
-                if ((window as any).__TAURI__?.notification) {
-                  (window as any).__TAURI__.notification.sendNotification({
-                    title,
-                    body: payload.summary || title
-                  });
-                }
+                void showTrayNotification(title, payload.summary || title);
               }
             }
 
             // 发送系统通知
             if (wsEvent.type === WSEventType.IssueCreated) {
               const issue = wsEvent.payload as Issue;
-              if ((window as any).__TAURI__?.notification) {
-                (window as any).__TAURI__.notification.sendNotification({
-                  title: `[${connection.teamName}] 新问题`,
-                  body: issue.title
-                });
-              }
+              void showTrayNotification(`[${connection.teamName}] 新问题`, issue.title);
             }
           } catch (error) {
             console.error('WebSocket 消息处理错误:', error);
