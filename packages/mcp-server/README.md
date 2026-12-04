@@ -148,10 +148,10 @@ await mcp.callTool('list_projects', {});
 
 ## 安全存储
 
-**重要**: Token 应该安全存储，建议使用：
+令牌存放在操作系统凭据库，不写进 `mcp.json`，也不再写入 `~/.gteam/mcp-credentials.json`。
 
 - macOS: Keychain
 - Windows: Credential Manager
 - Linux: Secret Service API / gnome-keyring
 
-桌面应用已集成安全存储（Tauri），MCP 配置暂时使用环境变量。
+桌面应用用同一套系统凭据库保存令牌。MCP 通过随应用安装的 `gteam-cred` 助手读取这些条目；可在 `mcp.json` 的环境变量里设置 `GTEAM_CRED_HELPER` 指向该助手。WSL 中的 Cursor 使用 Windows 助手的 `/mnt/c/...` 路径。旧配置里若仍带明文 `token`，仍然可用。

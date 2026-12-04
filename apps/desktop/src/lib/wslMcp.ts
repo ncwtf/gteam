@@ -59,20 +59,24 @@ export function rewriteTeamsForWsl(teams: McpTeam[], resolveHost: (host: string)
       host = '';
     }
     const ip = host && !isIpAddress(host) ? resolveHost(host) : (isLoopbackHost(host) ? resolveHost(host) : host);
+    const original = team.serverUrl.replace(/\/+$/, '');
     const serverUrl = wslReachableServerUrl(team.serverUrl, ip || null);
-    return { ...team, serverUrl };
+    const next: McpTeam = { ...team, serverUrl };
+    if (serverUrl !== original) next.credentialUrl = original;
+    return next;
   });
 }
 
 export function wslMcpEntry(
   connections: TeamConnection[],
   activeConnectionId: string | null,
-  resolveHost: (host: string) => string | null | undefined
+  resolveHost: (host: string) => string | null | undefined,
+  credHelper?: string,
 ): McpServerEntry {
   const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
   const rewritten = rewriteTeamsForWsl(teams, resolveHost);
   const launch: McpLaunch = { command: WSL_MCP_COMMAND, args: [] };
-  return mcpEntry(launch, rewritten, defaultTeam);
+  return mcpEntry(launch, rewritten, defaultTeam, { credHelper });
 }
 
 export function mergeWslCursorConfig(existing: string | null, entry: McpServerEntry): string {

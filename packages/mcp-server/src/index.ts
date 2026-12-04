@@ -802,7 +802,7 @@ export async function main() {
   
   if (!teamsConfig) {
     console.error('错误: 需要设置 GTEAM_TEAMS 环境变量');
-    console.error('格式: [{"serverUrl":"https://team1.com","token":"xxx","teamName":"Team1"},...]');
+    console.error('格式: [{"serverUrl":"https://team1.com","teamName":"Team1"},...]');
     process.exit(1);
   }
 
@@ -810,7 +810,7 @@ export async function main() {
   try {
     const teams = mergeTeamsWithCredentials(JSON.parse(teamsConfig));
     if (teams.some((team) => !team.token)) {
-      console.error('错误: 未找到团队令牌，请在 gteam 客户端重新连接，或检查 ~/.gteam/mcp-credentials.json');
+      console.error('错误: 未找到团队令牌，请在 gteam 客户端重新连接。令牌保存在系统凭据库，不写在 mcp.json 里');
       process.exit(1);
     }
     config = {

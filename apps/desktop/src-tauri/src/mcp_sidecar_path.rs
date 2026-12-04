@@ -3,20 +3,25 @@ use std::path::{Path, PathBuf};
 /// externalBin 在配置里的名字。打包前文件是 `gteam-mcp-<target-triple>`，
 /// Tauri bundler 的 `copy_binaries` 会去掉 `-<target>`，安装后的文件名是 `gteam-mcp`。
 pub const SIDECAR_STEM: &str = "gteam-mcp";
+pub const CRED_HELPER_STEM: &str = "gteam-cred";
 
 /// 安装名在前，带 target triple 的开发/未打包文件名在后。
-pub fn sidecar_file_names(target_triple: &str, windows: bool) -> [String; 2] {
+pub fn binary_file_names(stem: &str, target_triple: &str, windows: bool) -> [String; 2] {
     let installed = if windows {
-        format!("{SIDECAR_STEM}.exe")
+        format!("{stem}.exe")
     } else {
-        SIDECAR_STEM.to_string()
+        stem.to_string()
     };
     let with_triple = if windows {
-        format!("{SIDECAR_STEM}-{target_triple}.exe")
+        format!("{stem}-{target_triple}.exe")
     } else {
-        format!("{SIDECAR_STEM}-{target_triple}")
+        format!("{stem}-{target_triple}")
     };
     [installed, with_triple]
+}
+
+pub fn sidecar_file_names(target_triple: &str, windows: bool) -> [String; 2] {
+    binary_file_names(SIDECAR_STEM, target_triple, windows)
 }
 
 /// 与 `tauri_plugin_shell` 2.6.0 的 `relative_command_path` 相同。
@@ -60,17 +65,18 @@ fn executable_dir(current_exe: &Path) -> Option<&Path> {
 
 /// 候选路径。第一项是文档里的 sidecar 位置（主程序旁边、不带 triple）。
 /// 后面依次是同目录的 triple 文件名、`binaries/`、资源目录、macOS 的 `Contents/MacOS`，以及 `/usr/bin`。
-pub fn candidate_paths(
+pub fn binary_candidate_paths(
     current_exe: Option<&Path>,
     resource_dir: Option<&Path>,
     target_triple: &str,
     windows: bool,
+    stem: &str,
 ) -> Vec<PathBuf> {
-    let names = sidecar_file_names(target_triple, windows);
+    let names = binary_file_names(stem, target_triple, windows);
     let mut paths = Vec::new();
 
     if let Some(exe) = current_exe {
-        if let Some(path) = relative_command_path(exe, Path::new(SIDECAR_STEM), windows) {
+        if let Some(path) = relative_command_path(exe, Path::new(stem), windows) {
             push_unique(&mut paths, path);
         }
         if let Some(dir) = executable_dir(exe) {
@@ -95,6 +101,15 @@ pub fn candidate_paths(
         push_unique(&mut paths, PathBuf::from("/usr/bin").join(name));
     }
     paths
+}
+
+pub fn candidate_paths(
+    current_exe: Option<&Path>,
+    resource_dir: Option<&Path>,
+    target_triple: &str,
+    windows: bool,
+) -> Vec<PathBuf> {
+    binary_candidate_paths(current_exe, resource_dir, target_triple, windows, SIDECAR_STEM)
 }
 
 pub fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {

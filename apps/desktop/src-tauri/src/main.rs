@@ -37,6 +37,7 @@ fn main() {
             keyring_store::delete_team_token,
             keyring_store::list_stored_teams,
             mcp_runtime::mcp_server_path,
+            mcp_runtime::cred_helper_path,
             mcp_runtime::paths_exist,
             wsl_mcp::list_wsl_distros_raw,
             wsl_mcp::resolve_host_ips,

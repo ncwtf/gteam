@@ -265,3 +265,18 @@ test('default team follows the active connection', () => {
   assert.equal(picked.defaultTeam, 'two');
   assert.equal(picked.teams[1].serverUrl, 'http://two');
 });
+
+test('mcpEntry 可写入 GTEAM_CRED_HELPER，公开列表可带 credentialUrl', () => {
+  const withHelper = mcpEntry(
+    launch,
+    [{ serverUrl: 'http://192.168.1.200:3000', token: 'secret', teamName: 'qkk', credentialUrl: 'http://qkk.local:3000' }],
+    'qkk',
+    { credHelper: 'C:\\Program Files\\gteam\\gteam-cred.exe' },
+  );
+  assert.equal(withHelper.env.GTEAM_CRED_HELPER, 'C:\\Program Files\\gteam\\gteam-cred.exe');
+  assert.equal(Object.prototype.hasOwnProperty.call(withHelper.env, 'GTEAM_CREDENTIALS_FILE'), false);
+  const teams = JSON.parse(withHelper.env.GTEAM_TEAMS);
+  assert.equal(teams[0].credentialUrl, 'http://qkk.local:3000');
+  assert.equal(Object.prototype.hasOwnProperty.call(teams[0], 'token'), false);
+  assert.equal(JSON.stringify(withHelper.env).includes('secret'), false);
+});

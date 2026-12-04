@@ -9,6 +9,8 @@ export interface McpTeam {
   serverUrl: string;
   token: string;
   teamName: string;
+  /** 令牌在系统凭据库里的备用查找地址，例如 WSL 把 qkk.local 改成 IP 之后的原地址。 */
+  credentialUrl?: string;
 }
 
 export interface McpLaunch {
@@ -102,19 +104,30 @@ export function teamsForMcp(
   };
 }
 
-export function publicMcpTeams(teams: McpTeam[]): Array<{ serverUrl: string; teamName: string }> {
-  return teams.map((team) => ({
-    serverUrl: team.serverUrl.replace(/\/+$/, ''),
-    teamName: team.teamName || '',
-  }));
+export function publicMcpTeams(teams: McpTeam[]): Array<{ serverUrl: string; teamName: string; credentialUrl?: string }> {
+  return teams.map((team) => {
+    const serverUrl = team.serverUrl.replace(/\/+$/, '');
+    const credentialUrl = (team.credentialUrl || '').replace(/\/+$/, '');
+    const row: { serverUrl: string; teamName: string; credentialUrl?: string } = {
+      serverUrl,
+      teamName: team.teamName || '',
+    };
+    if (credentialUrl && credentialUrl !== serverUrl) row.credentialUrl = credentialUrl;
+    return row;
+  });
 }
 
-export function mcpEntry(launch: McpLaunch, teams: McpTeam[], defaultTeam: string, credentialsFile?: string): McpServerEntry {
+export function mcpEntry(
+  launch: McpLaunch,
+  teams: McpTeam[],
+  defaultTeam: string,
+  options?: { credHelper?: string },
+): McpServerEntry {
   const env: Record<string, string> = {
     GTEAM_TEAMS: JSON.stringify(publicMcpTeams(teams)),
     GTEAM_DEFAULT_TEAM: defaultTeam,
   };
-  if (credentialsFile) env.GTEAM_CREDENTIALS_FILE = credentialsFile;
+  if (options?.credHelper) env.GTEAM_CRED_HELPER = options.credHelper;
   return {
     command: launch.command,
     args: [...launch.args],
@@ -383,6 +396,7 @@ export function renderGteamToml(entry: McpServerEntry): string {
     '[mcp_servers.gteam.env]',
     `GTEAM_TEAMS = ${tomlString(entry.env.GTEAM_TEAMS ?? '')}`,
     `GTEAM_DEFAULT_TEAM = ${tomlString(entry.env.GTEAM_DEFAULT_TEAM ?? '')}`,
+    ...(entry.env.GTEAM_CRED_HELPER ? [`GTEAM_CRED_HELPER = ${tomlString(entry.env.GTEAM_CRED_HELPER)}`] : []),
     '',
   ].join('\n');
 }

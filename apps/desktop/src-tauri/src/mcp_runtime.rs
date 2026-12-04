@@ -6,7 +6,29 @@ use tauri::Manager;
 /// must not point at a development checkout.
 #[tauri::command]
 pub fn mcp_server_path(app: tauri::AppHandle) -> Result<String, String> {
-    mcp_sidecar_path_for(&app).map(|path| path.to_string_lossy().to_string())
+    bundled_binary_path(
+        &app,
+        crate::mcp_sidecar_path::SIDECAR_STEM,
+        crate::mcp_sidecar_path::missing_message,
+    )
+    .map(|path| path.to_string_lossy().to_string())
+}
+
+/// Absolute path of the gteam-cred helper that reads the OS credential store.
+#[tauri::command]
+pub fn cred_helper_path(app: tauri::AppHandle) -> Result<String, String> {
+    let windows = cfg!(windows);
+    bundled_binary_path(
+        &app,
+        crate::mcp_sidecar_path::CRED_HELPER_STEM,
+        |_triple, _windows| {
+            format!(
+                "未找到随应用安装的凭据助手（gteam-cred{}）",
+                if windows { ".exe" } else { "" }
+            )
+        },
+    )
+    .map(|path| path.to_string_lossy().to_string())
 }
 
 /// Existence check that is not limited to the webview filesystem scope.
@@ -27,19 +49,31 @@ fn current_executable() -> Option<PathBuf> {
         .or_else(|| std::env::current_exe().ok())
 }
 
-fn mcp_sidecar_path_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn bundled_binary_path(
+    app: &tauri::AppHandle,
+    stem: &str,
+    missing: fn(&str, bool) -> String,
+) -> Result<PathBuf, String> {
     let triple = env!("GTEAM_TARGET_TRIPLE");
     let windows = cfg!(windows);
     let exe = current_executable();
     let resource = app.path().resource_dir().ok();
-    let candidates = crate::mcp_sidecar_path::candidate_paths(
+    let candidates = crate::mcp_sidecar_path::binary_candidate_paths(
         exe.as_deref(),
         resource.as_deref(),
         triple,
         windows,
+        stem,
     );
-    crate::mcp_sidecar_path::first_existing(&candidates)
-        .ok_or_else(|| crate::mcp_sidecar_path::missing_message(triple, windows))
+    crate::mcp_sidecar_path::first_existing(&candidates).ok_or_else(|| missing(triple, windows))
+}
+
+fn mcp_sidecar_path_for(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    bundled_binary_path(
+        app,
+        crate::mcp_sidecar_path::SIDECAR_STEM,
+        crate::mcp_sidecar_path::missing_message,
+    )
 }
 
 /// 客户端退出时停止本应用附带的 gteam-mcp sidecar。

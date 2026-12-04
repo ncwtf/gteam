@@ -32,8 +32,11 @@ test('写入 WSL 的 MCP 条目使用 Linux 程序路径和解析后的地址', 
   assert.deepEqual(entry.args, []);
   const teams = JSON.parse(entry.env.GTEAM_TEAMS);
   assert.equal(teams[0].serverUrl, 'http://192.168.1.200:3000');
+  assert.equal(teams[0].credentialUrl, 'http://qkk.local:3000');
   assert.equal(teams[0].token, undefined);
   assert.equal(JSON.stringify(entry.env).includes('secret-token'), false);
+  const withHelper = wslMcpEntry(connections, '1', (host) => host === 'qkk.local' ? '192.168.1.200' : null, '/mnt/c/Program Files/gteam/gteam-cred.exe');
+  assert.equal(withHelper.env.GTEAM_CRED_HELPER, '/mnt/c/Program Files/gteam/gteam-cred.exe');
 });
 
 test('解析 wsl -l -v 文本，跳过 docker-desktop', () => {

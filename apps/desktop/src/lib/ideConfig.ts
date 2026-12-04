@@ -1,6 +1,6 @@
 import { homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
-import { exists, mkdir, readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
+import { exists, mkdir, readTextFile, remove, writeTextFile } from '@tauri-apps/plugin-fs';
 import { platform } from '@tauri-apps/plugin-os';
 import type { TeamConnection } from '@gteam/shared';
 import {
@@ -38,8 +38,10 @@ import {
   wslMcpEntry,
   type WslDistro,
   rewriteTeamsForWsl,
+  windowsPathToWsl,
 } from './wslMcp';
-import { defaultMcpCredentialsPath, mcpCredentialsJson } from './mcpCredentials';
+import { defaultMcpCredentialsPath } from './mcpCredentials';
+import { storeTeamToken } from './keyring';
 
 export type { IdeConfigStatus, IdeId, IdeTarget };
 
@@ -135,9 +137,30 @@ function expectedConfig(connections: TeamConnection[], activeConnectionId: strin
   return { launch, teams, defaultTeam };
 }
 
-function entryFor(connections: TeamConnection[], activeConnectionId: string | null, launch: McpLaunch): McpServerEntry {
+async function resolveCredHelper(): Promise<string | undefined> {
+  if (!inTauri()) return undefined;
+  try {
+    const command = await invoke<string>('cred_helper_path');
+    return command || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function entryFor(
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+  launch: McpLaunch,
+  credHelper?: string,
+): McpServerEntry {
   const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
-  return mcpEntry(launch, teams, defaultTeam);
+  return mcpEntry(launch, teams, defaultTeam, { credHelper });
+}
+
+async function deleteLegacyCredentialsFile(home: string, os: DesktopOs): Promise<void> {
+  const filePath = defaultMcpCredentialsPath(home, os);
+  if (!(await exists(filePath).catch(() => false))) return;
+  await remove(filePath);
 }
 
 export async function inspectIdes(
@@ -218,23 +241,6 @@ function collectCommandPaths(id: IdeId, texts: Array<string | null>): string[] {
 }
 
 
-async function writeLocalCredentials(
-  connections: TeamConnection[],
-  activeConnectionId: string | null,
-  home: string,
-  os: DesktopOs,
-): Promise<void> {
-  const { teams } = teamsForMcp(connections, activeConnectionId);
-  const filePath = defaultMcpCredentialsPath(home, os);
-  const contents = mcpCredentialsJson(teams);
-  try {
-    await invoke('write_restricted_file', { path: filePath, contents });
-  } catch {
-    await mkdir(parentDir(filePath), { recursive: true });
-    await writeTextFile(filePath, contents);
-  }
-}
-
 async function writeConfig(filePath: string, contents: string): Promise<void> {
   await mkdir(parentDir(filePath), { recursive: true });
   await writeTextFile(filePath, contents);
@@ -250,7 +256,8 @@ export async function configureIde(
   }
   try {
     const launch = await resolveMcpLaunch();
-    const entry = entryFor(connections, activeConnectionId, launch);
+    const credHelper = await resolveCredHelper();
+    const entry = entryFor(connections, activeConnectionId, launch, credHelper);
     const os = await currentOs();
     const home = await homeDir();
     const target = ideTargets(os, home).find((item) => item.id === id);
@@ -275,7 +282,7 @@ export async function configureIde(
         if (!file.text.includes('"gteam"')) continue;
         await writeConfig(file.path, removeJsonMcp(file.text));
       }
-      await writeLocalCredentials(connections, activeConnectionId, home, os);
+      await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
       return { success: true, message: `已写入 ${destination}` };
     }
 
@@ -288,7 +295,7 @@ export async function configureIde(
           ? upsertCodexConfig(current, entry)
           : upsertJsonMcp(current, entry);
     await writeConfig(filePath, next);
-    await writeLocalCredentials(connections, activeConnectionId, home, os);
+    await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
     return { success: true, message: `已写入 ${filePath}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -334,7 +341,8 @@ export async function copyIdeConfig(
   activeConnectionId: string | null,
 ): Promise<void> {
   const launch = await resolveMcpLaunch();
-  const entry = entryFor(connections, activeConnectionId, launch);
+  const credHelper = await resolveCredHelper();
+  const entry = entryFor(connections, activeConnectionId, launch, credHelper);
   const snippet =
     id === 'codex'
       ? upsertCodexConfig('', entry)
@@ -457,9 +465,20 @@ export async function configureWslCursor(
         return { success: false, message: `无法把 ${host} 解析成 WSL 能访问的 IP，请改用例如 192.168.1.200 这样的地址` };
       }
     }
-    const entry = wslMcpEntry(connections, activeConnectionId, resolve);
+    const credHelperWin = await resolveCredHelper();
+    const credHelper = credHelperWin ? windowsPathToWsl(credHelperWin) : undefined;
+    const entry = wslMcpEntry(connections, activeConnectionId, resolve, credHelper);
     const { teams } = teamsForMcp(connections, activeConnectionId);
-    const credentialsJson = mcpCredentialsJson(rewriteTeamsForWsl(teams, resolve));
+    const rewritten = rewriteTeamsForWsl(teams, resolve);
+    for (const team of rewritten) {
+      if (team.token && team.serverUrl) {
+        try {
+          await storeTeamToken(team.serverUrl, team.token);
+        } catch {
+          // 原地址已在凭据库时，MCP 仍可通过 credentialUrl 回退查找。
+        }
+      }
+    }
     let existing: string | null = null;
     try {
       existing = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distroName });
@@ -470,7 +489,6 @@ export async function configureWslCursor(
     const message = await invoke<string>('install_wsl_cursor_mcp', {
       distro: distroName,
       mcpJson,
-      credentialsJson,
     });
     return { success: true, message };
   } catch (error) {

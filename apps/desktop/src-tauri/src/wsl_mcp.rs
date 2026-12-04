@@ -250,7 +250,6 @@ pub fn install_wsl_cursor_mcp(
     app: tauri::AppHandle,
     distro: String,
     mcp_json: String,
-    credentials_json: Option<String>,
     linux_binary: Option<String>,
 ) -> Result<String, String> {
     assert_safe_distro(&distro)?;
@@ -268,29 +267,16 @@ pub fn install_wsl_cursor_mcp(
     let temp = std::env::temp_dir().join(format!("gteam-wsl-mcp-{}.json", std::process::id()));
     fs::write(&temp, mcp_json.as_bytes()).map_err(|err| format!("无法写入临时配置: {err}"))?;
     let wsl_json = windows_path_to_wsl(&temp.to_string_lossy());
-    let creds = credentials_json.filter(|item| !item.is_empty());
-    let temp_creds = std::env::temp_dir().join(format!("gteam-wsl-creds-{}.json", std::process::id()));
-    let mut creds_part = String::new();
-    if let Some(contents) = creds.as_ref() {
-        fs::write(&temp_creds, contents.as_bytes()).map_err(|err| format!("无法写入临时凭据: {err}"))?;
-        let wsl_creds = windows_path_to_wsl(&temp_creds.to_string_lossy());
-        creds_part = format!(
-            "; mkdir -p \"$HOME/.gteam\"; cp {creds} \"$HOME/.gteam/mcp-credentials.json\"; chmod 600 \"$HOME/.gteam/mcp-credentials.json\"",
-            creds = sh_single(&wsl_creds),
-        );
-    }
     let script = format!(
-        "set -e; mkdir -p \"$HOME/.local/share/gteam\" \"$HOME/.cursor\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; cp {cfg} \"$HOME/.cursor/mcp.json\"{creds_part}",
+        "set -e; mkdir -p \"$HOME/.local/share/gteam\" \"$HOME/.cursor\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; cp {cfg} \"$HOME/.cursor/mcp.json\"; rm -f \"$HOME/.gteam/mcp-credentials.json\"",
         bin = sh_single(&wsl_binary),
         cfg = sh_single(&wsl_json),
-        creds_part = creds_part,
     );
     let result = run_wsl_in_distro(&distro, &script);
     let _ = fs::remove_file(&temp);
-    let _ = fs::remove_file(&temp_creds);
     result?;
     Ok(format!(
-        "已写入 {distro} 的 ~/.cursor/mcp.json，令牌写在 ~/.gteam/mcp-credentials.json，MCP 程序在 ~/.local/share/gteam/gteam-mcp"
+        "已写入 {distro} 的 ~/.cursor/mcp.json，令牌来自 Windows 凭据管理器，MCP 程序在 ~/.local/share/gteam/gteam-mcp"
     ))
 }
 

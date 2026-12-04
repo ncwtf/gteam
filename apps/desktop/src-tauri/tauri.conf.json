@@ -4,8 +4,8 @@
   "version": "0.2.0",
   "identifier": "com.gteam.desktop",
   "build": {
-    "beforeDevCommand": "node ../../scripts/bundle-mcp-sidecar.mjs --if-missing && pnpm dev",
-    "beforeBuildCommand": "node ../../scripts/bundle-mcp-sidecar.mjs && pnpm build",
+    "beforeDevCommand": "node ../../scripts/bundle-mcp-sidecar.mjs --if-missing && node ../../scripts/bundle-cred-helper.mjs --if-missing && pnpm dev",
+    "beforeBuildCommand": "node ../../scripts/bundle-mcp-sidecar.mjs && node ../../scripts/bundle-cred-helper.mjs && pnpm build",
     "devUrl": "http://localhost:1420",
     "frontendDist": "../dist"
   },
@@ -13,7 +13,7 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/gteam-mcp"],
+    "externalBin": ["binaries/gteam-mcp", "binaries/gteam-cred"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

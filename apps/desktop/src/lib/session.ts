@@ -10,10 +10,9 @@ import {
 } from './legacySession';
 import { getAllTokens, removeToken } from './secureStore';
 import { homeDir } from '@tauri-apps/api/path';
-import { exists, readTextFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { exists, remove } from '@tauri-apps/plugin-fs';
 import { platform } from '@tauri-apps/plugin-os';
-import { defaultMcpCredentialsPath, removeCredentialsTeam } from './mcpCredentials';
+import { defaultMcpCredentialsPath } from './mcpCredentials';
 import type { DesktopOs } from './ideConfigCore';
 
 export function isTauri(): boolean {
@@ -136,13 +135,12 @@ async function revokeServerToken(serverUrl: string, token: string): Promise<void
   });
 }
 
-async function forgetCredentialsFile(serverUrl: string): Promise<void> {
-  const os = (platform() === 'windows' || platform() === 'macos' || platform() === 'linux' ? platform() : 'linux') as DesktopOs;
+async function deleteLegacyCredentialsFile(): Promise<void> {
+  const raw = platform();
+  const os = (raw === 'windows' || raw === 'macos' || raw === 'linux' ? raw : 'linux') as DesktopOs;
   const filePath = defaultMcpCredentialsPath(await homeDir(), os);
   if (!(await exists(filePath).catch(() => false))) return;
-  const current = await readTextFile(filePath);
-  const next = removeCredentialsTeam(current, serverUrl);
-  await invoke('write_restricted_file', { path: filePath, contents: next });
+  await remove(filePath);
 }
 
 /** 先请求服务端作废令牌，再删密钥链和本地凭据。找不到条目视为已经删除。 */
@@ -164,7 +162,7 @@ export async function forgetToken(serverUrl: string, token?: string): Promise<st
     }
   }
   try {
-    await forgetCredentialsFile(serverUrl);
+    await deleteLegacyCredentialsFile();
   } catch {
     // 凭据文件清不掉时继续删密钥链。
   }
