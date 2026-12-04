@@ -17,16 +17,10 @@ pub fn mcp_server_path(app: tauri::AppHandle) -> Result<String, String> {
 /// Absolute path of the gteam-cred helper that reads the OS credential store.
 #[tauri::command]
 pub fn cred_helper_path(app: tauri::AppHandle) -> Result<String, String> {
-    let windows = cfg!(windows);
     bundled_binary_path(
         &app,
         crate::mcp_sidecar_path::CRED_HELPER_STEM,
-        |_triple, _windows| {
-            format!(
-                "未找到随应用安装的凭据助手（gteam-cred{}）",
-                if windows { ".exe" } else { "" }
-            )
-        },
+        crate::mcp_sidecar_path::cred_helper_missing_message,
     )
     .map(|path| path.to_string_lossy().to_string())
 }

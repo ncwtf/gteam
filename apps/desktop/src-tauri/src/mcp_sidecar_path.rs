@@ -121,6 +121,11 @@ pub fn missing_message(target_triple: &str, windows: bool) -> String {
     format!("未找到随应用安装的 MCP 程序（{}）", names[0])
 }
 
+pub fn cred_helper_missing_message(target_triple: &str, windows: bool) -> String {
+    let names = binary_file_names(CRED_HELPER_STEM, target_triple, windows);
+    format!("未找到随应用安装的凭据助手（{}）", names[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
