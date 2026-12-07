@@ -69,6 +69,21 @@ pub fn allow_user_fs_path(
     }
 }
 
+/// 用系统文件管理器打开已经在运行时 FS 权限里的路径。
+/// 不走 shell.open（默认只允许 http/mailto/tel），因此不会把本地路径误报成权限失败。
+/// 拒绝盘符根和 `/`；仅主窗口可调用；不在权限范围里的路径直接拒绝，不会顺便扩大授权。
+#[tauri::command]
+pub fn open_user_fs_path(app: AppHandle, window: tauri::Window, path: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("只能由主窗口打开本地路径".into());
+    }
+    let parsed = parse_user_path(&path)?;
+    if !app.fs_scope().is_allowed(&parsed) {
+        return Err("没有权限打开该路径，请确认已授权同步根目录".into());
+    }
+    open::that_detached(&parsed).map_err(|err| err.to_string())
+}
+
 fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

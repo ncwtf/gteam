@@ -48,6 +48,7 @@ fn main() {
             wsl_mcp::install_wsl_cursor_mcp,
             wsl_mcp::write_restricted_file,
             local_fs_scope::allow_user_fs_path,
+            local_fs_scope::open_user_fs_path,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

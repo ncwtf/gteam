@@ -255,13 +255,20 @@ export async function chooseLocalDirectory(title = '选择本地同步目录'): 
   return path;
 }
 
-/** 打开本地文件夹；若目录还不存在，先按路径递归创建再建。 */
+/** 打开本地文件夹；若目录还不存在，先按路径递归创建再建。
+ *  不使用 shell.open：它默认只允许 http/mailto/tel，本地路径会被拦下并误报成权限错误。
+ */
 export async function openLocalFolder(path: string): Promise<void> {
   if (!path) throw new Error('未设置本地路径');
   await ensureLocalDirectory(path);
   try {
-    const { open } = await import('@tauri-apps/plugin-shell');
-    await open(path);
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    if (getCurrentWindow().label !== 'main') {
+      throw new Error('只能由主窗口打开本地路径');
+    }
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('open_user_fs_path', { path });
   } catch (err) {
     throw new Error(formatLocalFsError(err, path, '打开'));
   }

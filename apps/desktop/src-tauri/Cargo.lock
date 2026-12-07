@@ -1647,6 +1647,7 @@ dependencies = [
  "image",
  "keyring",
  "notify",
+ "open",
  "serde",
  "serde_json",
  "tauri",
