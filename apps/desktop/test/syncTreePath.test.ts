@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildSyncTreeRelativePath,
+  parentForRelativePath,
   reservedVirtualDirectoryPaths,
   virtualPrefixSegments
 } from '../src/lib/localSyncUi.ts';
@@ -92,4 +93,37 @@ test('本地已有约定的「全局文档」目录时，不会再建成服务�
 
 test('virtualPrefixSegments 在 parentType=global 时只补项目名和全局文档', () => {
   assert.deepEqual(virtualPrefixSegments('01_标签管理', { parentType: 'global' }), ['01_标签管理', '全局文档']);
+});
+
+test('往需求、阶段、全局文档下新建时，父级不能落到项目组根', () => {
+  const project = '01_标签管理';
+  assert.deepEqual(
+    parentForRelativePath(`${project}/登录/草稿.md`, project, [], requirements),
+    { type: 'requirement', requirementId: 'req-1' }
+  );
+  assert.deepEqual(
+    parentForRelativePath(`${project}/登录/前端开发/界面.png`, project, [], requirements),
+    { type: 'stage', requirementId: 'req-1', stage: '前端开发' }
+  );
+  assert.deepEqual(
+    parentForRelativePath(`${project}/登录/资料`, project, [], requirements),
+    { type: 'requirement', requirementId: 'req-1' }
+  );
+  assert.deepEqual(
+    parentForRelativePath(`${project}/登录/前端开发/截图`, project, [], requirements),
+    { type: 'stage', requirementId: 'req-1', stage: '前端开发' }
+  );
+  assert.deepEqual(
+    parentForRelativePath(`${project}/全局文档/封面.png`, project, [], requirements),
+    { type: 'global' }
+  );
+  assert.deepEqual(
+    parentForRelativePath(`${project}/参考资料/说明.md`, project, [], requirements),
+    { type: 'project' }
+  );
+  const remote = [{ id: 'folder-1', kind: 'folder', relativePath: `${project}/登录/前端开发/截图` }];
+  assert.deepEqual(
+    parentForRelativePath(`${project}/登录/前端开发/截图/界面.png`, project, remote, requirements),
+    { type: 'folder', folderId: 'folder-1' }
+  );
 });

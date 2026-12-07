@@ -5,9 +5,10 @@
 import axios from 'axios';
 import type { ProjectFolder, Requirement, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
-import { buildSyncTreeRelativePath, formatLocalFsError } from './localSyncUi';
+import { buildSyncTreeRelativePath, formatLocalFsError, parentForRelativePath } from './localSyncUi';
 import {
   fetchDocumentBytes,
+  parentFormFields,
   type LibraryParent,
   uploadLibraryFile,
   uploadLibrarySession,
@@ -244,27 +245,6 @@ function nodesFromLists(
   return nodes;
 }
 
-function parentForRelative(
-  relativePath: string,
-  projectName: string,
-  remote: SyncRemoteNode[]
-): LibraryParent {
-  const parts = normalizeRelative(relativePath).split('/');
-  if (parts[0] === projectName) parts.shift();
-  parts.pop();
-  if (parts.length === 0) return { type: 'project' };
-  if (parts[0] === '全局文档') {
-    if (parts.length === 1) return { type: 'global' };
-    const folderPath = [projectName, ...parts].join('/');
-    const folder = remote.find((node) => node.kind === 'folder' && node.relativePath === folderPath);
-    if (folder) return { type: 'folder', folderId: folder.id };
-    return { type: 'global' };
-  }
-  const folder = remote.find((item) => item.kind === 'folder' && item.relativePath === [projectName, ...parts].join('/'));
-  if (folder) return { type: 'folder', folderId: folder.id };
-  return { type: 'project' };
-}
-
 async function uploadNewFile(
   connection: TeamConnection,
   projectId: string,
@@ -425,7 +405,7 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
     async upload(input) {
       const existing = remote?.find((node) => node.id === input.documentId);
       const kind = existing?.kind === 'text' || (input.kind === 'text') ? 'text' : 'file';
-      const parent = parentForRelative(input.relativePath, request.projectName, remote || []);
+      const parent = parentForRelativePath(input.relativePath, request.projectName, remote || [], request.requirements);
       return uploadBytes(
         request.connection,
         request.projectId,
@@ -441,17 +421,8 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
       if (isReservedVirtualDirectory(relativePath, request.projectName, request.requirements)) {
         return { id: '' };
       }
-      const parts = normalizeRelative(relativePath).split('/');
-      const parentPath = parts.slice(0, -1).join('/');
-      const parentNode = remote?.find((node) => node.kind === 'folder' && node.relativePath === parentPath);
-      let body: Record<string, string> = { name };
-      if (parentNode) {
-        body = { name, parentType: 'folder', parentId: parentNode.id };
-      } else if (parts[1] === '全局文档' && parts.length === 3) {
-        body = { name, parentType: 'global' };
-      } else {
-        body = { name, parentType: 'project' };
-      }
+      const parent = parentForRelativePath(relativePath, request.projectName, remote || [], request.requirements);
+      const body: Record<string, string> = { name, ...parentFormFields(parent) };
       const response = await api.post(`/api/projects/${request.projectId}/folders`, body);
       const data = response.data?.data;
       if (data?.id) {
@@ -464,7 +435,8 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
             relativePath,
             uiId: `folder-${data.id}`,
             parentType: data.parentType,
-            parentId: data.parentId
+            parentId: data.parentId,
+            stage: data.stage
           }
         ];
       }
@@ -515,7 +487,7 @@ export async function resolveProjectConflict(
       return new Uint8Array(await blob.arrayBuffer());
     },
     async upload(input) {
-      const parent = parentForRelative(input.relativePath, request.projectName, remote);
+      const parent = parentForRelativePath(input.relativePath, request.projectName, remote, request.requirements);
       return uploadBytes(request.connection, request.projectId, parent, input.name, input.bytes, input.documentId, input.kind, api);
     }
   };

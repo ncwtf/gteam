@@ -154,6 +154,42 @@ export function reservedVirtualDirectoryPaths(
   return paths;
 }
 
+
+export type SyncLibraryParent =
+  | { type: 'project' }
+  | { type: 'global' }
+  | { type: 'requirement'; requirementId: string }
+  | { type: 'stage'; requirementId: string; stage: string }
+  | { type: 'folder'; folderId: string };
+
+/** 根据本地相对路径找出应写入的服务端父级；约定的需求、阶段、全局文档目录不能落到项目组根。 */
+export function parentForRelativePath(
+  relativePath: string,
+  projectName: string,
+  remote: Array<{ id: string; kind: string; relativePath: string }> = [],
+  requirements: VirtualPathRequirement[] = []
+): SyncLibraryParent {
+  const project = sanitizePathSegment(projectName || '项目组');
+  const parts = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '').split('/').filter(Boolean);
+  if (parts[0] === project) parts.shift();
+  parts.pop();
+  if (parts.length === 0) return { type: 'project' };
+
+  const folderPath = [project, ...parts].join('/');
+  const folder = remote.find((node) => node.kind === 'folder' && node.relativePath.replace(/\\/g, '/') === folderPath);
+  if (folder) return { type: 'folder', folderId: folder.id };
+
+  if (parts[0] === '全局文档') return { type: 'global' };
+
+  const requirement = requirements.find((item) => sanitizePathSegment(item.title || '需求') === parts[0]);
+  if (!requirement) return { type: 'project' };
+  if (parts.length >= 2) {
+    const stage = (requirement.stages || []).find((item) => sanitizePathSegment(item.name) === parts[1]);
+    if (stage) return { type: 'stage', requirementId: requirement.id, stage: stage.name };
+  }
+  return { type: 'requirement', requirementId: requirement.id };
+}
+
 export function localItemPath(root: string, segments: string[]): string {
   return joinLocalPath(root, ...segments);
 }
