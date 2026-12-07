@@ -122,7 +122,7 @@ WebSocket 只把新提醒推给当时在线的桌面。离线用户下次打开�
 
 MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时返回：`令牌已失效，请在 gteam 客户端重新连接`。
 
-对接代理动态时：人类令牌仍用于日常工具；通过 `GTEAM_AGENT_NAME` / `GTEAM_AGENT_ID`（或 `GTEAM_TEAMS` 项里的 `agentName` / `agentId`）对准已登记 AI 后，MCP 调用 `POST /api/agents/token` 换取 AI 令牌，并在每次工具调用时用该令牌 `POST /api/agents/activity` 上报心跳。
+对接代理动态时：人类令牌仍用于日常工具；通过 `GTEAM_AGENT_NAME` / `GTEAM_AGENT_ID`（或 `GTEAM_TEAMS` 项里的 `agentName` / `agentId`）对准已登记 AI 后，由管理员账号调用 `POST /api/agents/token` 换取带 `docs`/`activity` 范围的 AI 令牌；MCP 在工具调用时用该令牌 `POST /api/agents/activity` 上报心跳，也可用同一令牌按权限搜读写文档。
 
 第一次成功调用某个 Git 仓库对应项目组的工具时，若仓库根目录的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules` 中还没有下面的标记，就追加 `docs/templates/AGENTS.md` 的正文。文件不存在则创建。标记已存在则不动。
 
@@ -242,7 +242,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `PUT /api/auth/member-role` 设置当前登录用户的工作角色，并写回该账号的团队成员记录。正文 `{ role, teamId? }`。角色只能是产品、UI、后端、前端、全栈、其他，不能用此接口给自己开管理员权限。
 - `GET /api/projects/:projectId/members` 列出该项目组所在团队的正式成员。返回 `userId`、`name`、`role`、`isAdmin`，以及 `isAgent`、`kind`（`human` 或 `agent`）、`mention`（如 `@昵称`）、`canBeMentioned`、`canBeAssigned`。
 - `GET /api/agents`、`GET /api/teams/:teamId/agents` 列出调用方可见的正式 AI 成员，字段与成员接口相同。`POST /api/agents` 仅该团队管理员可在指定团队登记或复用一个 AI 成员，正文 `{ name, teamId?, role? }`；普通成员返回 403。AI 成员的 `isAdmin` 恒为 false，也不能用密码登录。
-- `POST /api/agents/token` 由**人类**团队成员为该团队已登记的 AI 签发短时 JWT（默认 12 小时，可用 `AGENT_JWT_EXPIRES_IN` 调整）。正文 `{ agentId? , name? , teamId? }`，至少提供 `agentId` 或 `name`。AI 自身或其他团队外人不能签发。令牌 payload 含 `userId`（AI）、`kind=agent`、`issuedBy`（签发人）。密码登录仍然拒绝 AI；MCP 用此令牌以 AI 身份调用接口。
+- `POST /api/agents/token` 仅**该团队管理员**可为已登记 AI 签发短时 MCP 令牌（默认 12 小时，`AGENT_JWT_EXPIRES_IN`）。正文 `{ agentId? , name? , teamId? }`，至少提供其一。普通人类成员、AI 自身、外人一律 403。密码登录仍然拒绝 AI。
+- 该令牌**不是**完整用户 JWT。payload 含 `userId`（AI）、`kind=agent`、`tokenType=agent_mcp`、`scopes=["docs","activity"]`、`issuedBy`（管理员）。认证层按**允许名单**放行：文档搜索/阅读/写入（`/api/projects/:id/docs`、`/api/docs`、`/api/documents` 的搜读写，仍走该 AI 的项目成员与分区权限），以及 `POST /api/agents/activity`。名单外任何接口一律 403（含再签发、登记 AI、改角色、问题、反馈等）。
 - `GET /api/agents/activity`、`GET /api/mcp/sessions` 列出这些 AI 当前在做什么。`POST /api/agents/activity` 只能由当前登录的 AI 成员上报或更新自己的会话：`agentId` 必须是自己（或省略视为自己），指定其他 AI 返回 403；正文还可含 `status`、`summary`、`detail`、`projectId`、`teamId`、`sessionId`。人类成员不能代写。MCP 在工具调用时用已签发的 AI 令牌做 heartbeat（`summary` 为工具名），令牌只留在进程内存，不写配置文件或日志。
 - `POST /api/projects/:projectId/messages` 发送短提醒时，可带 `mentionedUserIds`；也会从正文里的 `@昵称` 解析提及，给被 @ 的成员写通知（含 AI）。
 - `POST /api/issues` 创建问题时可直接传 `assignedTo`（须为该项目组成员，含 AI）。更新接口同样校验负责人属于该项目组。

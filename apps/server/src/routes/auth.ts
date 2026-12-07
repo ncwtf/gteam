@@ -22,8 +22,25 @@ export function signUserToken(user: { id: string; email: string }): string {
   );
 }
 
-/** AI 成员令牌：由人类成员签发，禁止密码登录；默认比人类令牌更短。 */
+/** AI MCP 令牌：仅管理员签发；默认比人类令牌更短；权限用允许名单，不是拒绝名单。 */
 export const AGENT_JWT_EXPIRES_IN: string = process.env.AGENT_JWT_EXPIRES_IN || '12h';
+export const AGENT_TOKEN_TYPE = 'agent_mcp';
+export const AGENT_TOKEN_SCOPES = ['docs', 'activity'] as const;
+export type AgentTokenScope = (typeof AGENT_TOKEN_SCOPES)[number];
+
+const UUID_RE = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+
+/** 允许名单：只放行文档搜/读/写，以及上报自己的代理动态。 */
+const AGENT_TOKEN_ALLOWLIST: Array<{ methods: string[]; pattern: RegExp; scope: AgentTokenScope }> = [
+  { methods: ['GET'], pattern: new RegExp(`^/api/projects/${UUID_RE}/docs/?$`), scope: 'docs' },
+  { methods: ['GET', 'POST'], pattern: new RegExp('^/api/docs/?$'), scope: 'docs' },
+  { methods: ['GET', 'PATCH'], pattern: new RegExp(`^/api/docs/${UUID_RE}/?$`), scope: 'docs' },
+  { methods: ['GET'], pattern: new RegExp('^/api/documents/?$'), scope: 'docs' },
+  { methods: ['POST'], pattern: new RegExp('^/api/documents/?$'), scope: 'docs' },
+  { methods: ['GET', 'PUT'], pattern: new RegExp(`^/api/documents/${UUID_RE}/?$`), scope: 'docs' },
+  { methods: ['GET'], pattern: new RegExp(`^/api/documents/${UUID_RE}/content/?$`), scope: 'docs' },
+  { methods: ['POST'], pattern: new RegExp('^/api/agents/activity/?$'), scope: 'activity' }
+];
 
 export function signAgentToken(
   user: { id: string; email: string },
@@ -34,11 +51,40 @@ export function signAgentToken(
       userId: user.id,
       email: user.email,
       kind: 'agent',
+      tokenType: AGENT_TOKEN_TYPE,
+      scopes: [...AGENT_TOKEN_SCOPES],
       issuedBy: options.issuedBy
     },
     JWT_SECRET,
     { expiresIn: AGENT_JWT_EXPIRES_IN, jwtid: randomUUID() } as jwt.SignOptions
   );
+}
+
+export function isAgentScopedToken(payload: any): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.tokenType === AGENT_TOKEN_TYPE) return true;
+  return payload.kind === 'agent' && Array.isArray(payload.scopes);
+}
+
+export function agentTokenAllows(
+  method: string,
+  originalUrl: string,
+  scopes: unknown
+): boolean {
+  const scopeSet = new Set(
+    (Array.isArray(scopes) ? scopes : [])
+      .map((item) => String(item))
+      .filter(Boolean)
+  );
+  if (scopeSet.size === 0) return false;
+  const path = String(originalUrl || '').split('?')[0];
+  const verb = String(method || '').toUpperCase();
+  for (const rule of AGENT_TOKEN_ALLOWLIST) {
+    if (!rule.methods.includes(verb)) continue;
+    if (!scopeSet.has(rule.scope)) continue;
+    if (rule.pattern.test(path)) return true;
+  }
+  return false;
 }
 
 function bearerToken(req: any): string | undefined {
@@ -522,6 +568,13 @@ export async function authenticateToken(req: any, res: any, next: any) {
   } catch (error) {
     console.error('检查令牌作废状态错误:', error);
     return res.status(500).json({ success: false, error: '认证失败' });
+  }
+
+  if (isAgentScopedToken(user)) {
+    const allowed = agentTokenAllows(req.method, req.originalUrl || req.url, user.scopes);
+    if (!allowed) {
+      return res.status(403).json({ success: false, error: '此 AI 令牌无权访问该接口' });
+    }
   }
 
   req.user = user;

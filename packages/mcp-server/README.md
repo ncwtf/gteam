@@ -170,8 +170,8 @@ await mcp.callTool('list_projects', {});
 
 1. 管理员先在客户端登记 AI 成员。
 2. 配置 `GTEAM_AGENT_NAME` 或 `GTEAM_AGENT_ID`（也可写在 `GTEAM_TEAMS` 的 `agentName` / `agentId` 字段）。
-3. MCP 用人类令牌调用 `POST /api/agents/token` 换取短时 AI JWT，仅存内存。
-4. 每次工具调用用该 JWT 向 `POST /api/agents/activity` 上报心跳。
+3. 用**管理员**人类令牌调用 `POST /api/agents/token` 换取短时 AI JWT（`tokenType=agent_mcp`，`scopes=docs,activity`），仅存内存。
+4. 每次工具调用用该 JWT 向 `POST /api/agents/activity` 上报心跳；也可用它按该 AI 权限搜读写文档。名单外接口会被服务端拒绝。
 
-令牌不要写入 git、mcp.json 或日志。
+令牌不要写入 git、mcp.json 或日志。普通成员不能签发。
 

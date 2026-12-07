@@ -179,7 +179,7 @@ agentsRouter.post('/token', async (req, res) => {
     }
     const issuerKind = String(issuer.rows[0].kind || 'human').toLowerCase();
     if (issuerKind === 'agent' || issuerKind === 'ai' || issuerKind === 'bot') {
-      return res.status(403).json({ success: false, error: '只有人类成员可以为 AI 签发令牌' });
+      return res.status(403).json({ success: false, error: '只有管理员可以为 AI 签发令牌' });
     }
 
     const name = String(field(req.body, 'name', 'agentName', 'agent_name') ?? '').trim();
@@ -194,6 +194,11 @@ agentsRouter.post('/token', async (req, res) => {
 
     const team = await resolveTeamId(userId, field(req.body, 'teamId', 'team_id'), false);
     if (!team.ok) return sendAccessError(res, team);
+    const access = await loadTeamAccess(userId, team.teamId);
+    if (!access.ok) return sendAccessError(res, access);
+    if (!access.access.isAdmin) {
+      return res.status(403).json({ success: false, error: '只有管理员可以为 AI 签发令牌' });
+    }
 
     let agentRow: { id: string; email: string; name: string } | null = null;
     if (agentId) {

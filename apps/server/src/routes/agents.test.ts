@@ -445,7 +445,7 @@ describe('AI 成员与代理动态', () => {
     expect(sessions.body.data[0].id).toBe(SESSION);
   });
 
-  it('人类成员可为已登记 AI 签发令牌，AI 与外人不能', async () => {
+  it('仅管理员可为已登记 AI 签发范围令牌，普通成员/AI/外人不能', async () => {
     const minted = await request('POST', '/api/agents/token', { name: 'Hunter 的 AI', teamId: TEAM }, token);
     expect(minted.status).toBe(200);
     expect(minted.body.data.agentId).toBe(AGENT);
@@ -458,18 +458,21 @@ describe('AI 成员与代理动态', () => {
       userId: string;
       kind?: string;
       issuedBy?: string;
+      tokenType?: string;
+      scopes?: string[];
     };
     expect(payload.userId).toBe(AGENT);
     expect(payload.kind).toBe('agent');
     expect(payload.issuedBy).toBe(USER);
+    expect(payload.tokenType).toBe('agent_mcp');
+    expect(payload.scopes).toEqual(['docs', 'activity']);
 
     const byMember = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, memberToken);
-    expect(byMember.status).toBe(200);
-    expect(byMember.body.data.agentId).toBe(AGENT);
+    expect(byMember.status).toBe(403);
+    expect(byMember.body.error).toContain('管理员');
 
     const asAgent = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, agentToken);
     expect(asAgent.status).toBe(403);
-    expect(asAgent.body.error).toContain('人类');
 
     const outsider = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, outsiderToken);
     expect(outsider.status).toBe(403);
@@ -478,18 +481,36 @@ describe('AI 成员与代理动态', () => {
     expect(missing.status).toBe(404);
   });
 
-  it('签发的 AI 令牌可以上报自己的动态', async () => {
+  it('签发的 AI 令牌可上报动态，名单外接口一律 403', async () => {
     const minted = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, token);
     expect(minted.status).toBe(200);
+    const agentScoped = minted.body.data.token;
+
     const posted = await request('POST', '/api/agents/activity', {
       teamId: TEAM,
       projectId: PROJECT,
       status: 'running',
       summary: 'heartbeat'
-    }, minted.body.data.token);
+    }, agentScoped);
     expect(posted.status).toBe(200);
     expect(posted.body.data.agentId).toBe(AGENT);
     expect(posted.body.data.summary).toBe('heartbeat');
+
+    const resign = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, agentScoped);
+    expect(resign.status).toBe(403);
+
+    const register = await request('POST', '/api/agents', { name: '黑客 AI', teamId: TEAM }, agentScoped);
+    expect(register.status).toBe(403);
+
+    const listAgents = await request('GET', '/api/agents', undefined, agentScoped);
+    expect(listAgents.status).toBe(403);
+    expect(listAgents.body.error).toContain('无权');
+
+    const role = await request('PUT', '/api/auth/member-role', { role: '后端', teamId: TEAM }, agentScoped);
+    expect(role.status).toBe(403);
+
+    const issues = await request('GET', `/api/projects/${PROJECT}/requirements`, undefined, agentScoped);
+    expect(issues.status).toBe(403);
   });
 
   it('创建问题可以直接指定负责人，包括 AI 成员', async () => {
