@@ -154,8 +154,34 @@ export function reservedVirtualDirectoryPaths(
   return paths;
 }
 
+/** 去掉约定的「全局文档 / 需求 / 阶段」虚拟层，得到补路径前的旧相对路径。 */
+export function legacyPathWithoutVirtualPrefix(
+  relativePath: string,
+  projectName: string,
+  requirements: VirtualPathRequirement[] = []
+): string | null {
+  const project = sanitizePathSegment(projectName || '项目组');
+  const parts = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '').split('/').filter(Boolean);
+  if (parts[0] !== project || parts.length < 2) return null;
+  let drop = 0;
+  if (parts[1] === '全局文档') {
+    drop = 1;
+  } else {
+    const requirement = requirements.find((item) => sanitizePathSegment(item.title || '需求') === parts[1]);
+    if (!requirement) return null;
+    drop = 1;
+    if (parts.length >= 3) {
+      const stage = (requirement.stages || []).find((item) => sanitizePathSegment(item.name) === parts[2]);
+      if (stage) drop = 2;
+    }
+  }
+  const rest = parts.slice(1 + drop);
+  if (rest.length === 0) return null;
+  return [project, ...rest].join('/');
+}
 
 export type SyncLibraryParent =
+
   | { type: 'project' }
   | { type: 'global' }
   | { type: 'requirement'; requirementId: string }

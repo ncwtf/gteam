@@ -244,3 +244,40 @@ test('首次两侧都有但校验和不同时进入 inspect/冲突，不自动�
   assert.equal(new TextDecoder().decode(files.get('桌面端/b.md')), 'L');
   assert.equal(new TextDecoder().decode(remote.get('doc-3')), 'S');
 });
+
+test('同步会把旧路径上的全局文档挪到约定目录', async () => {
+  clearSyncEngineState();
+  const payload = new TextEncoder().encode('pic');
+  const files = new Map([['01_标签管理/封面.png', payload]]);
+  const remote = new Map([['doc-1', payload]]);
+  const actions = planSyncActions({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    remote: [node({
+      id: 'doc-1',
+      name: '封面.png',
+      relativePath: '01_标签管理/全局文档/封面.png',
+      checksum: 'abc',
+      size: 3
+    })],
+    local: [local({
+      relativePath: '01_标签管理/封面.png',
+      name: '封面.png',
+      checksum: 'abc',
+      size: 3
+    })]
+  });
+  const result = await runSyncPlan({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    actions,
+    io: ioFor(files, remote)
+  });
+  assert.equal(result.conflicts.length, 0);
+  assert.equal(files.has('01_标签管理/封面.png'), false);
+  assert.equal(new TextDecoder().decode(files.get('01_标签管理/全局文档/封面.png')), 'pic');
+  assert.deepEqual(getSyncedItemIds('p1'), ['library-doc-1']);
+});
+

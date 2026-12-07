@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildSyncTreeRelativePath,
+  legacyPathWithoutVirtualPrefix,
   parentForRelativePath,
   reservedVirtualDirectoryPaths,
   virtualPrefixSegments
@@ -126,4 +127,130 @@ test('往需求、阶段、全局文档下新建时，父级不能落到项目�
     parentForRelativePath(`${project}/登录/前端开发/截图/界面.png`, project, remote, requirements),
     { type: 'folder', folderId: 'folder-1' }
   );
+});
+
+test('legacyPathWithoutVirtualPrefix 去掉约定的虚拟层', () => {
+  assert.equal(
+    legacyPathWithoutVirtualPrefix('01_标签管理/全局文档/封面.png', '01_标签管理', requirements),
+    '01_标签管理/封面.png'
+  );
+  assert.equal(
+    legacyPathWithoutVirtualPrefix('01_标签管理/全局文档/截图/封面.png', '01_标签管理', requirements),
+    '01_标签管理/截图/封面.png'
+  );
+  assert.equal(
+    legacyPathWithoutVirtualPrefix('01_标签管理/登录/草稿.md', '01_标签管理', requirements),
+    '01_标签管理/草稿.md'
+  );
+  assert.equal(
+    legacyPathWithoutVirtualPrefix('01_标签管理/登录/前端开发/界面.png', '01_标签管理', requirements),
+    '01_标签管理/界面.png'
+  );
+  assert.equal(
+    legacyPathWithoutVirtualPrefix('01_标签管理/普通/文件.md', '01_标签管理', requirements),
+    null
+  );
+});
+
+test('以前落在项目组根下的全局文档，同步时会挪到约定目录，不会当成根上的新文件', () => {
+  const actions = planSyncActions({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    requirements,
+    remote: [{
+      id: 'doc-1',
+      kind: 'file',
+      name: '封面.png',
+      relativePath: '01_标签管理/全局文档/封面.png',
+      uiId: 'library-doc-1',
+      checksum: 'abc',
+      size: 3
+    }],
+    local: [{
+      kind: 'file',
+      name: '封面.png',
+      relativePath: '01_标签管理/封面.png',
+      checksum: 'abc',
+      size: 3
+    }]
+  });
+  const move = actions.find((item) => item.type === 'move-local');
+  assert.equal(move && move.type === 'move-local' ? move.fromPath : '', '01_标签管理/封面.png');
+  assert.equal(move && move.type === 'move-local' ? move.relativePath : '', '01_标签管理/全局文档/封面.png');
+  assert.equal(actions.some((item) => item.type === 'push' && item.relativePath === '01_标签管理/封面.png'), false);
+  assert.equal(actions.some((item) => item.type === 'pull' && item.relativePath === '01_标签管理/全局文档/封面.png'), false);
+  assert.equal(actions.some((item) => item.type === 'synced' && item.relativePath === '01_标签管理/全局文档/封面.png'), true);
+});
+
+test('项目组根下另一份不同文件不会被挪进全局文档', () => {
+  const actions = planSyncActions({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    requirements,
+    remote: [{
+      id: 'doc-global',
+      kind: 'file',
+      name: '封面.png',
+      relativePath: '01_标签管理/全局文档/封面.png',
+      uiId: 'library-doc-global',
+      checksum: 'abc',
+      size: 3
+    }],
+    local: [{
+      kind: 'file',
+      name: '封面.png',
+      relativePath: '01_标签管理/封面.png',
+      checksum: 'xyz',
+      size: 3
+    }],
+    manifest: {
+      version: 1,
+      projectId: 'p1',
+      projectName: '01_标签管理',
+      root: '/tmp/sync',
+      items: {
+        '01_标签管理/封面.png': { kind: 'file', documentId: 'other-doc', localChecksum: 'xyz', localSize: 3 }
+      }
+    }
+  });
+  assert.equal(actions.some((item) => item.type === 'move-local'), false);
+  assert.equal(actions.some((item) => item.type === 'pull' && item.relativePath === '01_标签管理/全局文档/封面.png'), true);
+});
+
+test('旧路径下的全局文件夹不会再被建成项目组根上的服务端文件夹', () => {
+  const actions = planSyncActions({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    requirements,
+    remote: [
+      {
+        id: 'folder-1',
+        kind: 'folder',
+        name: '截图',
+        relativePath: '01_标签管理/全局文档/截图',
+        uiId: 'folder-folder-1'
+      },
+      {
+        id: 'doc-1',
+        kind: 'file',
+        name: '封面.png',
+        relativePath: '01_标签管理/全局文档/截图/封面.png',
+        uiId: 'library-doc-1',
+        checksum: 'abc',
+        size: 3
+      }
+    ],
+    local: [
+      { kind: 'folder', name: '截图', relativePath: '01_标签管理/截图' },
+      { kind: 'file', name: '封面.png', relativePath: '01_标签管理/截图/封面.png', checksum: 'abc', size: 3 }
+    ]
+  });
+  assert.equal(actions.some((item) => item.type === 'mkdir-server' && item.relativePath === '01_标签管理/截图'), false);
+  const move = actions.find((item) => item.type === 'move-local');
+  assert.equal(move && move.type === 'move-local' ? move.fromPath : '', '01_标签管理/截图/封面.png');
+  assert.equal(move && move.type === 'move-local' ? move.relativePath : '', '01_标签管理/全局文档/截图/封面.png');
+  assert.equal(actions.some((item) => item.type === 'remove-local-if-empty' && item.relativePath === '01_标签管理/截图'), true);
 });

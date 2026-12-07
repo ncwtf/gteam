@@ -396,6 +396,13 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
       const path = localPathFor(request.root, relativePath);
       if (await fs.exists(path)) await fs.remove(path, { recursive: true });
     },
+    async removeDirIfEmpty(relativePath) {
+      const path = localPathFor(request.root, relativePath);
+      if (!(await fs.exists(path))) return;
+      const entries = await fs.readDir(path);
+      const leftover = entries.filter((entry) => entry.name && entry.name !== '.' && entry.name !== '..');
+      if (leftover.length === 0) await fs.remove(path);
+    },
     hash: hashBytes,
     async download(documentId) {
       const blob = await fetchDocumentBytes(request.connection, documentId);
@@ -480,6 +487,13 @@ export async function resolveProjectConflict(
     async remove(relativePath) {
       const path = localPathFor(request.root, relativePath);
       if (await fs.exists(path)) await fs.remove(path, { recursive: true });
+    },
+    async removeDirIfEmpty(relativePath) {
+      const path = localPathFor(request.root, relativePath);
+      if (!(await fs.exists(path))) return;
+      const entries = await fs.readDir(path);
+      const leftover = entries.filter((entry) => entry.name && entry.name !== '.' && entry.name !== '..');
+      if (leftover.length === 0) await fs.remove(path);
     },
     hash: hashBytes,
     async download(documentId) {

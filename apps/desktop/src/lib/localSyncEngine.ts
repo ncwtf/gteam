@@ -14,7 +14,7 @@
  * 不要在此模块里做冲突弹窗。
  */
 
-import { joinLocalPath, pathSeparator, relativeSyncSegments, reservedVirtualDirectoryPaths, type FolderPathInfo, type VirtualPathRequirement } from './localSyncUi';
+import { joinLocalPath, legacyPathWithoutVirtualPrefix, pathSeparator, relativeSyncSegments, reservedVirtualDirectoryPaths, type FolderPathInfo, type VirtualPathRequirement } from './localSyncUi';
 
 export const SYNC_CONFLICTS_EVENT = 'gteam-sync-conflicts';
 export const SYNC_STATUS_EVENT = 'gteam-sync-status';
@@ -105,6 +105,8 @@ export type SyncAction =
   | { type: 'mkdir-local'; relativePath: string; node: SyncRemoteNode }
   | { type: 'mkdir-server'; relativePath: string; local: SyncLocalNode }
   | { type: 'inspect'; relativePath: string; node: SyncRemoteNode; local: SyncLocalNode }
+  | { type: 'move-local'; fromPath: string; relativePath: string; node: SyncRemoteNode; local: SyncLocalNode }
+  | { type: 'remove-local-if-empty'; relativePath: string }
   | { type: 'conflict'; conflict: SyncConflict }
   | { type: 'synced'; relativePath: string; uiId: string; documentId?: string; folderId?: string };
 
@@ -126,6 +128,7 @@ export type SyncIo = {
   writeFile(relativePath: string, bytes: Uint8Array): Promise<void>;
   ensureDir(relativePath: string): Promise<void>;
   remove(relativePath: string): Promise<void>;
+  removeDirIfEmpty?(relativePath: string): Promise<void>;
   hash?(bytes: Uint8Array): Promise<string>;
   download(documentId: string): Promise<Uint8Array>;
   upload(input: {
@@ -291,6 +294,24 @@ function localChanged(item: SyncManifestItem | undefined, local: SyncLocalNode):
   return item.localChecksum == null && item.localSize == null;
 }
 
+function shouldRelocateLegacy(
+  remote: SyncRemoteNode,
+  local: SyncLocalNode,
+  fromPath: string,
+  remoteByPath: Map<string, SyncRemoteNode>,
+  manifest: SyncManifest
+): boolean {
+  if (remoteByPath.has(fromPath)) return false;
+  if ((remote.kind === 'folder') !== (local.kind === 'folder')) return false;
+  if (remote.kind === 'folder') return true;
+  const item = manifest.items[fromPath];
+  if (item?.documentId && item.documentId === remote.id) return true;
+  if (item?.documentId && item.documentId !== remote.id) return false;
+  if (remote.checksum && local.checksum && remote.checksum === local.checksum) return true;
+  if (remote.size === 0 && local.size === 0) return true;
+  return false;
+}
+
 export function planSyncActions(input: {
   projectId: string;
   projectName: string;
@@ -300,11 +321,62 @@ export function planSyncActions(input: {
   manifest?: SyncManifest | null;
   requirements?: VirtualPathRequirement[];
 }): SyncAction[] {
-  const manifest = input.manifest && input.manifest.projectId === input.projectId
+  const sourceManifest = input.manifest && input.manifest.projectId === input.projectId
     ? input.manifest
     : emptyManifest(input.projectId, input.projectName, input.root);
+  const manifest: SyncManifest = { ...sourceManifest, items: { ...sourceManifest.items } };
   const remoteByPath = new Map(input.remote.map((node) => [normalizeRelative(node.relativePath), node]));
   const localByPath = new Map(input.local.map((node) => [normalizeRelative(node.relativePath), node]));
+  const requirements = input.requirements || [];
+  const moveActions: Extract<SyncAction, { type: 'move-local' }>[] = [];
+  const cleanupSet = new Set<string>();
+  const projectRoot = normalizeRelative(input.projectName);
+
+  for (const remote of input.remote) {
+    if (remote.kind === 'folder') continue;
+    const toPath = normalizeRelative(remote.relativePath);
+    if (localByPath.has(toPath)) continue;
+    const fromPath = legacyPathWithoutVirtualPrefix(toPath, input.projectName, requirements);
+    if (!fromPath) continue;
+    const local = localByPath.get(fromPath);
+    if (!local || local.kind === 'folder') continue;
+    if (!shouldRelocateLegacy(remote, local, fromPath, remoteByPath, manifest)) continue;
+    localByPath.delete(fromPath);
+    localByPath.set(toPath, { ...local, relativePath: toPath });
+    if (manifest.items[fromPath]) {
+      manifest.items[toPath] = manifest.items[fromPath];
+      delete manifest.items[fromPath];
+    }
+    moveActions.push({ type: 'move-local', fromPath, relativePath: toPath, node: remote, local });
+    let parent = parentRelative(fromPath);
+    while (parent && parent !== projectRoot) {
+      cleanupSet.add(parent);
+      parent = parentRelative(parent);
+    }
+  }
+
+  for (const remote of input.remote) {
+    if (remote.kind !== 'folder') continue;
+    const toPath = normalizeRelative(remote.relativePath);
+    const fromPath = legacyPathWithoutVirtualPrefix(toPath, input.projectName, requirements);
+    if (!fromPath || remoteByPath.has(fromPath)) continue;
+    const local = localByPath.get(fromPath);
+    if (local?.kind === 'folder') cleanupSet.add(fromPath);
+  }
+
+  const cleanupActions: Extract<SyncAction, { type: 'remove-local-if-empty' }>[] = [...cleanupSet]
+    .sort((a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a))
+    .map((relativePath) => {
+      const local = localByPath.get(relativePath);
+      if (local?.kind === 'folder' && !remoteByPath.has(relativePath)) {
+        localByPath.delete(relativePath);
+        if (manifest.items[relativePath] && !manifest.items[relativePath].documentId) {
+          delete manifest.items[relativePath];
+        }
+      }
+      return { type: 'remove-local-if-empty' as const, relativePath };
+    });
+
   const paths = new Set([...remoteByPath.keys(), ...localByPath.keys(), ...Object.keys(manifest.items)]);
   const actions: SyncAction[] = [];
 
@@ -416,7 +488,10 @@ export function planSyncActions(input: {
       });
     }
   }
-  return actions;
+
+  const mkdirs = actions.filter((action) => action.type === 'mkdir-local');
+  const rest = actions.filter((action) => action.type !== 'mkdir-local');
+  return [...mkdirs, ...moveActions, ...rest, ...cleanupActions];
 }
 
 export async function hashBytes(bytes: Uint8Array): Promise<string> {
@@ -565,6 +640,26 @@ export async function runSyncPlan(input: {
             localPath: '',
             state: 'conflict'
           });
+        }
+        continue;
+      }
+      if (action.type === 'move-local') {
+        const parent = parentRelative(action.relativePath);
+        if (parent) await input.io.ensureDir(parent);
+        const bytes = await input.io.readFile(action.fromPath);
+        await input.io.writeFile(action.relativePath, bytes);
+        await input.io.remove(action.fromPath);
+        if (manifest.items[action.fromPath]) {
+          manifest.items[action.relativePath] = manifest.items[action.fromPath];
+          delete manifest.items[action.fromPath];
+        }
+        continue;
+      }
+      if (action.type === 'remove-local-if-empty') {
+        try {
+          await input.io.removeDirIfEmpty?.(action.relativePath);
+        } catch {
+          // 目录不空或已经不在了，不必当成同步失败
         }
         continue;
       }
