@@ -68,6 +68,7 @@ import { isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
+import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
 import DocumentPreview from './DocumentPreview';
 import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
@@ -163,7 +164,6 @@ interface ContextMenuState {
   item: FileItem | null;
   location: Location | null;
   treeNode?: TreeNode | null;
-  treeBlank?: boolean;
 }
 
 interface TreeNode {
@@ -285,7 +285,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [syncedIds, setSyncedIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings' | 'task-list'>('files');
+  const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings'>('files');
   
   const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
   const [projectRequirements, setProjectRequirements] = useState<Record<string, Requirement[]>>({});
@@ -485,10 +485,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         setLastFileLocation(currentLocation);
       }
       setCurrentLocation({ type: 'settings' });
-    } else if (topView === 'task-list') {
-      if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
-        setLastFileLocation(currentLocation);
-      }
     } else if (topView === 'files') {
       // Restore last file location, or select first project
       if (lastFileLocation) {
@@ -846,7 +842,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         return {
           id: `library-${data.id}`,
           name: data.title,
-          kind: '文档',
+          kind: isTaskListDocument(data) ? '任务清单' : data.kind === 'file' ? '文件' : '文档',
           modified: formatTime(data.updatedAt),
           author: current.author,
           data,
@@ -1197,7 +1193,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         files.push({
           id: `library-${doc.id}`,
           name: doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title,
-          kind: doc.kind === 'file' ? '文件' : '文档',
+          kind: isTaskListDocument(doc) ? '任务清单' : doc.kind === 'file' ? '文件' : '文档',
           modified: formatTime(doc.updatedAt),
           author: libraryAuthor(doc),
           data: doc,
@@ -1602,17 +1598,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   };
 
-  const handleTreeBlankContextMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
-      item: null,
-      location: null,
-      treeBlank: true
-    });
-  };
 
   const deleteUserFolderCascade = async (folder: ProjectFolder) => {
     const api = createApiClient(connection);
@@ -1823,6 +1808,39 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
+  const handleNewTaskList = async (targetLocation?: Location | null) => {
+    const location = targetLocation || currentLocation;
+    if (!location || !('projectId' in location) || !canCreateTaskList(location)) return;
+    const title = prompt('输入任务清单名称:')?.trim();
+    if (!title) return;
+    try {
+      const api = createApiClient(connection);
+      const payload = taskListCreatePayload(location.projectId, title, location, DocumentPartition.Collaborative);
+      if (!payload) return;
+      const response = await api.post('/api/documents', payload);
+      if (response.data?.success === false) throw new Error(response.data.error || '创建失败');
+      const created = normalizeDocument(response.data?.data);
+      await loadLocation(location);
+      if (currentLocation && JSON.stringify(currentLocation) !== JSON.stringify(location)) {
+        setCurrentLocation(location);
+      }
+      if (created.id) {
+        setSelectedFile({
+          id: `library-${created.id}`,
+          name: created.title,
+          kind: '任务清单',
+          modified: formatTime(created.updatedAt),
+          author: libraryAuthor(created),
+          data: created,
+          itemType: 'library'
+        });
+        setTopView('files');
+      }
+    } catch (err) {
+      setError(getApiErrorMessage(err, '创建失败'));
+    }
+  };
+
   const handleNewFolder = async (location: Location | null) => {
     if (!location) return;
     
@@ -1944,18 +1962,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const getContextMenuItems = () => {
     if (!contextMenu) return [];
 
-    if (contextMenu.treeBlank) {
-      return [
-        {
-          label: '打开任务清单',
-          onClick: () => {
-            setContextMenu(null);
-            setTopView('task-list');
-          }
-        }
-      ];
-    }
-    
     // Tree node context menu
     if (contextMenu.treeNode) {
       const node = contextMenu.treeNode;
@@ -1979,6 +1985,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             void handleNew(loc);
           },
           disabled: !canCreateTextDocument(contextMenu.location)
+        },
+        {
+          label: '新建任务清单',
+          onClick: () => {
+            const loc = contextMenu.location;
+            setContextMenu(null);
+            void handleNewTaskList(loc);
+          },
+          disabled: !canCreateTaskList(contextMenu.location)
         },
         {
           label: '新建文件夹',
@@ -2065,6 +2080,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               void handleNew(loc);
             },
             disabled: !canCreateTextDocument(contextMenu.location)
+          },
+          {
+            label: '新建任务清单',
+            onClick: () => {
+              const loc = contextMenu.location;
+              setContextMenu(null);
+              void handleNewTaskList(loc);
+            },
+            disabled: !canCreateTaskList(contextMenu.location)
           },
           {
             label: '新建文件夹',
@@ -2189,6 +2213,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           void handleNew(loc);
         },
         disabled: !canCreateTextDocument(contextMenu.location)
+      },
+      {
+        label: '新建任务清单',
+        onClick: () => {
+          const loc = contextMenu.location;
+          setContextMenu(null);
+          void handleNewTaskList(loc);
+        },
+        disabled: !canCreateTaskList(contextMenu.location)
       },
       {
         label: '新建文件夹',
@@ -2879,13 +2912,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         ) : (
         <>
         {/* Left tree sidebar */}
-        {(topView === 'files' || topView === 'task-list') && (
+        {topView === 'files' && (
           <>
             <div className="file-manager-tree" style={{ width: `${treeWidth}px` }}>
               <div
                 className="tree-header"
                 style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-                onContextMenu={handleTreeBlankContextMenu}
               >
                 <span>项目组</span>
                 <button
@@ -2897,7 +2929,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   +
                 </button>
               </div>
-              <div className="tree-content" onContextMenu={handleTreeBlankContextMenu}>
+              <div className="tree-content">
                 {treeNodes.length === 0 ? (
                   <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                     <div style={{ fontSize: '13px', marginBottom: '12px' }}>还没有项目组</div>
@@ -2921,9 +2953,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           </>
         )}
 
-        {topView === 'task-list' ? (
-          <TaskListView connection={connection} />
-        ) : (
         <>
         {/* Middle file list */}
         <div
@@ -3160,7 +3189,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           onMouseDown={() => setResizing('preview')}
         />
         <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
-          {selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
+          {selectedFile && currentLocation && currentLocation.type !== 'settings' && selectedFile.itemType === 'library' && isTaskListDocument(selectedFile.data as Document) ? (
+            <TaskListView
+              connection={connection}
+              document={selectedFile.data as Document}
+              onSaved={(saved) => { void refreshSavedLibraryText(saved); }}
+            />
+          ) : selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
             <DocumentPreview
               file={selectedFile}
               folderFiles={filteredFiles}
@@ -3182,7 +3217,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           )}
         </div>
         </>
-        )}
         </>
         )}
       </div>

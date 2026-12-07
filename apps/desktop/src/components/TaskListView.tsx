@@ -1,24 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { TeamConnection } from '@gteam/shared';
+import type { Document, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import {
   createTaskListShare,
   isTaskListApiMissing,
-  loadRemoteTaskList,
-  saveRemoteTaskList,
+  saveTaskListDocument,
   TASK_LIST_API_MISSING_MESSAGE,
   type TaskListShare
 } from '../lib/taskListApi';
-import {
-  DEFAULT_TASK_LIST_MARKDOWN,
-  parseTaskList,
-  toggleTaskAtLine
-} from '../lib/taskListMarkdown';
-import { loadLocalTaskList, pickOpenedTaskList, saveLocalTaskList } from '../lib/taskListStore';
+import { parseTaskList, toggleTaskAtLine } from '../lib/taskListMarkdown';
+import { documentContent } from '../lib/taskListDocument';
 
 interface TaskListViewProps {
   connection: TeamConnection;
+  document: Document;
+  onSaved?: (saved: unknown) => void;
 }
 
 const SHARE_TTL_OPTIONS = [
@@ -27,19 +24,18 @@ const SHARE_TTL_OPTIONS = [
   { label: '7 天', seconds: 60 * 60 * 24 * 7 }
 ];
 
-function TaskListView({ connection }: TaskListViewProps) {
-  const [markdown, setMarkdown] = useState(() => (
-    loadLocalTaskList(connection.serverUrl, connection.userId) || DEFAULT_TASK_LIST_MARKDOWN
-  ));
+function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
+  const [markdown, setMarkdown] = useState(() => documentContent(document));
   const [expiresInSeconds, setExpiresInSeconds] = useState(SHARE_TTL_OPTIONS[1].seconds);
   const [share, setShare] = useState<TaskListShare | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
-  const [remoteResolved, setRemoteResolved] = useState(false);
   const saveTimer = useRef<number | null>(null);
   const markdownRef = useRef(markdown);
   const dirtyRef = useRef(false);
+  const onSavedRef = useRef(onSaved);
   markdownRef.current = markdown;
+  onSavedRef.current = onSaved;
 
   const updateMarkdown = (next: string) => {
     dirtyRef.current = true;
@@ -47,49 +43,30 @@ function TaskListView({ connection }: TaskListViewProps) {
   };
 
   useEffect(() => {
-    const local = loadLocalTaskList(connection.serverUrl, connection.userId);
     dirtyRef.current = false;
-    setRemoteResolved(false);
-    setMarkdown(local || DEFAULT_TASK_LIST_MARKDOWN);
+    setMarkdown(documentContent(document));
     setShare(null);
     setNotice(null);
-    let cancelled = false;
-    const applyOpened = (remote: string | null) => {
-      if (cancelled) return;
-      const dirty = dirtyRef.current ? markdownRef.current : null;
-      setMarkdown(pickOpenedTaskList(local, remote, dirty));
-      setRemoteResolved(true);
-    };
-    const api = createApiClient(connection);
-    loadRemoteTaskList(api)
-      .then((remote) => applyOpened(remote))
-      .catch((error) => {
-        if (cancelled) return;
-        if (isTaskListApiMissing(error)) {
-          applyOpened(null);
-          return;
-        }
-        setNotice(getApiErrorMessage(error, '加载任务清单失败'));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [connection.id, connection.serverUrl, connection.userId, connection.token]);
+  }, [document.id]);
 
   useEffect(() => {
-    if (!remoteResolved) return;
-    saveLocalTaskList(connection.serverUrl, connection.userId, markdown);
+    if (!dirtyRef.current) return;
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
       const api = createApiClient(connection);
-      void saveRemoteTaskList(api, markdownRef.current).catch((error) => {
-        if (!isTaskListApiMissing(error)) setNotice(getApiErrorMessage(error, '保存任务清单失败'));
-      });
+      void saveTaskListDocument(api, document.id, markdownRef.current || '\n')
+        .then((saved) => {
+          dirtyRef.current = false;
+          onSavedRef.current?.(saved);
+        })
+        .catch((error) => {
+          setNotice(getApiErrorMessage(error, '保存任务清单失败'));
+        });
     }, 400);
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
-  }, [markdown, remoteResolved, connection.id, connection.serverUrl, connection.userId, connection.token]);
+  }, [markdown, connection.id, connection.token, document.id]);
 
   const sections = useMemo(() => parseTaskList(markdown), [markdown]);
 
@@ -98,8 +75,12 @@ function TaskListView({ connection }: TaskListViewProps) {
     setNotice(null);
     try {
       const api = createApiClient(connection);
-      await saveRemoteTaskList(api, markdown);
-      const created = await createTaskListShare(api, expiresInSeconds);
+      if (dirtyRef.current) {
+        const saved = await saveTaskListDocument(api, document.id, markdown || '\n');
+        dirtyRef.current = false;
+        onSavedRef.current?.(saved);
+      }
+      const created = await createTaskListShare(api, document.id, expiresInSeconds);
       setShare(created);
     } catch (error) {
       setShare(null);
@@ -123,8 +104,8 @@ function TaskListView({ connection }: TaskListViewProps) {
     <div className="task-list-view">
       <div className="task-list-toolbar">
         <div className="task-list-title">
-          <h2>任务清单</h2>
-          <p>不绑定项目组。用标题分组，任务写成 <code>* [ ]</code> 或 <code>- [x]</code>。</p>
+          <h2>{document.title || '任务清单'}</h2>
+          <p>用标题分组，任务写成 <code>* [ ]</code> 或 <code>- [x]</code>。这份清单保存在当前目录。</p>
         </div>
         <div className="task-list-share">
           <select

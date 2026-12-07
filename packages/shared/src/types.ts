@@ -158,6 +158,8 @@ export interface DocumentMetadata {
   tags?: string[];
   relatedRequirementId?: string;
   relatedBranch?: string;
+  /** 目录里的任务清单，用 Typora 式编辑，不是登录用户的那一份总清单。 */
+  taskList?: boolean;
 }
 
 export interface Document {

@@ -6,23 +6,18 @@ export type TaskListShare = {
   expiresAt: string;
 };
 
-export async function loadRemoteTaskList(api: AxiosInstance): Promise<string | null> {
-  const response = await api.get('/api/task-lists/me');
-  if (response.data?.success === false) throw new Error(response.data.error || '加载任务清单失败');
-  const markdown = response.data?.data?.markdown;
-  return typeof markdown === 'string' ? markdown : null;
-}
-
-export async function saveRemoteTaskList(api: AxiosInstance, markdown: string): Promise<void> {
-  const response = await api.put('/api/task-lists/me', { markdown });
+export async function saveTaskListDocument(api: AxiosInstance, documentId: string, markdown: string): Promise<unknown> {
+  const response = await api.put(`/api/documents/${documentId}`, { content: markdown });
   if (response.data?.success === false) throw new Error(response.data.error || '保存任务清单失败');
+  return response.data?.data;
 }
 
 export async function createTaskListShare(
   api: AxiosInstance,
+  documentId: string,
   expiresInSeconds: number
 ): Promise<TaskListShare> {
-  const response = await api.post('/api/task-lists/me/shares', { expiresInSeconds });
+  const response = await api.post(`/api/task-lists/${documentId}/shares`, { expiresInSeconds });
   if (response.data?.success === false) throw new Error(response.data.error || '生成分享链接失败');
   const data = response.data?.data || {};
   if (!data.token || !data.url || !data.expiresAt) throw new Error('服务端没有返回完整的分享信息');
@@ -41,4 +36,4 @@ export function isTaskListApiMissing(error: unknown): boolean {
 }
 
 export const TASK_LIST_API_MISSING_MESSAGE =
-  '分享和云端同步需要服务端接口，接口好了之后就可以生成时效链接，并用同一令牌通过 MCP 发给任意 AI。';
+  '这份清单的分享链接需要服务端按文档提供接口。接口好了之后就可以生成时效链接，并用同一令牌通过 MCP 发给任意 AI。';

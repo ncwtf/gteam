@@ -1965,3 +1965,17 @@ body {
   text-decoration: line-through;
 }
 
+.file-manager-preview .task-list-view {
+  height: 100%;
+}
+
+.file-manager-preview .task-list-panes {
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr 1fr;
+}
+
+.file-manager-preview .task-list-source {
+  border-right: 0;
+  border-bottom: 1px solid var(--border-color);
+}
+
