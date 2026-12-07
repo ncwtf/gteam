@@ -77,16 +77,52 @@ pub fn allow_user_fs_path(
     }
 }
 
-/// 用系统文件管理器打开已经在运行时 FS 权限里的路径。
+/// 确认路径存在且是目录。文件（含 .exe/.bat/.cmd）一律拒绝，避免被系统当成程序执行。
+pub fn assert_existing_directory(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("找不到路径「{}」", path.display())
+        } else {
+            format!("无法访问「{}」：{err}", path.display())
+        }
+    })?;
+    if !metadata.is_dir() {
+        return Err("只能打开目录，不能打开文件".into());
+    }
+    Ok(())
+}
+
+/// 用系统文件管理器打开目录。Windows 走 explorer.exe，不使用 ShellExecute
+///（`open::that_detached` 在 Windows 上会执行 .exe/.bat/.cmd）。
+pub fn open_directory_in_file_manager(path: &Path) -> Result<(), String> {
+    assert_existing_directory(path)?;
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(path);
+        crate::process_win::hide_console(&mut command);
+        command
+            .spawn()
+            .map_err(|err| format!("无法打开资源管理器：{err}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        open::that_detached(path).map_err(|err| err.to_string())
+    }
+}
+
+/// 用系统文件管理器打开已经在运行时 FS 权限里的**目录**。
 /// 不走 shell.open（默认只允许 http/mailto/tel），因此不会把本地路径误报成权限失败。
-/// 拒绝盘符根和 `/`；仅主窗口可调用；不在权限范围里的路径直接拒绝，不会顺便扩大授权。
+/// 拒绝盘符根、`/` 和文件；仅主窗口可调用；不在权限范围里的路径直接拒绝，不会顺便扩大授权。
+/// Windows 用 explorer.exe 打开文件夹，不用 ShellExecute。
 #[tauri::command]
 pub fn open_user_fs_path(app: AppHandle, window: tauri::Window, path: String) -> Result<(), String> {
     let parsed = validate_open_user_fs_path(window.label(), &path)?;
     if !app.fs_scope().is_allowed(&parsed) {
         return Err("没有权限打开该路径，请确认已授权同步根目录".into());
     }
-    open::that_detached(&parsed).map_err(|err| err.to_string())
+    open_directory_in_file_manager(&parsed)
 }
 
 fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
@@ -107,7 +143,7 @@ fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_fs_root, parse_user_path, validate_open_user_fs_path};
+    use super::{assert_existing_directory, is_fs_root, parse_user_path, validate_open_user_fs_path};
     use std::path::Path;
 
     #[test]
@@ -175,5 +211,18 @@ mod tests {
         } else {
             assert!(validate_open_user_fs_path("main", "/tmp/gteam-sync").is_ok());
         }
+    }
+
+    #[test]
+    fn open_rejects_files_and_accepts_directories() {
+        let dir = std::env::temp_dir().join(format!("gteam-open-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.exe");
+        std::fs::write(&file, b"not-a-dir").unwrap();
+        let err = assert_existing_directory(&file).unwrap_err();
+        assert!(err.contains("只能打开目录"), "{err}");
+        assert!(assert_existing_directory(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

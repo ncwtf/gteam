@@ -35,7 +35,7 @@ import {
   type SyncConflictChoice
 } from './localSyncEngine';
 
-type RuntimeFs = {
+export type RuntimeFs = {
   exists: (path: string) => Promise<boolean>;
   mkdir: (path: string, opts?: { recursive?: boolean }) => Promise<void>;
   readDir: (path: string) => Promise<Array<{ name?: string; isDirectory: boolean }>>;
@@ -89,13 +89,14 @@ async function saveManifest(fs: RuntimeFs, manifest: SyncManifest) {
   setStoredManifest(manifest);
 }
 
-async function walkLocal(fs: RuntimeFs, root: string, relative: string): Promise<SyncLocalNode[]> {
+/** 扫描本地同步树。读目录或读文件失败时抛错，不能当成「本地没有文件」。 */
+export async function walkLocal(fs: RuntimeFs, root: string, relative: string): Promise<SyncLocalNode[]> {
   const path = relative ? localPathFor(root, relative) : root;
-  let entries: Array<{ name?: string; isDirectory: boolean }> = [];
+  let entries: Array<{ name?: string; isDirectory: boolean }>;
   try {
     entries = await fs.readDir(path);
-  } catch {
-    return [];
+  } catch (err) {
+    throw new Error(formatLocalFsError(err, path, '读取'));
   }
   const nodes: SyncLocalNode[] = [];
   for (const entry of entries) {
@@ -105,7 +106,13 @@ async function walkLocal(fs: RuntimeFs, root: string, relative: string): Promise
       nodes.push({ relativePath: normalizeRelative(child), name: entry.name, kind: 'folder' });
       nodes.push(...await walkLocal(fs, root, child));
     } else {
-      const bytes = await fs.readFile(localPathFor(root, child));
+      const filePath = localPathFor(root, child);
+      let bytes: Uint8Array;
+      try {
+        bytes = await fs.readFile(filePath);
+      } catch (err) {
+        throw new Error(formatLocalFsError(err, filePath, '读取'));
+      }
       nodes.push({
         relativePath: normalizeRelative(child),
         name: entry.name,
@@ -116,6 +123,13 @@ async function walkLocal(fs: RuntimeFs, root: string, relative: string): Promise
     }
   }
   return nodes;
+}
+
+/** 把一轮同步的 result.errors 说成界面文案；没有错误时返回 null。 */
+export function formatSyncRunErrors(errors: string[]): string | null {
+  const messages = errors.map((item) => item.trim()).filter(Boolean);
+  if (messages.length === 0) return null;
+  return `同步失败：${messages.join('；')}`;
 }
 
 type SyncTreeNode = {

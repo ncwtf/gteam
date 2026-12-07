@@ -18,13 +18,23 @@ test('openLocalFolder 源码走 open_user_fs_path，不直接 plugin-shell open'
   assert.match(body, /getCurrentWindow\(\)\.label !== 'main'/);
 });
 
-test('Rust 命令源码拒绝非主窗口与盘符根，并用 open::that_detached', () => {
+test('Rust 命令源码只打开已授权目录，Windows 走 explorer 而不是 ShellExecute', () => {
   const src = readFileSync(path.join(here, '../src-tauri/src/local_fs_scope.rs'), 'utf8');
   assert.match(src, /fn validate_open_user_fs_path/);
   assert.match(src, /只能由主窗口打开本地路径/);
   assert.match(src, /pub fn open_user_fs_path/);
   assert.match(src, /is_allowed/);
-  assert.match(src, /open::that_detached/);
+  assert.match(src, /assert_existing_directory/);
+  assert.match(src, /只能打开目录/);
+  assert.match(src, /explorer\.exe/);
+  assert.match(src, /fn open_directory_in_file_manager/);
+  // Windows 分支必须用 explorer，且不得调用 that_detached（会走 ShellExecute）
+  const fnStart = src.indexOf('pub fn open_directory_in_file_manager');
+  const fnEnd = src.indexOf('#[tauri::command]', fnStart);
+  const body = src.slice(fnStart, fnEnd);
+  const win = body.slice(body.indexOf('#[cfg(windows)]'), body.indexOf('#[cfg(not(windows))]'));
+  assert.match(win, /explorer\.exe/);
+  assert.doesNotMatch(win, /that_detached/);
 });
 
 test('打开未授权路径的错误文案', () => {

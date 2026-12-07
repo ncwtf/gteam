@@ -32,6 +32,7 @@ import {
   type LocalSyncState
 } from '../lib/localSyncState';
 import {
+  formatSyncRunErrors,
   getSyncedItemIds,
   startProjectSync,
   subscribeSyncEngine,
@@ -1287,7 +1288,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           }
         }
         try {
-          await startProjectSync({
+          const result = await startProjectSync({
             connection,
             projectId: project.id,
             projectName: project.name,
@@ -1295,8 +1296,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             folders,
             requirements
           });
-          if (!cancelled && currentProjectId === project.id) {
-            setSyncedIds(getSyncedItemIds(project.id));
+          if (!cancelled) {
+            const syncError = formatSyncRunErrors(result.errors);
+            if (syncError) setError(syncError);
+            if (currentProjectId === project.id) {
+              setSyncedIds(getSyncedItemIds(project.id));
+            }
           }
         } catch (error) {
           console.warn('项目组同步失败', project.id, error);
