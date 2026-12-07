@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 fn wsl_exe() -> &'static str {
     "wsl.exe"
@@ -23,21 +26,61 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn run_wsl(args: &[&str]) -> Result<(String, String, i32), String> {
-    let mut command = Command::new(wsl_exe());
-    crate::process_win::hide_console(&mut command);
-    let output = command
-        .args(args)
-        .output()
-        .map_err(|err| format!("无法运行 wsl.exe: {err}"))?;
-    let stdout = decode_wsl_output(&output.stdout);
-    let stderr = decode_wsl_output(&output.stderr);
-    let code = output.status.code().unwrap_or(-1);
-    Ok((stdout, stderr, code))
+const WSL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+const WSL_INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WSL_INSTALL_TIMEOUT: Duration = Duration::from_secs(90);
+const RESOLVE_HOST_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn kill_process(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        crate::process_win::hide_console(&mut command);
+        let _ = command.args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
 }
 
-fn run_wsl_in_distro(distro: &str, bash: &str) -> Result<String, String> {
-    let (stdout, stderr, code) = run_wsl(&["-d", distro, "--", "bash", "-lc", bash])?;
+fn run_wsl(args: &[&str]) -> Result<(String, String, i32), String> {
+    run_wsl_timeout(args, WSL_INSPECT_TIMEOUT)
+}
+
+fn run_wsl_timeout(args: &[&str], timeout: Duration) -> Result<(String, String, i32), String> {
+    let mut command = Command::new(wsl_exe());
+    crate::process_win::hide_console(&mut command);
+    let child = command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("无法运行 wsl.exe: {err}"))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => Ok((
+            decode_wsl_output(&output.stdout),
+            decode_wsl_output(&output.stderr),
+            output.status.code().unwrap_or(-1),
+        )),
+        Ok(Err(err)) => Err(format!("无法运行 wsl.exe: {err}")),
+        Err(_) => {
+            kill_process(pid);
+            Err(format!(
+                "WSL 在 {} 秒内没有响应。若发行版正在启动，请稍后再试，或在终端确认 wsl.exe 可用。",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+fn run_wsl_in_distro(distro: &str, bash: &str, timeout: Duration) -> Result<String, String> {
+    let (stdout, stderr, code) = run_wsl_timeout(&["-d", distro, "--", "bash", "-lc", bash], timeout)?;
     if code != 0 {
         let detail = if stderr.trim().is_empty() { stdout } else { stderr };
         return Err(detail.trim().to_string().if_empty("WSL 命令失败"));
@@ -88,12 +131,12 @@ pub fn list_wsl_distros_raw() -> Result<String, String> {
     if !cfg!(windows) {
         return Ok(String::new());
     }
-    if let Ok((stdout, _, 0)) = run_wsl(&["-l", "-v", "--utf8"]) {
+    if let Ok((stdout, _, 0)) = run_wsl_timeout(&["-l", "-v", "--utf8"], WSL_LIST_TIMEOUT) {
         if !stdout.trim().is_empty() {
             return Ok(stdout);
         }
     }
-    let (stdout, stderr, code) = run_wsl(&["-l", "-v"])?;
+    let (stdout, stderr, code) = run_wsl_timeout(&["-l", "-v"], WSL_LIST_TIMEOUT)?;
     if code != 0 && stdout.trim().is_empty() {
         return Err(stderr.trim().to_string().if_empty("列出 WSL 发行版失败"));
     }
@@ -111,16 +154,29 @@ pub fn resolve_host_ips(host: String) -> Result<Vec<String>, String> {
     } else {
         format!("{host}:0")
     };
-    match lookup.parse::<std::net::SocketAddr>() {
-        Ok(addr) => Ok(vec![addr.ip().to_string()]),
-        Err(_) => {
-            let addrs = std::net::ToSocketAddrs::to_socket_addrs(&lookup)
-                .map_err(|err| format!("无法解析 {host}: {err}"))?;
-            let mut ips: Vec<String> = addrs.map(|addr| addr.ip().to_string()).collect();
-            ips.sort();
-            ips.dedup();
-            Ok(ips)
-        }
+    let host_owned = host.to_string();
+    let lookup_owned = lookup;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = lookup_owned
+            .parse::<std::net::SocketAddr>()
+            .map(|addr| vec![addr.ip().to_string()])
+            .or_else(|_| {
+                std::net::ToSocketAddrs::to_socket_addrs(&lookup_owned).map(|addrs| {
+                    let mut ips: Vec<String> = addrs.map(|addr| addr.ip().to_string()).collect();
+                    ips.sort();
+                    ips.dedup();
+                    ips
+                })
+            });
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(RESOLVE_HOST_TIMEOUT) {
+        Ok(Ok(ips)) => Ok(ips),
+        Ok(Err(err)) => Err(format!("无法解析 {host_owned}: {err}")),
+        Err(_) => Err(format!(
+            "解析 {host_owned} 超时，请改用 WSL 能访问的 IP，例如 192.168.1.200"
+        )),
     }
 }
 
@@ -185,20 +241,58 @@ pub fn linux_mcp_sidecar_path(app: tauri::AppHandle) -> Result<String, String> {
         .ok_or_else(|| "未找到给 WSL 使用的 Linux 版 gteam-mcp。请在安装包中附带 gteam-mcp-x86_64-unknown-linux-gnu。".to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslCursorInspect {
+    pub mcp_json: Option<String>,
+    pub binary_exists: bool,
+}
+
+fn parse_inspect_output(stdout: &str) -> WslCursorInspect {
+    let (head, tail) = match stdout.split_once("__GTEAM_MCP_JSON__") {
+        Some(pair) => pair,
+        None => (stdout, ""),
+    };
+    let binary_exists = head.lines().any(|line| line.trim() == "YESBIN");
+    let mcp = tail.trim();
+    WslCursorInspect {
+        mcp_json: if mcp.is_empty() { None } else { Some(mcp.to_string()) },
+        binary_exists,
+    }
+}
+
+/// 一次调用同时读取 mcp.json 和 Linux sidecar 是否存在，避免连续启动多次 wsl.exe。
+#[tauri::command]
+pub fn inspect_wsl_cursor_mcp(distro: String) -> Result<WslCursorInspect, String> {
+    assert_safe_distro(&distro)?;
+    if !cfg!(windows) {
+        return Err("当前系统不是 Windows，没有 WSL".into());
+    }
+    let stdout = run_wsl_in_distro(
+        &distro,
+        r#"set +e; if [ -e "$HOME/.local/share/gteam/gteam-mcp" ]; then echo YESBIN; else echo NOBIN; fi; echo __GTEAM_MCP_JSON__; if [ -f "$HOME/.cursor/mcp.json" ]; then cat "$HOME/.cursor/mcp.json"; fi"#,
+        WSL_INSPECT_TIMEOUT,
+    )?;
+    Ok(parse_inspect_output(&stdout))
+}
+
 #[tauri::command]
 pub fn read_wsl_cursor_mcp(distro: String) -> Result<Option<String>, String> {
     assert_safe_distro(&distro)?;
     if !cfg!(windows) {
         return Err("当前系统不是 Windows，没有 WSL".into());
     }
-    let (stdout, stderr, code) = run_wsl(&[
-        "-d",
-        &distro,
-        "--",
-        "bash",
-        "-lc",
-        "if [ -f \"$HOME/.cursor/mcp.json\" ]; then cat \"$HOME/.cursor/mcp.json\"; else exit 44; fi",
-    ])?;
+    let (stdout, stderr, code) = run_wsl_timeout(
+        &[
+            "-d",
+            &distro,
+            "--",
+            "bash",
+            "-lc",
+            "if [ -f \"$HOME/.cursor/mcp.json\" ]; then cat \"$HOME/.cursor/mcp.json\"; else exit 44; fi",
+        ],
+        WSL_INSPECT_TIMEOUT,
+    )?;
     if code == 44 {
         return Ok(None);
     }
@@ -225,7 +319,7 @@ pub fn wsl_paths_exist(distro: String, paths: Vec<String>) -> Result<Vec<bool>, 
             "if [ -e {quoted} ]; then echo yes; else echo no; fi",
             quoted = sh_single(&expand_home_for_test(&path))
         );
-        match run_wsl_in_distro(&distro, &script) {
+        match run_wsl_in_distro(&distro, &script, WSL_INSPECT_TIMEOUT) {
             Ok(out) => flags.push(out.trim() == "yes"),
             Err(_) => flags.push(false),
         }
@@ -247,12 +341,75 @@ fn sh_single(value: &str) -> String {
     format!("'{}'", value.replace('\'', r#"'"'"'"#))
 }
 
+fn assert_safe_home_relative(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains("..")
+        || path.contains('\\')
+        || !path.starts_with('.')
+    {
+        return Err("WSL 配置路径无效".into());
+    }
+    if !path
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '/' | '_' | '-'))
+    {
+        return Err("WSL 配置路径无效".into());
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslHomeFile {
+    pub relative_path: String,
+    pub contents: String,
+}
+
+/// 读取发行版家目录下的多个相对路径，文件不存在时对应项为 None。
+#[tauri::command]
+pub fn read_wsl_home_files(distro: String, relative_paths: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    assert_safe_distro(&distro)?;
+    if !cfg!(windows) {
+        return Err("当前系统不是 Windows，没有 WSL".into());
+    }
+    for path in &relative_paths {
+        assert_safe_home_relative(path)?;
+    }
+    let mut script = String::from("set +e;");
+    for (index, path) in relative_paths.iter().enumerate() {
+        script.push_str(&format!(
+            "echo __GTEAM_FILE_{index}__; if [ -f \"$HOME/{rel}\" ]; then cat \"$HOME/{rel}\"; fi; echo; echo __GTEAM_FILE_END_{index}__;",
+            index = index,
+            rel = path,
+        ));
+    }
+    let stdout = run_wsl_in_distro(&distro, &script, WSL_INSPECT_TIMEOUT)?;
+    Ok(parse_home_files_output(&stdout, relative_paths.len()))
+}
+
+fn parse_home_files_output(stdout: &str, count: usize) -> Vec<Option<String>> {
+    let mut files = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = format!("__GTEAM_FILE_{index}__");
+        let end = format!("__GTEAM_FILE_END_{index}__");
+        let Some(rest) = stdout.split(&start).nth(1) else {
+            files.push(None);
+            continue;
+        };
+        let body = rest.split(&end).next().unwrap_or("").trim();
+        files.push(if body.is_empty() { None } else { Some(body.to_string()) });
+    }
+    files
+}
+
 #[tauri::command]
 pub fn install_wsl_cursor_mcp(
     app: tauri::AppHandle,
     distro: String,
     mcp_json: String,
     linux_binary: Option<String>,
+    extra_files: Option<Vec<WslHomeFile>>,
 ) -> Result<String, String> {
     assert_safe_distro(&distro)?;
     if !cfg!(windows) {
@@ -263,22 +420,60 @@ pub fn install_wsl_cursor_mcp(
         None => PathBuf::from(linux_mcp_sidecar_path(app)?),
     };
     if !binary.is_file() {
-        return Err("未找到给 WSL 使用的 Linux 版 gteam-mcp".into());
+        return Err("未找到给 WSL 使用的 Linux 版 gteam-mcp。请确认安装包里带有 gteam-mcp-x86_64-unknown-linux-gnu。".into());
+    }
+    let mut files = vec![WslHomeFile {
+        relative_path: ".cursor/mcp.json".into(),
+        contents: mcp_json,
+    }];
+    if let Some(extra) = extra_files {
+        for file in extra {
+            assert_safe_home_relative(&file.relative_path)?;
+            if file.relative_path != ".cursor/mcp.json" {
+                files.push(file);
+            }
+        }
     }
     let wsl_binary = windows_path_to_wsl(&binary.to_string_lossy());
-    let temp = std::env::temp_dir().join(format!("gteam-wsl-mcp-{}.json", std::process::id()));
-    fs::write(&temp, mcp_json.as_bytes()).map_err(|err| format!("无法写入临时配置: {err}"))?;
-    let wsl_json = windows_path_to_wsl(&temp.to_string_lossy());
-    let script = format!(
-        "set -e; mkdir -p \"$HOME/.local/share/gteam\" \"$HOME/.cursor\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; cp {cfg} \"$HOME/.cursor/mcp.json\"; rm -f \"$HOME/.gteam/mcp-credentials.json\"",
+    let mut temps = Vec::new();
+    let mut script = format!(
+        "set -e; mkdir -p \"$HOME/.local/share/gteam\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
         bin = sh_single(&wsl_binary),
-        cfg = sh_single(&wsl_json),
     );
-    let result = run_wsl_in_distro(&distro, &script);
-    let _ = fs::remove_file(&temp);
-    result?;
+    let pid = std::process::id();
+    for (index, file) in files.iter().enumerate() {
+        assert_safe_home_relative(&file.relative_path)?;
+        let temp = std::env::temp_dir().join(format!("gteam-wsl-file-{pid}-{index}"));
+        fs::write(&temp, file.contents.as_bytes()).map_err(|err| format!("无法写入临时配置: {err}"))?;
+        let wsl_temp = windows_path_to_wsl(&temp.to_string_lossy());
+        let parent = file
+            .relative_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("");
+        if !parent.is_empty() {
+            script.push_str(&format!("mkdir -p \"$HOME/{parent}\"; "));
+        }
+        script.push_str(&format!(
+            "cp {src} \"$HOME/{dest}\"; test -s \"$HOME/{dest}\" || {{ echo \"没有写入 ~/{dest}\"; exit 1; }}; ",
+            src = sh_single(&wsl_temp),
+            dest = file.relative_path,
+        ));
+        temps.push(temp);
+    }
+    script.push_str("test -x \"$HOME/.local/share/gteam/gteam-mcp\" || { echo \"Linux gteam-mcp 没有安装成功\"; exit 1; }");
+    let result = run_wsl_in_distro(&distro, &script, WSL_INSTALL_TIMEOUT);
+    for temp in temps {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|err| format!("写入 {distro} 失败: {err}"))?;
+    let names = files
+        .iter()
+        .map(|file| format!("~/{}", file.relative_path))
+        .collect::<Vec<_>>()
+        .join("、");
     Ok(format!(
-        "已写入 {distro} 的 ~/.cursor/mcp.json，令牌来自 Windows 凭据管理器，MCP 程序在 ~/.local/share/gteam/gteam-mcp"
+        "已在 {distro} 安装 Linux gteam-mcp，并写入 {names}。配置里不写令牌，令牌来自 Windows 凭据管理器。"
     ))
 }
 
@@ -324,5 +519,32 @@ mod tests {
     fn rejects_unsafe_distro() {
         assert!(assert_safe_distro("Ubuntu-22.04").is_ok());
         assert!(assert_safe_distro("bad;rm").is_err());
+    }
+
+    #[test]
+    fn parses_combined_inspect_output() {
+        let found = parse_inspect_output("YESBIN\n__GTEAM_MCP_JSON__\n{\"mcpServers\":{}}\n");
+        assert_eq!(found.binary_exists, true);
+        assert_eq!(found.mcp_json.as_deref(), Some("{\"mcpServers\":{}}"));
+        let missing = parse_inspect_output("NOBIN\n__GTEAM_MCP_JSON__\n");
+        assert_eq!(missing.binary_exists, false);
+        assert_eq!(missing.mcp_json, None);
+    }
+
+    #[test]
+    fn accepts_safe_home_relative_paths() {
+        assert!(assert_safe_home_relative(".cursor/mcp.json").is_ok());
+        assert!(assert_safe_home_relative(".claude.json").is_ok());
+        assert!(assert_safe_home_relative(".codebuddy/.mcp.json").is_ok());
+        assert!(assert_safe_home_relative("../etc/passwd").is_err());
+        assert!(assert_safe_home_relative("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn parses_home_file_sections() {
+        let out = "__GTEAM_FILE_0__\n{\"ok\":true}\n__GTEAM_FILE_END_0__\n__GTEAM_FILE_1__\n\n__GTEAM_FILE_END_1__\n";
+        let files = parse_home_files_output(out, 2);
+        assert_eq!(files[0].as_deref(), Some("{\"ok\":true}"));
+        assert_eq!(files[1], None);
     }
 }

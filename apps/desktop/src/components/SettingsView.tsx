@@ -1,4 +1,4 @@
-import { useState, useEffect, type CSSProperties } from 'react';
+import { useState, useEffect, useRef, type CSSProperties } from 'react';
 import type { Update } from '@tauri-apps/plugin-updater';
 import { normalizeServerUrl } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
@@ -9,7 +9,6 @@ import {
   copyIdeConfig,
   inspectIdes,
   inspectWslCursor,
-  configureWslCursor,
   removeIde,
   statusLabel,
   type IdeConfigStatus,
@@ -17,6 +16,7 @@ import {
   type IdeInspection,
   type WslCursorInspection,
 } from '../lib/ideConfig';
+import { summarizeWslTag } from '../lib/wslMcp';
 import { platform } from '@tauri-apps/plugin-os';
 import {
   checkForUpdate,
@@ -66,8 +66,10 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
   const [ideInspections, setIdeInspections] = useState<IdeInspection[]>([]);
   const [ideBusy, setIdeBusy] = useState<IdeId | null>(null);
   const [wslInspections, setWslInspections] = useState<WslCursorInspection[]>([]);
-  const [wslBusy, setWslBusy] = useState<string | null>(null);
+  const [wslChecking, setWslChecking] = useState(false);
+  const [wslInspectError, setWslInspectError] = useState('');
   const [showWsl, setShowWsl] = useState(false);
+  const ideMessageTimer = useRef<number | null>(null);
   const [mcpAgentChoices, setMcpAgentChoices] = useState<Record<string, McpAgentChoice>>({});
   const [mcpAgentsByConnection, setMcpAgentsByConnection] = useState<Record<string, TeamMemberInfo[]>>({});
   const [mcpAgentsNote, setMcpAgentsNote] = useState('');
@@ -96,10 +98,16 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
       console.warn('读取 IDE 配置失败', error);
     }
     if (showWsl) {
+      setWslChecking(true);
       try {
         setWslInspections(await inspectWslCursor(connections, activeConnectionId));
+        setWslInspectError('');
       } catch (error) {
-        console.warn('读取 WSL Cursor 配置失败', error);
+        const message = error instanceof Error ? error.message : String(error);
+        setWslInspections([]);
+        setWslInspectError(message || '读取 WSL 配置失败');
+      } finally {
+        setWslChecking(false);
       }
     }
   };
@@ -110,7 +118,11 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
     (async () => {
       try {
         const os = await platform();
-        if (!cancelled) setShowWsl(os === 'windows');
+        if (!cancelled) {
+          const windows = os === 'windows';
+          setShowWsl(windows);
+          if (windows) setWslChecking(true);
+        }
       } catch {
         if (!cancelled) setShowWsl(false);
       }
@@ -179,18 +191,32 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
     return () => { cancelled = true; };
   }, [activeConnection?.id, activeConnection?.token]);
 
-  const showIdeResult = (success: boolean, message: string) => {
+  const showIdeResult = (success: boolean, message: string, options?: { lingerSuccessMs?: number }) => {
+    if (ideMessageTimer.current != null) {
+      window.clearTimeout(ideMessageTimer.current);
+      ideMessageTimer.current = null;
+    }
     setIdeMessageOk(success);
     setIdeMessage(message);
-    setTimeout(() => setIdeMessage(''), 5000);
+    if (success) {
+      const wait = options?.lingerSuccessMs ?? 20_000;
+      ideMessageTimer.current = window.setTimeout(() => setIdeMessage(''), wait);
+    }
   };
 
   const handleConfigureIde = async (id: IdeId) => {
     setIdeBusy(id);
-    const result = await configureIde(id, connections, activeConnectionId);
-    showIdeResult(result.success, result.message);
-    await refreshIdes();
-    setIdeBusy(null);
+    setIdeMessage('');
+    try {
+      const result = await configureIde(id, connections, activeConnectionId);
+      showIdeResult(result.success, result.message);
+      await refreshIdes();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      showIdeResult(false, message || '写入失败');
+    } finally {
+      setIdeBusy(null);
+    }
   };
 
   const handleRemoveIde = async (id: IdeId) => {
@@ -531,10 +557,37 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
           )}
 
           <div className="card">
-            <div className="card-title">🔌 IDE MCP 配置</div>
+            <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              🔌 IDE MCP 配置
+              {showWsl && (() => {
+                const tag = summarizeWslTag(wslInspections, wslChecking, wslInspectError);
+                return tag ? (
+                  <span
+                    style={{
+                      fontSize: '12px',
+                      fontWeight: 500,
+                      padding: '2px 8px',
+                      borderRadius: '999px',
+                      backgroundColor: tag.kind === 'ok' ? '#e8f5e9' : tag.kind === 'fail' ? '#fdecea' : 'var(--bg-tertiary, #eee)',
+                      color: tag.kind === 'ok' ? '#1b5e20' : tag.kind === 'fail' ? '#c00' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {tag.label}
+                  </span>
+                ) : null;
+              })()}
+            </div>
             <div className="card-content" style={{ marginBottom: '16px' }}>
               把当前 {connections.length} 个团队写进 IDE 的用户级 MCP 配置。程序随 gteam 一起安装，不需要本机另装 Node.js，也不会指向源码目录。已有的 gteam 项会被更新，其他 MCP 服务器保持原样。
             </div>
+            {showWsl ? (
+              <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)' }}>
+                检测到 WSL 时，一键配置会同时写入 Linux MCP，供 WSL 里的 AI 工具使用。
+              </div>
+            ) : null}
+            {showWsl && wslInspectError ? (
+              <div className="card-content" style={{ marginBottom: '16px', color: '#c00' }}>{wslInspectError}</div>
+            ) : null}
 
             <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               可为每个团队选一个已登记的 AI，写入配置里的 agentName / agentId。令牌仍由 MCP 换取，只放内存，不会写入配置文件或仓库。改完后请重新写入 IDE 配置。
@@ -629,46 +682,6 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
             ))}
           </div>
 
-          {showWsl && (
-            <div className="card" style={{ marginTop: '16px' }}>
-              <div className="card-title">WSL 中的 Cursor</div>
-              <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                把同一套 MCP 工具写进 WSL 发行版的 ~/.cursor/mcp.json，并安装 Linux 版 gteam-mcp。服务地址会写成 WSL 能解析的 IP，不只写 qkk.local。mcp.json 里不写令牌；令牌放在 Windows 凭据管理器，WSL 里通过 Windows 的 gteam-cred 读取，不会在发行版里再写明文凭据文件。
-              </div>
-              {wslInspections.length === 0 ? (
-                <div className="card-content">没有发现 WSL 发行版。若已安装 WSL，请确认本机可以运行 wsl.exe。</div>
-              ) : wslInspections.map((item) => (
-                <div key={item.distro.name} style={{ marginBottom: '16px', padding: '16px', backgroundColor: 'var(--bg-secondary)', borderRadius: '8px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', gap: '12px' }}>
-                    <div>
-                      <h3 style={{ marginBottom: '4px', fontSize: '16px', fontWeight: 600 }}>
-                        {item.distro.name}{item.distro.isDefault ? '（默认）' : ''}
-                        <span style={statusStyle(item.status)}>{statusLabel(item.status)}</span>
-                      </h3>
-                      <div style={{ fontSize: '14px', color: 'var(--text-secondary)' }}>
-                        {item.distro.running ? '正在运行' : '未运行'} · 配置文件: <code style={{ backgroundColor: 'white', padding: '2px 6px', borderRadius: '4px' }}>{item.configPath}</code>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ fontSize: '14px', padding: '8px 16px', flexShrink: 0 }}
-                      disabled={wslBusy !== null || connections.length === 0}
-                      onClick={async () => {
-                        setWslBusy(item.distro.name);
-                        const result = await configureWslCursor(item.distro.name, connections, activeConnectionId);
-                        showIdeResult(result.success, result.message);
-                        await refreshIdes();
-                        setWslBusy(null);
-                      }}
-                    >
-                      {wslBusy === item.distro.name ? '写入中...' : configureLabel(item.status)}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
 

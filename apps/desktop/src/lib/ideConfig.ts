@@ -32,12 +32,17 @@ import {
   type McpServerEntry,
 } from './ideConfigCore';
 import {
+  WSL_LINUX_CONFIG_PATHS,
   WSL_MCP_COMMAND,
+  assertMcpJsonHasNoToken,
+  isIpAddress,
+  isLoopbackHost,
   mergeWslCursorConfig,
   parseWslListOutput,
   shouldAlsoConfigureWsl,
   summarizeWslConfigureResults,
   wslMcpEntry,
+  wslReachableServerUrl,
   type WslDistro,
   rewriteTeamsForWsl,
   windowsPathToWsl,
@@ -309,6 +314,7 @@ export async function configureIde(
       if (shouldAlsoConfigureWsl(os)) {
         const wsl = await configureAllWslCursors(connections, activeConnectionId);
         message = `${message}；${wsl.message}`;
+        return { success: wsl.success, message };
       }
       return { success: true, message };
     }
@@ -327,6 +333,7 @@ export async function configureIde(
     if (shouldAlsoConfigureWsl(os)) {
       const wsl = await configureAllWslCursors(connections, activeConnectionId);
       message = `${message}；${wsl.message}`;
+      return { success: wsl.success, message };
     }
     return { success: true, message };
   } catch (error) {
@@ -396,14 +403,16 @@ export interface WslCursorInspection {
   status: IdeConfigStatus;
   configPath: string;
   command: string;
+  /** 已停止未检查，或检查失败时的说明。有值且 status 为未配置时，界面显示「未检查」而不是「未配置」。 */
+  inspectNote?: string;
 }
 
 async function resolveHostIp(host: string): Promise<string | null> {
   if (!host || !inTauri()) return null;
   try {
     const ips = await invoke<string[]>('resolve_host_ips', { host });
-    const usable = ips.find((ip) => ip && ip !== '127.0.0.1' && ip !== '::1' && ip !== '0.0.0.0');
-    return usable || ips[0] || null;
+    const usable = ips.find((ip) => ip && !isLoopbackHost(ip));
+    return usable || null;
   } catch {
     return null;
   }
@@ -430,12 +439,8 @@ function teamHosts(connections: TeamConnection[]): string[] {
 
 export async function listWslDistros(): Promise<WslDistro[]> {
   if (!inTauri()) return [];
-  try {
-    const raw = await invoke<string>('list_wsl_distros_raw');
-    return parseWslListOutput(raw || '');
-  } catch {
-    return [];
-  }
+  const raw = await invoke<string>('list_wsl_distros_raw');
+  return parseWslListOutput(raw || '');
 }
 
 export async function inspectWslCursor(
@@ -453,30 +458,31 @@ export async function inspectWslCursor(
       return { teams, defaultTeam };
     })(),
   };
-  const inspections: WslCursorInspection[] = [];
-  for (const distro of distros) {
-    let text: string | null = null;
-    try {
-      text = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distro.name });
-    } catch {
-      text = null;
-    }
-    const flags = await invoke<boolean[]>('wsl_paths_exist', {
-      distro: distro.name,
-      paths: [WSL_MCP_COMMAND],
-    }).catch(() => [false]);
-    const existsAt = (filePath: string) => filePath === WSL_MCP_COMMAND && Boolean(flags[0]);
-    const status = connections.length === 0
-      ? 'unconfigured'
-      : jsonStatus(text, expected, existsAt);
-    inspections.push({
+  return Promise.all(distros.map(async (distro) => {
+    const base = {
       distro,
-      status,
+      status: 'unconfigured' as IdeConfigStatus,
       configPath: `${distro.name}: ~/.cursor/mcp.json`,
       command: WSL_MCP_COMMAND,
-    });
-  }
-  return inspections;
+    };
+    // 已停止的发行版不要为了检查而启动，否则设置页会卡很久。
+    if (!distro.running) {
+      return { ...base, inspectNote: '发行版未运行，未检查配置。点「一键配置」时会启动并写入。' };
+    }
+    try {
+      const snapshot = await invoke<{ mcpJson: string | null; binaryExists: boolean }>('inspect_wsl_cursor_mcp', {
+        distro: distro.name,
+      });
+      const existsAt = (filePath: string) => filePath === WSL_MCP_COMMAND && Boolean(snapshot.binaryExists);
+      const status = connections.length === 0
+        ? 'unconfigured'
+        : jsonStatus(snapshot.mcpJson ?? null, expected, existsAt);
+      return { ...base, status };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ...base, inspectNote: message || '检查 WSL 配置失败' };
+    }
+  }));
 }
 
 export async function configureWslCursor(
@@ -493,8 +499,14 @@ export async function configureWslCursor(
       let host = '';
       try { host = new URL(connection.serverUrl).hostname; } catch { host = ''; }
       const ip = resolve(host);
-      if (host && host !== 'localhost' && !/^(\d{1,3}\.){3}\d{1,3}$/.test(host) && !ip) {
-        return { success: false, message: `无法把 ${host} 解析成 WSL 能访问的 IP，请改用例如 192.168.1.200 这样的地址` };
+      const reachable = wslReachableServerUrl(connection.serverUrl, ip);
+      let reachableHost = '';
+      try { reachableHost = new URL(reachable).hostname; } catch { reachableHost = ''; }
+      if (!reachableHost || isLoopbackHost(reachableHost) || (!isIpAddress(reachableHost) && !ip)) {
+        return {
+          success: false,
+          message: `无法把 ${host || connection.serverUrl} 解析成 WSL 能访问的 IP，请改用例如 192.168.1.200 这样的地址`,
+        };
       }
     }
     const credHelperWin = await resolveCredHelper();
@@ -511,16 +523,39 @@ export async function configureWslCursor(
         }
       }
     }
-    let existing: string | null = null;
+    const existingMap: Record<string, string | null> = {};
     try {
-      existing = await invoke<string | null>('read_wsl_cursor_mcp', { distro: distroName });
-    } catch {
-      existing = null;
+      const values = await invoke<Array<string | null>>('read_wsl_home_files', {
+        distro: distroName,
+        relativePaths: [...WSL_LINUX_CONFIG_PATHS],
+      });
+      WSL_LINUX_CONFIG_PATHS.forEach((relativePath, index) => {
+        existingMap[relativePath] = values[index] ?? null;
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, message: `读取 WSL 现有配置失败: ${message || '未知错误'}` };
     }
-    const mcpJson = mergeWslCursorConfig(existing, entry);
+    const files = [
+      { relativePath: '.cursor/mcp.json', contents: mergeWslCursorConfig(existingMap['.cursor/mcp.json'] ?? null, entry) },
+      { relativePath: '.claude.json', contents: upsertClaudeConfig(existingMap['.claude.json'] ?? null, entry) },
+      { relativePath: '.codex/config.toml', contents: upsertCodexConfig(existingMap['.codex/config.toml'] ?? null, entry) },
+      { relativePath: '.codebuddy/.mcp.json', contents: upsertJsonMcp(existingMap['.codebuddy/.mcp.json'] ?? null, entry) },
+    ];
+    for (const file of files) {
+      if (!file.relativePath.endsWith('.toml')) assertMcpJsonHasNoToken(file.contents);
+      for (const connection of connections) {
+        if (connection.token && file.contents.includes(connection.token)) {
+          return { success: false, message: '配置文件里不能写入令牌' };
+        }
+      }
+    }
+    const cursor = files.find((file) => file.relativePath === '.cursor/mcp.json');
+    if (!cursor) return { success: false, message: '缺少 Cursor 的 Linux 配置' };
     const message = await invoke<string>('install_wsl_cursor_mcp', {
       distro: distroName,
-      mcpJson,
+      mcpJson: cursor.contents,
+      extraFiles: files.filter((file) => file.relativePath !== '.cursor/mcp.json'),
     });
     return { success: true, message };
   } catch (error) {

@@ -6,6 +6,8 @@ import {
   parseWslListOutput,
   rewriteTeamsForWsl,
   windowsPathToWsl,
+  mcpJsonContainsToken,
+  summarizeWslTag,
   wslMcpEntry,
   wslReachableServerUrl
 } from '../src/lib/wslMcp.ts';
@@ -61,4 +63,22 @@ test('UTF-16LE 的 WSL 列表也能解码', () => {
 
 test('Windows 路径转成 WSL 的 /mnt 路径', () => {
   assert.equal(windowsPathToWsl('C:\\Users\\hunter\\gteam-mcp-linux'), '/mnt/c/Users/hunter/gteam-mcp-linux');
+});
+
+test('mcp.json 不得带令牌', () => {
+  const clean = JSON.stringify({ mcpServers: { gteam: { env: { GTEAM_TEAMS: JSON.stringify([{ serverUrl: 'http://192.168.1.200:3000', teamName: 'qkk' }]) } } } });
+  assert.equal(mcpJsonContainsToken(clean), false);
+  const dirty = JSON.stringify({ mcpServers: { gteam: { env: { GTEAM_TEAMS: JSON.stringify([{ serverUrl: 'http://192.168.1.200:3000', token: 'secret-token' }]) } } } });
+  assert.equal(mcpJsonContainsToken(dirty), true);
+});
+
+test('WSL 小标签按检查结果汇总', () => {
+  assert.deepEqual(summarizeWslTag([], true, ''), { label: 'WSL 检查中', kind: 'wait' });
+  assert.equal(summarizeWslTag([], false, ''), null);
+  assert.deepEqual(summarizeWslTag([], false, 'timeout'), { label: 'WSL 检查失败', kind: 'fail' });
+  const ubuntu = { distro: { running: true }, status: 'configured' };
+  const stopped = { distro: { running: false }, status: 'unconfigured', inspectNote: '发行版未运行' };
+  assert.deepEqual(summarizeWslTag([ubuntu], false, ''), { label: 'WSL 已同步', kind: 'ok' });
+  assert.deepEqual(summarizeWslTag([stopped], false, ''), { label: 'WSL 未检查', kind: 'off' });
+  assert.deepEqual(summarizeWslTag([{ distro: { running: true }, status: 'unconfigured' }], false, ''), { label: 'WSL 未同步', kind: 'off' });
 });

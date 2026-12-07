@@ -5,6 +5,12 @@ import { loadMcpAgentChoices } from './mcpAgentChoice';
 
 export const WSL_MCP_COMMAND = '~/.local/share/gteam/gteam-mcp';
 export const WSL_CURSOR_MCP_PATH = '~/.cursor/mcp.json';
+export const WSL_LINUX_CONFIG_PATHS = [
+  '.cursor/mcp.json',
+  '.claude.json',
+  '.codex/config.toml',
+  '.codebuddy/.mcp.json',
+] as const;
 
 export type WslDistro = {
   name: string;
@@ -164,10 +170,50 @@ export function summarizeWslConfigureResults(
     };
   }
   return {
-    success: true,
-    message: `同时已写入 WSL ${ok.map((item) => item.distro).join('、')}；失败：${fail
+    success: false,
+    message: `部分写入成功（${ok.map((item) => item.distro).join('、')}），失败：${fail
       .map((item) => `${item.distro}: ${item.message}`)
       .join('；')}`,
   };
 }
 
+/** 写入前检查：mcp.json 里的 GTEAM_TEAMS 不得带令牌。 */
+export function mcpJsonContainsToken(mcpJson: string): boolean {
+  try {
+    const doc = JSON.parse(mcpJson) as {
+      mcpServers?: { gteam?: { env?: { GTEAM_TEAMS?: unknown } } };
+    };
+    const raw = doc?.mcpServers?.gteam?.env?.GTEAM_TEAMS;
+    const teams = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(teams)) return false;
+    return teams.some((team) => team && typeof team === 'object' && typeof (team as { token?: unknown }).token === 'string' && (team as { token: string }).token.length > 0);
+  } catch {
+    return /"token"\s*:/.test(mcpJson);
+  }
+}
+
+export function assertMcpJsonHasNoToken(mcpJson: string): void {
+  if (mcpJsonContainsToken(mcpJson)) {
+    throw new Error('mcp.json 里不能写入令牌');
+  }
+}
+
+export type WslTagKind = 'ok' | 'off' | 'wait' | 'fail';
+export type WslSyncTag = { label: string; kind: WslTagKind };
+
+/** 设置页 IDE 标题旁的小标签。未检测到发行版时不显示。 */
+export function summarizeWslTag(
+  inspections: Array<{ distro: { running: boolean }; status: string; inspectNote?: string }>,
+  checking: boolean,
+  error = '',
+): WslSyncTag | null {
+  if (checking && inspections.length === 0 && !error) return { label: 'WSL 检查中', kind: 'wait' };
+  if (error) return { label: 'WSL 检查失败', kind: 'fail' };
+  if (inspections.length === 0) return null;
+  const runnable = inspections.filter((item) => item.distro.running && !item.inspectNote);
+  const configured = runnable.filter((item) => item.status === 'configured');
+  if (runnable.length === 0) return { label: 'WSL 未检查', kind: 'off' };
+  if (configured.length === runnable.length) return { label: 'WSL 已同步', kind: 'ok' };
+  if (configured.length === 0) return { label: 'WSL 未同步', kind: 'off' };
+  return { label: 'WSL 未全部同步', kind: 'fail' };
+}

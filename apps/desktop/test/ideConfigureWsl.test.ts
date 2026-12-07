@@ -37,7 +37,7 @@ test('汇总 WSL 多发行版写入结果', () => {
     { distro: 'Ubuntu', success: true, message: 'ok' },
     { distro: 'Debian', success: false, message: 'boom' },
   ]);
-  assert.equal(mixed.success, true);
+  assert.equal(mixed.success, false);
   assert.match(mixed.message, /Ubuntu/);
   assert.match(mixed.message, /Debian/);
 });
@@ -54,4 +54,40 @@ test('WSL 调用继续带 CREATE_NO_WINDOW', () => {
   const src = readFileSync(path.join(here, '../src-tauri/src/process_win.rs'), 'utf8');
   assert.match(src, /CREATE_NO_WINDOW/);
   assert.match(src, /creation_flags/);
+});
+
+test('Windows 写入 IDE 时若 WSL 失败则整体记为失败', () => {
+  const src = readFileSync(path.join(here, '../src/lib/ideConfig.ts'), 'utf8');
+  assert.match(src, /return \{ success: wsl\.success, message \}/);
+  assert.match(src, /inspect_wsl_cursor_mcp/);
+  assert.match(src, /发行版未运行，未检查配置/);
+  assert.match(src, /assertMcpJsonHasNoToken/);
+});
+
+test('设置页失败提示不会在 5 秒后消失，WSL 只用小标签', () => {
+  const src = readFileSync(path.join(here, '../src/components/SettingsView.tsx'), 'utf8');
+  assert.match(src, /lingerSuccessMs/);
+  assert.doesNotMatch(src, /setTimeout\(\(\) => setIdeMessage\(''\), 5000\)/);
+  assert.match(src, /setWslChecking\(true\)/);
+  assert.match(src, /summarizeWslTag/);
+  assert.match(src, /检测到 WSL 时/);
+  assert.doesNotMatch(src, /WSL 中的 Cursor/);
+});
+
+test('wsl.exe 调用带超时，检查走合并命令', () => {
+  const src = readFileSync(path.join(here, '../src-tauri/src/wsl_mcp.rs'), 'utf8');
+  assert.match(src, /WSL_INSPECT_TIMEOUT/);
+  assert.match(src, /WSL_INSTALL_TIMEOUT/);
+  assert.match(src, /recv_timeout/);
+  assert.match(src, /fn inspect_wsl_cursor_mcp/);
+  assert.match(src, /__GTEAM_MCP_JSON__/);
+});
+
+test('配置 WSL 时写入多种 Linux IDE 配置且不含令牌', () => {
+  const src = readFileSync(path.join(here, '../src/lib/ideConfig.ts'), 'utf8');
+  assert.match(src, /read_wsl_home_files/);
+  assert.match(src, /WSL_LINUX_CONFIG_PATHS/);
+  assert.match(src, /extraFiles/);
+  assert.match(src, /\.claude\.json/);
+  assert.match(src, /配置文件里不能写入令牌/);
 });
