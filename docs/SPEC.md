@@ -243,7 +243,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `GET /api/projects/:projectId/members` 列出该项目组所在团队的正式成员。返回 `userId`、`name`、`role`、`isAdmin`，以及 `isAgent`、`kind`（`human` 或 `agent`）、`mention`（如 `@昵称`）、`canBeMentioned`、`canBeAssigned`。
 - `GET /api/agents`、`GET /api/teams/:teamId/agents` 列出调用方可见的正式 AI 成员，字段与成员接口相同。`POST /api/agents` 仅该团队管理员可在指定团队登记或复用一个 AI 成员，正文 `{ name, teamId?, role? }`；普通成员返回 403。AI 成员的 `isAdmin` 恒为 false，也不能用密码登录。
 - `POST /api/agents/token` 仅**该团队管理员**可为已登记 AI 签发短时 MCP 令牌（默认 12 小时，`AGENT_JWT_EXPIRES_IN`）。正文 `{ agentId? , name? , teamId? }`，至少提供其一。普通人类成员、AI 自身、外人一律 403。密码登录仍然拒绝 AI。
-- 该令牌**不是**完整用户 JWT。payload 含 `userId`（AI）、`kind=agent`、`tokenType=agent_mcp`、`scopes=["docs","activity"]`、`issuedBy`（管理员）。认证层按**允许名单**放行：文档搜索/阅读/写入（`/api/projects/:id/docs`、`/api/docs`、`/api/documents` 的搜读写，仍走该 AI 的项目成员与分区权限），以及 `POST /api/agents/activity`。名单外任何接口一律 403（含再签发、登记 AI、改角色、问题、反馈等）。
+- 该令牌**不是**完整用户 JWT。payload 含 `userId`（AI）、`kind=agent`、`tokenType=agent_mcp`、`scopes=["docs","activity"]`、`issuedBy`（管理员）。认证层按**允许名单**放行：文档搜索/阅读/写入（`/api/projects/:id/docs`、`/api/docs`、`/api/documents` 的搜读写，仍走该 AI 的项目成员与分区权限），以及 `POST /api/agents/activity`。名单外任何接口一律 403（含再签发、登记 AI、改角色、问题、反馈等）。WebSocket 认证同样拒绝 `tokenType=agent_mcp`，连接失败，不能订阅或接收团队事件。
 - `GET /api/agents/activity`、`GET /api/mcp/sessions` 列出这些 AI 当前在做什么。`POST /api/agents/activity` 只能由当前登录的 AI 成员上报或更新自己的会话：`agentId` 必须是自己（或省略视为自己），指定其他 AI 返回 403；正文还可含 `status`、`summary`、`detail`、`projectId`、`teamId`、`sessionId`。人类成员不能代写。MCP 在工具调用时用已签发的 AI 令牌做 heartbeat（`summary` 为工具名），令牌只留在进程内存，不写配置文件或日志。
 - `POST /api/projects/:projectId/messages` 发送短提醒时，可带 `mentionedUserIds`；也会从正文里的 `@昵称` 解析提及，给被 @ 的成员写通知（含 AI）。
 - `POST /api/issues` 创建问题时可直接传 `assignedTo`（须为该项目组成员，含 AI）。更新接口同样校验负责人属于该项目组。

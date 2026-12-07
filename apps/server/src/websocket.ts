@@ -1,6 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import jwt from 'jsonwebtoken';
 import { WSEvent, WSEventType } from '@gteam/shared';
+import { isAgentScopedToken } from './routes/auth';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
 
@@ -32,6 +33,11 @@ export function setupWebSocket(wss: WebSocketServer) {
         if (message.type !== 'auth') return;
         try {
           const decoded = jwt.verify(message.token, JWT_SECRET) as { userId?: string };
+          if (isAgentScopedToken(decoded)) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: '此 AI 令牌不能连接 WebSocket' }));
+            ws.close();
+            return;
+          }
           const userId = decoded.userId;
           if (!userId) {
             ws.send(JSON.stringify({ type: 'auth_error', error: '认证失败' }));
