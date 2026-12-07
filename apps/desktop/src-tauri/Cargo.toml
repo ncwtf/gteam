@@ -1,6 +1,6 @@
 [package]
 name = "gteam"
-version = "0.2.8"
+version = "0.2.9"
 description = "gteam (God Team): AI-first team context hub"
 authors = ["Hunter (ncwtf)"]
 license = "Apache-2.0"
