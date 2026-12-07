@@ -92,6 +92,68 @@ export function relativeSyncSegments(input: {
   return segments;
 }
 
+/** sync-tree 里没有「全局文档 / 需求 / 阶段」这些虚拟节点，路径要比对时补上。 */
+export type VirtualPathRequirement = {
+  id: string;
+  title: string;
+  stages?: Array<{ name: string }>;
+};
+
+export function virtualPrefixSegments(
+  projectName: string,
+  location: { parentType?: string | null; parentId?: string | null; stage?: string | null },
+  requirements: VirtualPathRequirement[] = []
+): string[] {
+  const segments = [sanitizePathSegment(projectName || '项目组')];
+  const parentType = location.parentType || '';
+  if (parentType === 'global') {
+    segments.push('全局文档');
+    return segments;
+  }
+  if (parentType === 'requirement' || parentType === 'stage') {
+    const title = requirements.find((item) => item.id === location.parentId)?.title;
+    if (title) segments.push(sanitizePathSegment(title));
+    if (parentType === 'stage' && location.stage) {
+      segments.push(sanitizePathSegment(location.stage));
+    }
+  }
+  return segments;
+}
+
+/** 由 sync-tree 祖先链（最顶层在前）拼出与本地约定一致的相对路径。 */
+export function buildSyncTreeRelativePath(
+  projectName: string,
+  ancestorsRootFirst: Array<{
+    name: string;
+    parentType?: string | null;
+    parentId?: string | null;
+    stage?: string | null;
+  }>,
+  requirements: VirtualPathRequirement[] = []
+): string {
+  if (ancestorsRootFirst.length === 0) return sanitizePathSegment(projectName || '项目组');
+  const prefix = virtualPrefixSegments(projectName, ancestorsRootFirst[0], requirements);
+  const names = ancestorsRootFirst.map((node) => sanitizePathSegment(node.name));
+  return [...prefix, ...names].join('/');
+}
+
+/** 「全局文档」、需求名、阶段名这些约定目录不应建成服务端文件夹。 */
+export function reservedVirtualDirectoryPaths(
+  projectName: string,
+  requirements: VirtualPathRequirement[] = []
+): string[] {
+  const project = sanitizePathSegment(projectName || '项目组');
+  const paths = [`${project}/全局文档`];
+  for (const req of requirements) {
+    const reqPath = `${project}/${sanitizePathSegment(req.title || '需求')}`;
+    paths.push(reqPath);
+    for (const stage of req.stages || []) {
+      paths.push(`${reqPath}/${sanitizePathSegment(stage.name)}`);
+    }
+  }
+  return paths;
+}
+
 export function localItemPath(root: string, segments: string[]): string {
   return joinLocalPath(root, ...segments);
 }

@@ -5,7 +5,7 @@
 import axios from 'axios';
 import type { ProjectFolder, Requirement, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
-import { formatLocalFsError } from './localSyncUi';
+import { buildSyncTreeRelativePath, formatLocalFsError } from './localSyncUi';
 import {
   fetchDocumentBytes,
   type LibraryParent,
@@ -18,6 +18,7 @@ import {
   documentRelativePath,
   folderRelativePath,
   getStoredManifest,
+  isReservedVirtualDirectory,
   isSkippedName,
   localPathFor,
   manifestRelativePath,
@@ -146,22 +147,25 @@ type SyncTreeNode = {
   stage?: string | null;
 };
 
-function nodesFromSyncTree(projectName: string, rows: SyncTreeNode[]): SyncRemoteNode[] | null {
+function nodesFromSyncTree(
+  projectName: string,
+  rows: SyncTreeNode[],
+  requirements: Requirement[] = []
+): SyncRemoteNode[] | null {
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const byId = new Map(rows.map((row) => [row.id, row]));
   const nodes: SyncRemoteNode[] = [];
   for (const row of rows) {
-    const parts: string[] = [];
+    const ancestors: SyncTreeNode[] = [];
     const seen = new Set<string>();
     let current: SyncTreeNode | undefined = row;
     while (current && !seen.has(current.id)) {
       seen.add(current.id);
-      parts.unshift(current.name);
+      ancestors.unshift(current);
       const ancestorId: string | null = current.parent ?? current.parentId ?? null;
       current = ancestorId ? byId.get(ancestorId) : undefined;
     }
-    if (parts[0] !== projectName) parts.unshift(projectName);
-    const relativePath = parts.join('/');
+    const relativePath = buildSyncTreeRelativePath(projectName, ancestors, requirements);
     const kindRaw = row.kind || row.type;
     const isFolder = kindRaw === 'folder' || (kindRaw !== 'file' && kindRaw !== 'text' && row.size == null && !row.checksum && rows.some((item) => (item.parent ?? item.parentId) === row.id));
     nodes.push({
@@ -362,7 +366,7 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
   try {
     const tree = await api.get(`/api/projects/${request.projectId}/sync-tree`);
     if (tree.data?.success !== false && Array.isArray(tree.data?.data)) {
-      remote = nodesFromSyncTree(request.projectName, tree.data.data);
+      remote = nodesFromSyncTree(request.projectName, tree.data.data, request.requirements);
     }
   } catch (error) {
     if (axios.isAxiosError(error) && error.response?.status && error.response.status !== 404) {
@@ -392,7 +396,8 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
     root: request.root,
     remote,
     local,
-    manifest
+    manifest,
+    requirements: request.requirements
   });
 
   const io: SyncIo = {
@@ -433,6 +438,9 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
       );
     },
     async createFolder(relativePath, name) {
+      if (isReservedVirtualDirectory(relativePath, request.projectName, request.requirements)) {
+        return { id: '' };
+      }
       const parts = normalizeRelative(relativePath).split('/');
       const parentPath = parts.slice(0, -1).join('/');
       const parentNode = remote?.find((node) => node.kind === 'folder' && node.relativePath === parentPath);

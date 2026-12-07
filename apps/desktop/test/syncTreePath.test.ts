@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildSyncTreeRelativePath,
+  reservedVirtualDirectoryPaths,
+  virtualPrefixSegments
+} from '../src/lib/localSyncUi.ts';
+import { isReservedVirtualDirectory, planSyncActions } from '../src/lib/localSyncEngine.ts';
+
+const requirements = [
+  {
+    id: 'req-1',
+    title: '登录',
+    stages: [{ name: '产品原型' }, { name: '前端开发' }]
+  }
+];
+
+test('sync-tree 全局文件夹要补上「全局文档」这一段', () => {
+  const path = buildSyncTreeRelativePath(
+    '01_标签管理',
+    [{ name: '截图', parentType: 'global', parentId: null }],
+    requirements
+  );
+  assert.equal(path, '01_标签管理/全局文档/截图');
+});
+
+test('sync-tree 全局文件夹下的文件也要带上「全局文档」', () => {
+  const path = buildSyncTreeRelativePath(
+    '01_标签管理',
+    [
+      { name: '截图', parentType: 'global', parentId: null },
+      { name: '封面.png', parentType: 'folder', parentId: 'folder-1' }
+    ],
+    requirements
+  );
+  assert.equal(path, '01_标签管理/全局文档/截图/封面.png');
+});
+
+test('sync-tree 需求和阶段要补上标题和阶段名', () => {
+  const reqPath = buildSyncTreeRelativePath(
+    '01_标签管理',
+    [{ name: '草稿.md', parentType: 'requirement', parentId: 'req-1' }],
+    requirements
+  );
+  assert.equal(reqPath, '01_标签管理/登录/草稿.md');
+
+  const stagePath = buildSyncTreeRelativePath(
+    '01_标签管理',
+    [{ name: '界面.png', parentType: 'stage', parentId: 'req-1', stage: '前端开发' }],
+    requirements
+  );
+  assert.equal(stagePath, '01_标签管理/登录/前端开发/界面.png');
+});
+
+test('项目组根下的普通文件夹不插入虚拟层', () => {
+  const path = buildSyncTreeRelativePath(
+    '01_标签管理',
+    [{ name: '参考资料', parentType: 'project', parentId: null }],
+    requirements
+  );
+  assert.equal(path, '01_标签管理/参考资料');
+});
+
+test('约定的全局文档、需求、阶段目录是保留路径', () => {
+  assert.deepEqual(reservedVirtualDirectoryPaths('01_标签管理', requirements), [
+    '01_标签管理/全局文档',
+    '01_标签管理/登录',
+    '01_标签管理/登录/产品原型',
+    '01_标签管理/登录/前端开发'
+  ]);
+  assert.equal(isReservedVirtualDirectory('01_标签管理/全局文档', '01_标签管理', requirements), true);
+  assert.equal(isReservedVirtualDirectory('01_标签管理/全局文档/截图', '01_标签管理', requirements), false);
+  assert.equal(isReservedVirtualDirectory('01_标签管理/登录', '01_标签管理', requirements), true);
+});
+
+test('本地已有约定的「全局文档」目录时，不会再建成服务端文件夹', () => {
+  const actions = planSyncActions({
+    projectId: 'p1',
+    projectName: '01_标签管理',
+    root: '/tmp/sync',
+    requirements,
+    remote: [],
+    local: [
+      { relativePath: '01_标签管理/全局文档', name: '全局文档', kind: 'folder' },
+      { relativePath: '01_标签管理/全局文档/截图', name: '截图', kind: 'folder' }
+    ]
+  });
+  assert.equal(actions.some((item) => item.type === 'mkdir-server' && item.relativePath === '01_标签管理/全局文档'), false);
+  const shot = actions.find((item) => item.type === 'mkdir-server' && item.relativePath === '01_标签管理/全局文档/截图');
+  assert.equal(shot?.type, 'mkdir-server');
+});
+
+test('virtualPrefixSegments 在 parentType=global 时只补项目名和全局文档', () => {
+  assert.deepEqual(virtualPrefixSegments('01_标签管理', { parentType: 'global' }), ['01_标签管理', '全局文档']);
+});

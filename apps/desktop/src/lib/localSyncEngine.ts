@@ -14,7 +14,7 @@
  * 不要在此模块里做冲突弹窗。
  */
 
-import { joinLocalPath, pathSeparator, relativeSyncSegments, type FolderPathInfo } from './localSyncUi';
+import { joinLocalPath, pathSeparator, relativeSyncSegments, reservedVirtualDirectoryPaths, type FolderPathInfo, type VirtualPathRequirement } from './localSyncUi';
 
 export const SYNC_CONFLICTS_EVENT = 'gteam-sync-conflicts';
 export const SYNC_STATUS_EVENT = 'gteam-sync-status';
@@ -199,6 +199,18 @@ export function normalizeRelative(relativePath: string): string {
   return relativePath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
+export type { VirtualPathRequirement };
+
+export function isReservedVirtualDirectory(
+  relativePath: string,
+  projectName: string,
+  requirements: VirtualPathRequirement[] = []
+): boolean {
+  const path = normalizeRelative(relativePath);
+  return reservedVirtualDirectoryPaths(projectName, requirements).some((item) => normalizeRelative(item) === path);
+}
+
+
 export function isSkippedName(name: string): boolean {
   return SKIP_NAMES.has(name);
 }
@@ -286,6 +298,7 @@ export function planSyncActions(input: {
   remote: SyncRemoteNode[];
   local: SyncLocalNode[];
   manifest?: SyncManifest | null;
+  requirements?: VirtualPathRequirement[];
 }): SyncAction[] {
   const manifest = input.manifest && input.manifest.projectId === input.projectId
     ? input.manifest
@@ -304,6 +317,9 @@ export function planSyncActions(input: {
       if (remote && !local) {
         actions.push({ type: 'mkdir-local', relativePath, node: remote });
       } else if (local && !remote && !item) {
+        if (isReservedVirtualDirectory(relativePath, input.projectName, input.requirements)) {
+          continue;
+        }
         actions.push({ type: 'mkdir-server', relativePath, local });
       } else if (remote && local) {
         actions.push({
