@@ -63,6 +63,14 @@ test('UTF-16LE 的 WSL 列表也能解码', () => {
 
 test('Windows 路径转成 WSL 的 /mnt 路径', () => {
   assert.equal(windowsPathToWsl('C:\\Users\\hunter\\gteam-mcp-linux'), '/mnt/c/Users/hunter/gteam-mcp-linux');
+  assert.equal(
+    windowsPathToWsl('\\\\?\\D:\\Users\\hunter\\AppData\\Local\\gteam\\binaries\\gteam-mcp-x86_64-unknown-linux-gnu'),
+    '/mnt/d/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu',
+  );
+  assert.equal(
+    windowsPathToWsl('//?/D:/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu'),
+    '/mnt/d/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu',
+  );
 });
 
 test('mcp.json 不得带令牌', () => {

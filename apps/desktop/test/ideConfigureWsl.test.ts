@@ -91,3 +91,9 @@ test('配置 WSL 时写入多种 Linux IDE 配置且不含令牌', () => {
   assert.match(src, /\.claude\.json/);
   assert.match(src, /配置文件里不能写入令牌/);
 });
+
+test('写入 WSL 时把 \\?\\ 的 Windows 路径转成 /mnt', () => {
+  const src = readFileSync(path.join(here, '../src-tauri/src/wsl_mcp.rs'), 'utf8');
+  assert.match(src, /strip_prefix\("\/\/\?\/"\)/);
+  assert.match(src, /assert_wsl_reachable_path/);
+});

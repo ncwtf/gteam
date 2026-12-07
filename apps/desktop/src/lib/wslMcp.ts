@@ -133,7 +133,10 @@ export function parseWslListOutput(text: string): WslDistro[] {
 }
 
 export function windowsPathToWsl(winPath: string): string {
-  const normalized = winPath.replace(/\\/g, '/').replace(/\/+/g, '/');
+  let normalized = winPath.replace(/\\/g, '/');
+  if (normalized.startsWith('//?/')) normalized = normalized.slice(4);
+  else if (normalized.startsWith('//./')) normalized = normalized.slice(4);
+  normalized = normalized.replace(/\/+/g, '/');
   const match = /^([a-zA-Z]):(\/.*)?$/.exec(normalized);
   if (!match) return normalized;
   const rest = match[2] || '';

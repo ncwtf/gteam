@@ -116,13 +116,33 @@ fn assert_safe_distro(distro: &str) -> Result<(), String> {
 }
 
 fn windows_path_to_wsl(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
+    let mut normalized = path.replace('\\', "/");
+    // Windows/Tauri often returns verbatim paths like \\?\D:\...; WSL cannot stat //?/D:/...
+    if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+    } else if let Some(rest) = normalized.strip_prefix("//./") {
+        normalized = rest.to_string();
+    }
     if let Some((drive, rest)) = normalized.split_once(':') {
         if drive.len() == 1 && drive.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+            let rest = if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            };
             return format!("/mnt/{}{}", drive.to_ascii_lowercase(), rest);
         }
     }
     normalized
+}
+
+fn assert_wsl_reachable_path(path: &str, source: &str) -> Result<(), String> {
+    if path.starts_with("/mnt/") && !path.contains("..") {
+        return Ok(());
+    }
+    Err(format!(
+        "无法把 Windows 路径转成 WSL 可访问的地址（{source} → {path}）。请确认 Linux sidecar 在本机磁盘上。"
+    ))
 }
 
 /// 列出已安装的 WSL 发行版原文，给前端解析。非 Windows 返回空字符串。
@@ -435,6 +455,7 @@ pub fn install_wsl_cursor_mcp(
         }
     }
     let wsl_binary = windows_path_to_wsl(&binary.to_string_lossy());
+    assert_wsl_reachable_path(&wsl_binary, &binary.to_string_lossy())?;
     let mut temps = Vec::new();
     let mut script = format!(
         "set -e; mkdir -p \"$HOME/.local/share/gteam\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
@@ -446,6 +467,7 @@ pub fn install_wsl_cursor_mcp(
         let temp = std::env::temp_dir().join(format!("gteam-wsl-file-{pid}-{index}"));
         fs::write(&temp, file.contents.as_bytes()).map_err(|err| format!("无法写入临时配置: {err}"))?;
         let wsl_temp = windows_path_to_wsl(&temp.to_string_lossy());
+        assert_wsl_reachable_path(&wsl_temp, &temp.to_string_lossy())?;
         let parent = file
             .relative_path
             .rsplit_once('/')
@@ -513,9 +535,22 @@ mod tests {
             windows_path_to_wsl(r"C:\Users\hunter\gteam-mcp-linux"),
             "/mnt/c/Users/hunter/gteam-mcp-linux"
         );
+        assert_eq!(
+            windows_path_to_wsl(r"\\?\D:\Users\hunter\AppData\Local\gteam\binaries\gteam-mcp-x86_64-unknown-linux-gnu"),
+            "/mnt/d/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            windows_path_to_wsl(r"//?/D:/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu"),
+            "/mnt/d/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu"
+        );
+        assert!(assert_wsl_reachable_path(
+            "/mnt/d/Users/hunter/AppData/Local/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu",
+            r"\\?\D:\sidecar"
+        )
+        .is_ok());
+        assert!(assert_wsl_reachable_path("//?/D:/Users/hunter/sidecar", r"\\?\D:\sidecar").is_err());
     }
 
-    #[test]
     fn rejects_unsafe_distro() {
         assert!(assert_safe_distro("Ubuntu-22.04").is_ok());
         assert!(assert_safe_distro("bad;rm").is_err());
