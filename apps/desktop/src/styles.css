@@ -1256,6 +1256,15 @@ body {
   width: 100%;
 }
 
+.file-manager-notice {
+  padding: 10px 16px;
+  background-color: #fff8e5;
+  border-bottom: 1px solid #f0d78c;
+  color: #6a4b00;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .file-manager-toolbar {
   display: flex;
   align-items: center;

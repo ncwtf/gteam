@@ -180,8 +180,62 @@ export function legacyPathWithoutVirtualPrefix(
   return [project, ...rest].join('/');
 }
 
-export type SyncLibraryParent =
+export const LEFTOVER_FOLDER_SUFFIX = '（重复，可手动删除）';
 
+function samePathSegment(left: string, right: string): boolean {
+  return left === right || sanitizePathSegment(left) === sanitizePathSegment(right);
+}
+
+/** 以前误建成的、与约定虚拟目录同名的服务端文件夹。 */
+export function leftoverReservedFolderName(
+  folder: { name: string; parentType?: string | null; parentId?: string | null; stage?: string | null },
+  requirements: VirtualPathRequirement[] = []
+): string | null {
+  const name = (folder.name || '').trim();
+  if (!name) return null;
+  const parentType = folder.parentType || '';
+  const parentId = folder.parentId ?? null;
+  if (parentType === 'project' && !parentId) {
+    if (samePathSegment(name, '全局文档')) return name;
+    if (requirements.some((item) => samePathSegment(name, item.title || '需求'))) return name;
+  }
+  if (parentType === 'requirement' && parentId) {
+    const requirement = requirements.find((item) => item.id === parentId);
+    if (requirement?.stages?.some((stage) => samePathSegment(name, stage.name))) return name;
+  }
+  return null;
+}
+
+export function leftoverReservedFolderLabel(name: string): string {
+  if (name.endsWith(LEFTOVER_FOLDER_SUFFIX)) return name;
+  return `${name}${LEFTOVER_FOLDER_SUFFIX}`;
+}
+
+export function leftoverReservedFolderHint(hasLeftover: boolean): string | null {
+  if (!hasLeftover) return null;
+  return '左侧带「重复，可手动删除」的是以前误建成的文件夹，不是约定目录。请先打开它，把还要用的文件挪到同名的约定项里（或确认那边已经有了），再删除这个重复文件夹。新版本不会再自动生成这类文件夹，也不会自动删除已有的。';
+}
+
+/** 在约定虚拟目录所在层级，禁止再新建同名文件夹。返回拒绝原因，允许时返回 null。 */
+export function reservedFolderCreateError(
+  name: string,
+  location: { type: string; requirement?: { id: string; title: string; stages?: Array<{ name: string }> } },
+  requirements: VirtualPathRequirement[] = []
+): string | null {
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  if (location.type === 'project') {
+    if (samePathSegment(trimmed, '全局文档') || requirements.some((item) => samePathSegment(trimmed, item.title || '需求'))) {
+      return `「${trimmed}」是约定目录，不能再建成文件夹。请使用左侧已有的「${trimmed}」。`;
+    }
+  }
+  if (location.type === 'requirement' && location.requirement?.stages?.some((stage) => samePathSegment(trimmed, stage.name))) {
+    return `「${trimmed}」是约定的阶段目录，不能再建成文件夹。请使用左侧已有的「${trimmed}」。`;
+  }
+  return null;
+}
+
+export type SyncLibraryParent =
   | { type: 'project' }
   | { type: 'global' }
   | { type: 'requirement'; requirementId: string }

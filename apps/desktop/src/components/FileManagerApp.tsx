@@ -21,9 +21,13 @@ import { authorLabel, membersByUserId } from '../lib/authorLabel';
 import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
 import {
+  leftoverReservedFolderHint,
+  leftoverReservedFolderLabel,
+  leftoverReservedFolderName,
   localFolderToOpen,
   openLocalFolder,
   relativeSyncSegments,
+  reservedFolderCreateError,
   type SyncLocationKind
 } from '../lib/localSyncUi';
 import {
@@ -543,7 +547,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         const id = `folder-${folder.id}`;
         return {
           id,
-          label: folder.name,
+          label: displayFolderName(folder),
           type: 'folder' as const,
           expanded: expandedIds.has(id),
           children: buildFolderTreeNodes(folders, 'folder', folder.id, null, projectId, projectName, expandedIds),
@@ -898,6 +902,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     );
   };
 
+  const displayFolderName = (folder: ProjectFolder): string => {
+    const requirements = projectRequirements[folder.projectId] || [];
+    return leftoverReservedFolderName(folder, requirements)
+      ? leftoverReservedFolderLabel(folder.name)
+      : folder.name;
+  };
+
+  const leftoverHint = leftoverReservedFolderHint(
+    allFolders.some((folder) => leftoverReservedFolderName(folder, projectRequirements[folder.projectId] || []))
+  );
+
   const namesForProject = (projectId?: string | null): Record<string, string> => {
     if (projectId && projectMembers[projectId]) return projectMembers[projectId];
     return mergeMemberMaps(Object.values(projectMembers));
@@ -1011,7 +1026,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       projectFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
-          name: folder.name,
+          name: displayFolderName(folder),
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
           author: authorFromUserId(folder.createdBy, folder.projectId),
@@ -1025,7 +1040,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       globalFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
-          name: folder.name,
+          name: displayFolderName(folder),
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
           author: authorFromUserId(folder.createdBy, folder.projectId),
@@ -1077,7 +1092,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       reqFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
-          name: folder.name,
+          name: displayFolderName(folder),
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
           author: authorFromUserId(folder.createdBy, folder.projectId),
@@ -1116,7 +1131,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       stageFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
-          name: folder.name,
+          name: displayFolderName(folder),
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
           author: authorFromUserId(folder.createdBy, folder.projectId),
@@ -1161,7 +1176,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       nestedFolders.forEach((folder) => {
         files.push({
           id: `folder-${folder.id}`,
-          name: folder.name,
+          name: displayFolderName(folder),
           kind: '文件夹',
           modified: formatTime(folder.createdAt),
           author: authorFromUserId(folder.createdBy, folder.projectId),
@@ -1801,6 +1816,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     
     const name = prompt('文件夹名称:');
     if (!name || !name.trim()) return;
+
+    const reservedError = reservedFolderCreateError(
+      name,
+      location,
+      'projectId' in location ? (projectRequirements[location.projectId] || []) : []
+    );
+    if (reservedError) {
+      setError(reservedError);
+      return;
+    }
     
     try {
       const api = createApiClient(connection);
@@ -2735,6 +2760,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   return (
     <div className="file-manager-root">
       {error && <ErrorBanner message={error} />}
+      {leftoverHint && <div className="file-manager-notice" role="status">{leftoverHint}</div>}
       
       {/* Top toolbar */}
       <div className="file-manager-toolbar">
