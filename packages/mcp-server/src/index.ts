@@ -27,6 +27,14 @@ import {
   uploadFile,
   uploadFileTool
 } from './fileTools.js';
+import {
+  readDoc as readDocRequest,
+  readDocTool,
+  searchDocs as searchDocsRequest,
+  searchDocsTool,
+  writeDoc as writeDocRequest,
+  writeDocTool
+} from './docTools.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -253,34 +261,27 @@ class GteamMCPServer {
         }
       },
       {
-        name: 'search_docs',
-        description: '在项目文档中搜索关键词',
+        name: searchDocsTool.name,
+        description: searchDocsTool.description,
         inputSchema: {
           type: 'object',
           properties: {
-            projectId: { type: 'string', description: '项目 ID' },
-            query: { type: 'string', description: '搜索关键词' },
-            partition: {
-              type: 'string',
-              enum: ['personal', 'shared', 'collaborative'],
-              description: '文档分区'
-            },
+            ...searchDocsTool.inputProperties,
             ...teamParam
           },
-          required: ['projectId', 'query']
+          required: [...searchDocsTool.required]
         }
       },
       {
-        name: 'read_doc',
-        description: '读取文档。不指定版本时只返回最新已完成版本',
+        name: readDocTool.name,
+        description: readDocTool.description,
         inputSchema: {
           type: 'object',
           properties: {
-            documentId: { type: 'string', description: '文档 ID' },
-            version: { type: 'number', description: '指定版本号' },
+            ...readDocTool.inputProperties,
             ...teamParam
           },
-          required: ['documentId']
+          required: [...readDocTool.required]
         }
       },
       {
@@ -395,26 +396,15 @@ class GteamMCPServer {
         }
       },
       {
-        name: 'write_doc',
-        description: '创建或更新文档 (尊重分区权限)',
+        name: writeDocTool.name,
+        description: writeDocTool.description,
         inputSchema: {
           type: 'object',
           properties: {
-            projectId: { type: 'string', description: '项目 ID' },
-            title: { type: 'string', description: '文档标题' },
-            content: { type: 'string', description: '文档内容 (Markdown)' },
-            partition: {
-              type: 'string',
-              enum: ['personal', 'shared', 'collaborative'],
-              description: '文档分区'
-            },
-            metadata: {
-              type: 'object',
-              description: '文档元数据'
-            },
+            ...writeDocTool.inputProperties,
             ...teamParam
           },
-          required: ['projectId', 'title', 'content']
+          required: [...writeDocTool.required]
         }
       },
       {
@@ -594,9 +584,7 @@ class GteamMCPServer {
 
   private async searchDocs(args: { projectId: string; query: string; partition?: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
-    const params = new URLSearchParams({ scope: 'all', q: args.query });
-    const response = await api.get(`/api/projects/${args.projectId}/docs?${params}`);
-    return this.textResult(response.data.data);
+    return this.textResult(await searchDocsRequest(api, args));
   }
 
   private textResult(data: unknown) {
@@ -612,9 +600,7 @@ class GteamMCPServer {
 
   private async readDoc(args: { documentId: string; version?: number; team?: string; projectId?: string }) {
     const { api } = this.getApiClient(args.team);
-    const version = args.version == null ? '' : `?version=${encodeURIComponent(String(args.version))}`;
-    const response = await api.get(`/api/docs/${args.documentId}${version}`);
-    return this.textResult(response.data.data);
+    return this.textResult(await readDocRequest(api, args));
   }
 
   private async listGlobalDocs(args: { projectId: string; team?: string }) {
@@ -705,16 +691,7 @@ class GteamMCPServer {
 
   private async writeDoc(args: any) {
     const { api } = this.getApiClient(args.team);
-    const response = await api.post('/api/docs', {
-      projectId: args.projectId,
-      title: args.title,
-      body: args.content ?? args.body,
-      summary: args.summary,
-      requirementId: args.requirementId,
-      stage: args.stage,
-      documentId: args.documentId
-    });
-    return this.textResult(response.data.data);
+    return this.textResult(await writeDocRequest(api, args));
   }
 
   private async createFolder(args: {

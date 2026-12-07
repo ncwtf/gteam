@@ -136,7 +136,9 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 | --- | --- |
 | `list_global_docs` | 项目组的全局文档，默认每份只返回最新已完成版本 |
 | `list_requirement_docs` | 参数 `requirementId`、可选 `stage`。同样默认只返回最新已完成版本 |
-| `read_doc` | 参数 `documentId`、可选 `version` |
+| `search_docs` | 按当前账号权限搜索。默认同时搜版本文档和图书馆文档；带 `partition` 时只搜图书馆对应分区。非项目组成员会被拒绝 |
+| `read_doc` | 参数 `documentId`、可选 `version`。先读版本文档，不存在再读图书馆文档；图书馆读写受分区权限约束 |
+| `write_doc` | 带 `partition` 时按分区权限创建或更新图书馆文档；不带则写版本草稿。非成员或无写权限时服务端拒绝 |
 | `list_my_todos` | 当前用户角色在该项目组中 `open` 的阶段待办 |
 | `get_my_role` | 查询当前账号在团队里保存的工作角色 |
 | `set_my_role` | 设置当前账号的工作角色并保存。不能用此工具给自己开管理员权限 |
@@ -243,6 +245,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `POST /api/issues` 创建问题时可直接传 `assignedTo`（须为该项目组成员，含 AI）。更新接口同样校验负责人属于该项目组。
 
 `GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
+
+`GET /api/documents` 只返回调用方作为成员可见的图书馆文档，可用 `q` 按标题和正文检索，并用 `partition` 过滤；读写单份图书馆文档时按 personal/shared/collaborative 分区权限校验。
 
 发布成功后的 WebSocket 事件：
 

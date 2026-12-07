@@ -75,14 +75,14 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`get_project_context`** - 获取项目完整上下文
   - 参数: `projectId`, `team?`
   
-- **`search_docs`** - 搜索文档
+- **`search_docs`** - 按当前账号权限搜索文档（版本文档 + 图书馆；可按 partition 限定）
   - 参数: `projectId`, `query`, `partition?`, `team?`
   
-- **`read_doc`** - 读取文档
+- **`read_doc`** - 读取文档（先版本后图书馆，权限由服务端校验）
   - 参数: `documentId`, `team?`
   
-- **`write_doc`** - 创建/更新文档 (尊重权限)
-  - 参数: `projectId`, `title`, `content`, `partition`, `metadata?`, `team?`
+- **`write_doc`** - 按权限创建/更新文档（带 partition 走图书馆；否则写版本草稿）
+  - 参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `metadata?`, `team?`
 
 - **`create_folder`** - 在项目组中创建文件夹，可指定父级
   - 参数: `projectId`, `name`, `parentType?`, `parentId?`, `stage?`, `team?`

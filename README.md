@@ -198,9 +198,9 @@ pnpm dev
 - `list_teams` - 列出所有已连接的团队 🆕
 - `list_projects` - 列出项目 (参数: `team?`)
 - `get_project_context` - 获取项目完整上下文 (参数: `projectId`, `team?`)
-- `search_docs` - 搜索文档 (参数: `projectId`, `query`, `team?`)
+- `search_docs` - 按权限搜索文档 (参数: `projectId`, `query`, `partition?`, `team?`)
 - `read_doc` - 读取文档 (参数: `documentId`, `team?`)
-- `write_doc` - 创建/更新文档 (参数: `projectId`, `title`, `content`, `partition`, `team?`)
+- `write_doc` - 按权限创建/更新文档 (参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `team?`)
 - `list_requirements` - 列出需求 (参数: `projectId`, `team?`)
 - `get_requirement` - 获取需求详情 (参数: `requirementId`, `team?`)
 - `post_issue` - AI 报告问题 (参数: `projectId`, `title`, `description`, `team?`)

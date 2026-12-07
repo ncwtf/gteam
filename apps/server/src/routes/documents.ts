@@ -160,6 +160,7 @@ router.get('/', async (req, res) => {
     const parentType = asString(req.query.parentType) ?? asString(req.query.parent_type);
     const parentId = asString(req.query.parentId) ?? asString(req.query.parent_id);
     const stage = asString(req.query.stage);
+    const q = asString(req.query.q)?.trim() ?? '';
     const parentActive = [parentType, parentId, stage].some((value) => value != null && value !== '');
 
     if (projectId && !isUuid(projectId)) {
@@ -219,6 +220,10 @@ router.get('/', async (req, res) => {
       queryText += ` AND d.parent_type = $${params.length - 2}`;
       queryText += ` AND d.parent_id IS NOT DISTINCT FROM $${params.length - 1}`;
       queryText += ` AND d.parent_stage IS NOT DISTINCT FROM $${params.length}`;
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      queryText += ` AND (d.title ILIKE $${params.length} OR COALESCE(d.content, '') ILIKE $${params.length})`;
     }
 
     queryText += ' ORDER BY d.updated_at DESC';

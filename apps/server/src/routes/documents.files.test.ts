@@ -366,6 +366,14 @@ async function interpret(sql: string, params: any[] = []) {
       const parentId = params[index + 1];
       const stage = params[index + 2];
       rows = rows.filter((doc) => doc.parent_type === parentType && same(doc.parent_id, parentId) && same(doc.parent_stage, stage));
+      index += 3;
+    }
+    if (text.includes('d.title ILIKE')) {
+      const needle = String(params[index] ?? '').replace(/^%/, '').replace(/%$/, '').toLowerCase();
+      rows = rows.filter((doc) => (
+        String(doc.title ?? '').toLowerCase().includes(needle)
+        || String(doc.content ?? '').toLowerCase().includes(needle)
+      ));
     }
     return { rows: rows.sort(byUpdated) };
   }
@@ -720,6 +728,20 @@ describe('文件夹里的文档', () => {
     const bad = await call('GET', '/api/documents?projectId=not-a-uuid', undefined, token);
     expect(bad.status).toBe(400);
     expect(bad.body.error).toBe('项目组 ID 无效');
+  });
+
+  it('按权限列出时可按关键词检索标题和正文', async () => {
+    await createText({ title: '登录流程', content: '密码重置步骤', partition: 'shared' });
+    await createText({ title: '别的笔记', content: '无关内容', partition: 'collaborative' });
+    const byTitle = await call('GET', `/api/documents?projectId=${PROJECT}&q=${encodeURIComponent('登录')}`, undefined, token);
+    expect(byTitle.status).toBe(200);
+    expect(byTitle.body.data.map((row: { title: string }) => row.title)).toEqual(['登录流程']);
+    const byBody = await call('GET', `/api/documents?projectId=${PROJECT}&partition=shared&q=${encodeURIComponent('密码重置')}`, undefined, otherToken);
+    expect(byBody.status).toBe(200);
+    expect(byBody.body.data).toHaveLength(1);
+    expect(byBody.body.data[0].title).toBe('登录流程');
+    const outsider = await call('GET', `/api/documents?projectId=${PROJECT}&q=登录`, undefined, outsiderToken);
+    expect(outsider.status).toBe(403);
   });
 
   it('省略父级时仍是原来的文本文档，指定父级后可以放进嵌套文件夹', async () => {
