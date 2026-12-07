@@ -168,8 +168,8 @@ function DocumentDetail({ document, connection, onClose, onChanged }: DocumentDe
                   void fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
                     setDownloadPercent(transferPercent(progress));
                   }, { size: typeof document.size === 'number' ? document.size : undefined })
-                    .then((blob) => saveBlob(blob, document.fileName || document.title || 'file'))
-                    .catch((err) => setError(getApiErrorMessage(err, '下载失败')))
+                    .then(async (blob) => { await saveBlob(blob, document.fileName || document.title || 'file'); })
+                    .catch((err) => setError(getApiErrorMessage(err, '另存失败')))
                     .finally(() => setDownloading(false));
                 }}
               >

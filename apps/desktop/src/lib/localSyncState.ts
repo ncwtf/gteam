@@ -4,6 +4,7 @@
  * 以便沿用现有 relativePath 以项目组名开头的约定。
  */
 import {
+  formatLocalFsError,
   joinLocalPath,
   moveSyncRoot,
   pathsEqual,
@@ -221,7 +222,7 @@ export async function changeGlobalSyncRoot(
     const { mkdir } = await import('@tauri-apps/plugin-fs');
     await mkdir(target, { recursive: true });
   } catch (error) {
-    throw new Error(error instanceof Error ? `无法使用该目录：${error.message}` : '无法使用该目录');
+    throw new Error(formatLocalFsError(error, target, '创建'));
   }
 
   const enabled = projects.filter((project) => state.enabledProjectIds.includes(project.id));
@@ -296,7 +297,7 @@ export async function setProjectSyncEnabled(
         const { mkdir } = await import('@tauri-apps/plugin-fs');
         await mkdir(projectPath, { recursive: true });
       } catch (error) {
-        warning = error instanceof Error ? error.message : '创建同步目录失败';
+        warning = formatLocalFsError(error, projectPath, '创建');
       }
       const legacy = next.legacyRoots[projectId];
       if (legacy) {

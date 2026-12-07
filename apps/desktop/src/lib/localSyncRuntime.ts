@@ -5,6 +5,7 @@
 import axios from 'axios';
 import type { ProjectFolder, Requirement, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
+import { formatLocalFsError } from './localSyncUi';
 import {
   fetchDocumentBytes,
   type LibraryParent,
@@ -364,7 +365,7 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
   try {
     await fs.mkdir(request.root, { recursive: true });
   } catch (error) {
-    throw new Error(error instanceof Error ? `无法写入同步目录：${error.message}` : '无法写入同步目录');
+    throw new Error(formatLocalFsError(error, request.root, '创建'));
   }
   const projectRel = request.projectName;
   if (!(await fs.exists(localPathFor(request.root, projectRel)))) {

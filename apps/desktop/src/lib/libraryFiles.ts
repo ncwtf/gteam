@@ -434,11 +434,60 @@ export async function fetchDocumentBytes(
   }
 }
 
-export function saveBlob(blob: Blob, filename: string) {
+function browserDownloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename || 'file';
   link.click();
   URL.revokeObjectURL(url);
+}
+
+/** 另存为：桌面端弹出保存对话框并写入；非 Tauri 环境回退到浏览器下载。 */
+export async function saveBlob(blob: Blob, filename: string): Promise<void> {
+  const name = filename || 'file';
+  try {
+    const { save } = await import('@tauri-apps/plugin-dialog');
+    const { writeFile, mkdir } = await import('@tauri-apps/plugin-fs');
+    const target = await save({
+      defaultPath: name,
+      title: '另存为'
+    });
+    if (!target) return;
+    const parent = target.replace(/[\\/][^\\/]+$/, '');
+    if (parent && parent !== target) {
+      try {
+        await mkdir(parent, { recursive: true });
+      } catch {
+        // 父目录已存在或无权限时，交给 writeFile 报错。
+      }
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    await writeFile(target, bytes);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err || '');
+    const lower = message.toLowerCase();
+    // 非 Tauri / 插件不可用时回退；真正的权限错误要抛出去。
+    if (
+      lower.includes('scope') ||
+      lower.includes('not allowed') ||
+      lower.includes('forbidden') ||
+      lower.includes('denied') ||
+      lower.includes('permission')
+    ) {
+      throw new Error(
+        `没有权限保存到所选位置。请换一个有写权限的目录（支持 D: 等盘符），或检查应用文件访问权限。原错误：${message}`
+      );
+    }
+    if (lower.includes('plugin') || lower.includes('not available') || lower.includes('webview')) {
+      browserDownloadBlob(blob, name);
+      return;
+    }
+    // dialog 取消以外的失败：再试浏览器下载一次，仍失败则抛出
+    try {
+      browserDownloadBlob(blob, name);
+    } catch {
+      throw new Error(message || '另存失败');
+    }
+  }
 }

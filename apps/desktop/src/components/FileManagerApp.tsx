@@ -22,7 +22,6 @@ import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../l
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
 import {
   localFolderToOpen,
-  localPathExists,
   openLocalFolder,
   relativeSyncSegments,
   type SyncLocationKind
@@ -1302,7 +1301,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         } catch (error) {
           console.warn('项目组同步失败', project.id, error);
           if (!cancelled) {
-            setError(error instanceof Error ? `同步失败：${error.message}` : '同步失败');
+            const raw = error instanceof Error ? error.message : '同步失败';
+            const lower = raw.toLowerCase();
+            if (lower.includes('network') || lower.includes('econn') || lower.includes('timeout') || lower.includes('503') || lower.includes('502') || lower.includes('401') || lower.includes('令牌')) {
+              setError(`同步失败（网络或登录）：${raw}`);
+            } else if (lower.includes('权限') || lower.includes('scope') || lower.includes('not allowed')) {
+              setError(`同步失败（本地目录权限）：${raw}`);
+            } else {
+              setError(`同步失败：${raw}`);
+            }
           }
         }
       }
@@ -1372,10 +1379,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
     try {
       const folderPath = localFolderToOpen(root, segments, !!(file && itemIsFileForSync(file)));
-      if (!(await localPathExists(folderPath))) {
-        setError('本地还没有这个文件夹，请确认已同步或路径是否正确');
-        return;
-      }
+      // 目录不存在时先按规则创建（含团队名/项目组），再打开；不要只报失败。
       await openLocalFolder(folderPath);
     } catch (err) {
       setError(err instanceof Error ? err.message : '打开本地文件夹失败');

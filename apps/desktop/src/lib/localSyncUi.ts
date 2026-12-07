@@ -180,13 +180,54 @@ export async function setProjectSyncRoot(projectId: string, path: string | null)
   return roots;
 }
 
+/** 把 Tauri FS/shell 错误说成人能看懂的权限/路径问题。 */
+export function formatLocalFsError(err: unknown, path: string, action: '创建' | '写入' | '读取' | '打开' = '写入'): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const text = raw.toLowerCase();
+  if (
+    text.includes('scope') ||
+    text.includes('not allowed') ||
+    text.includes('forbidden') ||
+    text.includes('denied') ||
+    text.includes('permission') ||
+    text.includes('os error 5')
+  ) {
+    return `没有权限${action}「${path}」。请确认应用有权访问该盘符/目录（例如 D:\\DATA\\gteam），或换到有写权限的位置。`;
+  }
+  if (
+    text.includes('not found') ||
+    text.includes('no such file') ||
+    text.includes('os error 2') ||
+    text.includes('enoent')
+  ) {
+    return `找不到路径「${path}」，请检查目录是否存在。`;
+  }
+  if (raw.trim()) return `${action}「${path}」失败：${raw}`;
+  return `${action}本地目录失败`;
+}
+
 export async function localPathExists(path: string): Promise<boolean> {
   if (!path) return false;
   try {
     const { exists } = await import('@tauri-apps/plugin-fs');
     return Boolean(await exists(path));
-  } catch {
+  } catch (err) {
+    // 权限不足时 exists 也会抛错；对外当作「不可用」并让上层用 formatLocalFsError。
+    const message = err instanceof Error ? err.message.toLowerCase() : '';
+    if (message.includes('scope') || message.includes('not allowed') || message.includes('forbidden')) {
+      throw new Error(formatLocalFsError(err, path, '读取'));
+    }
     return false;
+  }
+}
+
+export async function ensureLocalDirectory(path: string): Promise<void> {
+  if (!path?.trim()) throw new Error('未设置本地路径');
+  try {
+    const { mkdir } = await import('@tauri-apps/plugin-fs');
+    await mkdir(path, { recursive: true });
+  } catch (err) {
+    throw new Error(formatLocalFsError(err, path, '创建'));
   }
 }
 
@@ -196,10 +237,16 @@ export async function chooseLocalDirectory(title = '选择本地同步目录'): 
   return typeof selected === 'string' && selected.trim() ? selected : null;
 }
 
+/** 打开本地文件夹；若目录还不存在，先按路径递归创建再建。 */
 export async function openLocalFolder(path: string): Promise<void> {
   if (!path) throw new Error('未设置本地路径');
-  const { open } = await import('@tauri-apps/plugin-shell');
-  await open(path);
+  await ensureLocalDirectory(path);
+  try {
+    const { open } = await import('@tauri-apps/plugin-shell');
+    await open(path);
+  } catch (err) {
+    throw new Error(formatLocalFsError(err, path, '打开'));
+  }
 }
 
 

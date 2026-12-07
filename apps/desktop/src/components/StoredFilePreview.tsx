@@ -82,7 +82,7 @@ export function StoredFilePreview({
       const blob = await fetchDocumentBytes(connection, document.id, 'attachment', (progress) => {
         setSavePercent(transferPercent(progress));
       }, { size: typeof document.size === 'number' ? document.size : undefined });
-      saveBlob(blob, document.fileName || document.title || 'file');
+      await saveBlob(blob, document.fileName || document.title || 'file');
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载失败');
     } finally {

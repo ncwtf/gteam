@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { parsePreviewHash, readPreviewPayload, type PreviewPayload } from '../lib/previewWindow';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { restoreConnection } from '../lib/session';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
-import { useStore } from '../store';
+import { legacyTokenSnapshot, useStore } from '../store';
 import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
@@ -45,11 +46,61 @@ function PreviewWindowApp() {
   const payload = previewId ? readPreviewPayload(previewId) : null;
   const connections = useStore((state) => state.connections);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
+  const [tokenReady, setTokenReady] = useState(false);
+  const [tokenMissing, setTokenMissing] = useState(false);
 
   useEffect(() => {
     if (useStore.persist.hasHydrated()) setHydrated(true);
     return useStore.persist.onFinishHydration(() => setHydrated(true));
   }, []);
+
+  // 主窗口把 token 放在系统密钥链里，persist 里是空的。新窗口必须自己恢复令牌，
+  // 否则 StoredFilePreview 请求会变成「未提供认证令牌」。
+  useEffect(() => {
+    if (!hydrated || !payload?.connectionId || !payload.documentId) {
+      setTokenReady(false);
+      setTokenMissing(false);
+      return;
+    }
+    let cancelled = false;
+    const connection = useStore.getState().connections.find((item) => item.id === payload.connectionId);
+    if (!connection) {
+      setTokenReady(false);
+      setTokenMissing(true);
+      return;
+    }
+    if (connection.token) {
+      setTokenReady(true);
+      setTokenMissing(false);
+      return;
+    }
+    setTokenReady(false);
+    setTokenMissing(false);
+    restoreConnection(connection, legacyTokenSnapshot)
+      .then((restored) => {
+        if (cancelled) return;
+        if (restored.status === 'ready' && restored.token) {
+          useStore.getState().updateConnection(connection.id, {
+            token: restored.token,
+            ...(restored.email ? { email: restored.email } : {})
+          });
+          useStore.getState().setTokenRestore(connection.id, 'ready');
+          setTokenReady(true);
+          setTokenMissing(false);
+          return;
+        }
+        setTokenMissing(true);
+        setTokenReady(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setTokenMissing(true);
+        setTokenReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, payload?.connectionId, payload?.documentId, connections]);
 
   const title = payload?.title || '预览';
   useEffect(() => {
@@ -65,9 +116,17 @@ function PreviewWindowApp() {
     : undefined;
 
   if (payload.documentId) {
-    if (!hydrated) return <div className="preview-window-page"><div className="loading">正在恢复登录状态...</div></div>;
+    if (!hydrated) {
+      return <div className="preview-window-page"><div className="loading">正在恢复登录状态...</div></div>;
+    }
     if (!connection) {
       return <div className="preview-window-page"><div className="preview-placeholder">找不到对应的团队连接，请重新登录后再打开预览。</div></div>;
+    }
+    if (tokenMissing && !connection.token) {
+      return <div className="preview-window-page"><div className="preview-placeholder">新窗口未能读取登录令牌，请在主窗口确认已登录后重试。</div></div>;
+    }
+    if (!connection.token || !tokenReady) {
+      return <div className="preview-window-page"><div className="loading">正在读取登录令牌...</div></div>;
     }
     return (
       <div className="preview-window-page">
