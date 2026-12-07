@@ -68,7 +68,18 @@ import { isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
+import ShareLinkDialog from './ShareLinkDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
+import { TEST_FEEDBACK_LABEL } from '../lib/testFeedback';
+import {
+  ARCHIVE_API_MISSING_MESSAGE,
+  archivedProjectLabel,
+  isArchiveApiMissing,
+  isProjectArchived,
+  projectArchivedAt,
+  setProjectArchived,
+  sortArchivedProjects
+} from '../lib/projectArchive';
 import DocumentPreview from './DocumentPreview';
 import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
@@ -351,6 +362,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     return saved ? parseInt(saved, 10) : 400;
   });
   const [resizing, setResizing] = useState<'tree' | 'preview' | null>(null);
+  const [shareDialog, setShareDialog] = useState<{ targetType: 'document' | 'folder'; targetId: string; name: string } | null>(null);
 
   // 项目列表变化时重建树，但保留已展开节点和已加载的子树。
   // projects 必须是稳定引用（useMemo）；若每次 render 都是新数组，这里会反复把树折回去。
@@ -363,13 +375,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           return {
             ...existing,
             id: `project-${project.id}`,
-            label: project.name,
+            label: projectArchivedAt(project) ? archivedProjectLabel(project.name, projectArchivedAt(project)!) : project.name,
             projectName: project.name
           };
         }
         return {
           id: `project-${project.id}`,
-          label: project.name,
+          label: projectArchivedAt(project) ? archivedProjectLabel(project.name, projectArchivedAt(project)!) : project.name,
           type: 'project' as const,
           expanded: false,
           children: [],
@@ -842,7 +854,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         return {
           id: `library-${data.id}`,
           name: data.title,
-          kind: isTaskListDocument(data) ? '任务清单' : data.kind === 'file' ? '文件' : '文档',
+          kind: isTaskListDocument(data) ? TEST_FEEDBACK_LABEL : data.kind === 'file' ? '文件' : '文档',
           modified: formatTime(data.updatedAt),
           author: current.author,
           data,
@@ -1193,7 +1205,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         files.push({
           id: `library-${doc.id}`,
           name: doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title,
-          kind: isTaskListDocument(doc) ? '任务清单' : doc.kind === 'file' ? '文件' : '文档',
+          kind: isTaskListDocument(doc) ? TEST_FEEDBACK_LABEL : doc.kind === 'file' ? '文件' : '文档',
           modified: formatTime(doc.updatedAt),
           author: libraryAuthor(doc),
           data: doc,
@@ -1811,7 +1823,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const handleNewTaskList = async (targetLocation?: Location | null) => {
     const location = targetLocation || currentLocation;
     if (!location || !('projectId' in location) || !canCreateTaskList(location)) return;
-    const title = prompt('输入任务清单名称:')?.trim();
+    const title = prompt('输入测试反馈名称:')?.trim();
     if (!title) return;
     try {
       const api = createApiClient(connection);
@@ -1828,7 +1840,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         setSelectedFile({
           id: `library-${created.id}`,
           name: created.title,
-          kind: '任务清单',
+          kind: TEST_FEEDBACK_LABEL,
           modified: formatTime(created.updatedAt),
           author: libraryAuthor(created),
           data: created,
@@ -1987,7 +1999,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           disabled: !canCreateTextDocument(contextMenu.location)
         },
         {
-          label: '新建任务清单',
+          label: '新建测试反馈',
           onClick: () => {
             const loc = contextMenu.location;
             setContextMenu(null);
@@ -2019,6 +2031,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         disabled: !syncState.enabledProjectIds.includes(treeProjectId)
       });
       if (node.type === 'project') {
+        const project = projects.find((item) => item.id === node.projectId);
+        const archived = isProjectArchived(project);
+        items.push({
+          label: archived ? '取消归档' : '归档',
+          onClick: () => {
+            setContextMenu(null);
+            void handleArchiveProject(node.projectId, !archived);
+          }
+        });
         items.push({
           label: '迁移到其他空间',
           onClick: () => {
@@ -2038,6 +2059,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       }
       if (node.type === 'folder' && node.id.startsWith('folder-') && node.folderData) {
         const folder = node.folderData;
+        items.push({
+          label: '生成分享链接',
+          onClick: () => {
+            setContextMenu(null);
+            setShareDialog({ targetType: 'folder', targetId: folder.id, name: folder.name });
+          }
+        });
         items.push({
           label: '删除',
           onClick: () => {
@@ -2082,7 +2110,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             disabled: !canCreateTextDocument(contextMenu.location)
           },
           {
-            label: '新建任务清单',
+            label: '新建测试反馈',
             onClick: () => {
               const loc = contextMenu.location;
               setContextMenu(null);
@@ -2108,6 +2136,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           },
           disabled: !(contextMenu.location && 'projectId' in contextMenu.location && syncState.enabledProjectIds.includes(contextMenu.location.projectId))
         });
+
+        if (isUserFolder) {
+          const folder = item.data as ProjectFolder;
+          menuItems.push({
+            label: '生成分享链接',
+            onClick: () => {
+              setContextMenu(null);
+              setShareDialog({ targetType: 'folder', targetId: folder.id, name: folder.name });
+            }
+          });
+        }
 
         const folderBatch = selectedIds.includes(item.id) ? selectedFiles : [item];
         if (folderBatch.filter(isDeletableFile).length > 1) {
@@ -2185,6 +2224,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           },
           disabled: batch.length > 1
         }] : []),
+        ...(item.itemType === 'library' && (item.data as Document)?.id ? [{
+          label: '生成分享链接',
+          onClick: () => {
+            setContextMenu(null);
+            setShareDialog({ targetType: 'document' as const, targetId: (item.data as Document).id, name: item.name });
+          }
+        }] : []),
         ...(downloadCount ? [{
           label: downloadCount > 1 ? `下载所选（${downloadCount}）` : '下载',
           onClick: () => {
@@ -2215,7 +2261,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         disabled: !canCreateTextDocument(contextMenu.location)
       },
       {
-        label: '新建任务清单',
+        label: '新建测试反馈',
         onClick: () => {
           const loc = contextMenu.location;
           setContextMenu(null);
@@ -2634,6 +2680,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
+  const handleArchiveProject = async (projectId: string, archived: boolean) => {
+    setError('');
+    try {
+      const api = createApiClient(connection);
+      await setProjectArchived(api, projectId, archived);
+      await reloadProjects(connection);
+    } catch (err) {
+      setError(isArchiveApiMissing(err) ? ARCHIVE_API_MISSING_MESSAGE : getApiErrorMessage(err, archived ? '归档失败' : '取消归档失败'));
+    }
+  };
+
     const patchTransfer = (id: string, patch: Partial<(typeof transfers)[number]>) => {
     setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   };
@@ -2942,7 +2999,28 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     </button>
                   </div>
                 ) : (
-                  treeNodes.map(node => renderTreeNode(node))
+                  (() => {
+                    const activeNodes = treeNodes.filter((node) => !isProjectArchived(projects.find((item) => item.id === node.projectId)));
+                    const archivedNodes = sortArchivedProjects(
+                      treeNodes
+                        .map((node) => {
+                          const project = projects.find((item) => item.id === node.projectId);
+                          return project && isProjectArchived(project) ? { node, archivedAt: project.archivedAt } : null;
+                        })
+                        .filter((item): item is { node: TreeNode; archivedAt: Date | string | null } => item != null)
+                    ).map((item) => item.node);
+                    return (
+                      <>
+                        {activeNodes.map((node) => renderTreeNode(node))}
+                        {archivedNodes.length > 0 && (
+                          <>
+                            <div className="tree-section-label">已归档</div>
+                            {archivedNodes.map((node) => renderTreeNode(node))}
+                          </>
+                        )}
+                      </>
+                    );
+                  })()
                 )}
               </div>
             </div>
@@ -3193,6 +3271,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             <TaskListView
               connection={connection}
               document={selectedFile.data as Document}
+              projectId={'projectId' in currentLocation ? currentLocation.projectId : undefined}
+              parent={libraryParentOf(currentLocation)}
               onSaved={(saved) => { void refreshSavedLibraryText(saved); }}
             />
           ) : selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
@@ -3221,6 +3301,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         )}
       </div>
 
+      {shareDialog && (
+        <ShareLinkDialog
+          connection={connection}
+          targetType={shareDialog.targetType}
+          targetId={shareDialog.targetId}
+          name={shareDialog.name}
+          onClose={() => setShareDialog(null)}
+        />
+      )}
       {contextMenu && (
         <ContextMenu
           x={contextMenu.x}

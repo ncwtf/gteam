@@ -47,7 +47,8 @@ export function normalizeProject(raw: any): Project {
     gitRepoUrl: raw?.gitRepoUrl ?? raw?.git_repo_url ?? undefined,
     linkedProjectIds: raw?.linkedProjectIds ?? raw?.linked_project_ids ?? undefined,
     createdAt: raw?.createdAt ?? raw?.created_at,
-    updatedAt: raw?.updatedAt ?? raw?.updated_at
+    updatedAt: raw?.updatedAt ?? raw?.updated_at,
+    archivedAt: raw?.archivedAt ?? raw?.archived_at ?? null
   };
 }
 

@@ -2011,3 +2011,86 @@ body {
   border-bottom: 1px solid var(--border-color);
 }
 
+
+
+.task-list-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  padding: 0 12px 8px;
+}
+
+.task-list-fields label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.task-list-fields select,
+.task-list-tags input {
+  font-size: 12px;
+  padding: 2px 6px;
+}
+
+.task-list-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  flex: 1;
+}
+
+.task-list-tag {
+  border: none;
+  background: var(--bg-tertiary, #eee);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.task-list-image {
+  max-width: 100%;
+  max-height: 240px;
+  display: block;
+  margin: 8px 0;
+  border-radius: 4px;
+}
+
+.task-list-text {
+  margin: 4px 0;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.tree-section-label {
+  padding: 8px 12px 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.share-link-dialog {
+  margin: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 6px;
+  background: var(--bg-secondary, #fafafa);
+}
+
+.share-link-dialog-title,
+.share-link-dialog-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.share-link-dialog-title span {
+  flex: 1;
+  font-size: 13px;
+  color: var(--text-secondary);
+}

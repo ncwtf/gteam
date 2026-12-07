@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import type { Document, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
+import { fetchDocumentBytes, type LibraryParent, uploadLibraryFile } from '../lib/libraryFiles';
 import {
   createTaskListShare,
   isTaskListApiMissing,
   saveTaskListDocument,
+  saveTaskListMetadata,
   TASK_LIST_API_MISSING_MESSAGE,
   type TaskListShare
 } from '../lib/taskListApi';
@@ -18,10 +20,27 @@ import {
   type TaskListSection
 } from '../lib/taskListMarkdown';
 import { documentContent } from '../lib/taskListDocument';
+import {
+  DEFAULT_TEST_FEEDBACK_MARKDOWN,
+  documentIdFromImageSrc,
+  documentImageMarkdown,
+  parseMarkdownImageLine,
+  TEST_FEEDBACK_LABEL,
+  TEST_FEEDBACK_STATUSES,
+  TEST_FEEDBACK_URGENCIES,
+  testFeedbackMetadataPatch,
+  testFeedbackStatus,
+  testFeedbackTags,
+  testFeedbackUrgency,
+  type TestFeedbackStatus,
+  type TestFeedbackUrgency
+} from '../lib/testFeedback';
 
 interface TaskListViewProps {
   connection: TeamConnection;
   document: Document;
+  projectId?: string;
+  parent?: LibraryParent | null;
   onSaved?: (saved: unknown) => void;
 }
 
@@ -32,24 +51,89 @@ const SHARE_TTL_OPTIONS = [
 ];
 
 function openedTaskListMarkdown(doc: Document): { markdown: string; dirty: boolean } {
-  const raw = documentContent(doc);
+  const raw = documentContent(doc) || DEFAULT_TEST_FEEDBACK_MARKDOWN;
   const markdown = sortTaskListByHeading(raw);
   return { markdown, dirty: markdown !== raw };
 }
 
-function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
+function sectionRange(section: TaskListSection, sections: TaskListSection[], lineCount: number): { from: number; to: number } {
+  const starts = sections
+    .filter((item) => item.heading != null)
+    .map((item) => item.startLine)
+    .sort((a, b) => a - b);
+  const next = starts.find((start) => start > section.startLine);
+  return { from: section.startLine, to: next ?? lineCount };
+}
+
+function insertAtCursor(textarea: HTMLTextAreaElement, current: string, insert: string): string {
+  const start = textarea.selectionStart ?? current.length;
+  const end = textarea.selectionEnd ?? current.length;
+  const before = current.slice(0, start);
+  const after = current.slice(end);
+  const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+  const suffix = after.startsWith('\n') ? '' : '\n';
+  const next = `${before}${prefix}${insert}${suffix}${after}`;
+  const cursor = (before + prefix + insert + suffix).length;
+  requestAnimationFrame(() => {
+    textarea.focus();
+    textarea.setSelectionRange(cursor, cursor);
+  });
+  return next;
+}
+
+function FeedbackImage({ connection, alt, src }: { connection: TeamConnection; alt: string; src: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let revoked: string | null = null;
+    const documentId = documentIdFromImageSrc(src);
+    if (!documentId) {
+      setUrl(src);
+      return;
+    }
+    let cancelled = false;
+    void fetchDocumentBytes(connection, documentId)
+      .then((blob) => {
+        if (cancelled) return;
+        revoked = URL.createObjectURL(blob);
+        setUrl(revoked);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+      if (revoked) URL.revokeObjectURL(revoked);
+    };
+  }, [connection, src]);
+
+  if (failed) return <p className="task-list-text">{alt || '图片加载失败'}</p>;
+  if (!url) return <p className="task-list-text">图片加载中…</p>;
+  return <img className="task-list-image" src={url} alt={alt || '反馈图片'} />;
+}
+
+function TaskListView({ connection, document, projectId, parent, onSaved }: TaskListViewProps) {
   const [markdown, setMarkdown] = useState(() => openedTaskListMarkdown(document).markdown);
   const [pendingDelete, setPendingDelete] = useState<TaskListSection | null>(null);
   const [expiresInSeconds, setExpiresInSeconds] = useState(SHARE_TTL_OPTIONS[1].seconds);
   const [share, setShare] = useState<TaskListShare | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [status, setStatus] = useState<TestFeedbackStatus>(() => testFeedbackStatus(document.metadata));
+  const [urgency, setUrgency] = useState<TestFeedbackUrgency | ''>(() => testFeedbackUrgency(document.metadata));
+  const [tags, setTags] = useState<string[]>(() => testFeedbackTags(document.metadata));
+  const [tagDraft, setTagDraft] = useState('');
   const saveTimer = useRef<number | null>(null);
   const markdownRef = useRef(markdown);
   const dirtyRef = useRef(openedTaskListMarkdown(document).dirty);
   const onSavedRef = useRef(onSaved);
+  const sourceRef = useRef<HTMLTextAreaElement | null>(null);
+  const metadataRef = useRef(document.metadata);
   markdownRef.current = markdown;
   onSavedRef.current = onSaved;
+  metadataRef.current = document.metadata;
 
   const updateMarkdown = (next: string) => {
     dirtyRef.current = true;
@@ -64,6 +148,10 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
     setPendingDelete(null);
     setShare(null);
     setNotice(null);
+    setStatus(testFeedbackStatus(document.metadata));
+    setUrgency(testFeedbackUrgency(document.metadata));
+    setTags(testFeedbackTags(document.metadata));
+    setTagDraft('');
   }, [document.id]);
 
   useEffect(() => {
@@ -77,7 +165,7 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
           onSavedRef.current?.(saved);
         })
         .catch((error) => {
-          setNotice(getApiErrorMessage(error, '保存任务清单失败'));
+          setNotice(getApiErrorMessage(error, '保存测试反馈失败'));
         });
     }, 400);
     return () => {
@@ -85,7 +173,23 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
     };
   }, [markdown, connection.id, connection.token, document.id]);
 
-  const sections = useMemo(() => sortParsedTaskGroups(parseTaskList(markdown)), [markdown]);
+  const persistMetadata = async (nextStatus: TestFeedbackStatus, nextUrgency: TestFeedbackUrgency | '', nextTags: string[]) => {
+    const api = createApiClient(connection);
+    try {
+      const saved = await saveTaskListMetadata(
+        api,
+        document.id,
+        testFeedbackMetadataPatch(metadataRef.current, { status: nextStatus, urgency: nextUrgency, tags: nextTags })
+      );
+      onSavedRef.current?.(saved);
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '保存测试反馈失败'));
+    }
+  };
+
+  const parsed = useMemo(() => parseTaskList(markdown), [markdown]);
+  const sections = useMemo(() => sortParsedTaskGroups(parsed), [parsed]);
+  const lineCount = useMemo(() => markdown.split(/\r?\n/).length, [markdown]);
 
   const askDeleteGroup = (section: TaskListSection) => {
     if (!section.heading) return;
@@ -104,7 +208,6 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
     const sorted = sortTaskListByHeading(markdown);
     if (sorted !== markdown) updateMarkdown(sorted);
   };
-
 
   const handleShare = async () => {
     setSharing(true);
@@ -136,12 +239,52 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
     }
   };
 
+  const handlePaste = async (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!projectId || !parent) return;
+    const files = Array.from(event.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
+    if (files.length === 0) return;
+    event.preventDefault();
+    setUploading(true);
+    setNotice(null);
+    const textarea = event.currentTarget;
+    try {
+      const inserted: string[] = [];
+      for (const file of files) {
+        const uploaded = await uploadLibraryFile(connection, file, projectId, parent);
+        inserted.push(documentImageMarkdown(file.name || uploaded.fileName || uploaded.title || '图片', uploaded.id));
+      }
+      updateMarkdown(insertAtCursor(textarea, markdownRef.current, inserted.join('\n')));
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '粘贴图片失败'));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const addTag = () => {
+    const next = tagDraft.trim();
+    if (!next || tags.includes(next)) {
+      setTagDraft('');
+      return;
+    }
+    const nextTags = [...tags, next];
+    setTags(nextTags);
+    setTagDraft('');
+    void persistMetadata(status, urgency, nextTags);
+  };
+
+  const removeTag = (tag: string) => {
+    const nextTags = tags.filter((item) => item !== tag);
+    setTags(nextTags);
+    void persistMetadata(status, urgency, nextTags);
+  };
+
   return (
     <div className="task-list-view">
       <div className="task-list-toolbar">
         <div className="task-list-title">
-          <h2>{document.title || '任务清单'}</h2>
-          <p>用标题分组，任务写成 <code>* [ ]</code> 或 <code>- [x]</code>。这份清单保存在当前目录。</p>
+          <h2>{document.title || TEST_FEEDBACK_LABEL}</h2>
+          <p>写问题、粘贴图片，也可以用标题分组和 <code>* [ ]</code>。这份反馈保存在当前目录。</p>
         </div>
         <div className="task-list-share">
           <select
@@ -163,6 +306,60 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
           )}
         </div>
       </div>
+      <div className="task-list-fields">
+        <label>
+          状态
+          <select
+            value={status}
+            onChange={(event) => {
+              const next = event.target.value as TestFeedbackStatus;
+              setStatus(next);
+              void persistMetadata(next, urgency, tags);
+            }}
+            aria-label="测试反馈状态"
+          >
+            {TEST_FEEDBACK_STATUSES.map((option) => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          紧急程度
+          <select
+            value={urgency}
+            onChange={(event) => {
+              const next = event.target.value as TestFeedbackUrgency | '';
+              setUrgency(next);
+              void persistMetadata(status, next, tags);
+            }}
+            aria-label="紧急程度"
+          >
+            {TEST_FEEDBACK_URGENCIES.map((option) => (
+              <option key={option.value || 'none'} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <div className="task-list-tags">
+          {tags.map((tag) => (
+            <button key={tag} type="button" className="task-list-tag" onClick={() => removeTag(tag)} title="移除标签">
+              {tag} ×
+            </button>
+          ))}
+          <input
+            value={tagDraft}
+            onChange={(event) => setTagDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                addTag();
+              }
+            }}
+            onBlur={addTag}
+            placeholder="添加标签"
+            aria-label="自定义标签"
+          />
+        </div>
+      </div>
       {share && (
         <div className="task-list-share-url">
           <code>{share.url}</code>
@@ -170,6 +367,7 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
         </div>
       )}
       {notice && <div className="task-list-notice" role="status">{notice}</div>}
+      {uploading && <div className="task-list-notice" role="status">正在上传图片…</div>}
       {pendingDelete?.heading && (
         <div className="task-list-confirm" role="alertdialog" aria-label="是否删除任务组">
           <span>是否删除任务组「{pendingDelete.heading}」？确认后再删除。</span>
@@ -179,40 +377,66 @@ function TaskListView({ connection, document, onSaved }: TaskListViewProps) {
       )}
       <div className="task-list-panes">
         <textarea
+          ref={sourceRef}
           className="task-list-source"
           value={markdown}
           onChange={(event) => updateMarkdown(event.target.value)}
+          onPaste={(event) => void handlePaste(event)}
           onBlur={sortSource}
           spellCheck={false}
-          aria-label="任务清单源码"
+          aria-label="测试反馈源码"
         />
-        <div className="task-list-preview" aria-label="任务清单预览">
-          {sections.map((section, sectionIndex) => (
-            <section key={`${section.heading ?? 'intro'}-${sectionIndex}`}>
-              {section.heading && (
-                <div className={`task-list-heading level-${section.headingLevel}`}>
-                  <span>{section.heading}</span>
-                  <button
-                    type="button"
-                    className="task-list-delete-group"
-                    onClick={() => askDeleteGroup(section)}
-                  >
-                    删除
-                  </button>
-                </div>
-              )}
-              {section.items.map((item) => (
-                <label key={item.line} className={`task-list-item${item.checked ? ' checked' : ''}`}>
-                  <input
-                    type="checkbox"
-                    checked={item.checked}
-                    onChange={() => updateMarkdown(toggleTaskAtLine(markdown, item.line))}
-                  />
-                  <span>{item.text}</span>
-                </label>
-              ))}
-            </section>
-          ))}
+        <div className="task-list-preview" aria-label="测试反馈预览">
+          {sections.map((section, sectionIndex) => {
+            const range = sectionRange(section, parsed, lineCount);
+            const lines = markdown.split(/\r?\n/);
+            const bodyStart = section.heading ? range.from + 1 : range.from;
+            return (
+              <section key={`${section.heading ?? 'intro'}-${sectionIndex}`}>
+                {section.heading && (
+                  <div className={`task-list-heading level-${section.headingLevel}`}>
+                    <span>{section.heading}</span>
+                    <button
+                      type="button"
+                      className="task-list-delete-group"
+                      onClick={() => askDeleteGroup(section)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                )}
+                {lines.slice(bodyStart, range.to).map((line, offset) => {
+                  const lineNumber = bodyStart + offset;
+                  const task = section.items.find((item) => item.line === lineNumber);
+                  if (task) {
+                    return (
+                      <label key={lineNumber} className={`task-list-item${task.checked ? ' checked' : ''}`}>
+                        <input
+                          type="checkbox"
+                          checked={task.checked}
+                          onChange={() => updateMarkdown(toggleTaskAtLine(markdown, task.line))}
+                        />
+                        <span>{task.text}</span>
+                      </label>
+                    );
+                  }
+                  const image = parseMarkdownImageLine(line);
+                  if (image) {
+                    return (
+                      <FeedbackImage
+                        key={lineNumber}
+                        connection={connection}
+                        alt={image.alt}
+                        src={image.src}
+                      />
+                    );
+                  }
+                  if (!line.trim()) return null;
+                  return <p key={lineNumber} className="task-list-text">{line}</p>;
+                })}
+              </section>
+            );
+          })}
         </div>
       </div>
     </div>

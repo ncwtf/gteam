@@ -8,7 +8,13 @@ export type TaskListShare = {
 
 export async function saveTaskListDocument(api: AxiosInstance, documentId: string, markdown: string): Promise<unknown> {
   const response = await api.put(`/api/documents/${documentId}`, { content: markdown });
-  if (response.data?.success === false) throw new Error(response.data.error || '保存任务清单失败');
+  if (response.data?.success === false) throw new Error(response.data.error || '保存测试反馈失败');
+  return response.data?.data;
+}
+
+export async function saveTaskListMetadata(api: AxiosInstance, documentId: string, metadata: Record<string, unknown>): Promise<unknown> {
+  const response = await api.put(`/api/documents/${documentId}`, { metadata });
+  if (response.data?.success === false) throw new Error(response.data.error || '保存测试反馈失败');
   return response.data?.data;
 }
 

@@ -93,18 +93,18 @@ test('任务清单可在项目组、全局文档、需求、阶段和文件夹�
   assert.equal(canCreateTaskList({ type: 'project' }), true);
   assert.equal(canCreateTaskList({ type: 'settings' }), false);
   assert.equal(isTaskListDocument({ metadata: { taskList: true } }), true);
+  assert.equal(isTaskListDocument({ metadata: { testFeedback: true } }), true);
   assert.equal(isTaskListDocument({ metadata: {} }), false);
   const payload = taskListCreatePayload('p1', '本周任务', { type: 'project' }, 'collaborative');
   assert.equal(payload?.parentType, 'project');
-  assert.deepEqual(payload?.metadata, { taskList: true });
-  assert.equal(payload?.content, DEFAULT_TASK_LIST_MARKDOWN);
-  assert.ok(DEFAULT_TASK_LIST_MARKDOWN.includes('## 待办'));
+  assert.deepEqual(payload?.metadata, { taskList: true, testFeedback: true, status: 'pending' });
+  assert.match(String(payload?.content), /问题描述/);
 });
 
 test('文件页在当前目录新建任务清单，不再从树空白处打开个人总清单', () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const src = readFileSync(path.join(here, '../src/components/FileManagerApp.tsx'), 'utf8');
-  assert.match(src, /新建任务清单/);
+  assert.match(src, /新建测试反馈/);
   assert.match(src, /handleNewTaskList/);
   assert.match(src, /taskListCreatePayload/);
   assert.match(src, /api\.post\('\/api\/documents'/);
@@ -118,6 +118,8 @@ test('任务清单按文档保存和分享，不走个人 \/me 接口', () => {
   const view = readFileSync(path.join(here, '../src/components/TaskListView.tsx'), 'utf8');
   const api = readFileSync(path.join(here, '../src/lib/taskListApi.ts'), 'utf8');
   assert.match(view, /saveTaskListDocument/);
+  assert.match(view, /saveTaskListMetadata/);
+  assert.match(view, /handlePaste/);
   assert.match(view, /createTaskListShare\(api, document\.id/);
   assert.match(api, /\/api\/documents\/\$\{documentId\}/);
   assert.match(api, /\/api\/task-lists\/\$\{documentId\}\/shares/);

@@ -1,14 +1,15 @@
 import type { Document } from '@gteam/shared';
-import { DEFAULT_TASK_LIST_MARKDOWN } from './taskListMarkdown';
+import { DEFAULT_TEST_FEEDBACK_MARKDOWN, isTestFeedbackDocument } from './testFeedback';
 
-export const TASK_LIST_METADATA = { taskList: true as const };
+export { isTestFeedbackDocument };
 
-export function isTaskListDocument(doc: { metadata?: { taskList?: unknown } | null } | null | undefined): boolean {
-  return doc?.metadata?.taskList === true;
-}
+/** 兼容旧名称：目录里的测试反馈（含旧任务清单）。 */
+export const isTaskListDocument = isTestFeedbackDocument;
 
-export function taskListKindLabel(doc: { metadata?: { taskList?: unknown } | null }): '任务清单' | '文档' | '文件' {
-  return isTaskListDocument(doc) ? '任务清单' : '文档';
+export const TASK_LIST_METADATA = { taskList: true, testFeedback: true, status: 'pending' as const };
+
+export function taskListKindLabel(): '测试反馈' {
+  return '测试反馈';
 }
 
 export type TaskListParentLocation = {
@@ -18,7 +19,7 @@ export type TaskListParentLocation = {
   stageName?: string;
 };
 
-/** 任务清单可以建在项目组、全局文档、需求、阶段和普通文件夹下。 */
+/** 测试反馈可以建在项目组、全局文档、需求、阶段和普通文件夹下。 */
 export function taskListParentFields(location: TaskListParentLocation | null): {
   parentType: string;
   parentId?: string | null;
@@ -54,7 +55,7 @@ export function taskListCreatePayload(
   return {
     projectId,
     title,
-    content: DEFAULT_TASK_LIST_MARKDOWN,
+    content: DEFAULT_TEST_FEEDBACK_MARKDOWN,
     partition,
     metadata: TASK_LIST_METADATA,
     ...parent
@@ -62,5 +63,5 @@ export function taskListCreatePayload(
 }
 
 export function documentContent(doc: Pick<Document, 'content'> | null | undefined): string {
-  return doc?.content && doc.content.length > 0 ? doc.content : DEFAULT_TASK_LIST_MARKDOWN;
+  return doc?.content && doc.content.length > 0 ? doc.content : DEFAULT_TEST_FEEDBACK_MARKDOWN;
 }

@@ -88,6 +88,8 @@ export interface Project {
   linkedProjectIds?: string[];
   createdAt: Date;
   updatedAt: Date;
+  /** 归档时间。有值表示项目组已归档，界面按时间排序并以年月日为名称前缀。 */
+  archivedAt?: Date | string | null;
 }
 
 /**
@@ -158,8 +160,11 @@ export interface DocumentMetadata {
   tags?: string[];
   relatedRequirementId?: string;
   relatedBranch?: string;
-  /** 目录里的任务清单，用 Typora 式编辑，不是登录用户的那一份总清单。 */
+  /** 目录里的测试反馈（旧数据可能只标了 taskList）。 */
   taskList?: boolean;
+  testFeedback?: boolean;
+  status?: 'pending' | 'fixed' | 'retest_passed' | 'retest_failed';
+  urgency?: 'low' | 'medium' | 'high' | 'urgent';
 }
 
 export interface Document {
