@@ -111,6 +111,9 @@ async function interpret(sql: string, params: any[] = []) {
     });
     if (!member) return { rows: [] };
     const user = db.users.find((item) => item.id === member.user_id)!;
+    if (text.includes('SELECT u.id, u.email, u.name')) {
+      return { rows: [{ id: user.id, email: user.email, name: user.name }] };
+    }
     if (text.includes('SELECT u.id')) return { rows: [{ id: user.id }] };
     return { rows: [{ user_id: member.user_id, role: member.role, is_admin: member.is_admin, name: user.name, kind: user.kind }] };
   }
@@ -119,7 +122,15 @@ async function interpret(sql: string, params: any[] = []) {
     const member = db.members.find((row) => row.team_id === params[0] && row.user_id === params[1]);
     const user = db.users.find((item) => item.id === params[1]);
     if (!member || user?.kind !== 'agent') return { rows: [] };
+    if (text.includes('u.email')) {
+      return { rows: [{ id: user.id, email: user.email, name: user.name }] };
+    }
     return { rows: [{ id: user.id }] };
+  }
+
+  if (text.startsWith('SELECT id, kind FROM users WHERE id')) {
+    const user = db.users.find((row) => row.id === params[0]);
+    return { rows: user ? [{ id: user.id, kind: user.kind }] : [] };
   }
 
   if (text.includes('FROM team_members tm') && text.includes('JOIN users u') && text.includes('tm.team_id = $1')) {
@@ -432,6 +443,53 @@ describe('AI 成员与代理动态', () => {
     const sessions = await request('GET', '/api/mcp/sessions', undefined, token);
     expect(sessions.status).toBe(200);
     expect(sessions.body.data[0].id).toBe(SESSION);
+  });
+
+  it('人类成员可为已登记 AI 签发令牌，AI 与外人不能', async () => {
+    const minted = await request('POST', '/api/agents/token', { name: 'Hunter 的 AI', teamId: TEAM }, token);
+    expect(minted.status).toBe(200);
+    expect(minted.body.data.agentId).toBe(AGENT);
+    expect(minted.body.data.name).toBe('Hunter 的 AI');
+    expect(typeof minted.body.data.token).toBe('string');
+    expect(minted.body.data.token.length).toBeGreaterThan(20);
+    expect(minted.body.data.expiresIn).toBeTruthy();
+
+    const payload = jwt.verify(minted.body.data.token, 'dev-secret-change-in-production') as {
+      userId: string;
+      kind?: string;
+      issuedBy?: string;
+    };
+    expect(payload.userId).toBe(AGENT);
+    expect(payload.kind).toBe('agent');
+    expect(payload.issuedBy).toBe(USER);
+
+    const byMember = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, memberToken);
+    expect(byMember.status).toBe(200);
+    expect(byMember.body.data.agentId).toBe(AGENT);
+
+    const asAgent = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, agentToken);
+    expect(asAgent.status).toBe(403);
+    expect(asAgent.body.error).toContain('人类');
+
+    const outsider = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, outsiderToken);
+    expect(outsider.status).toBe(403);
+
+    const missing = await request('POST', '/api/agents/token', { name: '不存在', teamId: TEAM }, token);
+    expect(missing.status).toBe(404);
+  });
+
+  it('签发的 AI 令牌可以上报自己的动态', async () => {
+    const minted = await request('POST', '/api/agents/token', { agentId: AGENT, teamId: TEAM }, token);
+    expect(minted.status).toBe(200);
+    const posted = await request('POST', '/api/agents/activity', {
+      teamId: TEAM,
+      projectId: PROJECT,
+      status: 'running',
+      summary: 'heartbeat'
+    }, minted.body.data.token);
+    expect(posted.status).toBe(200);
+    expect(posted.body.data.agentId).toBe(AGENT);
+    expect(posted.body.data.summary).toBe('heartbeat');
   });
 
   it('创建问题可以直接指定负责人，包括 AI 成员', async () => {

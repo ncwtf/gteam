@@ -22,6 +22,25 @@ export function signUserToken(user: { id: string; email: string }): string {
   );
 }
 
+/** AI 成员令牌：由人类成员签发，禁止密码登录；默认比人类令牌更短。 */
+export const AGENT_JWT_EXPIRES_IN: string = process.env.AGENT_JWT_EXPIRES_IN || '12h';
+
+export function signAgentToken(
+  user: { id: string; email: string },
+  options: { issuedBy: string }
+): string {
+  return jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      kind: 'agent',
+      issuedBy: options.issuedBy
+    },
+    JWT_SECRET,
+    { expiresIn: AGENT_JWT_EXPIRES_IN, jwtid: randomUUID() } as jwt.SignOptions
+  );
+}
+
 function bearerToken(req: any): string | undefined {
   const authHeader = req.headers?.['authorization'];
   return authHeader && String(authHeader).split(' ')[1];

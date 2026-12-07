@@ -35,6 +35,11 @@ import {
   writeDoc as writeDocRequest,
   writeDocTool
 } from './docTools.js';
+import {
+  ensureAgentSession,
+  postAgentHeartbeat,
+  type AgentSessionStore
+} from './agentSession.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -50,6 +55,10 @@ interface TeamConfig {
   serverUrl: string;
   token: string;
   teamName?: string;
+  /** 已登记 AI 成员 ID；与 agentName 二选一，用于签发 AI 令牌并上报动态 */
+  agentId?: string;
+  /** 已登记 AI 成员名称；也可用环境变量 GTEAM_AGENT_NAME */
+  agentName?: string;
 }
 
 interface ServerConfig {
@@ -61,6 +70,7 @@ class GteamMCPServer {
   private server: Server;
   private config: ServerConfig;
   private apiClients: Map<string, AxiosInstance> = new Map();
+  private agentSessions: AgentSessionStore = new Map();
 
   constructor(config: ServerConfig) {
     this.config = config;
@@ -89,6 +99,28 @@ class GteamMCPServer {
     );
 
     this.setupHandlers();
+  }
+
+  /** 为已配置的 AI 成员签发/复用令牌，并上报当前工具心跳。失败不影响工具本身。 */
+  private async pulseAgentActivity(toolName: string, args?: Record<string, unknown>) {
+    try {
+      const teamIdentifier = typeof args?.team === 'string' ? args.team : undefined;
+      const { api, teamConfig } = this.getApiClient(teamIdentifier);
+      const session = await ensureAgentSession(this.agentSessions, api, teamConfig);
+      if (!session) return;
+      const projectId = typeof args?.projectId === 'string' ? args.projectId : undefined;
+      await postAgentHeartbeat(session, teamConfig.serverUrl, {
+        status: 'running',
+        summary: toolName,
+        detail: projectId ? `projectId=${projectId}` : null,
+        projectId
+      });
+      this.agentSessions.set(teamConfig.serverUrl, session);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // 不打印令牌或 Authorization
+      console.error(`代理动态上报失败: ${message.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')}`);
+    }
   }
 
   private getApiClient(teamIdentifier?: string): { api: AxiosInstance; teamConfig: TeamConfig } {
@@ -137,6 +169,9 @@ class GteamMCPServer {
       const { name, arguments: args } = request.params;
 
       try {
+        if (name !== 'list_teams') {
+          await this.pulseAgentActivity(name, args as Record<string, unknown> | undefined);
+        }
         switch (name) {
           case 'list_teams':
             return await this.listTeams();

@@ -91,17 +91,26 @@ export function mergeTeamsWithCredentials<T extends { serverUrl: string; token?:
   });
 }
 
-export function publicTeams<T extends { serverUrl: string; token?: string; teamName?: string; credentialUrl?: string }>(
+export function publicTeams<T extends {
+  serverUrl: string;
+  token?: string;
+  teamName?: string;
+  credentialUrl?: string;
+  agentId?: string;
+  agentName?: string;
+}>(
   teams: T[]
-): Array<{ serverUrl: string; teamName: string; credentialUrl?: string }> {
+): Array<{ serverUrl: string; teamName: string; credentialUrl?: string; agentId?: string; agentName?: string }> {
   return teams.map((team) => {
     const serverUrl = canonicalServerUrl(team.serverUrl);
     const credentialUrl = canonicalServerUrl(team.credentialUrl || '');
-    const row: { serverUrl: string; teamName: string; credentialUrl?: string } = {
+    const row: { serverUrl: string; teamName: string; credentialUrl?: string; agentId?: string; agentName?: string } = {
       serverUrl,
       teamName: String(team.teamName || '')
     };
     if (credentialUrl && credentialUrl !== serverUrl) row.credentialUrl = credentialUrl;
+    if (String(team.agentId || '').trim()) row.agentId = String(team.agentId).trim();
+    if (String(team.agentName || '').trim()) row.agentName = String(team.agentName).trim();
     return row;
   });
 }

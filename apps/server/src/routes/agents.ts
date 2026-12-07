@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { MemberRole } from '@gteam/shared';
 import { query } from '../db';
-import { authenticateToken } from './auth';
+import { AGENT_JWT_EXPIRES_IN, authenticateToken, signAgentToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { listUserTeams, loadTeamAccess, sendAccessError } from '../access';
 import { mapAgentActivity, mapTeamMember } from '../serialize';
@@ -167,6 +167,79 @@ agentsRouter.post('/', async (req, res) => {
   } catch (error) {
     console.error('登记 AI 成员错误:', error);
     res.status(500).json({ success: false, error: '登记 AI 成员失败' });
+  }
+});
+
+agentsRouter.post('/token', async (req, res) => {
+  try {
+    const userId = userIdOf(req);
+    const issuer = await query('SELECT id, kind FROM users WHERE id = $1', [userId]);
+    if (issuer.rows.length === 0) {
+      return res.status(401).json({ success: false, error: '用户不存在' });
+    }
+    const issuerKind = String(issuer.rows[0].kind || 'human').toLowerCase();
+    if (issuerKind === 'agent' || issuerKind === 'ai' || issuerKind === 'bot') {
+      return res.status(403).json({ success: false, error: '只有人类成员可以为 AI 签发令牌' });
+    }
+
+    const name = String(field(req.body, 'name', 'agentName', 'agent_name') ?? '').trim();
+    let agentId = field(req.body, 'agentId', 'agent_id');
+    agentId = agentId == null || String(agentId).trim() === '' ? '' : String(agentId).trim();
+    if (agentId && !isUuid(agentId)) {
+      return res.status(400).json({ success: false, error: 'AI 成员 ID 无效' });
+    }
+    if (!agentId && !name) {
+      return res.status(400).json({ success: false, error: '缺少 AI 成员' });
+    }
+
+    const team = await resolveTeamId(userId, field(req.body, 'teamId', 'team_id'), false);
+    if (!team.ok) return sendAccessError(res, team);
+
+    let agentRow: { id: string; email: string; name: string } | null = null;
+    if (agentId) {
+      const found = await query(
+        `SELECT u.id, u.email, u.name
+         FROM team_members tm
+         JOIN users u ON u.id = tm.user_id
+         WHERE tm.team_id = $1 AND tm.user_id = $2 AND u.kind = 'agent'`,
+        [team.teamId, agentId]
+      );
+      if (found.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '未找到该 AI 成员' });
+      }
+      agentRow = found.rows[0];
+    } else {
+      const found = await query(
+        `SELECT u.id, u.email, u.name
+         FROM team_members tm
+         JOIN users u ON u.id = tm.user_id
+         WHERE tm.team_id = $1 AND u.kind = 'agent' AND lower(u.name) = lower($2)
+         LIMIT 1`,
+        [team.teamId, name]
+      );
+      if (found.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '未找到该 AI 成员' });
+      }
+      agentRow = found.rows[0];
+    }
+
+    const token = signAgentToken(
+      { id: agentRow!.id, email: agentRow!.email },
+      { issuedBy: userId }
+    );
+    res.json({
+      success: true,
+      data: {
+        token,
+        agentId: agentRow!.id,
+        name: agentRow!.name,
+        teamId: team.teamId,
+        expiresIn: AGENT_JWT_EXPIRES_IN
+      }
+    });
+  } catch (error) {
+    console.error('签发 AI 令牌错误:', error);
+    res.status(500).json({ success: false, error: '签发 AI 令牌失败' });
   }
 });
 

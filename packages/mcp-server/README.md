@@ -163,3 +163,15 @@ await mcp.callTool('list_projects', {});
 - Linux: Secret Service API / gnome-keyring
 
 桌面应用用同一套系统凭据库保存令牌。MCP 通过随应用安装的 `gteam-cred` 助手读取这些条目；可在 `mcp.json` 的环境变量里设置 `GTEAM_CRED_HELPER` 指向该助手。WSL 中的 Cursor 使用 Windows 助手的 `/mnt/c/...` 路径。旧配置里若仍带明文 `token`，仍然可用。
+
+## 代理动态（AI 令牌）
+
+密码登录不能给 AI 用。要对准已登记的 AI 成员并让桌面「代理动态」有数据：
+
+1. 管理员先在客户端登记 AI 成员。
+2. 配置 `GTEAM_AGENT_NAME` 或 `GTEAM_AGENT_ID`（也可写在 `GTEAM_TEAMS` 的 `agentName` / `agentId` 字段）。
+3. MCP 用人类令牌调用 `POST /api/agents/token` 换取短时 AI JWT，仅存内存。
+4. 每次工具调用用该 JWT 向 `POST /api/agents/activity` 上报心跳。
+
+令牌不要写入 git、mcp.json 或日志。
+

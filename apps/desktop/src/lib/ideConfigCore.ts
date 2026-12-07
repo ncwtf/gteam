@@ -11,6 +11,9 @@ export interface McpTeam {
   teamName: string;
   /** 令牌在系统凭据库里的备用查找地址，例如 WSL 把 qkk.local 改成 IP 之后的原地址。 */
   credentialUrl?: string;
+  /** 已登记 AI 成员，供 MCP 签发 AI 令牌并上报代理动态（不是密钥）。 */
+  agentId?: string;
+  agentName?: string;
 }
 
 export interface McpLaunch {
@@ -104,15 +107,29 @@ export function teamsForMcp(
   };
 }
 
-export function publicMcpTeams(teams: McpTeam[]): Array<{ serverUrl: string; teamName: string; credentialUrl?: string }> {
+export function publicMcpTeams(teams: McpTeam[]): Array<{
+  serverUrl: string;
+  teamName: string;
+  credentialUrl?: string;
+  agentId?: string;
+  agentName?: string;
+}> {
   return teams.map((team) => {
     const serverUrl = team.serverUrl.replace(/\/+$/, '');
     const credentialUrl = (team.credentialUrl || '').replace(/\/+$/, '');
-    const row: { serverUrl: string; teamName: string; credentialUrl?: string } = {
+    const row: {
+      serverUrl: string;
+      teamName: string;
+      credentialUrl?: string;
+      agentId?: string;
+      agentName?: string;
+    } = {
       serverUrl,
       teamName: team.teamName || '',
     };
     if (credentialUrl && credentialUrl !== serverUrl) row.credentialUrl = credentialUrl;
+    if (team.agentId?.trim()) row.agentId = team.agentId.trim();
+    if (team.agentName?.trim()) row.agentName = team.agentName.trim();
     return row;
   });
 }
