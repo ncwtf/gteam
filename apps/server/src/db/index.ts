@@ -419,6 +419,28 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires_at ON revoked_tokens(expires_at);
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS user_task_lists (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        markdown TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS user_task_list_shares (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_task_list_shares_expires_at
+        ON user_task_list_shares(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_user_task_list_shares_user_id
+        ON user_task_list_shares(user_id);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

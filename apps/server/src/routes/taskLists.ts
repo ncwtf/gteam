@@ -1,0 +1,232 @@
+import crypto from 'crypto';
+import { Router, Request } from 'express';
+import { query } from '../db';
+import { field } from '../http';
+import { toggleTaskAtLine } from '../taskListMarkdown';
+import { authenticateToken } from './auth';
+
+const router = Router();
+
+const MARKDOWN_MAX = 200_000;
+const MAX_SHARE_SECONDS = 7 * 24 * 60 * 60; // 7d
+
+function requestOrigin(req: Request): string {
+  const xfProto = req.get('x-forwarded-proto');
+  const xfHost = req.get('x-forwarded-host');
+  const protocol =
+    (typeof xfProto === 'string' && xfProto.split(',')[0].trim()) || req.protocol || 'http';
+  const host =
+    (typeof xfHost === 'string' && xfHost.split(',')[0].trim()) || req.get('host') || 'localhost';
+  return `${protocol}://${host}`;
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function mintShareToken(): { token: string; tokenHash: string } {
+  const token = crypto.randomBytes(32).toString('base64url');
+  return { token, tokenHash: hashToken(token) };
+}
+
+function asMarkdown(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function validateMarkdown(value: unknown): { ok: true; markdown: string } | { ok: false; error: string } {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'markdown 必须是字符串' };
+  }
+  if (value.length > MARKDOWN_MAX) {
+    return { ok: false, error: `markdown 不能超过 ${MARKDOWN_MAX} 个字符` };
+  }
+  return { ok: true, markdown: value };
+}
+
+function parseExpiresInSeconds(value: unknown): { ok: true; seconds: number } | { ok: false; error: string } {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return { ok: false, error: 'expiresInSeconds 必须是正整数' };
+  }
+  if (value <= 0) {
+    return { ok: false, error: 'expiresInSeconds 必须大于 0' };
+  }
+  if (value > MAX_SHARE_SECONDS) {
+    return { ok: false, error: 'expiresInSeconds 不能超过 7 天' };
+  }
+  return { ok: true, seconds: value };
+}
+
+function isExpired(expiresAt: Date | string): boolean {
+  return new Date(expiresAt).getTime() <= Date.now();
+}
+
+function toIsoZ(date: Date | string): string {
+  return new Date(date).toISOString();
+}
+
+router.get('/me', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) {
+    return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  }
+  try {
+    const result = await query(
+      'SELECT markdown FROM user_task_lists WHERE user_id = $1',
+      [userId]
+    );
+    const row = result.rows[0] as { markdown?: string } | undefined;
+    if (!row) {
+      return res.json({ success: true, data: { markdown: null } });
+    }
+    return res.json({ success: true, data: { markdown: asMarkdown(row.markdown) ?? null } });
+  } catch (error) {
+    console.error('读取个人任务清单失败:', error);
+    return res.status(500).json({ success: false, error: '读取任务清单失败' });
+  }
+});
+
+router.put('/me', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) {
+    return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  }
+  const validated = validateMarkdown(field(req.body, 'markdown'));
+  if (!validated.ok) {
+    return res.status(400).json({ success: false, error: validated.error });
+  }
+  try {
+    await query(
+      `INSERT INTO user_task_lists (user_id, markdown, updated_at)
+       VALUES ($1, $2, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id) DO UPDATE
+       SET markdown = EXCLUDED.markdown, updated_at = CURRENT_TIMESTAMP`,
+      [userId, validated.markdown]
+    );
+    return res.json({ success: true, data: { markdown: validated.markdown } });
+  } catch (error) {
+    console.error('保存个人任务清单失败:', error);
+    return res.status(500).json({ success: false, error: '保存任务清单失败' });
+  }
+});
+
+router.post('/me/shares', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) {
+    return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  }
+  const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds'));
+  if (!ttl.ok) {
+    return res.status(400).json({ success: false, error: ttl.error });
+  }
+  const { token, tokenHash } = mintShareToken();
+  const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+  try {
+    await query(
+      `INSERT INTO user_task_list_shares (user_id, token_hash, expires_at)
+       VALUES ($1, $2, $3)`,
+      [userId, tokenHash, expiresAt.toISOString()]
+    );
+    const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
+    return res.json({
+      success: true,
+      data: {
+        token,
+        url,
+        expiresAt: expiresAt.toISOString()
+      }
+    });
+  } catch (error) {
+    console.error('创建任务清单分享失败:', error);
+    return res.status(500).json({ success: false, error: '创建分享链接失败' });
+  }
+});
+
+async function loadLiveShare(token: string): Promise<
+  | { ok: true; userId: string; expiresAt: Date }
+  | { ok: false; status: number; error: string }
+> {
+  if (!token) {
+    return { ok: false, status: 404, error: '分享不存在' };
+  }
+  const tokenHash = hashToken(token);
+  const result = await query(
+    `SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash = $1`,
+    [tokenHash]
+  );
+  const row = result.rows[0] as { user_id?: string; expires_at?: Date | string } | undefined;
+  if (!row?.user_id || !row.expires_at) {
+    return { ok: false, status: 404, error: '分享不存在' };
+  }
+  if (isExpired(row.expires_at)) {
+    return { ok: false, status: 410, error: '分享已过期' };
+  }
+  return { ok: true, userId: String(row.user_id), expiresAt: new Date(row.expires_at) };
+}
+
+router.get('/shares/:token', async (req, res) => {
+  try {
+    const share = await loadLiveShare(String(req.params.token || ''));
+    if (!share.ok) {
+      return res.status(share.status).json({ success: false, error: share.error });
+    }
+    const list = await query(
+      'SELECT markdown FROM user_task_lists WHERE user_id = $1',
+      [share.userId]
+    );
+    const markdown = asMarkdown(list.rows[0]?.markdown) ?? '';
+    return res.json({
+      success: true,
+      data: {
+        markdown,
+        expiresAt: toIsoZ(share.expiresAt)
+      }
+    });
+  } catch (error) {
+    console.error('读取分享任务清单失败:', error);
+    return res.status(500).json({ success: false, error: '读取分享任务清单失败' });
+  }
+});
+
+router.post('/shares/:token/items', async (req, res) => {
+  try {
+    const share = await loadLiveShare(String(req.params.token || ''));
+    if (!share.ok) {
+      return res.status(share.status).json({ success: false, error: share.error });
+    }
+
+    const lineRaw = field(req.body, 'line');
+    if (typeof lineRaw !== 'number' || !Number.isInteger(lineRaw)) {
+      return res.status(400).json({ success: false, error: 'line 必须是整数' });
+    }
+    const checkedRaw = field(req.body, 'checked');
+    if (checkedRaw !== undefined && typeof checkedRaw !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'checked 必须是布尔值' });
+    }
+    const checked = typeof checkedRaw === 'boolean' ? checkedRaw : undefined;
+
+    const list = await query(
+      'SELECT markdown FROM user_task_lists WHERE user_id = $1',
+      [share.userId]
+    );
+    const current = asMarkdown(list.rows[0]?.markdown) ?? '';
+    const toggled = toggleTaskAtLine(current, lineRaw, checked);
+    if (!toggled.ok) {
+      return res.status(400).json({ success: false, error: toggled.error });
+    }
+
+    await query(
+      `INSERT INTO user_task_lists (user_id, markdown, updated_at)
+       VALUES ($1, $2, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id) DO UPDATE
+       SET markdown = EXCLUDED.markdown, updated_at = CURRENT_TIMESTAMP`,
+      [share.userId, toggled.markdown]
+    );
+
+    return res.json({ success: true, data: { markdown: toggled.markdown } });
+  } catch (error) {
+    console.error('更新分享任务勾选失败:', error);
+    return res.status(500).json({ success: false, error: '更新任务勾选失败' });
+  }
+});
+
+export default router;

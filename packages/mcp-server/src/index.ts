@@ -40,6 +40,12 @@ import {
   postAgentHeartbeat,
   type AgentSessionStore
 } from './agentSession.js';
+import {
+  getSharedTaskList as getSharedTaskListRequest,
+  getSharedTaskListTool,
+  setSharedTaskItem as setSharedTaskItemRequest,
+  setSharedTaskItemTool
+} from './taskListTools.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -169,7 +175,11 @@ class GteamMCPServer {
       const { name, arguments: args } = request.params;
 
       try {
-        if (name !== 'list_teams') {
+        if (
+          name !== 'list_teams' &&
+          name !== 'get_shared_task_list' &&
+          name !== 'set_shared_task_item'
+        ) {
           await this.pulseAgentActivity(name, args as Record<string, unknown> | undefined);
         }
         switch (name) {
@@ -238,7 +248,13 @@ class GteamMCPServer {
           
           case 'get_git_progress':
             return await this.getGitProgress(args as any);
-          
+
+          case 'get_shared_task_list':
+            return await this.getSharedTaskList(args as any);
+
+          case 'set_shared_task_item':
+            return await this.setSharedTaskItem(args as any);
+
           default:
             throw new Error(`未知工具: ${name}`);
         }
@@ -551,6 +567,28 @@ class GteamMCPServer {
           },
           required: ['requirementId']
         }
+      },
+      {
+        name: getSharedTaskListTool.name,
+        description: getSharedTaskListTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...getSharedTaskListTool.inputProperties
+          },
+          required: [...getSharedTaskListTool.required]
+        }
+      },
+      {
+        name: setSharedTaskItemTool.name,
+        description: setSharedTaskItemTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...setSharedTaskItemTool.inputProperties
+          },
+          required: [...setSharedTaskItemTool.required]
+        }
       }
     ];
   }
@@ -852,6 +890,36 @@ class GteamMCPServer {
       ]
     };
   }
+  private async getSharedTaskList(args: { token?: string; url?: string; team?: string }) {
+    const teamIdentifier = typeof args.team === 'string' ? args.team : undefined;
+    let fallbackBaseUrl: string | undefined;
+    try {
+      fallbackBaseUrl = this.getApiClient(teamIdentifier).teamConfig.serverUrl;
+    } catch {
+      fallbackBaseUrl = undefined;
+    }
+    const data = await getSharedTaskListRequest(args, fallbackBaseUrl);
+    return toolTextResult(data);
+  }
+
+  private async setSharedTaskItem(args: {
+    token?: string;
+    url?: string;
+    line: number;
+    checked?: boolean;
+    team?: string;
+  }) {
+    const teamIdentifier = typeof args.team === 'string' ? args.team : undefined;
+    let fallbackBaseUrl: string | undefined;
+    try {
+      fallbackBaseUrl = this.getApiClient(teamIdentifier).teamConfig.serverUrl;
+    } catch {
+      fallbackBaseUrl = undefined;
+    }
+    const data = await setSharedTaskItemRequest(args, fallbackBaseUrl);
+    return toolTextResult(data);
+  }
+
 
   async run() {
     const transport = new StdioServerTransport();
