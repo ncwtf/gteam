@@ -15,7 +15,7 @@ export type SetSharedTaskItemArgs = SharedTaskListArgs & {
 
 export const getSharedTaskListTool = {
   name: 'get_shared_task_list',
-  description: '用时效分享令牌查看任务清单，无需预先登记，过期作废',
+  description: '用时效分享令牌查看一份任务清单文档，无需预先登记，过期作废',
   inputProperties: {
     token: { type: 'string', description: '分享令牌，或完整分享 URL' },
     url: { type: 'string', description: '完整分享 URL（也可只填 token）' },
@@ -29,7 +29,7 @@ export const getSharedTaskListTool = {
 
 export const setSharedTaskItemTool = {
   name: 'set_shared_task_item',
-  description: '用时效分享令牌勾选或取消任务清单中的一项，无需预先登记，过期作废',
+  description: '用时效分享令牌勾选或取消一份任务清单文档中的一项，无需预先登记，过期作废',
   inputProperties: {
     token: { type: 'string', description: '分享令牌，或完整分享 URL' },
     url: { type: 'string', description: '完整分享 URL（也可只填 token）' },

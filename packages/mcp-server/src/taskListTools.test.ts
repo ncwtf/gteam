@@ -99,3 +99,33 @@ test('set_shared_task_item 成功切换；非法行 400', async () => {
     mock.restore();
   }
 });
+
+test('文档级分享令牌走同一公开路径，与个人令牌相同', async () => {
+  const mock = mockAxios(async (method, url, body) => {
+    if (method === 'GET') {
+      return {
+        status: 200,
+        data: { success: true, data: { markdown: '## 目录清单\n\n- [ ] 项', expiresAt: '2026-12-08T00:00:00.000Z' } }
+      };
+    }
+    return { status: 200, data: { success: true, data: { markdown: '## 目录清单\n\n- [x] 项' } } };
+  });
+  try {
+    const got = await getSharedTaskList(
+      { token: 'doc-scoped-token' },
+      'https://team.example.com'
+    );
+    assert.equal(got.markdown.includes('目录清单'), true);
+    assert.equal(mock.calls[0].url, '/api/task-lists/shares/doc-scoped-token');
+
+    const set = await setSharedTaskItem(
+      { token: 'doc-scoped-token', line: 2, checked: true },
+      'https://team.example.com'
+    );
+    assert.equal(set.markdown.includes('- [x] 项'), true);
+    assert.equal(mock.calls[1].url, '/api/task-lists/shares/doc-scoped-token/items');
+    assert.deepEqual(mock.calls[1].body, { line: 2, checked: true });
+  } finally {
+    mock.restore();
+  }
+});

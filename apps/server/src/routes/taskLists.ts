@@ -1,9 +1,14 @@
 import crypto from 'crypto';
 import { Router, Request } from 'express';
 import { query } from '../db';
-import { field } from '../http';
+import { field, isUuid } from '../http';
 import { toggleTaskAtLine } from '../taskListMarkdown';
 import { authenticateToken } from './auth';
+import {
+  authorizeDocument,
+  emitDocumentUpdated,
+  loadDocumentRow
+} from '../documentAccess';
 
 const router = Router();
 
@@ -62,6 +67,10 @@ function isExpired(expiresAt: Date | string): boolean {
 
 function toIsoZ(date: Date | string): string {
   return new Date(date).toISOString();
+}
+
+function isTextDocument(row: { kind?: string | null }): boolean {
+  return (row.kind ?? 'text') !== 'file';
 }
 
 router.get('/me', authenticateToken, async (req, res) => {
@@ -141,14 +150,36 @@ router.post('/me/shares', authenticateToken, async (req, res) => {
   }
 });
 
-async function loadLiveShare(token: string): Promise<
-  | { ok: true; userId: string; expiresAt: Date }
-  | { ok: false; status: number; error: string }
-> {
+type LiveShare =
+  | { ok: true; kind: 'document'; documentId: string; expiresAt: Date }
+  | { ok: true; kind: 'user'; userId: string; expiresAt: Date }
+  | { ok: false; status: number; error: string };
+
+async function loadLiveShare(token: string): Promise<LiveShare> {
   if (!token) {
     return { ok: false, status: 404, error: '分享不存在' };
   }
   const tokenHash = hashToken(token);
+
+  const docShare = await query(
+    `SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash = $1`,
+    [tokenHash]
+  );
+  const docRow = docShare.rows[0] as
+    | { document_id?: string; expires_at?: Date | string }
+    | undefined;
+  if (docRow?.document_id && docRow.expires_at) {
+    if (isExpired(docRow.expires_at)) {
+      return { ok: false, status: 410, error: '分享已过期' };
+    }
+    return {
+      ok: true,
+      kind: 'document',
+      documentId: String(docRow.document_id),
+      expiresAt: new Date(docRow.expires_at)
+    };
+  }
+
   const result = await query(
     `SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash = $1`,
     [tokenHash]
@@ -160,7 +191,7 @@ async function loadLiveShare(token: string): Promise<
   if (isExpired(row.expires_at)) {
     return { ok: false, status: 410, error: '分享已过期' };
   }
-  return { ok: true, userId: String(row.user_id), expiresAt: new Date(row.expires_at) };
+  return { ok: true, kind: 'user', userId: String(row.user_id), expiresAt: new Date(row.expires_at) };
 }
 
 router.get('/shares/:token', async (req, res) => {
@@ -169,6 +200,22 @@ router.get('/shares/:token', async (req, res) => {
     if (!share.ok) {
       return res.status(share.status).json({ success: false, error: share.error });
     }
+
+    if (share.kind === 'document') {
+      const row = await loadDocumentRow(share.documentId);
+      if (!row || !isTextDocument(row)) {
+        return res.status(404).json({ success: false, error: '分享不存在' });
+      }
+      const markdown = asMarkdown(row.content) ?? '';
+      return res.json({
+        success: true,
+        data: {
+          markdown,
+          expiresAt: toIsoZ(share.expiresAt)
+        }
+      });
+    }
+
     const list = await query(
       'SELECT markdown FROM user_task_lists WHERE user_id = $1',
       [share.userId]
@@ -204,6 +251,40 @@ router.post('/shares/:token/items', async (req, res) => {
     }
     const checked = typeof checkedRaw === 'boolean' ? checkedRaw : undefined;
 
+    if (share.kind === 'document') {
+      const row = await loadDocumentRow(share.documentId);
+      if (!row || !isTextDocument(row)) {
+        return res.status(404).json({ success: false, error: '分享不存在' });
+      }
+      const current = asMarkdown(row.content) ?? '';
+      const toggled = toggleTaskAtLine(current, lineRaw, checked);
+      if (!toggled.ok) {
+        return res.status(400).json({ success: false, error: toggled.error });
+      }
+      if (!toggled.markdown) {
+        return res.status(400).json({ success: false, error: '内容不能为空' });
+      }
+      if (toggled.markdown.length > MARKDOWN_MAX) {
+        return res.status(400).json({
+          success: false,
+          error: `markdown 不能超过 ${MARKDOWN_MAX} 个字符`
+        });
+      }
+
+      const updated = await query(
+        `UPDATE documents
+         SET content = $1, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2 AND author_id IS NULL
+         RETURNING *`,
+        [toggled.markdown, share.documentId]
+      );
+      if (updated.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '分享不存在' });
+      }
+      await emitDocumentUpdated(updated.rows[0]);
+      return res.json({ success: true, data: { markdown: toggled.markdown } });
+    }
+
     const list = await query(
       'SELECT markdown FROM user_task_lists WHERE user_id = $1',
       [share.userId]
@@ -226,6 +307,50 @@ router.post('/shares/:token/items', async (req, res) => {
   } catch (error) {
     console.error('更新分享任务勾选失败:', error);
     return res.status(500).json({ success: false, error: '更新任务勾选失败' });
+  }
+});
+
+// 必须写在 /shares/:token 之后，避免把 shares 当成 documentId。
+router.post('/:documentId/shares', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) {
+    return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  }
+  const documentId = String(req.params.documentId || '');
+  if (!isUuid(documentId)) {
+    return res.status(400).json({ success: false, error: '文档 ID 无效' });
+  }
+  const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds'));
+  if (!ttl.ok) {
+    return res.status(400).json({ success: false, error: ttl.error });
+  }
+
+  try {
+    const row = await loadDocumentRow(documentId);
+    if (!(await authorizeDocument(userId, row, 'write', res))) return;
+    if (!isTextDocument(row)) {
+      return res.status(400).json({ success: false, error: '只有文本文档可以分享为任务清单' });
+    }
+
+    const { token, tokenHash } = mintShareToken();
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+    await query(
+      `INSERT INTO document_task_list_shares (document_id, token_hash, expires_at)
+       VALUES ($1, $2, $3)`,
+      [documentId, tokenHash, expiresAt.toISOString()]
+    );
+    const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
+    return res.json({
+      success: true,
+      data: {
+        token,
+        url,
+        expiresAt: expiresAt.toISOString()
+      }
+    });
+  } catch (error) {
+    console.error('创建文档任务清单分享失败:', error);
+    return res.status(500).json({ success: false, error: '创建分享链接失败' });
   }
 });
 

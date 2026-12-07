@@ -441,6 +441,20 @@ export const initDatabase = async () => {
         ON user_task_list_shares(user_id);
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS document_task_list_shares (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_document_task_list_shares_document_id
+        ON document_task_list_shares(document_id);
+      CREATE INDEX IF NOT EXISTS idx_document_task_list_shares_expires_at
+        ON document_task_list_shares(expires_at);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

@@ -4,10 +4,9 @@ import multer from 'multer';
 import { DOCUMENT_KINDS, DocumentPartition, FolderParentType, MAX_UPLOAD_BYTES, WSEventType } from '@gteam/shared';
 import { query } from '../db';
 import { authenticateToken } from './auth';
-import { PermissionChecker } from '../permissions';
-import { broadcastEvent } from '../websocket';
 import { mapDocument } from '../serialize';
-import { asString, buildPatch, field, isUuid, sendPermission } from '../http';
+import { authorizeDocument, emitDocumentEvent, loadDocumentRow } from '../documentAccess';
+import { asString, buildPatch, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { documentTitleTaken, normalizeDocumentTitle, parentFromRow, resolveDocumentParent } from '../documents';
 import { resolveFolderParent } from '../folders';
@@ -67,68 +66,11 @@ router.delete('/upload-sessions/:id', (req, res) => {
   void deleteUploadSessionRoute(req, res);
 });
 
-async function emitDocument(projectId: string, type: WSEventType, payload: unknown, userId?: string) {
-  const projectData = await query('SELECT team_id FROM projects WHERE id = $1', [projectId]);
-  if (projectData.rows.length === 0) return;
-  broadcastEvent({
-    type,
-    teamId: projectData.rows[0].team_id,
-    projectId,
-    payload,
-    timestamp: new Date(),
-    userId
-  });
-}
-
 function parentKeysPresent(body: any): boolean {
   if (!body || typeof body !== 'object') return false;
   return ['parentType', 'parent_type', 'parentId', 'parent_id', 'stage'].some((key) =>
     Object.prototype.hasOwnProperty.call(body, key)
   );
-}
-
-async function loadRow(documentId: string) {
-  const result = await query('SELECT * FROM documents d WHERE d.id = $1', [documentId]);
-  return result.rows[0] || null;
-}
-
-/**
- * 放进目录的文档，任何项目组成员都能读写删除，和文件夹同一档。
- * 没放进目录的旧文档仍按分区权限。带 author_id 的发布文档对这个接口保持 404。
- */
-async function authorize(userId: string, row: any, action: 'read' | 'write' | 'delete', res: any): Promise<boolean> {
-  if (!row) {
-    res.status(404).json({ success: false, error: '文档不存在' });
-    return false;
-  }
-  if (row.parent_type) {
-    if (row.author_id) {
-      res.status(404).json({ success: false, error: '文档不存在' });
-      return false;
-    }
-    const access = await loadProjectAccess(userId, row.project_id);
-    if (!access.ok) {
-      sendAccessError(res, access);
-      return false;
-    }
-    return true;
-  }
-
-  const permission = await PermissionChecker.check({
-    userId,
-    resourceType: 'document',
-    resourceId: row.id,
-    action
-  });
-  if (!permission.allowed) {
-    sendPermission(res, permission);
-    return false;
-  }
-  if (row.author_id) {
-    res.status(404).json({ success: false, error: '文档不存在' });
-    return false;
-  }
-  return true;
 }
 
 function metadataJson(raw: unknown): { ok: true; value: string } | { ok: false } {
@@ -244,8 +186,8 @@ router.get('/:id/content', async (req, res) => {
     if (!isUuid(documentId)) {
       return res.status(400).json({ success: false, error: '文档 ID 无效' });
     }
-    const row = await loadRow(documentId);
-    if (!(await authorize(userId, row, 'read', res))) return;
+    const row = await loadDocumentRow(documentId);
+    if (!(await authorizeDocument(userId, row, 'read', res))) return;
 
     const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -290,8 +232,8 @@ router.get('/:id', async (req, res) => {
     if (!isUuid(documentId)) {
       return res.status(400).json({ success: false, error: '文档 ID 无效' });
     }
-    const row = await loadRow(documentId);
-    if (!(await authorize(userId, row, 'read', res))) return;
+    const row = await loadDocumentRow(documentId);
+    if (!(await authorizeDocument(userId, row, 'read', res))) return;
     res.json({ success: true, data: mapDocument(row) });
   } catch (error) {
     console.error('获取文档详情错误:', error);
@@ -365,7 +307,7 @@ router.post('/', async (req, res) => {
     );
 
     const document = mapDocument(result.rows[0]);
-    await emitDocument(access.access.projectId, WSEventType.DocumentCreated, document, userId);
+    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId);
     res.json({ success: true, data: document });
   } catch (error: any) {
     if (error?.code === '23505') {
@@ -476,7 +418,7 @@ async function handleUpload(req: any, res: any) {
       throw error;
     }
     const document = mapDocument(result.rows[0]);
-    await emitDocument(access.access.projectId, WSEventType.DocumentCreated, document, userId);
+    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId);
     res.json({ success: true, data: document });
   } catch (error: any) {
     if (error?.code === '23505') {
@@ -496,10 +438,10 @@ router.post('/:id/extract', async (req, res) => {
       return res.status(400).json({ success: false, error: '文档 ID 无效' });
     }
 
-    const row = await loadRow(documentId);
+    const row = await loadDocumentRow(documentId);
     const sourceError = archiveSourceError(row);
     if (sourceError) return res.status(sourceError.status).json({ success: false, error: sourceError.error });
-    if (!(await authorize(userId, row, 'write', res))) return;
+    if (!(await authorizeDocument(userId, row, 'write', res))) return;
 
     const parent = await resolveFolderParent(
       { query },
@@ -523,7 +465,7 @@ router.post('/:id/extract', async (req, res) => {
       return res.status(extracted.status).json({ success: false, error: extracted.error });
     }
     for (const created of extracted.rows) {
-      await emitDocument(created.project_id, WSEventType.DocumentCreated, mapDocument(created), userId);
+      await emitDocumentEvent(created.project_id, WSEventType.DocumentCreated, mapDocument(created), userId);
     }
     res.json({ success: true, data: extracted.data });
   } catch (error) {
@@ -541,8 +483,8 @@ router.put('/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: '文档 ID 无效' });
     }
 
-    const existing = await loadRow(documentId);
-    if (!(await authorize(userId, existing, 'write', res))) return;
+    const existing = await loadDocumentRow(documentId);
+    if (!(await authorizeDocument(userId, existing, 'write', res))) return;
 
     const title = field(req.body, 'title');
     const content = field(req.body, 'content');
@@ -614,7 +556,7 @@ router.put('/:id', async (req, res) => {
     }
 
     const document = mapDocument(result.rows[0]);
-    await emitDocument(result.rows[0].project_id, WSEventType.DocumentUpdated, document, userId);
+    await emitDocumentEvent(result.rows[0].project_id, WSEventType.DocumentUpdated, document, userId);
     res.json({ success: true, data: document });
   } catch (error: any) {
     if (error?.code === '23505') {
@@ -634,8 +576,8 @@ router.delete('/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: '文档 ID 无效' });
     }
 
-    const existing = await loadRow(documentId);
-    if (!(await authorize(userId, existing, 'delete', res))) return;
+    const existing = await loadDocumentRow(documentId);
+    if (!(await authorizeDocument(userId, existing, 'delete', res))) return;
 
     const result = await query(
       'DELETE FROM documents WHERE id = $1 AND author_id IS NULL RETURNING project_id, storage_path',
@@ -646,7 +588,7 @@ router.delete('/:id', async (req, res) => {
     }
 
     await removeStoredFiles([result.rows[0].storage_path]);
-    await emitDocument(
+    await emitDocumentEvent(
       result.rows[0].project_id,
       WSEventType.DocumentDeleted,
       { documentId, id: documentId },
@@ -893,7 +835,7 @@ async function completeUploadSessionRoute(req: any, res: any) {
       if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
       if (session.status === 'completed') {
         if (!session.documentId) return { ok: false as const, status: 404, error: '文档不存在' };
-        const row = await loadRow(session.documentId);
+        const row = await loadDocumentRow(session.documentId);
         if (!row) return { ok: false as const, status: 404, error: '文档不存在' };
         return { ok: true as const, row, created: false };
       }
@@ -934,7 +876,7 @@ async function completeUploadSessionRoute(req: any, res: any) {
     if (!result.ok) return res.status(result.status).json({ success: false, error: result.error });
     const document = mapDocument(result.row);
     if (result.created) {
-      await emitDocument(document.projectId, WSEventType.DocumentCreated, document, userId);
+      await emitDocumentEvent(document.projectId, WSEventType.DocumentCreated, document, userId);
     }
     res.json({ success: true, data: document });
   } catch (error) {

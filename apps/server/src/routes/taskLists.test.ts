@@ -4,6 +4,7 @@ import express from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../db';
 import { setupRoutes } from './index';
+import { broadcastEvent } from '../websocket';
 
 jest.mock('../db', () => ({
   query: jest.fn(),
@@ -17,20 +18,78 @@ jest.mock('../websocket', () => ({
 }));
 
 const mockQuery = query as jest.MockedFunction<typeof query>;
+const mockBroadcast = broadcastEvent as jest.MockedFunction<typeof broadcastEvent>;
 const USER_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const USER_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const PROJECT_A = '11111111-1111-4111-8111-111111111111';
+const PROJECT_B = '22222222-2222-4222-8222-222222222222';
+const TEAM_A = '33333333-3333-4333-8333-333333333333';
+const TEAM_B = '44444444-4444-4444-8444-444444444444';
+const DOC_A = '55555555-5555-4555-8555-555555555555';
+const DOC_B = '66666666-6666-4666-8666-666666666666';
+const DOC_FILE = '77777777-7777-4777-8777-777777777777';
 const SECRET = 'dev-secret-change-in-production';
 const tokenA = jwt.sign({ userId: USER_A, email: 'a@example.com' }, SECRET);
 const tokenB = jwt.sign({ userId: USER_B, email: 'b@example.com' }, SECRET);
 
 type ListRow = { markdown: string; updated_at: Date };
 type ShareRow = { id: string; user_id: string; token_hash: string; expires_at: Date; created_at: Date };
+type DocShareRow = {
+  id: string;
+  document_id: string;
+  token_hash: string;
+  expires_at: Date;
+  created_at: Date;
+};
+type DocRow = {
+  id: string;
+  project_id: string;
+  title: string;
+  content: string;
+  kind: string | null;
+  parent_type: string | null;
+  author_id: string | null;
+  owner_id: string;
+  partition: string;
+  metadata: string;
+  created_at: Date;
+  updated_at: Date;
+};
 
 const lists = new Map<string, ListRow>();
 const shares: ShareRow[] = [];
+const docShares: DocShareRow[] = [];
+const documents = new Map<string, DocRow>();
+const projectTeam = new Map<string, string>([
+  [PROJECT_A, TEAM_A],
+  [PROJECT_B, TEAM_B]
+]);
+const teamMembers = new Map<string, Set<string>>([
+  [TEAM_A, new Set([USER_A])],
+  [TEAM_B, new Set([USER_B])]
+]);
 
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function seedDoc(partial: Partial<DocRow> & Pick<DocRow, 'id' | 'project_id' | 'content'>) {
+  const row: DocRow = {
+    id: partial.id,
+    project_id: partial.project_id,
+    title: partial.title ?? '任务清单',
+    content: partial.content,
+    kind: partial.kind === undefined ? 'text' : partial.kind,
+    parent_type: partial.parent_type === undefined ? 'project' : partial.parent_type,
+    author_id: partial.author_id ?? null,
+    owner_id: partial.owner_id ?? USER_A,
+    partition: partial.partition ?? 'collaborative',
+    metadata: partial.metadata ?? '{}',
+    created_at: partial.created_at ?? new Date(),
+    updated_at: partial.updated_at ?? new Date()
+  };
+  documents.set(row.id, row);
+  return row;
 }
 
 async function interpret(sql: string, params: any[] = []) {
@@ -61,6 +120,63 @@ async function interpret(sql: string, params: any[] = []) {
   if (text.startsWith('SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash')) {
     const row = shares.find((item) => item.token_hash === params[0]);
     return { rows: row ? [{ user_id: row.user_id, expires_at: row.expires_at }] : [] };
+  }
+
+  if (text.startsWith('INSERT INTO document_task_list_shares')) {
+    docShares.push({
+      id: crypto.randomUUID(),
+      document_id: params[0],
+      token_hash: params[1],
+      expires_at: new Date(params[2]),
+      created_at: new Date()
+    });
+    return { rows: [] };
+  }
+
+  if (text.startsWith('SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash')) {
+    const row = docShares.find((item) => item.token_hash === params[0]);
+    return { rows: row ? [{ document_id: row.document_id, expires_at: row.expires_at }] : [] };
+  }
+
+  if (text.startsWith('SELECT * FROM documents d WHERE d.id')) {
+    const row = documents.get(params[0]);
+    return { rows: row ? [{ ...row }] : [] };
+  }
+
+  if (text.startsWith('UPDATE documents SET content') && text.includes('RETURNING *')) {
+    const row = documents.get(params[1]);
+    if (!row || row.author_id) return { rows: [] };
+    row.content = params[0];
+    row.updated_at = new Date();
+    documents.set(row.id, row);
+    return { rows: [{ ...row }] };
+  }
+
+  if (
+    text.includes('FROM projects p') &&
+    text.includes('LEFT JOIN team_members tm') &&
+    text.includes('WHERE p.id')
+  ) {
+    const projectId = params[0];
+    const userId = params[1];
+    const teamId = projectTeam.get(projectId);
+    if (!teamId) return { rows: [] };
+    const member = teamMembers.get(teamId)?.has(userId) ?? false;
+    return {
+      rows: [
+        {
+          team_id: teamId,
+          member_id: member ? userId : null,
+          is_admin: false,
+          role: member ? 'member' : null
+        }
+      ]
+    };
+  }
+
+  if (text.startsWith('SELECT team_id FROM projects WHERE id')) {
+    const teamId = projectTeam.get(params[0]);
+    return { rows: teamId ? [{ team_id: teamId }] : [] };
   }
 
   throw new Error(`未模拟的 SQL: ${text}`);
@@ -131,7 +247,31 @@ afterAll(async () => {
 beforeEach(() => {
   lists.clear();
   shares.length = 0;
+  docShares.length = 0;
+  documents.clear();
   mockQuery.mockImplementation(interpret as any);
+  mockBroadcast.mockClear();
+  seedDoc({
+    id: DOC_A,
+    project_id: PROJECT_A,
+    content: '## 待办\n\n- [ ] 文档A任务\n说明行\n',
+    parent_type: 'project'
+  });
+  seedDoc({
+    id: DOC_B,
+    project_id: PROJECT_B,
+    content: '## 待办\n\n- [ ] 文档B秘密\n',
+    parent_type: 'project',
+    owner_id: USER_B
+  });
+  seedDoc({
+    id: DOC_FILE,
+    project_id: PROJECT_A,
+    content: '',
+    kind: 'file',
+    parent_type: 'project',
+    title: '附件.bin'
+  });
 });
 
 describe('个人任务清单 /api/task-lists', () => {
@@ -262,5 +402,162 @@ describe('个人任务清单 /api/task-lists', () => {
       body: { markdown: 'hijack' }
     });
     expect([404, 405]).toContain(put.status);
+  });
+});
+
+describe('文档任务清单分享 /api/task-lists/:documentId/shares', () => {
+  it('POST /:documentId/shares 未登录返回 401', async () => {
+    const res = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('有写权限的成员可创建分享；返回 token、url、expiresAt', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 7200 },
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
+    });
+    expect(created.status).toBe(200);
+    expect(created.body.success).toBe(true);
+    const data = created.body.data;
+    expect(typeof data.token).toBe('string');
+    expect(data.token.length).toBeGreaterThan(20);
+    expect(data.url).toBe(`https://team.example.com/api/task-lists/shares/${data.token}`);
+    expect(typeof data.expiresAt).toBe('string');
+    expect(data.expiresAt.endsWith('Z')).toBe(true);
+  });
+
+  it('非成员创建分享返回 403', async () => {
+    const res = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenB,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(res.status).toBe(403);
+    expect(res.body.success).toBe(false);
+  });
+
+  it('file 类型文档拒绝；无效 UUID 400；非法 expiresInSeconds 拒绝', async () => {
+    const fileShare = await call('POST', `/api/task-lists/${DOC_FILE}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(fileShare.status).toBe(400);
+
+    const badId = await call('POST', '/api/task-lists/not-a-uuid/shares', {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(badId.status).toBe(400);
+
+    const badTtl = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 0 }
+    });
+    expect(badTtl.status).toBe(400);
+  });
+
+  it('文档分享 GET 无需登录返回该文档内容；错误令牌 404；过期 410', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const shareToken = created.body.data.token;
+
+    const ok = await call('GET', `/api/task-lists/shares/${shareToken}`);
+    expect(ok.status).toBe(200);
+    expect(ok.body.data.markdown).toContain('- [ ] 文档A任务');
+    expect(typeof ok.body.data.expiresAt).toBe('string');
+
+    const missing = await call('GET', '/api/task-lists/shares/doc-missing-token');
+    expect(missing.status).toBe(404);
+
+    docShares[0].expires_at = new Date(Date.now() - 1000);
+    const expired = await call('GET', `/api/task-lists/shares/${shareToken}`);
+    expect(expired.status).toBe(410);
+  });
+
+  it('文档分享 POST items 可勾选该文档；非任务行 400 且不改内容', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const shareToken = created.body.data.token;
+    const before = documents.get(DOC_A)!.content;
+
+    const toggled = await call('POST', `/api/task-lists/shares/${shareToken}/items`, {
+      body: { line: 2, checked: true }
+    });
+    expect(toggled.status).toBe(200);
+    expect(toggled.body.data.markdown).toContain('- [x] 文档A任务');
+    expect(documents.get(DOC_A)!.content).toContain('- [x] 文档A任务');
+    expect(mockBroadcast).toHaveBeenCalled();
+
+    const bad = await call('POST', `/api/task-lists/shares/${shareToken}/items`, {
+      body: { line: 3 }
+    });
+    expect(bad.status).toBe(400);
+    expect(documents.get(DOC_A)!.content).toBe(toggled.body.data.markdown);
+    expect(documents.get(DOC_A)!.content).not.toBe(before);
+  });
+
+  it('文档 A 的令牌不能读取或勾选文档 B', async () => {
+    const createdA = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const tokenDocA = createdA.body.data.token;
+    const beforeB = documents.get(DOC_B)!.content;
+
+    const get = await call('GET', `/api/task-lists/shares/${tokenDocA}`);
+    expect(get.status).toBe(200);
+    expect(get.body.data.markdown).toContain('文档A任务');
+    expect(get.body.data.markdown).not.toContain('文档B秘密');
+
+    const toggle = await call('POST', `/api/task-lists/shares/${tokenDocA}/items`, {
+      body: { line: 2, checked: true }
+    });
+    expect(toggle.status).toBe(200);
+    expect(documents.get(DOC_B)!.content).toBe(beforeB);
+    expect(documents.get(DOC_A)!.content).toContain('- [x] 文档A任务');
+  });
+
+  it('文档分享路径仍不允许未认证整篇 PUT', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const shareToken = created.body.data.token;
+    const put = await call('PUT', `/api/task-lists/shares/${shareToken}`, {
+      body: { markdown: 'hijack-doc' }
+    });
+    expect([404, 405]).toContain(put.status);
+    expect(documents.get(DOC_A)!.content).toContain('- [ ] 文档A任务');
+  });
+
+  it('个人 /me 分享与文档分享可并存且互不串读', async () => {
+    await call('PUT', '/api/task-lists/me', {
+      auth: tokenA,
+      body: { markdown: '## 个人\n\n- [ ] 个人项\n' }
+    });
+    const personal = await call('POST', '/api/task-lists/me/shares', {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const document = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const personalToken = personal.body.data.token;
+    const documentToken = document.body.data.token;
+
+    const personalGet = await call('GET', `/api/task-lists/shares/${personalToken}`);
+    expect(personalGet.body.data.markdown).toContain('个人项');
+    expect(personalGet.body.data.markdown).not.toContain('文档A任务');
+
+    const documentGet = await call('GET', `/api/task-lists/shares/${documentToken}`);
+    expect(documentGet.body.data.markdown).toContain('文档A任务');
+    expect(documentGet.body.data.markdown).not.toContain('个人项');
   });
 });
