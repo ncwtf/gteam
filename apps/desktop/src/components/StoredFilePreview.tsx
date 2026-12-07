@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { MIN_ZOOM, MAX_ZOOM, stepZoom, payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
 import { Document, TeamConnection } from '@gteam/shared';
 import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
 import { openPreviewWindow } from '../lib/previewWindow';
@@ -9,15 +10,56 @@ import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight
 import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 
+function ImageZoomPreview({ url, title }: { url: string; title: string }) {
+  const [zoom, setZoom] = useState(1);
+  useEffect(() => {
+    setZoom(1);
+  }, [url]);
+  return (
+    <div className="preview-image-container preview-image-zoom">
+      <div className="preview-image-toolbar">
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((value) => stepZoom(value, -1))} disabled={zoom <= MIN_ZOOM}>
+          缩小
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom(1)}>
+          适应窗口
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setZoom((value) => stepZoom(value, 1))} disabled={zoom >= MAX_ZOOM}>
+          放大
+        </button>
+        <span className="preview-zoom-label">{Math.round(zoom * 100)}%</span>
+      </div>
+      <div
+        className="preview-image-stage"
+        onWheel={(event) => {
+          event.preventDefault();
+          setZoom((value) => stepZoom(value, event.deltaY < 0 ? 1 : -1));
+        }}
+      >
+        <img
+          src={url}
+          alt={title}
+          className={zoom === 1 ? 'preview-image' : 'preview-image is-zoomed'}
+          style={zoom === 1 ? undefined : { width: `${zoom * 100}%`, maxWidth: 'none', height: 'auto' }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function StoredFilePreview({
   document,
   connection,
   showOpenWindow = true,
+  enableImageZoom = false,
+  siblings,
   onExtract
 }: {
   document: Document;
   connection: TeamConnection;
   showOpenWindow?: boolean;
+  enableImageZoom?: boolean;
+  siblings?: PreviewSibling[];
   onExtract?: () => void;
 }) {
   const kind = storedPreviewKind(document);
@@ -92,7 +134,8 @@ export function StoredFilePreview({
 
   const openWindow = async () => {
     try {
-      await openPreviewWindow(document.id, {
+      const current: PreviewSibling = {
+        id: document.id,
         title: document.fileName || document.title || '预览',
         kind,
         connectionId: connection.id,
@@ -102,7 +145,14 @@ export function StoredFilePreview({
         size: typeof document.size === 'number' ? document.size : null,
         itemType: 'library',
         text: kind === 'text' || kind === 'markdown' || kind === 'html' ? text : undefined
-      });
+      };
+      const list = siblings && siblings.some((item) => item.id === document.id)
+        ? siblings
+        : [current, ...(siblings || [])];
+      await openPreviewWindow(document.id, payloadFromSibling(
+        list.find((item) => item.id === document.id) || current,
+        list
+      ));
     } catch (err) {
       setError(err instanceof Error ? err.message : '无法打开预览窗口');
     }
@@ -130,9 +180,13 @@ export function StoredFilePreview({
       {error && <div className="error" role="alert">{error}</div>}
       {loading && <div className="loading">{loadPercent == null ? '下载中...' : `下载 ${loadPercent}%`}</div>}
       {kind === 'image' && url && (
-        <div className="preview-image-container">
-          <img src={url} alt={document.title} className="preview-image" />
-        </div>
+        enableImageZoom
+          ? <ImageZoomPreview url={url} title={document.title} />
+          : (
+            <div className="preview-image-container">
+              <img src={url} alt={document.title} className="preview-image" />
+            </div>
+          )
       )}
       {kind === 'video' && url && (
         <video src={url} controls className="preview-video" />

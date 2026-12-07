@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
-import { parsePreviewHash, readPreviewPayload, type PreviewPayload } from '../lib/previewWindow';
+import {
+  parsePreviewHash,
+  previewHash,
+  readPreviewPayload,
+  savePreviewPayload,
+  PREVIEW_OPEN_EVENT,
+  type PreviewOpenEvent,
+  type PreviewPayload
+} from '../lib/previewWindow';
+import { neighborSibling, payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { restoreConnection } from '../lib/session';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
@@ -42,16 +51,49 @@ function TextPreview({ payload }: { payload: PreviewPayload }) {
 }
 
 function PreviewWindowApp() {
-  const previewId = parsePreviewHash(window.location.hash);
-  const payload = previewId ? readPreviewPayload(previewId) : null;
+  const initialId = parsePreviewHash(window.location.hash);
+  const [previewId, setPreviewId] = useState(initialId);
+  const [payload, setPayload] = useState<PreviewPayload | null>(() => (
+    initialId ? readPreviewPayload(initialId) : null
+  ));
   const connections = useStore((state) => state.connections);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   const [tokenReady, setTokenReady] = useState(false);
   const [tokenMissing, setTokenMissing] = useState(false);
 
+  const applyPreview = (id: string, next: PreviewPayload) => {
+    savePreviewPayload(id, next);
+    setPreviewId(id);
+    setPayload(next);
+    const hash = previewHash(id);
+    if (window.location.hash !== hash) {
+      window.history.replaceState(null, '', hash);
+    }
+  };
+
   useEffect(() => {
     if (useStore.persist.hasHydrated()) setHydrated(true);
     return useStore.persist.onFinishHydration(() => setHydrated(true));
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      if (cancelled) return;
+      return listen<PreviewOpenEvent>(PREVIEW_OPEN_EVENT, (event) => {
+        applyPreview(event.payload.id, event.payload.payload);
+      });
+    }).then((fn) => {
+      if (!fn) return;
+      if (cancelled) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   // 主窗口把 token 放在系统密钥链里，persist 里是空的。新窗口必须自己恢复令牌，
@@ -102,6 +144,30 @@ function PreviewWindowApp() {
     };
   }, [hydrated, payload?.connectionId, payload?.documentId, connections]);
 
+  const siblings = (payload?.siblings || []) as PreviewSibling[];
+  const currentId = previewId || '';
+  const previous = currentId ? neighborSibling(siblings, currentId, -1) : null;
+  const next = currentId ? neighborSibling(siblings, currentId, 1) : null;
+
+  const goTo = (sibling: PreviewSibling | null) => {
+    if (!sibling || !payload) return;
+    applyPreview(sibling.id, payloadFromSibling(sibling, siblings));
+  };
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        goTo(previous);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        goTo(next);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previous, next, payload, currentId]);
+
   const title = payload?.title || '预览';
   useEffect(() => {
     document.title = title;
@@ -114,6 +180,20 @@ function PreviewWindowApp() {
   const connection = payload.connectionId
     ? connections.find((item) => item.id === payload.connectionId)
     : undefined;
+
+  const nav = siblings.length > 1 ? (
+    <div className="preview-nav">
+      <button type="button" className="btn btn-secondary btn-sm" disabled={!previous} onClick={() => goTo(previous)}>
+        上一个
+      </button>
+      <span className="preview-nav-index">
+        {siblings.findIndex((item) => item.id === currentId) + 1}/{siblings.length}
+      </span>
+      <button type="button" className="btn btn-secondary btn-sm" disabled={!next} onClick={() => goTo(next)}>
+        下一个
+      </button>
+    </div>
+  ) : null;
 
   if (payload.documentId) {
     if (!hydrated) {
@@ -132,6 +212,7 @@ function PreviewWindowApp() {
       <div className="preview-window-page">
         <div className="preview-header">
           <h3 className="preview-title">{payload.title}</h3>
+          {nav}
         </div>
         <StoredFilePreview document={{
           id: payload.documentId,
@@ -140,7 +221,7 @@ function PreviewWindowApp() {
           mimeType: payload.mimeType || undefined,
           size: payload.size ?? undefined,
           kind: 'file'
-        } as any} connection={connection} showOpenWindow={false} />
+        } as any} connection={connection} showOpenWindow={false} enableImageZoom key={payload.documentId} />
       </div>
     );
   }
@@ -149,8 +230,9 @@ function PreviewWindowApp() {
     <div className="preview-window-page">
       <div className="preview-header">
         <h3 className="preview-title">{payload.title}</h3>
+        {nav}
       </div>
-      <TextPreview payload={payload} />
+      <TextPreview key={currentId} payload={payload} />
     </div>
   );
 }

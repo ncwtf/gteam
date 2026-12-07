@@ -3099,6 +3099,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           {selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
             <DocumentPreview
               file={selectedFile}
+              folderFiles={filteredFiles}
               connection={connection}
               todos={todos}
               canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}

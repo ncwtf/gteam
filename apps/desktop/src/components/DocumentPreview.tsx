@@ -10,6 +10,7 @@ import {
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { messageAuthorLabel } from '../lib/normalize';
+import { payloadFromSibling, previewSiblingsFromFolderItems, type PreviewSibling } from '../lib/previewNav';
 import { openPreviewWindow } from '../lib/previewWindow';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { sourceLanguage } from '../lib/syntaxHighlight';
@@ -40,6 +41,7 @@ interface DocumentPreviewProps {
   onDelete?: () => void;
   onCopyContent?: () => void;
   onExtract?: () => void;
+  folderFiles?: FileItem[];
 }
 
 function sourceLabel(todo: StageTodo) {
@@ -76,16 +78,25 @@ async function openTextPreviewWindow(
   title: string,
   kind: string,
   text: string,
-  connection: TeamConnection
+  connection: TeamConnection,
+  siblings: PreviewSibling[] = []
 ) {
-  await openPreviewWindow(id, {
+  const current: PreviewSibling = {
+    id,
     title,
     kind,
     connectionId: connection.id,
     text,
     fileName: title,
     itemType: 'text'
-  });
+  };
+  const list = siblings.some((item) => item.id === id)
+    ? siblings
+    : [current, ...siblings];
+  await openPreviewWindow(id, payloadFromSibling(
+    list.find((item) => item.id === id) || current,
+    list
+  ));
 }
 
 function RenderedOrSource({
@@ -130,7 +141,8 @@ function RenderedOrSource({
   );
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [] }: DocumentPreviewProps) {
+  const previewSiblings = previewSiblingsFromFolderItems(folderFiles, connection.id);
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
@@ -353,7 +365,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
-                  void openTextPreviewWindow(doc.id, doc.title, format, content, connection).catch((err) => {
+                  void openTextPreviewWindow(doc.id, doc.title, format, content, connection, previewSiblings).catch((err) => {
                     setError(err instanceof Error ? err.message : '无法打开预览窗口');
                   });
                 }}
@@ -535,7 +547,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
-                  void openTextPreviewWindow(doc.id, doc.title, detectFormat(doc.title, doc.content || ''), doc.content || '', connection).catch((err) => {
+                  void openTextPreviewWindow(doc.id, doc.title, detectFormat(doc.title, doc.content || ''), doc.content || '', connection, previewSiblings).catch((err) => {
                     setError(err instanceof Error ? err.message : '无法打开预览窗口');
                   });
                 }}
@@ -595,7 +607,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
           />
         ) : (
-          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} />
+          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} siblings={previewSiblings} />
         )}
         {contextMenu && (
           <ContextMenu
@@ -637,7 +649,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 : file.itemType === 'completed'
                   ? ((file.data as VersionedDocument).version?.body || '')
                   : '';
-              void openTextPreviewWindow(file.id, title, detectFormat(title, body), body, connection).catch((err) => {
+              void openTextPreviewWindow(file.id, title, detectFormat(title, body), body, connection, previewSiblings).catch((err) => {
                 setError(err instanceof Error ? err.message : '无法打开预览窗口');
               });
             }}

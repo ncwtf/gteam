@@ -10,6 +10,26 @@ export type PreviewPayload = {
   fileName?: string | null;
   size?: number | null;
   itemType?: string;
+  siblings?: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    connectionId?: string;
+    documentId?: string;
+    text?: string;
+    mimeType?: string | null;
+    fileName?: string | null;
+    size?: number | null;
+    itemType?: string;
+  }>;
+};
+
+export const PREVIEW_VIEWER_LABEL = 'preview-viewer';
+export const PREVIEW_OPEN_EVENT = 'gteam-preview-open';
+
+export type PreviewOpenEvent = {
+  id: string;
+  payload: PreviewPayload;
 };
 
 export function previewStorageKey(id: string): string {
@@ -44,10 +64,6 @@ export function parsePreviewHash(hash: string): string | null {
   }
 }
 
-function previewWindowLabel(id: string): string {
-  return `preview-${id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'file'}`;
-}
-
 function inTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -58,9 +74,10 @@ export async function openPreviewWindow(id: string, payload: PreviewPayload): Pr
   const title = payload.title || '预览';
   if (inTauri()) {
     const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-    const label = previewWindowLabel(id);
+    const label = PREVIEW_VIEWER_LABEL;
     const existing = await WebviewWindow.getByLabel(label);
     if (existing) {
+      await existing.emit(PREVIEW_OPEN_EVENT, { id, payload } satisfies PreviewOpenEvent);
       await existing.unminimize();
       await existing.show();
       await existing.setFocus();
@@ -84,6 +101,6 @@ export async function openPreviewWindow(id: string, payload: PreviewPayload): Pr
     });
     return;
   }
-  const opened = window.open(hash, previewWindowLabel(id), 'width=960,height=720,noopener');
+  const opened = window.open(hash, PREVIEW_VIEWER_LABEL, 'width=960,height=720,noopener');
   if (!opened) throw new Error('浏览器拦截了预览窗口');
 }
