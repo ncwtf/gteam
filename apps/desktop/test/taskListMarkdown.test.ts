@@ -3,6 +3,9 @@ import test from 'node:test';
 import {
   DEFAULT_TASK_LIST_MARKDOWN,
   parseTaskList,
+  removeTaskListSection,
+  sortParsedTaskGroups,
+  sortTaskListByHeading,
   toggleTaskAtLine
 } from '../src/lib/taskListMarkdown.ts';
 import {
@@ -119,4 +122,61 @@ test('任务清单按文档保存和分享，不走个人 \/me 接口', () => {
   assert.match(api, /\/api\/documents\/\$\{documentId\}/);
   assert.match(api, /\/api\/task-lists\/\$\{documentId\}\/shares/);
   assert.doesNotMatch(api, /\/api\/task-lists\/me/);
+});
+
+test('任务组按名称自动排序，保留标题前的说明', () => {
+  const markdown = `说明一行
+
+## 杂项
+
+- [ ] 后面做
+
+## 0.2.10
+
+- [x] 先做
+`;
+  const sorted = sortTaskListByHeading(markdown);
+  assert.equal(
+    sorted,
+    `说明一行
+
+## 0.2.10
+
+- [x] 先做
+
+## 杂项
+
+- [ ] 后面做
+`
+  );
+  const headings = sortParsedTaskGroups(parseTaskList(markdown))
+    .map((section) => section.heading)
+    .filter((heading) => heading != null);
+  assert.deepEqual(headings, ['0.2.10', '杂项']);
+});
+
+test('删除任务组只在确认后从原文去掉该组', () => {
+  const markdown = `## 甲
+
+- [ ] 一
+
+## 乙
+
+- [ ] 二
+`;
+  const start = parseTaskList(markdown).find((section) => section.heading === '甲')?.startLine;
+  assert.equal(start, 0);
+  assert.equal(removeTaskListSection(markdown, start!), '## 乙\n\n- [ ] 二\n');
+});
+
+test('删除任务组要先弹出确认，确认后才改原文', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(path.join(here, '../src/components/TaskListView.tsx'), 'utf8');
+  const askAt = src.indexOf('const askDeleteGroup');
+  const confirmAt = src.indexOf('const confirmDeleteGroup');
+  assert.ok(askAt >= 0 && confirmAt > askAt);
+  assert.ok(src.includes('setPendingDelete(section)'));
+  assert.match(src, /是否删除任务组/);
+  assert.doesNotMatch(src.slice(askAt, confirmAt), /removeTaskListSection/);
+  assert.match(src.slice(confirmAt), /removeTaskListSection/);
 });
