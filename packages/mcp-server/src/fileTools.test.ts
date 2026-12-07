@@ -143,18 +143,17 @@ test('不超过 100MB 的 upload_file 走 POST /api/documents/upload，并带上
   assert.equal(calls.length, 1);
 });
 
-test('空文件走普通上传并抛出接口返回的 400', async () => {
+test('空文件走普通上传，不再本地拦截', async () => {
+  const document = { id: 'doc-empty', title: 'empty.txt', size: 0 };
   const { api, calls } = mockApi(async (call) => {
     assert.equal(call.url, '/api/documents/upload');
     const file = (call.body as FormData).get('file') as File;
     assert.equal(file.size, 0);
-    return { status: 400, error: '文件内容为空' };
+    return { data: { success: true, data: document } };
   });
 
-  await assert.rejects(
-    () => uploadFile(api as any, { projectId: 'project-1' }, { file: memoryFile(Buffer.alloc(0), 'empty.txt') }),
-    (error: any) => error.response.status === 400 && error.response.data.error === '文件内容为空'
-  );
+  const result = await uploadFile(api as any, { projectId: 'project-1' }, { file: memoryFile(Buffer.alloc(0), 'empty.txt') });
+  assert.deepEqual(result, { success: true, data: document });
   assert.equal(calls.length, 1);
 });
 

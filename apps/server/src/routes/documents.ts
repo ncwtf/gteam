@@ -395,7 +395,6 @@ async function handleUpload(req: any, res: any) {
     const userId = req.user.userId;
     const file = req.file as { buffer?: Buffer; originalname?: string; mimetype?: string } | undefined;
     if (!file?.buffer) return res.status(400).json({ success: false, error: '缺少上传文件' });
-    if (file.buffer.length === 0) return res.status(400).json({ success: false, error: '文件内容为空' });
     if (file.buffer.length > uploadByteLimit()) {
       return res.status(413).json({ success: false, error: uploadLimitError() });
     }

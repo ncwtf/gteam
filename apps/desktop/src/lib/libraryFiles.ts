@@ -112,7 +112,6 @@ export type UploadSessionView = {
 
 export function rejectUploadLocally(file: File): string | null {
   const label = file.name || '未命名文件';
-  if (file.size === 0) return `${label}：文件内容为空`;
   if (file.size > MAX_UPLOAD_SESSION_BYTES) return `${label}：文件超过大小限制（最大 1024MB）`;
   return null;
 }
@@ -152,7 +151,6 @@ export async function uploadLibraryFile(
   options?: { title?: string }
 ): Promise<UploadedLibraryDocument> {
   const label = file.name || '未命名文件';
-  if (file.size === 0) throw new Error(`${label}：文件内容为空`);
   if (file.size > MAX_UPLOAD_BYTES) throw new Error(`${label}：文件超过大小限制（最大 100MB）`);
 
   const form = new FormData();

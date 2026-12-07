@@ -1041,7 +1041,7 @@ describe('文件上传和下载', () => {
     expect(gone.status).toBe(404);
   });
 
-  it('粘贴的弱文件名会按 MIME 生成名字，超限和空文件会被拒绝', async () => {
+  it('粘贴的弱文件名会按 MIME 生成名字，超限会被拒绝，空文件可以上传', async () => {
     const pasted = await upload(
       { projectId: PROJECT, mimeType: 'image/png' },
       { name: 'blob', type: 'application/octet-stream', bytes: Buffer.from('png-bytes') },
@@ -1082,8 +1082,12 @@ describe('文件上传和下载', () => {
       { name: 'empty.txt', type: 'text/plain', bytes: Buffer.alloc(0) },
       token
     );
-    expect(empty.status).toBe(400);
-    expect(empty.body.error).toBe('文件内容为空');
+    expect(empty.status).toBe(200);
+    expect(empty.body.data).toMatchObject({
+      fileName: 'empty.txt',
+      title: 'empty.txt',
+      size: 0
+    });
 
     const previous = process.env.GTEAM_UPLOAD_MAX_BYTES;
     process.env.GTEAM_UPLOAD_MAX_BYTES = '1024';
