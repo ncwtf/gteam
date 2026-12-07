@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Issue,
   Project,
@@ -21,14 +21,17 @@ import { authorLabel, membersByUserId } from '../lib/authorLabel';
 import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
 import {
-  loadSyncRoots,
   localFolderToOpen,
   localPathExists,
   openLocalFolder,
   relativeSyncSegments,
-  type LocalSyncRoots,
   type SyncLocationKind
 } from '../lib/localSyncUi';
+import {
+  engineRootForProject,
+  loadSyncState,
+  type LocalSyncState
+} from '../lib/localSyncState';
 import {
   getSyncedItemIds,
   startProjectSync,
@@ -253,7 +256,10 @@ function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Recor
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
   const bucket = teamData[connection.id];
-  const projects = projectsForSpace(bucket?.projects || [], connection.teamId);
+  const projects = useMemo(
+    () => projectsForSpace(bucket?.projects || [], connection.teamId),
+    [bucket?.projects, connection.teamId]
+  );
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
   const currentLocationRef = useRef<Location | null>(null);
@@ -264,7 +270,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
   const [projectMembers, setProjectMembers] = useState<Record<string, Record<string, string>>>({});
-  const [syncRoots, setSyncRoots] = useState<LocalSyncRoots>({});
+  const [syncState, setSyncState] = useState<LocalSyncState>({
+    version: 2,
+    globalRoot: null,
+    enabledProjectIds: [],
+    legacyRoots: {}
+  });
   const [syncedIds, setSyncedIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -335,18 +346,32 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   });
   const [resizing, setResizing] = useState<'tree' | 'preview' | null>(null);
 
-  // Initialize tree from projects
+  // 项目列表变化时重建树，但保留已展开节点和已加载的子树。
+  // projects 必须是稳定引用（useMemo）；若每次 render 都是新数组，这里会反复把树折回去。
   useEffect(() => {
-    const nodes: TreeNode[] = projects.map(project => ({
-      id: `project-${project.id}`,
-      label: project.name,
-      type: 'project',
-      expanded: false,
-      children: [],
-      projectId: project.id,
-      projectName: project.name
-    }));
-    setTreeNodes(nodes);
+    setTreeNodes((prev) => {
+      const prevByProjectId = new Map(prev.map((node) => [node.projectId, node]));
+      return projects.map((project) => {
+        const existing = prevByProjectId.get(project.id);
+        if (existing) {
+          return {
+            ...existing,
+            id: `project-${project.id}`,
+            label: project.name,
+            projectName: project.name
+          };
+        }
+        return {
+          id: `project-${project.id}`,
+          label: project.name,
+          type: 'project' as const,
+          expanded: false,
+          children: [],
+          projectId: project.id,
+          projectName: project.name
+        };
+      });
+    });
   }, [projects]);
   
   // Handle project creation
@@ -900,7 +925,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const currentProjectId = currentLocation && 'projectId' in currentLocation ? currentLocation.projectId : null;
   const currentMembers = namesForProject(currentProjectId);
-  const currentSyncRoot = currentProjectId ? (syncRoots[currentProjectId] || null) : null;
+  const teamNameForSync = connection.teamName || '团队';
+  const currentSyncRoot = currentProjectId
+    ? engineRootForProject(syncState, {
+        projectId: currentProjectId,
+        projectName: projects.find((item) => item.id === currentProjectId)?.name || '项目组',
+        teamName: teamNameForSync,
+        teamId: connection.teamId
+      })
+    : null;
 
   const getFilesForLocation = (location: Location | null): FileItem[] => {
     if (!location) return [];
@@ -1205,10 +1238,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   useEffect(() => {
     let cancelled = false;
-    loadSyncRoots().then((roots) => {
-      if (!cancelled) setSyncRoots(roots);
+    loadSyncState().then((state) => {
+      if (!cancelled) setSyncState(state);
     }).catch(() => {
-      if (!cancelled) setSyncRoots({});
+      if (!cancelled) {
+        setSyncState({ version: 2, globalRoot: null, enabledProjectIds: [], legacyRoots: {} });
+      }
     });
     return () => {
       cancelled = true;
@@ -1216,27 +1251,64 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   }, [connection.id]);
 
   useEffect(() => {
-    const jobs = projects.filter((project) => syncRoots[project.id]);
+    const jobs = projects.filter((project) => syncState.enabledProjectIds.includes(project.id));
     let cancelled = false;
-    const run = () => {
+    const run = async () => {
       if (cancelled) return;
       for (const project of jobs) {
-        void startProjectSync({
-          connection,
+        const root = engineRootForProject(syncState, {
           projectId: project.id,
           projectName: project.name,
-          root: syncRoots[project.id],
-          folders: allFolders.filter((folder) => folder.projectId === project.id),
-          requirements: projectRequirements[project.id] || []
-        }).then(() => {
+          teamName: teamNameForSync,
+          teamId: connection.teamId
+        });
+        if (!root) continue;
+        let folders = allFolders.filter((folder) => folder.projectId === project.id);
+        let requirements = projectRequirements[project.id] || [];
+        if (folders.length === 0 || requirements.length === 0) {
+          try {
+            const api = createApiClient(connection);
+            const [reqRes, folderRes] = await Promise.all([
+              api.get(`/api/projects/${project.id}/requirements`),
+              api.get(`/api/projects/${project.id}/folders`)
+            ]);
+            if (reqRes.data?.success !== false) {
+              requirements = (reqRes.data?.data || []).map(normalizeRequirement);
+              setProjectRequirements((prev) => ({ ...prev, [project.id]: requirements }));
+            }
+            if (folderRes.data?.success !== false) {
+              folders = folderRes.data?.data || [];
+              setAllFolders((prev) => [
+                ...prev.filter((folder) => folder.projectId !== project.id),
+                ...folders
+              ]);
+            }
+          } catch (error) {
+            console.warn('同步前加载项目组目录失败', project.id, error);
+          }
+        }
+        try {
+          await startProjectSync({
+            connection,
+            projectId: project.id,
+            projectName: project.name,
+            root,
+            folders,
+            requirements
+          });
           if (!cancelled && currentProjectId === project.id) {
             setSyncedIds(getSyncedItemIds(project.id));
           }
-        }).catch(() => undefined);
+        } catch (error) {
+          console.warn('项目组同步失败', project.id, error);
+          if (!cancelled) {
+            setError(error instanceof Error ? `同步失败：${error.message}` : '同步失败');
+          }
+        }
       }
     };
-    run();
-    const timer = window.setInterval(run, 20000);
+    void run();
+    const timer = window.setInterval(() => { void run(); }, 20000);
     const unsubscribe = subscribeSyncEngine((event) => {
       if (event.type === 'status' && event.projectId === currentProjectId) {
         setSyncedIds(event.syncedIds);
@@ -1248,7 +1320,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       window.clearInterval(timer);
       unsubscribe();
     };
-  }, [connection.id, connection.token, currentProjectId, projects.map((project) => project.id).join('|'), JSON.stringify(syncRoots), allFolders.length, Object.keys(projectRequirements).join('|')]);
+  }, [connection.id, connection.token, connection.teamId, teamNameForSync, currentProjectId, projects.map((project) => project.id).join('|'), JSON.stringify(syncState), allFolders.length, Object.keys(projectRequirements).join('|')]);
 
   const applySelection = (next: { selectedIds: string[]; anchorId: string | null }, files = filteredFiles) => {
     setSelectedIds(next.selectedIds);
@@ -1281,9 +1353,16 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   };
 
   const handleOpenLocal = async (file: FileItem | null, location = currentLocation) => {
-    const root = location && 'projectId' in location ? (syncRoots[location.projectId] || null) : currentSyncRoot;
+    const root = location && 'projectId' in location
+      ? engineRootForProject(syncState, {
+          projectId: location.projectId,
+          projectName: location.projectName || projects.find((item) => item.id === location.projectId)?.name || '项目组',
+          teamName: teamNameForSync,
+          teamId: connection.teamId
+        })
+      : currentSyncRoot;
     if (!root) {
-      setError('请先在设置中选择该项目组的本地同步路径');
+      setError('请先在设置中选择全局同步根目录并启用该项目组的同步');
       return;
     }
     const segments = syncSegmentsFor(location, file);
@@ -1858,7 +1937,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           void handleOpenLocal(null, contextMenu.location);
           setContextMenu(null);
         },
-        disabled: !syncRoots[treeProjectId]
+        disabled: !syncState.enabledProjectIds.includes(treeProjectId)
       });
       if (node.type === 'project') {
         items.push({
@@ -1939,7 +2018,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             void handleOpenLocal(item, contextMenu.location || currentLocation);
             setContextMenu(null);
           },
-          disabled: !(contextMenu.location && 'projectId' in contextMenu.location && syncRoots[contextMenu.location.projectId])
+          disabled: !(contextMenu.location && 'projectId' in contextMenu.location && syncState.enabledProjectIds.includes(contextMenu.location.projectId))
         });
 
         const folderBatch = selectedIds.includes(item.id) ? selectedFiles : [item];
@@ -2000,7 +2079,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             void handleOpenLocal(item, contextMenu.location || currentLocation);
             setContextMenu(null);
           },
-          disabled: !(currentLocation && 'projectId' in currentLocation && syncRoots[currentLocation.projectId])
+          disabled: !(currentLocation && 'projectId' in currentLocation && syncState.enabledProjectIds.includes(currentLocation.projectId))
         },
         ...(item.itemType === 'draft' && batch.length === 1 ? [{
           label: '发布为已完成',
@@ -2728,6 +2807,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       )}
 
       <div className="file-manager-body">
+        {topView === 'settings' ? (
+          <div className="settings-container settings-full">
+            <SettingsView onSyncStateChange={setSyncState} />
+          </div>
+        ) : (
+        <>
         {/* Left tree sidebar */}
         {topView === 'files' && (
           <>
@@ -3002,11 +3087,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           onMouseDown={() => setResizing('preview')}
         />
         <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
-          {currentLocation?.type === 'settings' ? (
-            <div className="settings-container">
-              <SettingsView onSyncRootsChange={setSyncRoots} />
-            </div>
-          ) : selectedFile && currentLocation ? (
+          {selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
             <DocumentPreview
               file={selectedFile}
               connection={connection}
@@ -3026,6 +3107,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
 
       {contextMenu && (
@@ -3064,8 +3147,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         projectNames={Object.fromEntries(projects.map((project) => [project.id, project.name]))}
         getRequest={(projectId): ProjectSyncRequest | null => {
           const project = projects.find((item) => item.id === projectId);
-          const root = syncRoots[projectId];
-          if (!project || !root) return null;
+          if (!project) return null;
+          const root = engineRootForProject(syncState, {
+            projectId,
+            projectName: project.name,
+            teamName: teamNameForSync,
+            teamId: connection.teamId
+          });
+          if (!root) return null;
           return {
             connection,
             projectId,

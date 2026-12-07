@@ -26,22 +26,35 @@ import {
   installAndRelaunch,
 } from '../lib/updater';
 import { rememberToken, forgetToken } from '../lib/session';
+import { chooseLocalDirectory, openLocalFolder } from '../lib/localSyncUi';
 import {
-  changeProjectSyncRoot,
-  chooseLocalDirectory,
-  loadSyncRoots,
-  type LocalSyncRoots
-} from '../lib/localSyncUi';
+  changeGlobalSyncRoot,
+  loadSyncState,
+  projectSyncPathFromState,
+  setProjectSyncEnabled,
+  type LocalSyncState
+} from '../lib/localSyncState';
 import { ROLE_PROMPT_ROLES, fetchRoleInitialPrompt } from '../lib/rolePrompts';
+import { WORK_ROLES, fetchMyWorkRole, setMyWorkRole } from '../lib/memberRole';
+import FeedbackModal from './FeedbackModal';
 
-function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: LocalSyncRoots) => void } = {}) {
+function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: LocalSyncState) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
   const [activeTab, setActiveTab] = useState<'team' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
-  const [syncRoots, setSyncRoots] = useState<LocalSyncRoots>({});
+  const [syncState, setSyncState] = useState<LocalSyncState>({
+    version: 2,
+    globalRoot: null,
+    enabledProjectIds: [],
+    legacyRoots: {}
+  });
   const [syncMessage, setSyncMessage] = useState('');
   const [syncMessageOk, setSyncMessageOk] = useState(true);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
+  const [showFeedback, setShowFeedback] = useState(false);
+  const [myRole, setMyRole] = useState('');
+  const [roleMessage, setRoleMessage] = useState('');
+  const [roleBusy, setRoleBusy] = useState(false);
   const [promptMessage, setPromptMessage] = useState('');
   const [promptSource, setPromptSource] = useState('');
   const [ideMessage, setIdeMessage] = useState('');
@@ -105,11 +118,28 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
 
   useEffect(() => {
     let cancelled = false;
-    loadSyncRoots().then((roots) => {
-      if (!cancelled) setSyncRoots(roots);
+    loadSyncState().then((state) => {
+      if (!cancelled) {
+        setSyncState(state);
+        onSyncStateChange?.(state);
+      }
     }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [activeTab, activeConnectionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeConnection?.token) {
+      setMyRole('');
+      return;
+    }
+    fetchMyWorkRole(activeConnection).then((role) => {
+      if (!cancelled) setMyRole(role || '');
+    }).catch(() => {
+      if (!cancelled) setMyRole('');
+    });
+    return () => { cancelled = true; };
+  }, [activeConnection?.id, activeConnection?.token]);
 
   const showIdeResult = (success: boolean, message: string) => {
     setIdeMessageOk(success);
@@ -182,49 +212,51 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
     }
   };
 
-  return (
-    <div>
-      <div className="header">
-        <h1>设置</h1>
-      </div>
+  const tabBtn = (id: typeof activeTab, label: string) => (
+    <button
+      type="button"
+      className={`btn settings-nav-btn ${activeTab === id ? '' : 'btn-secondary'}`}
+      onClick={() => setActiveTab(id)}
+    >
+      {label}
+    </button>
+  );
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '24px' }}>
-        <button
-          className={activeTab === 'team' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('team')}
-        >
-          团队管理
-        </button>
-        <button
-          className={activeTab === 'ide' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('ide')}
-        >
-          IDE 连接
-        </button>
-        <button
-          className={activeTab === 'git' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('git')}
-        >
-          Git 监控
-        </button>
-        <button
-          className={activeTab === 'sync' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('sync')}
-        >
-          本地同步
-        </button>
-        <button
-          className={activeTab === 'prompts' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('prompts')}
-        >
-          角色提示词
-        </button>
-        <button
-          className={activeTab === 'about' ? 'btn' : 'btn btn-secondary'}
-          onClick={() => setActiveTab('about')}
-        >
-          关于
-        </button>
+  const syncProjects = activeConnection
+    ? (teamData[activeConnection.id]?.projects || []).map((project) => ({
+        projectId: project.id,
+        projectName: project.name,
+        teamName: activeConnection.teamName || '团队',
+        teamId: activeConnection.teamId
+      }))
+    : [];
+
+  return (
+    <div className="settings-layout">
+      <aside className="settings-nav">
+        {tabBtn('team', '团队管理')}
+        {tabBtn('ide', 'IDE 连接')}
+        {tabBtn('git', 'Git 监控')}
+        {tabBtn('sync', '本地同步')}
+        {tabBtn('prompts', '角色提示词')}
+        {tabBtn('about', '关于')}
+      </aside>
+
+      <div className="settings-main">
+      <div className="settings-header-row">
+        <div className="header" style={{ marginBottom: 0 }}>
+          <h1 style={{ margin: 0 }}>设置</h1>
+        </div>
+        <div className="settings-header-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={!activeConnection?.token}
+            onClick={() => setShowFeedback(true)}
+          >
+            意见反馈
+          </button>
+        </div>
       </div>
 
       {activeTab === 'team' && (
@@ -550,53 +582,116 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
               {syncMessage}
             </div>
           )}
+          <div className="card" style={{ marginBottom: '16px' }}>
+            <div className="card-title">全局同步根目录</div>
+            <div className="card-content" style={{ color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: 1.6 }}>
+              本机只选一个根目录。启用某个项目组的同步后，会自动在根下创建「团队名/项目组名/」，真正同步的是这个子目录。改根目录时，会把已启用项目组的数据按新规则搬家。
+            </div>
+            <div className="sync-path-row">
+              <div>
+                <div className="sync-path-name">当前根目录</div>
+                <div className="sync-path-value">{syncState.globalRoot || '尚未选择'}</div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={syncBusy === 'global'}
+                onClick={async () => {
+                  setSyncMessage('');
+                  try {
+                    const selected = await chooseLocalDirectory('选择全局同步根目录');
+                    if (!selected) return;
+                    setSyncBusy('global');
+                    const result = await changeGlobalSyncRoot(selected, syncProjects.map((project) => ({
+                      id: project.projectId,
+                      name: project.projectName,
+                      teamName: project.teamName,
+                      teamId: project.teamId
+                    })));
+                    setSyncState(result.state);
+                    onSyncStateChange?.(result.state);
+                    setSyncMessageOk(true);
+                    const parts = [];
+                    if (result.moved) parts.push(`已搬家 ${result.moved} 个项目组`);
+                    if (result.warnings.length) parts.push(result.warnings.join('；'));
+                    setSyncMessage(parts.join('。') || '已保存全局同步根目录。');
+                  } catch (error) {
+                    setSyncMessageOk(false);
+                    setSyncMessage(error instanceof Error ? error.message : '设置全局根目录失败');
+                  } finally {
+                    setSyncBusy(null);
+                  }
+                }}
+              >
+                {syncBusy === 'global' ? '处理中...' : (syncState.globalRoot ? '修改根目录' : '选择根目录')}
+              </button>
+            </div>
+          </div>
           <div className="card">
-            <div className="card-title">项目组本地路径</div>
+            <div className="card-title">项目组同步开关</div>
             <div className="card-content" style={{ color: 'var(--text-secondary)', marginBottom: '16px', lineHeight: 1.6 }}>
-              为每个项目组选择一个本地目录。已经同步过的文件会显示绿色对号，右键可以打开对应的本地文件夹。修改路径后，会把原目录里已有的同步文件搬到新位置；如遇同名文件，不会覆盖，而是另存为「来自旧目录」。
+              每个项目组只需启停同步，不必再单独选路径。已同步的文件会显示绿色对号；可打开实际的「团队名/项目组名」目录。
             </div>
             {!activeConnection ? (
               <div className="card-content">请先加入或选择一个团队。</div>
-            ) : (teamData[activeConnection.id]?.projects || []).length === 0 ? (
+            ) : syncProjects.length === 0 ? (
               <div className="card-content">当前团队还没有项目组。</div>
             ) : (
-              (teamData[activeConnection.id]?.projects || []).map((project) => (
-                <div key={project.id} className="sync-path-row">
-                  <div>
-                    <div className="sync-path-name">{project.name}</div>
-                    <div className="sync-path-value">{syncRoots[project.id] || '尚未设置本地路径'}</div>
+              syncProjects.map((project) => {
+                const enabled = syncState.enabledProjectIds.includes(project.projectId);
+                const path = projectSyncPathFromState(syncState, project);
+                return (
+                  <div key={project.projectId} className="sync-path-row">
+                    <div>
+                      <div className="sync-path-name">{project.projectName}</div>
+                      <div className="sync-path-value">{enabled ? (path || '等待创建目录…') : '未启用'}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {enabled && path && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            void openLocalFolder(path).catch((error) => {
+                              setSyncMessageOk(false);
+                              setSyncMessage(error instanceof Error ? error.message : '打开本地目录失败');
+                            });
+                          }}
+                        >
+                          打开目录
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={syncBusy === project.projectId}
+                        onClick={async () => {
+                          setSyncMessage('');
+                          setSyncBusy(project.projectId);
+                          try {
+                            const result = await setProjectSyncEnabled(project.projectId, !enabled, project);
+                            setSyncState(result.state);
+                            onSyncStateChange?.(result.state);
+                            setSyncMessageOk(!result.warning);
+                            if (!enabled) {
+                              setSyncMessage(result.warning || (result.projectPath ? `已启用，目录：${result.projectPath}` : '已启用同步'));
+                            } else {
+                              setSyncMessage('已停止该项目组的同步');
+                            }
+                          } catch (error) {
+                            setSyncMessageOk(false);
+                            setSyncMessage(error instanceof Error ? error.message : '更新同步开关失败');
+                          } finally {
+                            setSyncBusy(null);
+                          }
+                        }}
+                      >
+                        {syncBusy === project.projectId ? '处理中...' : (enabled ? '停用同步' : '启用同步')}
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={syncBusy === project.id}
-                    onClick={async () => {
-                      setSyncMessage('');
-                      try {
-                        const selected = await chooseLocalDirectory(`选择「${project.name}」的本地同步目录`);
-                        if (!selected) return;
-                        setSyncBusy(project.id);
-                        const result = await changeProjectSyncRoot(project.id, selected);
-                        setSyncRoots(result.roots);
-                        onSyncRootsChange?.(result.roots);
-                        setSyncMessageOk(true);
-                        if (result.moved) {
-                          setSyncMessage(result.warning ? `已改到新路径，并搬移已有文件。${result.warning}` : '已改到新路径，并把已同步文件搬了过去。');
-                        } else {
-                          setSyncMessage(result.warning || '已保存本地路径。');
-                        }
-                      } catch (error) {
-                        setSyncMessageOk(false);
-                        setSyncMessage(error instanceof Error ? error.message : '设置本地路径失败');
-                      } finally {
-                        setSyncBusy(null);
-                      }
-                    }}
-                  >
-                    {syncBusy === project.id ? '处理中...' : (syncRoots[project.id] ? '修改路径' : '选择路径')}
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -604,6 +699,45 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
 
       {activeTab === 'prompts' && (
         <div>
+          <div className="card" style={{ marginBottom: '16px' }}>
+            <div className="card-title">我的工作角色</div>
+            <div className="card-content" style={{ color: 'var(--text-secondary)', marginBottom: '12px', lineHeight: 1.6 }}>
+              每个登录用户为自己选择工作角色（不是管理员权限）。MCP 连接的 AI 也需要能选角色；查询/设置接口由霍金提供，桌面先接账号侧接口。
+            </div>
+            {roleMessage && (
+              <div className="card-content" style={{ marginBottom: 12, color: roleMessage.includes('失败') || roleMessage.includes('尚未') ? '#c00' : 'var(--text-primary)' }}>
+                {roleMessage}
+              </div>
+            )}
+            <div className="form-group">
+              <label>当前角色</label>
+              <select
+                value={myRole}
+                disabled={!activeConnection?.token || roleBusy}
+                onChange={async (event) => {
+                  const next = event.target.value;
+                  setMyRole(next);
+                  if (!activeConnection) return;
+                  setRoleBusy(true);
+                  setRoleMessage('');
+                  try {
+                    const saved = await setMyWorkRole(activeConnection, next);
+                    setMyRole(saved.role);
+                    setRoleMessage(`已保存为「${saved.role}」`);
+                  } catch (error) {
+                    setRoleMessage(error instanceof Error ? error.message : '设置角色失败');
+                  } finally {
+                    setRoleBusy(false);
+                  }
+                }}
+              >
+                <option value="">未选择</option>
+                {WORK_ROLES.map((role) => (
+                  <option key={role} value={role}>{role}</option>
+                ))}
+              </select>
+            </div>
+          </div>
           {promptMessage && (
             <div className="card" style={{ marginBottom: '16px', backgroundColor: 'var(--bg-secondary)' }}>
               {promptMessage}{promptSource ? `（${promptSource}）` : ''}
@@ -700,6 +834,14 @@ function SettingsView({ onSyncRootsChange }: { onSyncRootsChange?: (roots: Local
             </div>
           </div>
         </div>
+      )}
+      </div>
+
+      {showFeedback && activeConnection && (
+        <FeedbackModal
+          connection={activeConnection}
+          onClose={() => setShowFeedback(false)}
+        />
       )}
     </div>
   );

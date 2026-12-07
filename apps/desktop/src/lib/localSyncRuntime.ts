@@ -360,6 +360,12 @@ async function runProjectSync(request: ProjectSyncRequest): Promise<SyncRunResul
     remote = nodesFromLists(request.projectName, request.folders, request.requirements, rows);
   }
 
+  // 确保引擎 root（团队目录）和项目组子目录都存在；选了根却不同步常见于目录未建或无权写入。
+  try {
+    await fs.mkdir(request.root, { recursive: true });
+  } catch (error) {
+    throw new Error(error instanceof Error ? `无法写入同步目录：${error.message}` : '无法写入同步目录');
+  }
   const projectRel = request.projectName;
   if (!(await fs.exists(localPathFor(request.root, projectRel)))) {
     await fs.mkdir(localPathFor(request.root, projectRel), { recursive: true });

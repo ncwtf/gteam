@@ -1114,6 +1114,58 @@ body {
   width: 100%;
   height: 100%;
   overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.settings-container.settings-full {
+  flex: 1;
+  min-width: 0;
+  padding: 20px 28px 32px;
+  background: var(--bg-primary);
+}
+
+.settings-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 28px;
+  width: 100%;
+  min-height: 100%;
+}
+
+.settings-nav {
+  flex: 0 0 168px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  position: sticky;
+  top: 0;
+}
+
+.settings-nav-btn {
+  text-align: left;
+  justify-content: flex-start;
+  width: 100%;
+}
+
+.settings-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 920px;
+}
+
+.settings-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.settings-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .preview-image {
