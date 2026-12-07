@@ -35,6 +35,8 @@ import {
   WSL_MCP_COMMAND,
   mergeWslCursorConfig,
   parseWslListOutput,
+  shouldAlsoConfigureWsl,
+  summarizeWslConfigureResults,
   wslMcpEntry,
   type WslDistro,
   rewriteTeamsForWsl,
@@ -45,6 +47,7 @@ import { loadMcpAgentChoices } from './mcpAgentChoice';
 import { storeTeamToken } from './keyring';
 
 export type { IdeConfigStatus, IdeId, IdeTarget };
+export { shouldAlsoConfigureWsl, summarizeWslConfigureResults } from './wslMcp';
 
 export interface IdeInspection extends IdeTarget {
   status: IdeConfigStatus;
@@ -247,6 +250,24 @@ async function writeConfig(filePath: string, contents: string): Promise<void> {
   await writeTextFile(filePath, contents);
 }
 
+
+export async function configureAllWslCursors(
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+): Promise<{
+  success: boolean;
+  message: string;
+  results: Array<{ distro: string; success: boolean; message: string }>;
+}> {
+  const distros = await listWslDistros();
+  const results: Array<{ distro: string; success: boolean; message: string }> = [];
+  for (const distro of distros) {
+    const result = await configureWslCursor(distro.name, connections, activeConnectionId);
+    results.push({ distro: distro.name, success: result.success, message: result.message });
+  }
+  return { ...summarizeWslConfigureResults(results), results };
+}
+
 export async function configureIde(
   id: IdeId,
   connections: TeamConnection[],
@@ -284,7 +305,12 @@ export async function configureIde(
         await writeConfig(file.path, removeJsonMcp(file.text));
       }
       await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
-      return { success: true, message: `已写入 ${destination}` };
+      let message = `已写入 ${destination}`;
+      if (shouldAlsoConfigureWsl(os)) {
+        const wsl = await configureAllWslCursors(connections, activeConnectionId);
+        message = `${message}；${wsl.message}`;
+      }
+      return { success: true, message };
     }
 
     const filePath = target.paths[0];
@@ -297,7 +323,12 @@ export async function configureIde(
           : upsertJsonMcp(current, entry);
     await writeConfig(filePath, next);
     await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
-    return { success: true, message: `已写入 ${filePath}` };
+    let message = `已写入 ${filePath}`;
+    if (shouldAlsoConfigureWsl(os)) {
+      const wsl = await configureAllWslCursors(connections, activeConnectionId);
+      message = `${message}；${wsl.message}`;
+    }
+    return { success: true, message };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, message: `写入失败: ${message}` };

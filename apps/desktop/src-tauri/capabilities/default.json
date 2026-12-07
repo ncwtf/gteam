@@ -21,6 +21,7 @@
     "os:default",
     "updater:default",
     "process:default",
+    "window-state:default",
     "fs:default",
     {
       "identifier": "fs:allow-read-text-file",

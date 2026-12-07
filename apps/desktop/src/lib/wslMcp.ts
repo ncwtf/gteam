@@ -137,3 +137,37 @@ export function windowsPathToWsl(winPath: string): string {
 export function wslInstallHomeFiles(): { binary: string; config: string } {
   return { binary: WSL_MCP_COMMAND, config: WSL_CURSOR_MCP_PATH };
 }
+
+/** Windows 写入 IDE/MCP 配置时，同时把 Linux sidecar 写入各 WSL 发行版的 Cursor mcp.json。 */
+export function shouldAlsoConfigureWsl(os: string): boolean {
+  return os === 'windows';
+}
+
+export function summarizeWslConfigureResults(
+  results: Array<{ distro: string; success: boolean; message: string }>,
+): { success: boolean; message: string } {
+  if (results.length === 0) {
+    return { success: true, message: '未检测到 WSL 发行版，已跳过 WSL 配置' };
+  }
+  const ok = results.filter((item) => item.success);
+  const fail = results.filter((item) => !item.success);
+  if (fail.length === 0) {
+    return {
+      success: true,
+      message: `同时已写入 WSL（${ok.map((item) => item.distro).join('、')}）的 Cursor mcp.json`,
+    };
+  }
+  if (ok.length === 0) {
+    return {
+      success: false,
+      message: `WSL 写入失败：${fail.map((item) => `${item.distro}: ${item.message}`).join('；')}`,
+    };
+  }
+  return {
+    success: true,
+    message: `同时已写入 WSL ${ok.map((item) => item.distro).join('、')}；失败：${fail
+      .map((item) => `${item.distro}: ${item.message}`)
+      .join('；')}`,
+  };
+}
+

@@ -24,6 +24,25 @@ fn main() {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                // 主窗口必记；预览窗共用一份状态（位置/大小），避免每个文件各存一份。
+                // 不含 VISIBLE：主窗口点关闭只是隐藏到托盘，下次启动不应还原成不可见。
+                .with_filter(|label| label == "main" || label.starts_with("preview-"))
+                .map_label(|label| {
+                    if label.starts_with("preview-") {
+                        "preview"
+                    } else {
+                        label
+                    }
+                })
+                .build(),
+        )
         .manage(git_watcher::GitWatcher::new())
         .invoke_handler(tauri::generate_handler![
             git_watcher::list_git_monitors,
