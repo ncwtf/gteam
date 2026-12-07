@@ -4,6 +4,7 @@ import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate, normalizeAppNotification, normalizeRequirement } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
+import { fetchProjectMembers, insertMention, mentionToken, type TeamMemberInfo } from '../lib/teamMembers';
 
 function MessagesView() {
   const { getActiveConnection, teamData, activeConnectionId } = useStore();
@@ -20,6 +21,8 @@ function MessagesView() {
   const [projectId, setProjectId] = useState('');
   const [summary, setSummary] = useState('');
   const [sending, setSending] = useState(false);
+  const [members, setMembers] = useState<TeamMemberInfo[]>([]);
+  const [mentionUserId, setMentionUserId] = useState('');
 
   const load = async () => {
     if (!connection?.token) return;
@@ -44,12 +47,14 @@ function MessagesView() {
   useEffect(() => {
     if (!connection?.token || !projectId) {
       setRequirements([]);
+      setMembers([]);
       return;
     }
     const api = createApiClient(connection);
     api.get(`/api/projects/${projectId}/requirements`).then((response) => {
       setRequirements((response.data?.data || []).map(normalizeRequirement));
     }).catch(() => setRequirements([]));
+    fetchProjectMembers(connection, projectId).then(setMembers).catch(() => setMembers([]));
   }, [connection?.id, connection?.token, projectId]);
 
   const markRead = async (id: string) => {
@@ -130,6 +135,39 @@ function MessagesView() {
               <option key={requirement.id} value={requirement.id}>{requirement.title}</option>
             ))}
           </select>
+        </div>
+        <div className="form-group">
+          <label>@ 成员（含 AI）</label>
+          <div className="detail-actions">
+            <select
+              aria-label="选择要 @ 的成员"
+              value={mentionUserId}
+              onChange={(event) => setMentionUserId(event.target.value)}
+              disabled={!members.length}
+            >
+              <option value="">{members.length ? '选择成员' : '暂无成员'}</option>
+              {members.map((member) => (
+                <option key={member.userId} value={member.userId}>
+                  {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={!mentionUserId}
+              onClick={() => {
+                const member = members.find((item) => item.userId === mentionUserId);
+                if (!member) return;
+                setSummary((current) => insertMention(current, member));
+              }}
+            >
+              插入 @
+            </button>
+          </div>
+          <p className="card-content" style={{ marginTop: 8, color: 'var(--text-secondary)', fontSize: 12 }}>
+            目前会把 {members[0] ? mentionToken(members[0]) : '@昵称'} 写进正文。服务端若增加 mention 字段/通知，会按正式 @ 投递。
+          </p>
         </div>
         <div className="form-group">
           <label>内容</label>

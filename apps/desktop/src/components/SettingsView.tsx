@@ -37,11 +37,13 @@ import {
 import { ROLE_PROMPT_ROLES, fetchRoleInitialPrompt } from '../lib/rolePrompts';
 import { WORK_ROLES, fetchMyWorkRole, setMyWorkRole } from '../lib/memberRole';
 import FeedbackModal from './FeedbackModal';
+import TeamMembersPanel from './TeamMembersPanel';
+import AgentActivityPanel from './AgentActivityPanel';
 
 function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: LocalSyncState) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
-  const [activeTab, setActiveTab] = useState<'team' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
+  const [activeTab, setActiveTab] = useState<'team' | 'members' | 'agents' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
   const [syncState, setSyncState] = useState<LocalSyncState>({
     version: 2,
     globalRoot: null,
@@ -235,6 +237,8 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
     <div className="settings-layout">
       <aside className="settings-nav">
         {tabBtn('team', '团队管理')}
+        {tabBtn('members', '成员')}
+        {tabBtn('agents', '代理动态')}
         {tabBtn('ide', 'IDE 连接')}
         {tabBtn('git', 'Git 监控')}
         {tabBtn('sync', '本地同步')}
@@ -461,6 +465,18 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'members' && (
+        activeConnection
+          ? <TeamMembersPanel connection={activeConnection} />
+          : <div className="card-content">请先加入或选择一个团队。</div>
+      )}
+
+      {activeTab === 'agents' && (
+        activeConnection
+          ? <AgentActivityPanel connection={activeConnection} />
+          : <div className="card-content">请先加入或选择一个团队。</div>
       )}
 
       {activeTab === 'ide' && (

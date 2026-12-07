@@ -5,6 +5,7 @@ import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate, normalizeIssue, normalizeReply } from '../lib/normalize';
 import { issuePriorityLabel, issueStatusLabel } from '../lib/labels';
 import ErrorBanner from './ErrorBanner';
+import { fetchConnectedAgents, fetchProjectMembers, mergeMembersWithAgents, type TeamMemberInfo } from '../lib/teamMembers';
 
 interface IssueDetailProps {
   issue: Issue;
@@ -19,6 +20,8 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
   const [description, setDescription] = useState(issue.description || '');
   const [priority, setPriority] = useState<Issue['priority']>(issue.priority);
   const [status, setStatus] = useState<Issue['status']>(issue.status);
+  const [assignedTo, setAssignedTo] = useState(issue.assignedTo || '');
+  const [members, setMembers] = useState<TeamMemberInfo[]>([]);
   const [replies, setReplies] = useState<IssueReply[]>([]);
   const [reply, setReply] = useState('');
   const [error, setError] = useState('');
@@ -42,10 +45,17 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
     setDescription(issue.description || '');
     setPriority(issue.priority);
     setStatus(issue.status);
-  }, [issue.id, issue.title, issue.description, issue.priority, issue.status, editing]);
+    setAssignedTo(issue.assignedTo || '');
+  }, [issue.id, issue.title, issue.description, issue.priority, issue.status, issue.assignedTo, editing]);
 
   useEffect(() => {
     let cancelled = false;
+    fetchProjectMembers(connection, issue.projectId)
+      .then(async (list) => {
+        const agents = await fetchConnectedAgents(connection);
+        if (!cancelled) setMembers(mergeMembersWithAgents(list, agents.agents));
+      })
+      .catch(() => { if (!cancelled) setMembers([]); });
     (async () => {
       try {
         const api = createApiClient(connection);
@@ -86,7 +96,8 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
         title: title.trim(),
         description: description.trim(),
         priority,
-        status
+        status,
+        assignedTo: assignedTo || null
       });
       if (response.data?.success === false) {
         throw new Error(response.data?.error || '保存问题失败');
@@ -172,6 +183,17 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
             </select>
           </div>
           <div className="form-group">
+            <label>分给（含 AI 成员）</label>
+            <select value={assignedTo} onChange={(event) => setAssignedTo(event.target.value)}>
+              <option value="">暂不指定</option>
+              {members.map((member) => (
+                <option key={member.userId} value={member.userId}>
+                  {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="form-group">
             <label>描述 *</label>
             <textarea value={description} onChange={(event) => setDescription(event.target.value)} />
           </div>
@@ -190,6 +212,10 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
             优先级：{issuePriorityLabel[issue.priority] || issue.priority}
             {' · '}
             状态：{issueStatusLabel[issue.status] || issue.status}
+            {' · '}
+            负责人：{members.find((member) => member.userId === issue.assignedTo)?.name
+              || issue.assignedTo
+              || '未指定'}
             {' · '}
             创建：{formatDate(issue.createdAt)}
           </div>
