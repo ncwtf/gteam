@@ -14,6 +14,7 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [source, setSource] = useState('');
 
   const load = async () => {
     if (!connection.token) {
@@ -26,6 +27,7 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
       const result = await fetchAgentActivity(connection);
       setItems(result.items);
       setGap(result.unavailableReason || '');
+      setSource(result.source || '');
       setUpdatedAt(Date.now());
     } catch (err) {
       setError(getApiErrorMessage(err, '加载代理动态失败'));
@@ -38,14 +40,14 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
     void load();
     const timer = window.setInterval(() => { void load(); }, 15000);
     return () => window.clearInterval(timer);
-  }, [connection.id, connection.token]);
+  }, [connection.id, connection.token, connection.teamId]);
 
   return (
     <div>
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">代理动态</div>
         <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
-          查看已连接 AI 代理当前在做什么（工具调用、等待、出错等）。过程可见，方便人和 AI 协作。
+          读取 GET /api/agents/activity（或同等的 GET /api/mcp/sessions），查看已连接 AI 当前在做什么。
         </div>
         <div className="detail-actions">
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => void load()} disabled={loading || !connection.token}>
@@ -54,6 +56,7 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
           {updatedAt && (
             <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
               更新于 {new Date(updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}
+              {source ? ` · ${source}` : ''}
             </span>
           )}
         </div>
@@ -63,7 +66,6 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
       {gap && (
         <div className="card" style={{ marginBottom: 16, background: 'var(--bg-secondary)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
           {gap}
-          <div style={{ marginTop: 8 }}>桌面已预留展示入口；接口就绪后会自动列出进行中的任务。</div>
         </div>
       )}
 

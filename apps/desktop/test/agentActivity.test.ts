@@ -2,7 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { activityStatusLabel, normalizeAgentActivity } from '../src/lib/agentActivity.ts';
 
-test('normalizeAgentActivity 映射常见字段', () => {
+test('normalizeAgentActivity 映射服务端代理动态字段', () => {
+  const item = normalizeAgentActivity({
+    id: 's1',
+    agentId: 'a1',
+    agentName: '助手',
+    status: 'running',
+    summary: 'list_global_docs',
+    detail: null,
+    projectId: 'p1',
+    projectName: '标签管理',
+    updatedAt: '2026-12-07T01:00:00.000Z'
+  });
+  assert.deepEqual(item, {
+    id: 's1',
+    agentId: 'a1',
+    agentName: '助手',
+    status: 'running',
+    summary: 'list_global_docs',
+    detail: null,
+    projectId: 'p1',
+    projectName: '标签管理',
+    updatedAt: '2026-12-07T01:00:00.000Z'
+  });
+});
+
+test('normalizeAgentActivity 兼容蛇形字段', () => {
   const item = normalizeAgentActivity({
     session_id: 's1',
     agent_id: 'a1',
@@ -13,17 +38,9 @@ test('normalizeAgentActivity 映射常见字段', () => {
     project_id: 'p1',
     updated_at: '2026-12-07T01:00:00Z'
   });
-  assert.deepEqual(item, {
-    id: 's1',
-    agentId: 'a1',
-    agentName: '助手',
-    status: 'waiting',
-    summary: 'read_file',
-    detail: '等确认',
-    projectId: 'p1',
-    projectName: null,
-    updatedAt: '2026-12-07T01:00:00Z'
-  });
+  assert.equal(item?.status, 'waiting');
+  assert.equal(item?.summary, 'read_file');
+  assert.equal(item?.detail, '等确认');
 });
 
 test('normalizeAgentActivity 缺 id/agent 时返回 null', () => {

@@ -186,7 +186,7 @@ function IssueDetail({ issue, connection, onClose, onChanged }: IssueDetailProps
             <label>分给（含 AI 成员）</label>
             <select value={assignedTo} onChange={(event) => setAssignedTo(event.target.value)}>
               <option value="">暂不指定</option>
-              {members.map((member) => (
+              {members.filter((member) => member.canBeAssigned !== false).map((member) => (
                 <option key={member.userId} value={member.userId}>
                   {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
                 </option>

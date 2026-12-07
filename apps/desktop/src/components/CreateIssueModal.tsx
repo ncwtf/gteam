@@ -55,20 +55,11 @@ function CreateIssueModal({ projectId, onClose, onSuccess }: CreateIssueModalPro
         title,
         description,
         priority,
-        createdByAI: false
+        createdByAI: false,
+        ...(assignedTo ? { assignedTo } : {})
       });
       if (response.data?.success === false) {
         throw new Error(response.data.error || '创建失败');
-      }
-
-      // 创建接口暂不接受 assignedTo；有选择时再 PUT（服务端更新接口已支持）
-      const createdId = response.data?.data?.id;
-      if (assignedTo && createdId) {
-        try {
-          await api.put(`/api/issues/${createdId}`, { assignedTo });
-        } catch {
-          // 创建已成功；分派失败可在详情里再改
-        }
       }
 
       onSuccess();
@@ -136,7 +127,7 @@ function CreateIssueModal({ projectId, onClose, onSuccess }: CreateIssueModalPro
             <label>分给（含 AI 成员）</label>
             <select value={assignedTo} onChange={(e) => setAssignedTo(e.target.value)}>
               <option value="">暂不指定</option>
-              {members.map((member) => (
+              {members.filter((member) => member.canBeAssigned !== false).map((member) => (
                 <option key={member.userId} value={member.userId}>
                   {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
                 </option>

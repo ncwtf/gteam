@@ -42,16 +42,26 @@ export function normalizeAgentActivity(raw: unknown): AgentActivityItem | null {
   };
 }
 
+function activityPaths(connection: TeamConnection): string[] {
+  const teamId = connection.teamId?.trim();
+  const paths: string[] = [];
+  if (teamId) {
+    paths.push(`/api/agents/activity?teamId=${encodeURIComponent(teamId)}`);
+  }
+  paths.push('/api/agents/activity', '/api/mcp/sessions');
+  return paths;
+}
+
 /**
- * 拉取已连接代理当前在做什么。
- * 约定（待霍金实现）：GET /api/agents/activity 或 /api/mcp/sessions
+ * 拉取代理动态：优先 GET /api/agents/activity，其次 GET /api/mcp/sessions（同一份数据）。
  */
 export async function fetchAgentActivity(connection: TeamConnection): Promise<{
   items: AgentActivityItem[];
   unavailableReason?: string;
+  source?: string;
 }> {
   const base = connection.serverUrl.replace(/\/$/, '');
-  const paths = ['/api/agents/activity', '/api/mcp/sessions'];
+  const paths = activityPaths(connection);
   let saw404 = false;
   for (const path of paths) {
     try {
@@ -63,7 +73,8 @@ export async function fetchAgentActivity(connection: TeamConnection): Promise<{
       }
       const rows: unknown[] = Array.isArray(response.data?.data) ? response.data.data : [];
       return {
-        items: rows.map(normalizeAgentActivity).filter((item): item is AgentActivityItem => item != null)
+        items: rows.map(normalizeAgentActivity).filter((item): item is AgentActivityItem => item != null),
+        source: path.split('?')[0]
       };
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 404) {

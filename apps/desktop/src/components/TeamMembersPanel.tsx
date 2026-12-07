@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { TeamConnection } from '@gteam/shared';
+import { MemberRole } from '@gteam/shared';
 import { useStore } from '../store';
 import {
   fetchConnectedAgents,
   fetchProjectMembers,
   mentionToken,
   mergeMembersWithAgents,
+  registerAgentMember,
   type TeamMemberInfo
 } from '../lib/teamMembers';
+import { WORK_ROLES } from '../lib/memberRole';
 import { getApiErrorMessage } from '../lib/apiError';
 import ErrorBanner from './ErrorBanner';
 
@@ -20,6 +23,9 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState('');
+  const [agentName, setAgentName] = useState('');
+  const [agentRole, setAgentRole] = useState<string>(MemberRole.Other);
+  const [registering, setRegistering] = useState(false);
 
   useEffect(() => {
     if (!projectId && projects[0]?.id) setProjectId(projects[0].id);
@@ -49,7 +55,7 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
 
   useEffect(() => {
     void load();
-  }, [connection.id, connection.token, projectId]);
+  }, [connection.id, connection.token, connection.teamId, projectId]);
 
   const agents = useMemo(() => members.filter((item) => item.isAgent), [members]);
   const humans = useMemo(() => members.filter((item) => !item.isAgent), [members]);
@@ -65,12 +71,35 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
     }
   };
 
+  const registerAgent = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!agentName.trim()) {
+      setError('请填写 AI 名称');
+      return;
+    }
+    setRegistering(true);
+    setError('');
+    try {
+      await registerAgentMember(connection, {
+        name: agentName.trim(),
+        role: agentRole || MemberRole.Other,
+        teamId: connection.teamId
+      });
+      setAgentName('');
+      await load();
+    } catch (err) {
+      setError(getApiErrorMessage(err, '登记 AI 成员失败'));
+    } finally {
+      setRegistering(false);
+    }
+  };
+
   return (
     <div>
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">正式成员（含已连接的 AI）</div>
         <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
-          AI 连上 MCP 后应作为正式成员出现：有工作角色与权限，可被 @，可被分活。工作角色不是管理员权限。
+          AI 作为正式成员出现：带 isAgent/kind 与 @ 标签，可被 @、可被分活。工作角色不是管理员权限。
         </div>
         <div className="form-group">
           <label>项目组</label>
@@ -85,6 +114,28 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
           {loading ? '刷新中...' : '刷新'}
         </button>
       </div>
+
+      <form className="card" style={{ marginBottom: 16 }} onSubmit={(event) => void registerAgent(event)}>
+        <div className="card-title">登记 AI 成员</div>
+        <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
+          调用 POST /api/agents；同名会复用已有成员。
+        </div>
+        <div className="form-group">
+          <label>名称</label>
+          <input value={agentName} onChange={(event) => setAgentName(event.target.value)} placeholder="例如 Cursor" />
+        </div>
+        <div className="form-group">
+          <label>工作角色</label>
+          <select value={agentRole} onChange={(event) => setAgentRole(event.target.value)}>
+            {WORK_ROLES.map((role) => (
+              <option key={role} value={role}>{role}</option>
+            ))}
+          </select>
+        </div>
+        <button type="submit" className="btn" disabled={registering || !agentName.trim()}>
+          {registering ? '登记中...' : '登记 AI'}
+        </button>
+      </form>
 
       <ErrorBanner message={error} />
       {gap && (
@@ -106,7 +157,9 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
                 <div key={member.userId} className="sync-path-row">
                   <div>
                     <div className="sync-path-name">{member.name}{member.isAdmin ? ' · 管理员' : ''}</div>
-                    <div className="sync-path-value">角色：{member.role || '未设置'} · {member.userId}</div>
+                    <div className="sync-path-value">
+                      角色：{member.role || '未设置'} · {mentionToken(member)} · {member.kind || 'human'}
+                    </div>
                   </div>
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copyMention(member)}>
                     {copied === member.userId ? '已复制' : '复制 @'}
@@ -120,14 +173,19 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
             <div className="card-title">AI 成员（{agents.length}）</div>
             {agents.length === 0 ? (
               <div className="card-content" style={{ lineHeight: 1.6 }}>
-                还没有识别到 AI 正式成员。成员接口若返回 isAgent/kind=agent 会显示在这里；完整注册仍需服务端 AI 成员列表接口。
+                还没有 AI 正式成员。可在上方登记，或等 MCP 连上后出现在成员列表（带 isAgent/kind）。
               </div>
             ) : (
               agents.map((member) => (
                 <div key={member.userId} className="sync-path-row">
                   <div>
                     <div className="sync-path-name">{member.name} · AI</div>
-                    <div className="sync-path-value">角色：{member.role || '未设置'} · 可 @、可分活 · {member.userId}</div>
+                    <div className="sync-path-value">
+                      角色：{member.role || '未设置'} · {mentionToken(member)}
+                      {member.canBeAssigned ? ' · 可分活' : ''}
+                      {member.canBeMentioned ? ' · 可 @' : ''}
+                      {' · '}{member.kind || 'agent'}
+                    </div>
                   </div>
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copyMention(member)}>
                     {copied === member.userId ? '已复制' : '复制 @'}

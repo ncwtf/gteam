@@ -4,7 +4,7 @@ import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate, normalizeAppNotification, normalizeRequirement } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
-import { fetchProjectMembers, insertMention, mentionToken, type TeamMemberInfo } from '../lib/teamMembers';
+import { collectMentionedUserIds, fetchProjectMembers, insertMention, mentionToken, type TeamMemberInfo } from '../lib/teamMembers';
 
 function MessagesView() {
   const { getActiveConnection, teamData, activeConnectionId } = useStore();
@@ -81,9 +81,11 @@ function MessagesView() {
     setError('');
     try {
       const api = createApiClient(connection);
+      const mentionedUserIds = collectMentionedUserIds(summary.trim(), members);
       const response = await api.post(`/api/projects/${projectId}/messages`, {
         summary: summary.trim(),
-        ...(noteRequirementId ? { requirementId: noteRequirementId } : {})
+        ...(noteRequirementId ? { requirementId: noteRequirementId } : {}),
+        ...(mentionedUserIds.length ? { mentionedUserIds } : {})
       });
       if (response.data?.success === false) throw new Error(response.data.error || '发送失败');
       setSummary('');
@@ -146,7 +148,7 @@ function MessagesView() {
               disabled={!members.length}
             >
               <option value="">{members.length ? '选择成员' : '暂无成员'}</option>
-              {members.map((member) => (
+              {members.filter((member) => member.canBeMentioned !== false).map((member) => (
                 <option key={member.userId} value={member.userId}>
                   {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
                 </option>
@@ -166,7 +168,7 @@ function MessagesView() {
             </button>
           </div>
           <p className="card-content" style={{ marginTop: 8, color: 'var(--text-secondary)', fontSize: 12 }}>
-            目前会把 {members[0] ? mentionToken(members[0]) : '@昵称'} 写进正文。服务端若增加 mention 字段/通知，会按正式 @ 投递。
+            插入后会把 {members[0] ? mentionToken(members[0]) : '@昵称'} 写进正文，并随短提醒提交 mentionedUserIds，服务端会发 @ 通知。
           </p>
         </div>
         <div className="form-group">
