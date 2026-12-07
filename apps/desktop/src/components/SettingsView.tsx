@@ -39,6 +39,8 @@ import { WORK_ROLES, fetchMyWorkRole, setMyWorkRole } from '../lib/memberRole';
 import FeedbackModal from './FeedbackModal';
 import TeamMembersPanel from './TeamMembersPanel';
 import AgentActivityPanel from './AgentActivityPanel';
+import { fetchConnectedAgents, type TeamMemberInfo } from '../lib/teamMembers';
+import { loadMcpAgentChoices, saveMcpAgentChoice, type McpAgentChoice } from '../lib/mcpAgentChoice';
 
 function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: LocalSyncState) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
@@ -66,6 +68,9 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
   const [wslInspections, setWslInspections] = useState<WslCursorInspection[]>([]);
   const [wslBusy, setWslBusy] = useState<string | null>(null);
   const [showWsl, setShowWsl] = useState(false);
+  const [mcpAgentChoices, setMcpAgentChoices] = useState<Record<string, McpAgentChoice>>({});
+  const [mcpAgentsByConnection, setMcpAgentsByConnection] = useState<Record<string, TeamMemberInfo[]>>({});
+  const [mcpAgentsNote, setMcpAgentsNote] = useState('');
   const [appVersion, setAppVersion] = useState('…');
   const [updateMessage, setUpdateMessage] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -117,6 +122,37 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
     if (activeTab !== 'ide') return;
     refreshIdes();
   }, [activeTab, connections, activeConnectionId, showWsl]);
+
+  useEffect(() => {
+    if (activeTab !== 'ide') return;
+    setMcpAgentChoices(loadMcpAgentChoices());
+    let cancelled = false;
+    (async () => {
+      const next: Record<string, TeamMemberInfo[]> = {};
+      const notes: string[] = [];
+      for (const connection of connections) {
+        if (!connection.token) {
+          next[connection.id] = [];
+          continue;
+        }
+        try {
+          const result = await fetchConnectedAgents(connection);
+          if (cancelled) return;
+          next[connection.id] = result.agents;
+          if (result.unavailableReason) notes.push(`${connection.teamName || '团队'}：${result.unavailableReason}`);
+        } catch (error) {
+          if (cancelled) return;
+          next[connection.id] = [];
+          notes.push(`${connection.teamName || '团队'}：${error instanceof Error ? error.message : '加载 AI 成员失败'}`);
+        }
+      }
+      if (!cancelled) {
+        setMcpAgentsByConnection(next);
+        setMcpAgentsNote(notes.join(' '));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeTab, connections]);
 
   useEffect(() => {
     let cancelled = false;
@@ -499,6 +535,53 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
             <div className="card-content" style={{ marginBottom: '16px' }}>
               把当前 {connections.length} 个团队写进 IDE 的用户级 MCP 配置。程序随 gteam 一起安装，不需要本机另装 Node.js，也不会指向源码目录。已有的 gteam 项会被更新，其他 MCP 服务器保持原样。
             </div>
+
+            <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              可为每个团队选一个已登记的 AI，写入配置里的 agentName / agentId。令牌仍由 MCP 换取，只放内存，不会写入配置文件或仓库。改完后请重新写入 IDE 配置。
+            </div>
+            {connections.length === 0 ? (
+              <div className="card-content" style={{ marginBottom: '16px' }}>还没有已连接的团队。</div>
+            ) : connections.map((connection) => {
+              const agents = mcpAgentsByConnection[connection.id] || [];
+              const chosen = mcpAgentChoices[connection.id];
+              const selectedId = chosen?.agentId || '';
+              const selectedInList = selectedId && agents.some((agent) => agent.userId === selectedId);
+              return (
+                <div key={connection.id} className="sync-path-row" style={{ marginBottom: '12px' }}>
+                  <div style={{ flex: 1 }}>
+                    <div className="sync-path-name">{connection.teamName || connection.serverUrl}</div>
+                    <select
+                      value={selectedId}
+                      onChange={async (event) => {
+                        const agentId = event.target.value;
+                        const agent = agents.find((item) => item.userId === agentId);
+                        const next = saveMcpAgentChoice(
+                          connection.id,
+                          agent ? { agentId: agent.userId, agentName: agent.name } : null,
+                        );
+                        setMcpAgentChoices(next);
+                        await refreshIdes();
+                        showIdeResult(true, '已保存 AI 选择。请重新写入 IDE 配置后生效；令牌不会写入配置文件。');
+                      }}
+                      style={{ marginTop: 6, maxWidth: 360, width: '100%', padding: '6px 8px' }}
+                    >
+                      <option value="">不对准 AI（不上报动态）</option>
+                      {chosen && selectedId && !selectedInList && (
+                        <option value={selectedId}>{chosen.agentName || selectedId}（已保存）</option>
+                      )}
+                      {agents.map((agent) => (
+                        <option key={agent.userId} value={agent.userId}>
+                          {agent.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              );
+            })}
+            {mcpAgentsNote && (
+              <div className="card-content" style={{ marginBottom: '16px', color: 'var(--text-secondary)' }}>{mcpAgentsNote}</div>
+            )}
 
             {ideInspections.map((ide) => (
               <div key={ide.id} style={{ marginBottom: '24px', padding: '16px', backgroundColor: 'var(--bg-secondary)', borderRadius: '8px' }}>

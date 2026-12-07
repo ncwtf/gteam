@@ -41,6 +41,7 @@ import {
   windowsPathToWsl,
 } from './wslMcp';
 import { defaultMcpCredentialsPath } from './mcpCredentials';
+import { loadMcpAgentChoices } from './mcpAgentChoice';
 import { storeTeamToken } from './keyring';
 
 export type { IdeConfigStatus, IdeId, IdeTarget };
@@ -133,7 +134,7 @@ async function readIfExists(filePath: string): Promise<string | null> {
 }
 
 function expectedConfig(connections: TeamConnection[], activeConnectionId: string | null, launch: McpLaunch): ExpectedMcpConfig {
-  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
+  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId, loadMcpAgentChoices());
   return { launch, teams, defaultTeam };
 }
 
@@ -153,7 +154,7 @@ function entryFor(
   launch: McpLaunch,
   credHelper?: string,
 ): McpServerEntry {
-  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
+  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId, loadMcpAgentChoices());
   return mcpEntry(launch, teams, defaultTeam, { credHelper });
 }
 

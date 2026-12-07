@@ -1,6 +1,7 @@
 import type { McpServerEntry, McpTeam } from './ideConfigCore';
 import { mcpEntry, teamsForMcp, upsertJsonMcp, type McpLaunch } from './ideConfigCore';
 import type { TeamConnection } from '@gteam/shared';
+import { loadMcpAgentChoices } from './mcpAgentChoice';
 
 export const WSL_MCP_COMMAND = '~/.local/share/gteam/gteam-mcp';
 export const WSL_CURSOR_MCP_PATH = '~/.cursor/mcp.json';
@@ -73,7 +74,7 @@ export function wslMcpEntry(
   resolveHost: (host: string) => string | null | undefined,
   credHelper?: string,
 ): McpServerEntry {
-  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId);
+  const { teams, defaultTeam } = teamsForMcp(connections, activeConnectionId, loadMcpAgentChoices());
   const rewritten = rewriteTeamsForWsl(teams, resolveHost);
   const launch: McpLaunch = { command: WSL_MCP_COMMAND, args: [] };
   return mcpEntry(launch, rewritten, defaultTeam, { credHelper });

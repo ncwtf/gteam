@@ -91,12 +91,21 @@ export function ideTargets(os: DesktopOs, home: string): IdeTarget[] {
 export function teamsForMcp(
   connections: TeamConnection[],
   activeConnectionId: string | null,
+  agentChoices?: Record<string, { agentId?: string; agentName?: string }> | null,
 ): { teams: McpTeam[]; defaultTeam: string } {
-  const teams = connections.map((connection) => ({
-    serverUrl: connection.serverUrl.replace(/\/+$/, ''),
-    token: connection.token,
-    teamName: connection.teamName || '',
-  }));
+  const teams = connections.map((connection) => {
+    const choice = agentChoices?.[connection.id];
+    const agentId = String(choice?.agentId ?? '').trim();
+    const agentName = String(choice?.agentName ?? '').trim();
+    const team: McpTeam = {
+      serverUrl: connection.serverUrl.replace(/\/+$/, ''),
+      token: connection.token,
+      teamName: connection.teamName || '',
+    };
+    if (agentId) team.agentId = agentId;
+    if (agentName) team.agentName = agentName;
+    return team;
+  });
   const active =
     connections.find((connection) => connection.id === activeConnectionId) ??
     connections.find((connection) => connection.isActive) ??
@@ -196,10 +205,12 @@ export function normalizeEntry(value: unknown): McpServerEntry | null {
   };
 }
 
-function teamKey(team: { serverUrl?: string; teamName?: string }): string {
+function teamKey(team: { serverUrl?: string; teamName?: string; agentId?: string; agentName?: string }): string {
   return JSON.stringify({
     serverUrl: String(team.serverUrl ?? '').replace(/\/+$/, ''),
     teamName: String(team.teamName ?? ''),
+    agentId: String(team.agentId ?? '').trim(),
+    agentName: String(team.agentName ?? '').trim(),
   });
 }
 
