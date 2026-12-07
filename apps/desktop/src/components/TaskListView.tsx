@@ -15,7 +15,7 @@ import {
   parseTaskList,
   toggleTaskAtLine
 } from '../lib/taskListMarkdown';
-import { loadLocalTaskList, saveLocalTaskList } from '../lib/taskListStore';
+import { loadLocalTaskList, pickOpenedTaskList, saveLocalTaskList } from '../lib/taskListStore';
 
 interface TaskListViewProps {
   connection: TeamConnection;
@@ -35,26 +35,41 @@ function TaskListView({ connection }: TaskListViewProps) {
   const [share, setShare] = useState<TaskListShare | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
+  const [remoteResolved, setRemoteResolved] = useState(false);
   const saveTimer = useRef<number | null>(null);
   const markdownRef = useRef(markdown);
+  const dirtyRef = useRef(false);
   markdownRef.current = markdown;
+
+  const updateMarkdown = (next: string) => {
+    dirtyRef.current = true;
+    setMarkdown(next);
+  };
 
   useEffect(() => {
     const local = loadLocalTaskList(connection.serverUrl, connection.userId);
+    dirtyRef.current = false;
+    setRemoteResolved(false);
     setMarkdown(local || DEFAULT_TASK_LIST_MARKDOWN);
     setShare(null);
     setNotice(null);
     let cancelled = false;
+    const applyOpened = (remote: string | null) => {
+      if (cancelled) return;
+      const dirty = dirtyRef.current ? markdownRef.current : null;
+      setMarkdown(pickOpenedTaskList(local, remote, dirty));
+      setRemoteResolved(true);
+    };
     const api = createApiClient(connection);
     loadRemoteTaskList(api)
-      .then((remote) => {
-        if (cancelled || !remote) return;
-        if (!local) setMarkdown(remote);
-      })
+      .then((remote) => applyOpened(remote))
       .catch((error) => {
-        if (!cancelled && !isTaskListApiMissing(error)) {
-          setNotice(getApiErrorMessage(error, '加载任务清单失败'));
+        if (cancelled) return;
+        if (isTaskListApiMissing(error)) {
+          applyOpened(null);
+          return;
         }
+        setNotice(getApiErrorMessage(error, '加载任务清单失败'));
       });
     return () => {
       cancelled = true;
@@ -62,6 +77,7 @@ function TaskListView({ connection }: TaskListViewProps) {
   }, [connection.id, connection.serverUrl, connection.userId, connection.token]);
 
   useEffect(() => {
+    if (!remoteResolved) return;
     saveLocalTaskList(connection.serverUrl, connection.userId, markdown);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
@@ -73,7 +89,7 @@ function TaskListView({ connection }: TaskListViewProps) {
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
-  }, [markdown, connection]);
+  }, [markdown, remoteResolved, connection.id, connection.serverUrl, connection.userId, connection.token]);
 
   const sections = useMemo(() => parseTaskList(markdown), [markdown]);
 
@@ -141,7 +157,7 @@ function TaskListView({ connection }: TaskListViewProps) {
         <textarea
           className="task-list-source"
           value={markdown}
-          onChange={(event) => setMarkdown(event.target.value)}
+          onChange={(event) => updateMarkdown(event.target.value)}
           spellCheck={false}
           aria-label="任务清单源码"
         />
@@ -158,7 +174,7 @@ function TaskListView({ connection }: TaskListViewProps) {
                   <input
                     type="checkbox"
                     checked={item.checked}
-                    onChange={() => setMarkdown(toggleTaskAtLine(markdown, item.line))}
+                    onChange={() => updateMarkdown(toggleTaskAtLine(markdown, item.line))}
                   />
                   <span>{item.text}</span>
                 </label>

@@ -6,7 +6,10 @@ import {
   toggleTaskAtLine
 } from '../src/lib/taskListMarkdown.ts';
 import {
+  canAutoSaveTaskList,
+  isPlaceholderTaskList,
   loadLocalTaskList,
+  pickOpenedTaskList,
   saveLocalTaskList,
   taskListStorageKey
 } from '../src/lib/taskListStore.ts';
@@ -74,4 +77,26 @@ test('左侧项目组树空白处右键会打开任务清单，不绑项目组',
   assert.match(src, /treeBlank/);
   assert.match(src, /TaskListView/);
   assert.match(src, /topView === 'task-list'/);
+});
+
+test('本机没有稿或只有默认模板时，用云端已有清单，不要用默认模板覆盖', () => {
+  const remote = '## 0.2.10\n\n- [x] 已有任务\n';
+  assert.equal(isPlaceholderTaskList(null), true);
+  assert.equal(isPlaceholderTaskList(DEFAULT_TASK_LIST_MARKDOWN), true);
+  assert.equal(isPlaceholderTaskList(remote), false);
+  assert.equal(pickOpenedTaskList(null, remote), remote);
+  assert.equal(pickOpenedTaskList(DEFAULT_TASK_LIST_MARKDOWN, remote), remote);
+  assert.equal(pickOpenedTaskList('## 我的\n\n- [ ] 本地稿\n', remote), '## 我的\n\n- [ ] 本地稿\n');
+  assert.equal(pickOpenedTaskList(null, null), DEFAULT_TASK_LIST_MARKDOWN);
+  assert.equal(pickOpenedTaskList(null, remote, '## 正在编辑\n'), '## 正在编辑\n');
+  assert.equal(canAutoSaveTaskList(false), false);
+  assert.equal(canAutoSaveTaskList(true), true);
+});
+
+test('任务清单要等远程加载完成再自动保存', () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(path.join(here, '../src/components/TaskListView.tsx'), 'utf8');
+  assert.match(src, /if \(!remoteResolved\) return;/);
+  assert.match(src, /pickOpenedTaskList/);
+  assert.match(src, /setRemoteResolved\(false\)/);
 });
