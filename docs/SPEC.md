@@ -138,6 +138,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 | `list_requirement_docs` | 参数 `requirementId`、可选 `stage`。同样默认只返回最新已完成版本 |
 | `read_doc` | 参数 `documentId`、可选 `version` |
 | `list_my_todos` | 当前用户角色在该项目组中 `open` 的阶段待办 |
+| `get_my_role` | 查询当前账号在团队里保存的工作角色 |
+| `set_my_role` | 设置当前账号的工作角色并保存。不能用此工具给自己开管理员权限 |
 | `create_draft` | 用当前仓库的 git diff 和调用方给的会话摘要生成草稿，挂到指定需求和阶段 |
 | `publish` | 参数 `documentId`、`unverified`、`needsConfirmation`。两项都空则拒绝。成功后写消息并生成下一阶段待办 |
 | `list_messages` | 当前用户收到的提醒 |
@@ -232,6 +234,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `GET /api/notifications`
 - `POST /api/notifications/:id/read`
 - `POST /api/feedback` 登录用户提交意见反馈。服务端用令牌在配置的私有仓库开 GitHub Issue，并打上 `user-feedback` 标签。令牌和仓库名只放服务端。目标仓库如果是公开的则拒绝提交。查看在该私有仓库 Issues 里筛这个标签，软件里不做列表。
+- `GET /api/auth/member-role` 读取当前登录用户在团队里保存的工作角色。可选 `teamId`。
+- `PUT /api/auth/member-role` 设置当前登录用户的工作角色，并写回该账号的团队成员记录。正文 `{ role, teamId? }`。角色只能是产品、UI、后端、前端、全栈、其他，不能用此接口给自己开管理员权限。
 
 `GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
 
@@ -251,6 +255,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - 订阅在成员和角色上单独开关。
 - 收到 `notification.created` 时发系统通知。标题用「{作者或角色} 更新了 {需求或全局文档}」。
 - 设置页提供「意见反馈」。点开弹框收集标题和建议，提交到 `POST /api/feedback`。
+- 每个登录用户都能选择自己的工作角色（产品、UI、后端、前端、全栈、其他），保存在该账号的团队成员记录里。通过 MCP 连进来的 AI 用 `get_my_role` / `set_my_role` 做同样的事。这不是管理员权限。
 
 ## 13. 实现顺序
 

@@ -154,6 +154,12 @@ class GteamMCPServer {
           case 'list_my_todos':
             return await this.listMyTodos(args as any);
 
+          case 'get_my_role':
+            return await this.getMyRole(args as any);
+
+          case 'set_my_role':
+            return await this.setMyRole(args as any);
+
           case 'create_draft':
             return await this.createDraft(args as any);
 
@@ -313,6 +319,35 @@ class GteamMCPServer {
             ...teamParam
           },
           required: ['projectId']
+        }
+      },
+      {
+        name: 'get_my_role',
+        description: '查询当前账号在团队里保存的工作角色（产品、UI、后端、前端、全栈、其他）',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            teamId: { type: 'string', description: '团队 ID，不提供则使用当前账号最早加入的团队' },
+            ...teamParam
+          },
+          required: []
+        }
+      },
+      {
+        name: 'set_my_role',
+        description: '设置当前账号在团队里的工作角色，并保存到该账号。不能用此接口给自己开管理员权限',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            role: {
+              type: 'string',
+              enum: ['产品', 'UI', '后端', '前端', '全栈', '其他'],
+              description: '工作角色'
+            },
+            teamId: { type: 'string', description: '团队 ID，不提供则使用当前账号最早加入的团队' },
+            ...teamParam
+          },
+          required: ['role']
         }
       },
       {
@@ -599,6 +634,24 @@ class GteamMCPServer {
   private async listMyTodos(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/projects/${args.projectId}/todos`);
+    return this.textResult(response.data.data);
+  }
+
+  private async getMyRole(args: { teamId?: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const params = new URLSearchParams();
+    if (args.teamId) params.set('teamId', args.teamId);
+    const query = params.toString();
+    const response = await api.get(`/api/auth/member-role${query ? `?${query}` : ''}`);
+    return this.textResult(response.data.data);
+  }
+
+  private async setMyRole(args: { role: string; teamId?: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    const response = await api.put('/api/auth/member-role', {
+      role: args.role,
+      teamId: args.teamId
+    });
     return this.textResult(response.data.data);
   }
 

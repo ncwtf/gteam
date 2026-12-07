@@ -3,13 +3,16 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomBytes, randomUUID } from 'crypto';
 import { query, getClient } from '../db';
+import { MemberRole } from '@gteam/shared';
 import { mapInvite, mapTeam, mapUser } from '../serialize';
+import { asString, field, isUuid } from '../http';
 import { isTokenRevoked, revokeToken } from '../tokenRevocation';
 
 const router = Router();
 
 const JWT_SECRET: string = process.env.JWT_SECRET || 'dev-secret-change-in-production';
 const JWT_EXPIRES_IN: string = process.env.JWT_EXPIRES_IN || '7d';
+const WORK_ROLES = new Set<string>(Object.values(MemberRole));
 
 export function signUserToken(user: { id: string; email: string }): string {
   return jwt.sign(
@@ -365,6 +368,94 @@ router.get('/team-info', authenticateToken, async (req, res) => {
   }
 });
 
+
+
+async function findMembership(userId: string, teamId?: string) {
+  if (teamId) {
+    return query(
+      `SELECT t.id, t.organization_id, t.name, t.description, t.created_at, t.updated_at,
+              tm.is_admin, tm.role
+       FROM teams t
+       JOIN team_members tm ON t.id = tm.team_id
+       WHERE tm.user_id = $1 AND t.id = $2`,
+      [userId, teamId]
+    );
+  }
+  return query(
+    `SELECT t.id, t.organization_id, t.name, t.description, t.created_at, t.updated_at,
+            tm.is_admin, tm.role
+     FROM teams t
+     JOIN team_members tm ON t.id = tm.team_id
+     WHERE tm.user_id = $1
+     ORDER BY tm.joined_at ASC
+     LIMIT 1`,
+    [userId]
+  );
+}
+
+// 读取当前登录用户在团队里的工作角色
+router.get('/member-role', authenticateToken, async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const teamId = asString(req.query.teamId);
+    if (teamId && !isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '团队 ID 无效' });
+    }
+    const teamResult = await findMembership(userId, teamId);
+    if (teamResult.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '未找到团队' });
+    }
+    const row = teamResult.rows[0];
+    res.json({
+      success: true,
+      data: { role: row.role ?? null, teamId: row.id, isAdmin: Boolean(row.is_admin) }
+    });
+  } catch (error) {
+    console.error('获取工作角色错误:', error);
+    res.status(500).json({ success: false, error: '获取工作角色失败' });
+  }
+});
+
+// 设置当前登录用户的工作角色（不能给自己开管理员权限）
+router.put('/member-role', authenticateToken, async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const role = typeof field(req.body, 'role') === 'string' ? String(field(req.body, 'role')).trim() : '';
+    const teamIdRaw = field(req.body, 'teamId');
+    const teamId = typeof teamIdRaw === 'string' ? teamIdRaw.trim() : undefined;
+
+    if (!role) {
+      return res.status(400).json({ success: false, error: '请选择角色' });
+    }
+    if (!WORK_ROLES.has(role)) {
+      return res.status(400).json({ success: false, error: '请选择有效的工作角色（产品、UI、后端、前端、全栈、其他）' });
+    }
+    if (teamId && !isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '团队 ID 无效' });
+    }
+
+    const teamResult = await findMembership(userId, teamId);
+    if (teamResult.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '未找到团队' });
+    }
+    const membership = teamResult.rows[0];
+    const updated = await query(
+      `UPDATE team_members
+       SET role = $1
+       WHERE team_id = $2 AND user_id = $3
+       RETURNING role, is_admin, team_id`,
+      [role, membership.id, userId]
+    );
+    const row = updated.rows[0];
+    res.json({
+      success: true,
+      data: { role: row.role, teamId: row.team_id, isAdmin: Boolean(row.is_admin) }
+    });
+  } catch (error) {
+    console.error('设置工作角色错误:', error);
+    res.status(500).json({ success: false, error: '设置工作角色失败' });
+  }
+});
 
 // 作废当前请求使用的令牌。已作废的令牌再调用仍然成功。
 router.post('/revoke', async (req, res) => {
