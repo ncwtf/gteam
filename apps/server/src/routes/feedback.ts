@@ -6,7 +6,6 @@ import { authenticateToken } from './auth';
 const router = Router();
 
 export const FEEDBACK_LABEL = 'user-feedback';
-const DEFAULT_REPO = 'ncwtf/gteam';
 const TITLE_MAX = 120;
 const BODY_MAX = 8000;
 const GITHUB_API = 'https://api.github.com';
@@ -17,9 +16,16 @@ export function feedbackGithubToken(): string {
 }
 
 export function feedbackRepo(): string | null {
-  const raw = (process.env.GTEAM_FEEDBACK_REPO || DEFAULT_REPO).trim();
+  const raw = (process.env.GTEAM_FEEDBACK_REPO || '').trim();
   if (!REPO_RE.test(raw)) return null;
   return raw;
+}
+
+export function isPublicGithubRepo(json: any): boolean {
+  if (!json || typeof json !== 'object') return true;
+  if (json.private === true) return false;
+  const visibility = typeof json.visibility === 'string' ? json.visibility.toLowerCase() : '';
+  return visibility !== 'private' && visibility !== 'internal';
 }
 
 function asTrimmed(value: unknown): string {
@@ -127,6 +133,11 @@ router.post('/', authenticateToken, async (req, res) => {
   }
 
   try {
+    const repoInfo = await githubRequest(token, 'GET', `/repos/${repo}`);
+    if (repoInfo.status !== 200 || isPublicGithubRepo(repoInfo.json)) {
+      console.error('反馈仓库不可用或不是私有仓库:', repoInfo.status);
+      return res.status(503).json({ success: false, error: '意见反馈暂不可用' });
+    }
     await ensureFeedbackLabel(token, repo);
     const created = await githubRequest(token, 'POST', `/repos/${repo}/issues`, {
       title,

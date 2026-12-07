@@ -231,7 +231,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `POST /api/projects/:projectId/messages` 只用于 `note`
 - `GET /api/notifications`
 - `POST /api/notifications/:id/read`
-- `POST /api/feedback` 登录用户提交意见反馈。服务端用令牌在仓库开 GitHub Issue，并打上 `user-feedback` 标签。令牌只放服务端。查看在仓库 Issues 里筛这个标签，软件里不做列表。
+- `POST /api/feedback` 登录用户提交意见反馈。服务端用令牌在配置的私有仓库开 GitHub Issue，并打上 `user-feedback` 标签。令牌和仓库名只放服务端。目标仓库如果是公开的则拒绝提交。查看在该私有仓库 Issues 里筛这个标签，软件里不做列表。
 
 `GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
 

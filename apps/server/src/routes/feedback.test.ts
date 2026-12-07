@@ -87,7 +87,7 @@ afterAll(async () => {
 beforeEach(() => {
   mockQuery.mockImplementation(interpret as any);
   process.env.GTEAM_FEEDBACK_GITHUB_TOKEN = 'test-feedback-token';
-  process.env.GTEAM_FEEDBACK_REPO = 'ncwtf/gteam';
+  process.env.GTEAM_FEEDBACK_REPO = 'ncwtf/gteam-feedback';
   global.fetch = jest.fn() as any;
 });
 
@@ -98,6 +98,16 @@ afterEach(() => {
   else process.env.GTEAM_FEEDBACK_REPO = originalRepo;
   global.fetch = originalFetch;
 });
+
+function mockGithub(replies: Array<{ status: number; body: unknown }>) {
+  const fetchMock = global.fetch as jest.Mock;
+  for (const reply of replies) {
+    fetchMock.mockResolvedValueOnce({
+      status: reply.status,
+      text: async () => JSON.stringify(reply.body)
+    });
+  }
+}
 
 describe('POST /api/feedback', () => {
   it('未登录不能提交', async () => {
@@ -126,20 +136,34 @@ describe('POST /api/feedback', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it('登录后在仓库创建带 user-feedback 标签的 issue', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce({
+  it('未配置仓库时返回 503，且不调用 GitHub', async () => {
+    delete process.env.GTEAM_FEEDBACK_REPO;
+    const res = await call({ title: '建议', body: '内容' }, token);
+    expect(res.status).toBe(503);
+    expect(res.body.error).toBe('意见反馈暂不可用');
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('目标仓库是公开的则拒绝开 Issue', async () => {
+    process.env.GTEAM_FEEDBACK_REPO = 'ncwtf/gteam';
+    mockGithub([{ status: 200, body: { private: false, visibility: 'public' } }]);
+    const res = await call({ title: '建议', body: '内容' }, token);
+    expect(res.status).toBe(503);
+    expect(res.body.error).toBe('意见反馈暂不可用');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    const [url] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(url).toBe('https://api.github.com/repos/ncwtf/gteam');
+  });
+
+  it('登录后在私有仓库创建带 user-feedback 标签的 issue', async () => {
+    mockGithub([
+      { status: 200, body: { private: true, visibility: 'private' } },
+      { status: 201, body: { name: FEEDBACK_LABEL } },
+      {
         status: 201,
-        text: async () => JSON.stringify({ name: FEEDBACK_LABEL })
-      })
-      .mockResolvedValueOnce({
-        status: 201,
-        text: async () =>
-          JSON.stringify({
-            number: 88,
-            html_url: 'https://github.com/ncwtf/gteam/issues/88'
-          })
-      });
+        body: { number: 88, html_url: 'https://github.com/ncwtf/gteam-feedback/issues/88' }
+      }
+    ]);
 
     const res = await call({ title: '左侧树没法展开', body: '装完 0.2.8 后点不开。' }, token);
     expect(res.status).toBe(200);
@@ -147,19 +171,23 @@ describe('POST /api/feedback', () => {
       success: true,
       data: {
         issueNumber: 88,
-        issueUrl: 'https://github.com/ncwtf/gteam/issues/88'
+        issueUrl: 'https://github.com/ncwtf/gteam-feedback/issues/88'
       }
     });
 
-    expect(global.fetch).toHaveBeenCalledTimes(2);
-    const [labelUrl, labelInit] = (global.fetch as jest.Mock).mock.calls[0];
-    expect(labelUrl).toBe('https://api.github.com/repos/ncwtf/gteam/labels');
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+    const [repoUrl, repoInit] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(repoUrl).toBe('https://api.github.com/repos/ncwtf/gteam-feedback');
+    expect(repoInit.method).toBe('GET');
+    expect(repoInit.headers.Authorization).toBe('Bearer test-feedback-token');
+
+    const [labelUrl, labelInit] = (global.fetch as jest.Mock).mock.calls[1];
+    expect(labelUrl).toBe('https://api.github.com/repos/ncwtf/gteam-feedback/labels');
     expect(labelInit.method).toBe('POST');
-    expect(labelInit.headers.Authorization).toBe('Bearer test-feedback-token');
     expect(JSON.parse(labelInit.body)).toMatchObject({ name: FEEDBACK_LABEL });
 
-    const [issueUrl, issueInit] = (global.fetch as jest.Mock).mock.calls[1];
-    expect(issueUrl).toBe('https://api.github.com/repos/ncwtf/gteam/issues');
+    const [issueUrl, issueInit] = (global.fetch as jest.Mock).mock.calls[2];
+    expect(issueUrl).toBe('https://api.github.com/repos/ncwtf/gteam-feedback/issues');
     const issueBody = JSON.parse(issueInit.body);
     expect(issueBody.title).toBe('左侧树没法展开');
     expect(issueBody.labels).toEqual([FEEDBACK_LABEL]);
@@ -169,19 +197,14 @@ describe('POST /api/feedback', () => {
   });
 
   it('标签已存在时仍可创建 issue', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce({
-        status: 422,
-        text: async () => JSON.stringify({ message: 'Validation Failed' })
-      })
-      .mockResolvedValueOnce({
+    mockGithub([
+      { status: 200, body: { private: true, visibility: 'private' } },
+      { status: 422, body: { message: 'Validation Failed' } },
+      {
         status: 201,
-        text: async () =>
-          JSON.stringify({
-            number: 89,
-            html_url: 'https://github.com/ncwtf/gteam/issues/89'
-          })
-      });
+        body: { number: 89, html_url: 'https://github.com/ncwtf/gteam-feedback/issues/89' }
+      }
+    ]);
 
     const res = await call({ title: '建议', content: '用 content 字段也可以' }, token);
     expect(res.status).toBe(200);
@@ -189,15 +212,11 @@ describe('POST /api/feedback', () => {
   });
 
   it('GitHub 创建失败时不把上游细节返回给客户端', async () => {
-    (global.fetch as jest.Mock)
-      .mockResolvedValueOnce({
-        status: 201,
-        text: async () => JSON.stringify({ name: FEEDBACK_LABEL })
-      })
-      .mockResolvedValueOnce({
-        status: 401,
-        text: async () => JSON.stringify({ message: 'Bad credentials' })
-      });
+    mockGithub([
+      { status: 200, body: { private: true, visibility: 'private' } },
+      { status: 201, body: { name: FEEDBACK_LABEL } },
+      { status: 401, body: { message: 'Bad credentials' } }
+    ]);
 
     const res = await call({ title: '建议', body: '内容' }, token);
     expect(res.status).toBe(502);
