@@ -237,8 +237,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `GET /api/auth/member-role` 读取当前登录用户在团队里保存的工作角色。可选 `teamId`。
 - `PUT /api/auth/member-role` 设置当前登录用户的工作角色，并写回该账号的团队成员记录。正文 `{ role, teamId? }`。角色只能是产品、UI、后端、前端、全栈、其他，不能用此接口给自己开管理员权限。
 - `GET /api/projects/:projectId/members` 列出该项目组所在团队的正式成员。返回 `userId`、`name`、`role`、`isAdmin`，以及 `isAgent`、`kind`（`human` 或 `agent`）、`mention`（如 `@昵称`）、`canBeMentioned`、`canBeAssigned`。
-- `GET /api/agents`、`GET /api/teams/:teamId/agents` 列出调用方可见的正式 AI 成员，字段与成员接口相同。`POST /api/agents` 在指定团队登记或复用一个 AI 成员，正文 `{ name, teamId?, role? }`。AI 成员不能用密码登录。
-- `GET /api/agents/activity`、`GET /api/mcp/sessions` 列出这些 AI 当前在做什么。`POST /api/agents/activity` 上报或更新一条动态，正文可含 `agentId` 或 `name`，以及 `status`、`summary`、`detail`、`projectId`、`teamId`、`sessionId`。
+- `GET /api/agents`、`GET /api/teams/:teamId/agents` 列出调用方可见的正式 AI 成员，字段与成员接口相同。`POST /api/agents` 仅该团队管理员可在指定团队登记或复用一个 AI 成员，正文 `{ name, teamId?, role? }`；普通成员返回 403。AI 成员的 `isAdmin` 恒为 false，也不能用密码登录。
+- `GET /api/agents/activity`、`GET /api/mcp/sessions` 列出这些 AI 当前在做什么。`POST /api/agents/activity` 只能由当前登录的 AI 成员上报或更新自己的会话：`agentId` 必须是自己（或省略视为自己），指定其他 AI 返回 403；正文还可含 `status`、`summary`、`detail`、`projectId`、`teamId`、`sessionId`。人类成员不能代写。
 - `POST /api/projects/:projectId/messages` 发送短提醒时，可带 `mentionedUserIds`；也会从正文里的 `@昵称` 解析提及，给被 @ 的成员写通知（含 AI）。
 - `POST /api/issues` 创建问题时可直接传 `assignedTo`（须为该项目组成员，含 AI）。更新接口同样校验负责人属于该项目组。
 

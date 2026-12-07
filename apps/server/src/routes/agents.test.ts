@@ -21,6 +21,7 @@ const mockQuery = query as jest.MockedFunction<typeof query>;
 const USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const AGENT = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const OUTSIDER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const MEMBER = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const TEAM = '11111111-1111-4111-8111-111111111111';
 const PROJECT = '22222222-2222-4222-8222-222222222222';
 const SESSION = '33333333-3333-4333-8333-333333333333';
@@ -28,6 +29,8 @@ const ISSUE = '44444444-4444-4444-8444-444444444444';
 
 const token = jwt.sign({ userId: USER, email: 'owner@example.com' }, 'dev-secret-change-in-production');
 const outsiderToken = jwt.sign({ userId: OUTSIDER, email: 'out@example.com' }, 'dev-secret-change-in-production');
+const memberToken = jwt.sign({ userId: MEMBER, email: 'member@example.com' }, 'dev-secret-change-in-production');
+const agentToken = jwt.sign({ userId: AGENT, email: 'agent-1@agents.gteam.invalid' }, 'dev-secret-change-in-production');
 
 type Row = Record<string, any>;
 
@@ -44,11 +47,13 @@ function resetDb() {
   db.users = [
     { id: USER, email: 'owner@example.com', name: '产品同学', kind: 'human' },
     { id: AGENT, email: 'agent-1@agents.gteam.invalid', name: 'Hunter 的 AI', kind: 'agent' },
-    { id: OUTSIDER, email: 'out@example.com', name: '外人', kind: 'human' }
+    { id: OUTSIDER, email: 'out@example.com', name: '外人', kind: 'human' },
+    { id: MEMBER, email: 'member@example.com', name: '普通成员', kind: 'human' }
   ];
   db.members = [
     { team_id: TEAM, user_id: USER, role: MemberRole.Product, is_admin: true },
-    { team_id: TEAM, user_id: AGENT, role: MemberRole.Other, is_admin: false }
+    { team_id: TEAM, user_id: AGENT, role: MemberRole.Other, is_admin: false },
+    { team_id: TEAM, user_id: MEMBER, role: MemberRole.Frontend, is_admin: false }
   ];
   db.teams = [{ id: TEAM, name: '示例团队', created_at: new Date('2024-01-01T00:00:00.000Z') }];
   db.projects = [{ id: PROJECT, team_id: TEAM, name: '标签管理' }];
@@ -355,7 +360,7 @@ describe('AI 成员与代理动态', () => {
     expect(res.status).toBe(403);
   });
 
-  it('同名 AI 再次登记会复用已有成员', async () => {
+  it('管理员登记同名 AI 会复用已有成员', async () => {
     const created = await request('POST', '/api/agents', { name: 'Cursor', role: MemberRole.Frontend, teamId: TEAM }, token);
     expect(created.status).toBe(200);
     expect(created.body.data.isAgent).toBe(true);
@@ -369,6 +374,12 @@ describe('AI 成员与代理动态', () => {
     expect(again.body.data.userId).toBe(id);
   });
 
+  it('普通成员不能登记 AI', async () => {
+    const res = await request('POST', '/api/agents', { name: '别人的 AI', teamId: TEAM }, memberToken);
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain('管理员');
+  });
+
   it('成员列表带上 AI 标记和 @ 字段', async () => {
     const res = await request('GET', `/api/projects/${PROJECT}/members`, undefined, token);
     expect(res.status).toBe(200);
@@ -378,14 +389,30 @@ describe('AI 成员与代理动态', () => {
     expect(human).toMatchObject({ isAgent: false, kind: 'human', mention: '@产品同学' });
   });
 
-  it('可以上报并读取代理动态，MCP 会话接口返回同一份数据', async () => {
-    const posted = await request('POST', '/api/agents/activity', {
+  it('AI 只能上报自己的动态，人类不能代写', async () => {
+    const forbidden = await request('POST', '/api/agents/activity', {
       agentId: AGENT,
       teamId: TEAM,
       projectId: PROJECT,
       status: 'running',
       summary: 'list_global_docs'
     }, token);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.error).toContain('自己的会话');
+
+    const asOther = await request('POST', '/api/agents/activity', {
+      agentId: USER,
+      teamId: TEAM,
+      summary: '冒充'
+    }, agentToken);
+    expect(asOther.status).toBe(403);
+
+    const posted = await request('POST', '/api/agents/activity', {
+      teamId: TEAM,
+      projectId: PROJECT,
+      status: 'running',
+      summary: 'list_global_docs'
+    }, agentToken);
     expect(posted.status).toBe(200);
     expect(posted.body.data).toMatchObject({
       id: SESSION,

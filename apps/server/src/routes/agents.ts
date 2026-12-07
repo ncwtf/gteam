@@ -118,6 +118,11 @@ agentsRouter.post('/', async (req, res) => {
 
     const team = await resolveTeamId(userId, field(req.body, 'teamId', 'team_id'), true);
     if (!team.ok) return sendAccessError(res, team);
+    const access = await loadTeamAccess(userId, team.teamId);
+    if (!access.ok) return sendAccessError(res, access);
+    if (!access.access.isAdmin) {
+      return res.status(403).json({ success: false, error: '只有管理员可以登记 AI 成员' });
+    }
 
     const existing = await query(
       `SELECT tm.user_id, tm.role, tm.is_admin, u.name, u.kind
@@ -227,11 +232,11 @@ agentsRouter.post('/activity', async (req, res) => {
       }
     }
 
-    if (!agentId) {
-      if (!name) {
-        return res.status(400).json({ success: false, error: '缺少 AI 成员' });
-      }
-      const existing = await query(
+    if (agentId && agentId !== userId) {
+      return res.status(403).json({ success: false, error: '只能上报自己的会话' });
+    }
+    if (name) {
+      const named = await query(
         `SELECT u.id
          FROM team_members tm
          JOIN users u ON u.id = tm.user_id
@@ -239,21 +244,23 @@ agentsRouter.post('/activity', async (req, res) => {
          LIMIT 1`,
         [team.teamId, name]
       );
-      if (existing.rows.length === 0) {
+      if (named.rows.length === 0) {
         return res.status(404).json({ success: false, error: '未找到该 AI 成员' });
       }
-      agentId = existing.rows[0].id;
-    } else {
-      const member = await query(
-        `SELECT u.id
-         FROM team_members tm
-         JOIN users u ON u.id = tm.user_id
-         WHERE tm.team_id = $1 AND tm.user_id = $2 AND u.kind = 'agent'`,
-        [team.teamId, agentId]
-      );
-      if (member.rows.length === 0) {
-        return res.status(404).json({ success: false, error: '未找到该 AI 成员' });
+      if (named.rows[0].id !== userId) {
+        return res.status(403).json({ success: false, error: '只能上报自己的会话' });
       }
+    }
+    agentId = userId;
+    const member = await query(
+      `SELECT u.id
+       FROM team_members tm
+       JOIN users u ON u.id = tm.user_id
+       WHERE tm.team_id = $1 AND tm.user_id = $2 AND u.kind = 'agent'`,
+      [team.teamId, agentId]
+    );
+    if (member.rows.length === 0) {
+      return res.status(403).json({ success: false, error: '只有 AI 成员可以上报自己的会话' });
     }
 
     let row;
