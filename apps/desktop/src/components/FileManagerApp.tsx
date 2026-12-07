@@ -67,6 +67,7 @@ import { ensureLibraryFolder, folderToParent } from '../lib/libraryFolders';
 import { isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
+import TaskListView from './TaskListView';
 import DocumentPreview from './DocumentPreview';
 import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
@@ -162,6 +163,7 @@ interface ContextMenuState {
   item: FileItem | null;
   location: Location | null;
   treeNode?: TreeNode | null;
+  treeBlank?: boolean;
 }
 
 interface TreeNode {
@@ -283,7 +285,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [syncedIds, setSyncedIds] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings'>('files');
+  const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings' | 'task-list'>('files');
   
   const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
   const [projectRequirements, setProjectRequirements] = useState<Record<string, Requirement[]>>({});
@@ -483,6 +485,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         setLastFileLocation(currentLocation);
       }
       setCurrentLocation({ type: 'settings' });
+    } else if (topView === 'task-list') {
+      if (currentLocation && currentLocation.type !== 'messages' && currentLocation.type !== 'issues' && currentLocation.type !== 'settings') {
+        setLastFileLocation(currentLocation);
+      }
     } else if (topView === 'files') {
       // Restore last file location, or select first project
       if (lastFileLocation) {
@@ -1596,6 +1602,18 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   };
 
+  const handleTreeBlankContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      item: null,
+      location: null,
+      treeBlank: true
+    });
+  };
+
   const deleteUserFolderCascade = async (folder: ProjectFolder) => {
     const api = createApiClient(connection);
     const [foldersRes, docsRes] = await Promise.all([
@@ -1925,6 +1943,18 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const getContextMenuItems = () => {
     if (!contextMenu) return [];
+
+    if (contextMenu.treeBlank) {
+      return [
+        {
+          label: '打开任务清单',
+          onClick: () => {
+            setContextMenu(null);
+            setTopView('task-list');
+          }
+        }
+      ];
+    }
     
     // Tree node context menu
     if (contextMenu.treeNode) {
@@ -2849,10 +2879,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         ) : (
         <>
         {/* Left tree sidebar */}
-        {topView === 'files' && (
+        {(topView === 'files' || topView === 'task-list') && (
           <>
             <div className="file-manager-tree" style={{ width: `${treeWidth}px` }}>
-              <div className="tree-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div
+                className="tree-header"
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                onContextMenu={handleTreeBlankContextMenu}
+              >
                 <span>项目组</span>
                 <button
                   onClick={() => setShowCreateProject(true)}
@@ -2863,7 +2897,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   +
                 </button>
               </div>
-              <div className="tree-content">
+              <div className="tree-content" onContextMenu={handleTreeBlankContextMenu}>
                 {treeNodes.length === 0 ? (
                   <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                     <div style={{ fontSize: '13px', marginBottom: '12px' }}>还没有项目组</div>
@@ -2887,6 +2921,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           </>
         )}
 
+        {topView === 'task-list' ? (
+          <TaskListView connection={connection} />
+        ) : (
+        <>
         {/* Middle file list */}
         <div
           className={`file-manager-list${dragOver ? ' drag-over' : ''}`}
@@ -3143,6 +3181,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             </div>
           )}
         </div>
+        </>
+        )}
         </>
         )}
       </div>
