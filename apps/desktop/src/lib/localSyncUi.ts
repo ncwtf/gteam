@@ -181,11 +181,15 @@ export async function setProjectSyncRoot(projectId: string, path: string | null)
 }
 
 
-/** 把用户选定的绝对路径加入运行时 FS 权限（只加这一条，不开放整盘）。 */
+/** 把用户选定的绝对路径加入运行时 FS 权限（只加这一条，不开放整盘）。预览窗口不能调用。 */
 export async function allowUserFsPath(path: string, kind: 'dir' | 'file' = 'dir'): Promise<void> {
   const target = path?.trim();
   if (!target) return;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  if (getCurrentWindow().label !== 'main') {
+    throw new Error('只能由主窗口授权路径');
+  }
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('allow_user_fs_path', { path: target, kind });
 }

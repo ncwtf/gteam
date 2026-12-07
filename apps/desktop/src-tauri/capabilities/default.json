@@ -3,8 +3,7 @@
   "identifier": "default",
   "description": "Default permissions for the gteam main window",
   "windows": [
-    "main",
-    "preview-*"
+    "main"
   ],
   "permissions": [
     "core:default",
