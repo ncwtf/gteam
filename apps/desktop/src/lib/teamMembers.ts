@@ -200,11 +200,19 @@ export async function fetchConnectedAgents(connection: TeamConnection): Promise<
   };
 }
 
-/** 登记或复用 AI 正式成员：POST /api/agents */
+/** 只有团队管理员可以登记 AI（与即将收紧的 POST /api/agents 一致）。未标明 isAdmin 视为无权。 */
+export function canRegisterTeamAgent(connection: Pick<TeamConnection, 'isAdmin'>): boolean {
+  return connection.isAdmin === true;
+}
+
+/** 登记或复用 AI 正式成员：POST /api/agents（仅管理员） */
 export async function registerAgentMember(
   connection: TeamConnection,
   input: { name: string; role?: string | null; teamId?: string | null }
 ): Promise<TeamMemberInfo> {
+  if (!canRegisterTeamAgent(connection)) {
+    throw new Error('只有管理员可以登记 AI 成员');
+  }
   const base = connection.serverUrl.replace(/\/$/, '');
   const teamId = (input.teamId || connection.teamId || '').trim();
   try {

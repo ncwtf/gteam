@@ -3,6 +3,7 @@ import type { TeamConnection } from '@gteam/shared';
 import { MemberRole } from '@gteam/shared';
 import { useStore } from '../store';
 import {
+  canRegisterTeamAgent,
   fetchConnectedAgents,
   fetchProjectMembers,
   mentionToken,
@@ -59,6 +60,7 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
 
   const agents = useMemo(() => members.filter((item) => item.isAgent), [members]);
   const humans = useMemo(() => members.filter((item) => !item.isAgent), [members]);
+  const canRegister = canRegisterTeamAgent(connection);
 
   const copyMention = async (member: TeamMemberInfo) => {
     const token = mentionToken(member);
@@ -73,6 +75,10 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
 
   const registerAgent = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (!canRegisterTeamAgent(connection)) {
+      setError('只有管理员可以登记 AI 成员');
+      return;
+    }
     if (!agentName.trim()) {
       setError('请填写 AI 名称');
       return;
@@ -115,27 +121,29 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
         </button>
       </div>
 
-      <form className="card" style={{ marginBottom: 16 }} onSubmit={(event) => void registerAgent(event)}>
-        <div className="card-title">登记 AI 成员</div>
-        <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
-          调用 POST /api/agents；同名会复用已有成员。
-        </div>
-        <div className="form-group">
-          <label>名称</label>
-          <input value={agentName} onChange={(event) => setAgentName(event.target.value)} placeholder="例如 Cursor" />
-        </div>
-        <div className="form-group">
-          <label>工作角色</label>
-          <select value={agentRole} onChange={(event) => setAgentRole(event.target.value)}>
-            {WORK_ROLES.map((role) => (
-              <option key={role} value={role}>{role}</option>
-            ))}
-          </select>
-        </div>
-        <button type="submit" className="btn" disabled={registering || !agentName.trim()}>
-          {registering ? '登记中...' : '登记 AI'}
-        </button>
-      </form>
+      {canRegister && (
+        <form className="card" style={{ marginBottom: 16 }} onSubmit={(event) => void registerAgent(event)}>
+          <div className="card-title">登记 AI 成员</div>
+          <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
+            仅管理员可调用 POST /api/agents；同名会复用已有成员。
+          </div>
+          <div className="form-group">
+            <label>名称</label>
+            <input value={agentName} onChange={(event) => setAgentName(event.target.value)} placeholder="例如 Cursor" />
+          </div>
+          <div className="form-group">
+            <label>工作角色</label>
+            <select value={agentRole} onChange={(event) => setAgentRole(event.target.value)}>
+              {WORK_ROLES.map((role) => (
+                <option key={role} value={role}>{role}</option>
+              ))}
+            </select>
+          </div>
+          <button type="submit" className="btn" disabled={registering || !agentName.trim()}>
+            {registering ? '登记中...' : '登记 AI'}
+          </button>
+        </form>
+      )}
 
       <ErrorBanner message={error} />
       {gap && (

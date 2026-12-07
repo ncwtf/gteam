@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { TeamConnection } from '@gteam/shared';
 import {
+  canRegisterTeamAgent,
   collectMentionedUserIds,
   insertMention,
   mentionToken,
   mergeMembersWithAgents,
   normalizeTeamMember,
+  registerAgentMember,
   type TeamMemberInfo
 } from '../src/lib/teamMembers.ts';
 
@@ -152,4 +155,36 @@ test('mergeMembersWithAgents 合并并保留正式字段', () => {
   assert.equal(a1?.name, '旧名');
   assert.equal(a1?.role, 'qa');
   assert.ok(merged.some((item) => item.userId === 'a2' && item.isAgent));
+});
+
+function connection(isAdmin?: boolean): TeamConnection {
+  return {
+    id: 'c1',
+    serverUrl: 'https://example.test',
+    teamName: '演示团队',
+    token: 'token',
+    userId: 'u1',
+    userName: '用户',
+    isActive: true,
+    joinedAt: new Date('2026-12-07T00:00:00+08:00'),
+    ...(isAdmin === undefined ? {} : { isAdmin })
+  };
+}
+
+test('canRegisterTeamAgent 仅管理员为真', () => {
+  assert.equal(canRegisterTeamAgent(connection(true)), true);
+  assert.equal(canRegisterTeamAgent(connection(false)), false);
+  assert.equal(canRegisterTeamAgent(connection()), false);
+  assert.equal(canRegisterTeamAgent({ isAdmin: undefined }), false);
+});
+
+test('registerAgentMember 非管理员直接拒绝且不发请求', async () => {
+  await assert.rejects(
+    () => registerAgentMember(connection(false), { name: 'Cursor' }),
+    /只有管理员可以登记 AI 成员/
+  );
+  await assert.rejects(
+    () => registerAgentMember(connection(), { name: 'Cursor' }),
+    /只有管理员可以登记 AI 成员/
+  );
 });
