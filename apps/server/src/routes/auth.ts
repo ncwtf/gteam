@@ -152,6 +152,10 @@ router.post('/login', async (req, res) => {
     if (!valid) {
       return res.status(401).json({ success: false, error: '邮箱或密码错误' });
     }
+    const kind = String(user.kind || 'human').toLowerCase();
+    if (kind === 'agent' || kind === 'ai' || kind === 'bot') {
+      return res.status(401).json({ success: false, error: 'AI 成员不能用密码登录' });
+    }
 
     // 生成 JWT
     const token = signUserToken(user);

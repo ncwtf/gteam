@@ -1,5 +1,6 @@
 import { WSEventType } from '@gteam/shared';
 import { broadcastEvent, pushToUsers } from './websocket';
+import { resolveMentionedUserIds } from './mentions';
 
 interface Queryable {
   query: (text: string, params?: any[]) => Promise<{ rows: any[] }>;
@@ -146,6 +147,7 @@ export async function recordNoteMessage(
     authorId: string;
     requirementId: string | null;
     summary: string;
+    mentionedUserIds?: string[];
   }
 ): Promise<PublishNotice | null> {
   const project = await db.query(
@@ -177,13 +179,28 @@ export async function recordNoteMessage(
     'SELECT * FROM subscriptions WHERE project_id = $1',
     [input.projectId]
   );
-  const recipientIds = matchingSubscriberIds(
-    input.authorId,
-    authorRole,
-    'note',
-    input.requirementId,
-    subscriptions.rows.map(mapSubscriptionInput)
+  const members = await db.query(
+    `SELECT tm.user_id, u.name
+     FROM team_members tm
+     JOIN users u ON u.id = tm.user_id
+     WHERE tm.team_id = $1`,
+    [project.rows[0].team_id]
   );
+  const mentioned = resolveMentionedUserIds(
+    members.rows.map((row: any) => ({ userId: row.user_id, name: row.name })),
+    input.summary,
+    input.mentionedUserIds || []
+  ).filter((id) => id !== input.authorId);
+  const recipientIds = [...new Set([
+    ...matchingSubscriberIds(
+      input.authorId,
+      authorRole,
+      'note',
+      input.requirementId,
+      subscriptions.rows.map(mapSubscriptionInput)
+    ),
+    ...mentioned
+  ])];
   const notificationIds = await insertNotifications(db, message.rows[0].id, recipientIds);
   return {
     teamId: project.rows[0].team_id,

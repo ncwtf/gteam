@@ -14,6 +14,22 @@ router.use(authenticateToken);
 const STATUSES = new Set(['open', 'in_progress', 'resolved', 'closed']);
 const PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 
+async function assertAssigneeInProject(projectId: string, assignedTo: string, res: any): Promise<boolean> {
+  const found = await query(
+    `SELECT tm.user_id
+     FROM team_members tm
+     JOIN projects p ON p.team_id = tm.team_id
+     WHERE p.id = $1 AND tm.user_id = $2`,
+    [projectId, assignedTo]
+  );
+  if (found.rows.length === 0) {
+    res.status(400).json({ success: false, error: '负责人不是该项目组成员' });
+    return false;
+  }
+  return true;
+}
+
+
 async function ensureProjectRead(userId: string, projectId: string, res: any): Promise<boolean> {
   const permission = await PermissionChecker.check({
     userId,
@@ -127,6 +143,7 @@ router.post('/', async (req, res) => {
     const description = field(req.body, 'description');
     const priority = field(req.body, 'priority');
     const createdByAI = field(req.body, 'createdByAI', 'created_by_ai');
+    const assignedTo = field(req.body, 'assignedTo', 'assigned_to');
 
     if (!projectId || !title || !String(title).trim() || !description) {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
@@ -140,11 +157,18 @@ router.post('/', async (req, res) => {
     if (priority !== undefined && !PRIORITIES.has(String(priority))) {
       return res.status(400).json({ success: false, error: '优先级无效' });
     }
+    if (assignedTo !== undefined && assignedTo !== null && String(assignedTo).trim() !== '' && !isUuid(String(assignedTo))) {
+      return res.status(400).json({ success: false, error: '负责人 ID 无效' });
+    }
     if (!(await ensureProjectRead(userId, String(projectId), res))) return;
+    const assigneeId = assignedTo === undefined || assignedTo === null || String(assignedTo).trim() === ''
+      ? null
+      : String(assignedTo);
+    if (assigneeId && !(await assertAssigneeInProject(String(projectId), assigneeId, res))) return;
 
     const result = await query(
-      'INSERT INTO issues (project_id, requirement_id, title, description, priority, created_by, created_by_ai) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
-      [projectId, requirementId || null, String(title).trim(), String(description), priority || 'medium', userId, Boolean(createdByAI)]
+      'INSERT INTO issues (project_id, requirement_id, title, description, priority, created_by, created_by_ai, assigned_to) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+      [projectId, requirementId || null, String(title).trim(), String(description), priority || 'medium', userId, Boolean(createdByAI), assigneeId]
     );
 
     const issue = mapIssue(result.rows[0]);
@@ -199,6 +223,13 @@ router.put('/:id', async (req, res) => {
     }
     if (requirementId && !isUuid(requirementId)) {
       return res.status(400).json({ success: false, error: '需求 ID 无效' });
+    }
+    if (assignedTo) {
+      const issueRow = await query('SELECT project_id FROM issues WHERE id = $1', [issueId]);
+      if (issueRow.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '问题不存在' });
+      }
+      if (!(await assertAssigneeInProject(issueRow.rows[0].project_id, String(assignedTo), res))) return;
     }
 
     const patch: Record<string, unknown> = {};

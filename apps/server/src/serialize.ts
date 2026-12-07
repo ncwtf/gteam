@@ -21,6 +21,51 @@ function parseJson(value: unknown): unknown {
   return value;
 }
 
+export function mentionTokenForName(name: string, userId?: string): string {
+  const label = String(name || '').replace(/\s+/g, '') || String(userId || '');
+  return label ? `@${label}` : '';
+}
+
+export function isAgentKind(kind: unknown): boolean {
+  const value = String(kind || '').trim().toLowerCase();
+  return value === 'agent' || value === 'ai' || value === 'bot';
+}
+
+export function mapTeamMember(row: any) {
+  const userId = String(row.userId ?? row.user_id ?? row.id ?? '');
+  const name = String(row.name ?? userId);
+  const kindRaw = row.kind ?? row.memberKind ?? row.member_kind;
+  const kind = kindRaw == null || String(kindRaw).trim() === ''
+    ? 'human'
+    : String(kindRaw).trim().toLowerCase();
+  const isAgent = isAgentKind(kind) || row.isAgent === true || row.is_agent === true;
+  return {
+    userId,
+    name,
+    role: row.role ?? null,
+    isAdmin: Boolean(row.isAdmin ?? row.is_admin),
+    isAgent,
+    kind: isAgent ? (isAgentKind(kind) ? kind : 'agent') : 'human',
+    mention: mentionTokenForName(name, userId),
+    canBeMentioned: true,
+    canBeAssigned: true
+  };
+}
+
+export function mapAgentActivity(row: any) {
+  return {
+    id: row.id,
+    agentId: row.agentId ?? row.agent_id,
+    agentName: String(row.agentName ?? row.agent_name ?? ''),
+    status: String(row.status ?? 'running'),
+    summary: String(row.summary ?? ''),
+    detail: row.detail == null ? null : String(row.detail),
+    projectId: row.projectId ?? row.project_id ?? null,
+    projectName: row.projectName ?? row.project_name ?? null,
+    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+  };
+}
+
 export function mapUser(row: any) {
   return {
     id: row.id,

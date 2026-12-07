@@ -3,8 +3,9 @@ import { query } from '../db';
 import { authenticateToken } from './auth';
 import { field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
-import { mapAppNotification, mapSubscription } from '../serialize';
+import { mapAppNotification, mapSubscription, mapTeamMember } from '../serialize';
 import { emitPublishNotice, recordNoteMessage } from '../inbox';
+import { readMentionedUserIds } from '../mentions';
 
 const projectRouter = Router();
 const subscriptionRouter = Router();
@@ -23,7 +24,7 @@ projectRouter.get('/:projectId/members', async (req, res) => {
     const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
     if (!access.ok) return sendAccessError(res, access);
     const result = await query(
-      `SELECT tm.user_id, tm.role, tm.is_admin, u.name
+      `SELECT tm.user_id, tm.role, tm.is_admin, u.name, u.kind
        FROM team_members tm
        JOIN users u ON u.id = tm.user_id
        WHERE tm.team_id = $1
@@ -32,12 +33,7 @@ projectRouter.get('/:projectId/members', async (req, res) => {
     );
     res.json({
       success: true,
-      data: result.rows.map((row) => ({
-        userId: row.user_id,
-        name: row.name,
-        role: row.role ?? null,
-        isAdmin: Boolean(row.is_admin)
-      }))
+      data: result.rows.map(mapTeamMember)
     });
   } catch (error) {
     console.error('列出成员错误:', error);
@@ -126,13 +122,29 @@ projectRouter.post('/:projectId/messages', async (req, res) => {
         return res.status(404).json({ success: false, error: '需求不存在' });
       }
     }
+    const mentions = readMentionedUserIds(req.body);
+    if (mentions.invalid) {
+      return res.status(400).json({ success: false, error: '提及的成员 ID 无效' });
+    }
+    if (mentions.ids.length > 0) {
+      const found = await query(
+        `SELECT tm.user_id
+         FROM team_members tm
+         WHERE tm.team_id = $1 AND tm.user_id = ANY($2::uuid[])`,
+        [access.access.teamId, mentions.ids]
+      );
+      if (found.rows.length !== mentions.ids.length) {
+        return res.status(400).json({ success: false, error: '提及的成员不属于该项目组' });
+      }
+    }
     const notice = await recordNoteMessage(
       { query },
       {
         projectId: access.access.projectId,
         authorId: userIdOf(req),
         requirementId,
-        summary: String(summary).trim()
+        summary: String(summary).trim(),
+        mentionedUserIds: mentions.ids
       }
     );
     if (!notice) return res.status(404).json({ success: false, error: '项目组不存在' });

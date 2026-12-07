@@ -236,6 +236,11 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `POST /api/feedback` 登录用户提交意见反馈。服务端用令牌在配置的私有仓库开 GitHub Issue，并打上 `user-feedback` 标签。令牌和仓库名只放服务端。目标仓库如果是公开的则拒绝提交。查看在该私有仓库 Issues 里筛这个标签，软件里不做列表。
 - `GET /api/auth/member-role` 读取当前登录用户在团队里保存的工作角色。可选 `teamId`。
 - `PUT /api/auth/member-role` 设置当前登录用户的工作角色，并写回该账号的团队成员记录。正文 `{ role, teamId? }`。角色只能是产品、UI、后端、前端、全栈、其他，不能用此接口给自己开管理员权限。
+- `GET /api/projects/:projectId/members` 列出该项目组所在团队的正式成员。返回 `userId`、`name`、`role`、`isAdmin`，以及 `isAgent`、`kind`（`human` 或 `agent`）、`mention`（如 `@昵称`）、`canBeMentioned`、`canBeAssigned`。
+- `GET /api/agents`、`GET /api/teams/:teamId/agents` 列出调用方可见的正式 AI 成员，字段与成员接口相同。`POST /api/agents` 在指定团队登记或复用一个 AI 成员，正文 `{ name, teamId?, role? }`。AI 成员不能用密码登录。
+- `GET /api/agents/activity`、`GET /api/mcp/sessions` 列出这些 AI 当前在做什么。`POST /api/agents/activity` 上报或更新一条动态，正文可含 `agentId` 或 `name`，以及 `status`、`summary`、`detail`、`projectId`、`teamId`、`sessionId`。
+- `POST /api/projects/:projectId/messages` 发送短提醒时，可带 `mentionedUserIds`；也会从正文里的 `@昵称` 解析提及，给被 @ 的成员写通知（含 AI）。
+- `POST /api/issues` 创建问题时可直接传 `assignedTo`（须为该项目组成员，含 AI）。更新接口同样校验负责人属于该项目组。
 
 `GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
 

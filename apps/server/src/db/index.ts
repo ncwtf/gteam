@@ -381,6 +381,35 @@ export const initDatabase = async () => {
     `);
 
     await client.query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'human';
+    `);
+    await client.query(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_kind_check') THEN
+          ALTER TABLE users ADD CONSTRAINT users_kind_check CHECK (kind IN ('human', 'agent'));
+        END IF;
+      END $$;
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS agent_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        agent_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        project_id UUID REFERENCES projects(id) ON DELETE SET NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'idle',
+        summary TEXT NOT NULL DEFAULT '',
+        detail TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_sessions_team_updated
+        ON agent_sessions(team_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_sessions_agent_updated
+        ON agent_sessions(agent_id, updated_at DESC);
+    `);
+
+    await client.query(`
       CREATE TABLE IF NOT EXISTS revoked_tokens (
         token_hash TEXT PRIMARY KEY,
         user_id UUID REFERENCES users(id) ON DELETE CASCADE,

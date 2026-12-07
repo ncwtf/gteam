@@ -10,6 +10,7 @@ import issueRoutes from './issues';
 import gitRoutes from './git';
 import feedbackRoutes from './feedback';
 import { inboxProjectRouter, notificationRouter, subscriptionRouter } from './inbox';
+import { agentsRouter, mcpSessionsRouter, teamAgentsRouter } from './agents';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
@@ -25,4 +26,7 @@ export function setupRoutes(app: Express) {
   app.use('/api/issues', issueRoutes);
   app.use('/api/git', gitRoutes);
   app.use('/api/feedback', feedbackRoutes);
+  app.use('/api/agents', agentsRouter);
+  app.use('/api/mcp/sessions', mcpSessionsRouter);
+  app.use('/api/teams', teamAgentsRouter);
 }
