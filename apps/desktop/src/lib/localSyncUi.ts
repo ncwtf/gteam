@@ -180,6 +180,16 @@ export async function setProjectSyncRoot(projectId: string, path: string | null)
   return roots;
 }
 
+
+/** 把用户选定的绝对路径加入运行时 FS 权限（只加这一条，不开放整盘）。 */
+export async function allowUserFsPath(path: string, kind: 'dir' | 'file' = 'dir'): Promise<void> {
+  const target = path?.trim();
+  if (!target) return;
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('allow_user_fs_path', { path: target, kind });
+}
+
 /** 把 Tauri FS/shell 错误说成人能看懂的权限/路径问题。 */
 export function formatLocalFsError(err: unknown, path: string, action: '创建' | '写入' | '读取' | '打开' = '写入'): string {
   const raw = err instanceof Error ? err.message : String(err || '');
@@ -224,6 +234,7 @@ export async function localPathExists(path: string): Promise<boolean> {
 export async function ensureLocalDirectory(path: string): Promise<void> {
   if (!path?.trim()) throw new Error('未设置本地路径');
   try {
+    await allowUserFsPath(path, 'dir');
     const { mkdir } = await import('@tauri-apps/plugin-fs');
     await mkdir(path, { recursive: true });
   } catch (err) {
@@ -234,7 +245,10 @@ export async function ensureLocalDirectory(path: string): Promise<void> {
 export async function chooseLocalDirectory(title = '选择本地同步目录'): Promise<string | null> {
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({ directory: true, multiple: false, title });
-  return typeof selected === 'string' && selected.trim() ? selected : null;
+  if (typeof selected !== 'string' || !selected.trim()) return null;
+  const path = selected.trim();
+  await allowUserFsPath(path, 'dir');
+  return path;
 }
 
 /** 打开本地文件夹；若目录还不存在，先按路径递归创建再建。 */

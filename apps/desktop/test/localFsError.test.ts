@@ -17,3 +17,9 @@ test('其它错误保留原消息', () => {
   const message = formatLocalFsError(new Error('disk full'), 'D:\\DATA\\gteam', '写入');
   assert.match(message, /disk full/);
 });
+
+test('非 Tauri 环境不调用授权命令', async () => {
+  const { allowUserFsPath } = await import('../src/lib/localSyncUi.ts');
+  await allowUserFsPath('/tmp/gteam-sync', 'dir');
+  await allowUserFsPath('D:\\DATA\\gteam', 'dir');
+});

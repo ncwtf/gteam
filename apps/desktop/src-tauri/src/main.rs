@@ -8,6 +8,7 @@ mod mcp_runtime;
 mod mcp_sidecar_path;
 mod mcp_sidecar_stop;
 mod wsl_mcp;
+mod local_fs_scope;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -46,6 +47,7 @@ fn main() {
             wsl_mcp::wsl_paths_exist,
             wsl_mcp::install_wsl_cursor_mcp,
             wsl_mcp::write_restricted_file,
+            local_fs_scope::allow_user_fs_path,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

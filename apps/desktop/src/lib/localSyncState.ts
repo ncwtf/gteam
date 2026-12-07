@@ -4,6 +4,7 @@
  * 以便沿用现有 relativePath 以项目组名开头的约定。
  */
 import {
+  allowUserFsPath,
   formatLocalFsError,
   joinLocalPath,
   moveSyncRoot,
@@ -170,23 +171,45 @@ function writeLocal(state: LocalSyncState) {
   }
 }
 
+
+async function grantSavedSyncPaths(state: LocalSyncState): Promise<void> {
+  const paths = new Set<string>();
+  if (state.globalRoot?.trim()) paths.add(state.globalRoot.trim());
+  for (const value of Object.values(state.legacyRoots)) {
+    if (value?.trim()) paths.add(value.trim());
+  }
+  for (const path of paths) {
+    try {
+      await allowUserFsPath(path, 'dir');
+    } catch {
+      // 授权失败时，后续创建目录或同步会给出明确错误。
+    }
+  }
+}
+
 export async function loadSyncState(): Promise<LocalSyncState> {
   const store = await tauriStore();
+  let loaded: LocalSyncState;
   if (store) {
     const fromState = await store.get(STATE_FIELD);
     if (fromState) {
       const normalized = normalizeSyncState(fromState);
       writeLocal(normalized);
-      return normalized;
+      loaded = normalized;
+    } else {
+      const fromRoots = await store.get(LEGACY_FIELD);
+      if (fromRoots) {
+        const normalized = normalizeSyncState(fromRoots);
+        loaded = await saveSyncState(normalized);
+      } else {
+        loaded = readLocal();
+      }
     }
-    const fromRoots = await store.get(LEGACY_FIELD);
-    if (fromRoots) {
-      const normalized = normalizeSyncState(fromRoots);
-      await saveSyncState(normalized);
-      return normalized;
-    }
+  } else {
+    loaded = readLocal();
   }
-  return readLocal();
+  await grantSavedSyncPaths(loaded);
+  return loaded;
 }
 
 export async function saveSyncState(state: LocalSyncState): Promise<LocalSyncState> {
@@ -219,6 +242,7 @@ export async function changeGlobalSyncRoot(
   let moved = 0;
 
   try {
+    await allowUserFsPath(target, 'dir');
     const { mkdir } = await import('@tauri-apps/plugin-fs');
     await mkdir(target, { recursive: true });
   } catch (error) {
@@ -294,6 +318,7 @@ export async function setProjectSyncEnabled(
         projectId
       });
       try {
+        await allowUserFsPath(projectPath, 'dir');
         const { mkdir } = await import('@tauri-apps/plugin-fs');
         await mkdir(projectPath, { recursive: true });
       } catch (error) {

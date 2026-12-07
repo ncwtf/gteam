@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { MAX_UPLOAD_BYTES, TeamConnection } from '@gteam/shared';
 import { getApiErrorMessage } from './apiError';
+import { allowUserFsPath } from './localSyncUi';
 
 export type LibraryParent =
   | { type: 'project' }
@@ -454,6 +455,7 @@ export async function saveBlob(blob: Blob, filename: string): Promise<void> {
       title: '另存为'
     });
     if (!target) return;
+    await allowUserFsPath(target, 'file');
     const parent = target.replace(/[\\/][^\\/]+$/, '');
     if (parent && parent !== target) {
       try {
@@ -476,7 +478,7 @@ export async function saveBlob(blob: Blob, filename: string): Promise<void> {
       lower.includes('permission')
     ) {
       throw new Error(
-        `没有权限保存到所选位置。请换一个有写权限的目录（支持 D: 等盘符），或检查应用文件访问权限。原错误：${message}`
+        `没有权限保存到所选位置。原错误：${message}`
       );
     }
     if (lower.includes('plugin') || lower.includes('not available') || lower.includes('webview')) {
