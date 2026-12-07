@@ -231,6 +231,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `POST /api/projects/:projectId/messages` 只用于 `note`
 - `GET /api/notifications`
 - `POST /api/notifications/:id/read`
+- `POST /api/feedback` 登录用户提交意见反馈。服务端用令牌在仓库开 GitHub Issue，并打上 `user-feedback` 标签。令牌只放服务端。查看在仓库 Issues 里筛这个标签，软件里不做列表。
 
 `GET /api/docs` 不传 `includeDrafts=1` 时不返回 `drafting`。`includeDrafts` 只对作者和项目组管理员生效。
 
@@ -249,6 +250,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - 消息页列出收到的提醒，能按人、角色、需求筛选。
 - 订阅在成员和角色上单独开关。
 - 收到 `notification.created` 时发系统通知。标题用「{作者或角色} 更新了 {需求或全局文档}」。
+- 设置页提供「意见反馈」。点开弹框收集标题和建议，提交到 `POST /api/feedback`。
 
 ## 13. 实现顺序
 

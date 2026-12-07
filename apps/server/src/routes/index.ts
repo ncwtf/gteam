@@ -8,6 +8,7 @@ import versionedDocRoutes from './versionedDocs';
 import requirementRoutes from './requirements';
 import issueRoutes from './issues';
 import gitRoutes from './git';
+import feedbackRoutes from './feedback';
 import { inboxProjectRouter, notificationRouter, subscriptionRouter } from './inbox';
 
 export function setupRoutes(app: Express) {
@@ -23,4 +24,5 @@ export function setupRoutes(app: Express) {
   app.use('/api/requirements', requirementRoutes);
   app.use('/api/issues', issueRoutes);
   app.use('/api/git', gitRoutes);
+  app.use('/api/feedback', feedbackRoutes);
 }
