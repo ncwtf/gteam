@@ -46,6 +46,14 @@ fn parse_user_path(path: &str) -> Result<PathBuf, String> {
     Ok(lexical_normalize(&parsed))
 }
 
+/// 主窗口才能打开已运行时授权过的绝对路径；拒绝盘符根和 `/`。
+pub fn validate_open_user_fs_path(window_label: &str, path: &str) -> Result<PathBuf, String> {
+    if window_label != "main" {
+        return Err("只能由主窗口打开本地路径".into());
+    }
+    parse_user_path(path)
+}
+
 /// 在用户选定同步根目录或另存目标后，只把这一条路径加入运行时 FS 权限。
 /// kind = "dir"：授权该目录及其子目录；kind = "file"：授权该文件及其直接父目录（不递归）。
 /// 拒绝盘符根和 `/`；仅主窗口可调用。
@@ -74,10 +82,7 @@ pub fn allow_user_fs_path(
 /// 拒绝盘符根和 `/`；仅主窗口可调用；不在权限范围里的路径直接拒绝，不会顺便扩大授权。
 #[tauri::command]
 pub fn open_user_fs_path(app: AppHandle, window: tauri::Window, path: String) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("只能由主窗口打开本地路径".into());
-    }
-    let parsed = parse_user_path(&path)?;
+    let parsed = validate_open_user_fs_path(window.label(), &path)?;
     if !app.fs_scope().is_allowed(&parsed) {
         return Err("没有权限打开该路径，请确认已授权同步根目录".into());
     }
@@ -102,7 +107,7 @@ fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_fs_root, parse_user_path};
+    use super::{is_fs_root, parse_user_path, validate_open_user_fs_path};
     use std::path::Path;
 
     #[test]
@@ -141,6 +146,34 @@ mod tests {
             assert!(parse_user_path("/tmp").is_ok());
             assert!(parse_user_path("/tmp/.").is_ok());
             assert!(parse_user_path("/home/hunter/../gteam").is_ok());
+        }
+    }
+
+    #[test]
+    fn open_rejects_non_main_window() {
+        let err = validate_open_user_fs_path("preview-1", "/tmp/gteam-sync").unwrap_err();
+        assert!(err.contains("主窗口"), "{err}");
+    }
+
+    #[test]
+    fn open_rejects_fs_roots() {
+        if cfg!(windows) {
+            let err = validate_open_user_fs_path("main", r"D:\").unwrap_err();
+            assert!(err.contains("根"), "{err}");
+            assert!(validate_open_user_fs_path("main", r"C:").is_err());
+        } else {
+            let err = validate_open_user_fs_path("main", "/").unwrap_err();
+            assert!(err.contains("根"), "{err}");
+            assert!(validate_open_user_fs_path("main", "/.").is_err());
+        }
+    }
+
+    #[test]
+    fn open_accepts_main_non_root() {
+        if cfg!(windows) {
+            assert!(validate_open_user_fs_path("main", r"D:\DATA\gteam\Mi_team").is_ok());
+        } else {
+            assert!(validate_open_user_fs_path("main", "/tmp/gteam-sync").is_ok());
         }
     }
 }

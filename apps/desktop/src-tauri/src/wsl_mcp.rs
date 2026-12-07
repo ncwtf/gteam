@@ -24,7 +24,9 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
 }
 
 fn run_wsl(args: &[&str]) -> Result<(String, String, i32), String> {
-    let output = Command::new(wsl_exe())
+    let mut command = Command::new(wsl_exe());
+    crate::process_win::hide_console(&mut command);
+    let output = command
         .args(args)
         .output()
         .map_err(|err| format!("无法运行 wsl.exe: {err}"))?;

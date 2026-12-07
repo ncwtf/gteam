@@ -23,3 +23,13 @@ test('非 Tauri 环境不调用授权命令', async () => {
   await allowUserFsPath('/tmp/gteam-sync', 'dir');
   await allowUserFsPath('D:\\DATA\\gteam', 'dir');
 });
+
+test('未授权也说成权限问题', () => {
+  const message = formatLocalFsError(
+    new Error('路径未授权，无法打开'),
+    'D:\\DATA\\gteam\\Mi_team\\01_标签管理\\全局文档\\截图',
+    '打开',
+  );
+  assert.match(message, /没有权限打开/);
+  assert.match(message, /截图/);
+});

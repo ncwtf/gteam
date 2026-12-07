@@ -962,13 +962,7 @@ fn lock_arc(inner: &Arc<Mutex<Inner>>) -> std::sync::MutexGuard<'_, Inner> {
 }
 
 fn hide_console(command: &mut Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let _ = command;
+    crate::process_win::hide_console(command);
 }
 
 fn drain_capped(stream: Option<impl Read>, cap: usize) -> String {

@@ -107,7 +107,9 @@ fn list_linux_process_exes() -> Vec<(u32, PathBuf)> {
 
 #[cfg(windows)]
 fn list_windows_process_exes() -> Vec<(u32, PathBuf)> {
-    let output = Command::new("powershell")
+    let mut command = Command::new("powershell");
+    crate::process_win::hide_console(&mut command);
+    let output = command
         .args([
             "-NoProfile",
             "-Command",
@@ -161,9 +163,9 @@ fn terminate_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .status();
+        let mut command = Command::new("taskkill");
+        crate::process_win::hide_console(&mut command);
+        let _ = command.args(["/F", "/PID", &pid.to_string()]).status();
         return;
     }
     #[cfg(not(windows))]
@@ -180,9 +182,9 @@ fn force_kill_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .status();
+        let mut command = Command::new("taskkill");
+        crate::process_win::hide_console(&mut command);
+        let _ = command.args(["/F", "/PID", &pid.to_string()]).status();
         return;
     }
     #[cfg(not(windows))]

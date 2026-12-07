@@ -204,6 +204,8 @@ export function formatLocalFsError(err: unknown, path: string, action: '创建' 
     text.includes('forbidden') ||
     text.includes('denied') ||
     text.includes('permission') ||
+    text.includes('未授权') ||
+    text.includes('没有权限') ||
     text.includes('os error 5')
   ) {
     return `没有权限${action}「${path}」。请确认应用有权访问该盘符/目录（例如 D:\\DATA\\gteam），或换到有写权限的位置。`;

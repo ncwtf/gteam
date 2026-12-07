@@ -9,6 +9,7 @@ mod mcp_sidecar_path;
 mod mcp_sidecar_stop;
 mod wsl_mcp;
 mod local_fs_scope;
+mod process_win;
 
 use tauri::Emitter;
 use tauri::Manager;
