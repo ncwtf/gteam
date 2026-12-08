@@ -272,17 +272,36 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: hit ? [{ stage: hit.stage }] : [] };
   }
   if (text.includes('SELECT id FROM folders') && text.includes('name = $5')) {
-    const [projectId, parentType, parentId, stage, name] = params;
+    const [projectId, parentType, parentId, stage, name, excludeId] = params;
     const hit = db.folders.find((folder) => (
       folder.project_id === projectId
       && folder.parent_type === parentType
       && same(folder.parent_id, parentId)
       && same(folder.stage, stage)
       && folder.name === name
+      && folder.id !== excludeId
     ));
     return { rows: hit ? [{ id: hit.id }] : [] };
   }
-  if (text.includes("parent_type = 'folder'") && text.includes('SELECT id FROM folders')) {
+  if (text.includes('WITH RECURSIVE descendants')) {
+    const [folderId, projectId, targetId] = params;
+    const doomed = new Set<string>();
+    const root = db.folders.find((folder) => folder.id === folderId && folder.project_id === projectId);
+    if (root) doomed.add(root.id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const folder of db.folders) {
+        if (doomed.has(folder.id) || folder.parent_type !== 'folder' || !folder.parent_id) continue;
+        if (doomed.has(folder.parent_id) && folder.project_id === projectId) {
+          doomed.add(folder.id);
+          grew = true;
+        }
+      }
+    }
+    return { rows: doomed.has(targetId) ? [{ id: targetId }] : [] };
+  }
+  if (text.startsWith('SELECT id FROM folders') && text.includes("parent_type = 'folder'")) {
     const hit = db.folders.find((folder) => (
       folder.project_id === params[0] && folder.parent_type === 'folder' && folder.parent_id === params[1]
     ));
@@ -292,7 +311,22 @@ async function interpret(sql: string, params: any[] = []) {
     const hit = db.folders.find((folder) => folder.id === params[0] && folder.project_id === params[1]);
     return { rows: hit ? [{ id: hit.id }] : [] };
   }
-  if (text.startsWith('SELECT * FROM folders') && text.includes('parent_type = $2')) {
+  if (text.startsWith('SELECT * FROM folders WHERE id')) {
+    const hit = db.folders.find((folder) => folder.id === params[0] && folder.project_id === params[1]);
+    return { rows: hit ? [hit] : [] };
+  }
+  if (text.startsWith('UPDATE folders') && text.includes('SET name')) {
+    const [name, parentType, parentId, stage, folderId, projectId] = params;
+    const row = db.folders.find((folder) => folder.id === folderId && folder.project_id === projectId);
+    if (!row) return { rows: [] };
+    row.name = name;
+    row.parent_type = parentType;
+    row.parent_id = parentId;
+    row.stage = stage;
+    row.updated_at = stamp();
+    return { rows: [row] };
+  }
+    if (text.startsWith('SELECT * FROM folders') && text.includes('parent_type = $2')) {
     const [projectId, parentType, parentId, stage] = params;
     const rows = db.folders
       .filter((folder) => (
@@ -715,6 +749,45 @@ describe('用户文件夹', () => {
     const badId = await call('DELETE', `${foldersPath()}/not-a-uuid`, undefined, token);
     expect(badId.status).toBe(400);
     expect(badId.body.error).toBe('文件夹 ID 无效');
+  });
+
+  it('可以移动文件夹到 global，并拒绝移到子孙下', async () => {
+    const parent = await call('POST', foldersPath(), { name: '父', parentType: 'project' }, token);
+    const child = await call('POST', foldersPath(), {
+      name: '子',
+      parentType: 'folder',
+      parentId: parent.body.data.id
+    }, token);
+    expect(child.status).toBe(200);
+    const nested = await call('POST', foldersPath(), {
+      name: '孙',
+      parentType: 'folder',
+      parentId: child.body.data.id
+    }, token);
+    expect(nested.status).toBe(200);
+
+    const blocked = await call(
+      'PATCH',
+      `${foldersPath()}/${parent.body.data.id}`,
+      { parentType: 'folder', parentId: nested.body.data.id },
+      token
+    );
+    expect(blocked.status).toBe(400);
+    expect(blocked.body.error).toBe('不能把文件夹移动到其子孙文件夹下');
+
+    const moved = await call(
+      'PATCH',
+      `${foldersPath()}/${child.body.data.id}`,
+      { parentType: 'global' },
+      token
+    );
+    expect(moved.status).toBe(200);
+    expect(moved.body.data).toMatchObject({
+      id: child.body.data.id,
+      name: '子',
+      parentType: 'global',
+      parentId: null
+    });
   });
 
   it('唯一约束冲突时返回 409', async () => {

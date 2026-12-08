@@ -141,13 +141,13 @@ export function ensureManagedAgents(root: string, template: string): boolean {
  * 已有普通文件时不改成链接（避免毁掉用户自己的 AGENTS.md）。
  * 软链接失败时（常见于未开开发人员模式的 Windows）退回写成规则文件副本。
  */
-export function ensureAgentsSymlink(root: string, template: string): 'symlink' | 'file' | 'kept' {
+export function ensureAgentsSymlink(root: string, template: string): 'symlink' | 'file' | 'appended' | 'kept' {
   const dest = path.join(root, 'AGENTS.md');
   const existing = lstat(dest);
   if (existing?.isSymbolicLink()) return 'kept';
   if (existing) {
-    appendOnce(dest, template);
-    return 'kept';
+    // 已有普通文件时追加规则；写入成功也要记入 written，避免根 AGENTS.md 漏报
+    return appendOnce(dest, template) ? 'appended' : 'kept';
   }
   try {
     fs.symlinkSync(MANAGED_AGENTS, dest);
@@ -214,7 +214,7 @@ export function bootstrapRepoRules(root: string, template: string): string[] {
   const written: string[] = [];
   if (ensureManagedAgents(root, template)) written.push(MANAGED_AGENTS);
   const agents = ensureAgentsSymlink(root, template);
-  if (agents === 'symlink' || agents === 'file') written.push('AGENTS.md');
+  if (agents === 'symlink' || agents === 'file' || agents === 'appended') written.push('AGENTS.md');
   for (const name of ['CLAUDE.md', '.cursorrules']) {
     if (appendOnce(path.join(root, name), template)) written.push(name);
   }

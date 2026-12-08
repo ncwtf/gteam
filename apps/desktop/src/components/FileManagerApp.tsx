@@ -3114,6 +3114,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       [WSEventType.DocumentUpdated]: '文档更新',
       [WSEventType.DocumentDeleted]: '文档删除',
       [WSEventType.FolderCreated]: '新文件夹',
+      [WSEventType.FolderUpdated]: '文件夹更新',
       [WSEventType.FolderDeleted]: '文件夹删除',
       [WSEventType.RequirementCreated]: '新需求',
       [WSEventType.RequirementUpdated]: '需求更新',

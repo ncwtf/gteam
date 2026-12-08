@@ -12,7 +12,7 @@ const router = Router();
 
 async function emitFolderEvent(
   projectId: string,
-  type: WSEventType.FolderCreated | WSEventType.FolderDeleted,
+  type: WSEventType.FolderCreated | WSEventType.FolderUpdated | WSEventType.FolderDeleted,
   payload: unknown,
   userId?: string
 ) {
@@ -143,6 +143,144 @@ router.post('/:projectId/folders', async (req, res) => {
     }
     console.error('创建文件夹错误:', error);
     res.status(500).json({ success: false, error: '创建文件夹失败' });
+  }
+});
+
+// 移动/重命名文件夹。不可移到自身或其子孙文件夹下。
+router.patch('/:projectId/folders/:folderId', async (req, res) => {
+  try {
+    const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    const folderId = req.params.folderId;
+    if (!isUuid(folderId)) {
+      return res.status(400).json({ success: false, error: '文件夹 ID 无效' });
+    }
+
+    const found = await query(
+      'SELECT * FROM folders WHERE id = $1 AND project_id = $2',
+      [folderId, access.access.projectId]
+    );
+    if (found.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '文件夹不存在' });
+    }
+    const current = found.rows[0];
+
+    const nameField = field(req.body, 'name');
+    let nextName = current.name as string;
+    if (nameField !== undefined) {
+      const normalized = normalizeFolderName(nameField);
+      if (!normalized.ok) return res.status(400).json({ success: false, error: normalized.error });
+      nextName = normalized.name;
+    }
+
+    const parentTypeRaw = field(req.body, 'parentType', 'parent_type');
+    const parentIdRaw = field(req.body, 'parentId', 'parent_id');
+    const stageRaw = field(req.body, 'stage');
+    const moving = [parentTypeRaw, parentIdRaw, stageRaw].some((value) => value !== undefined);
+
+    let nextParent = {
+      parentType: current.parent_type as string,
+      parentId: (current.parent_id ?? null) as string | null,
+      stage: (current.stage ?? null) as string | null
+    };
+
+    if (moving) {
+      const nextType = (parentTypeRaw ?? current.parent_type) as string;
+      let nextParentId: unknown = parentIdRaw === undefined ? current.parent_id : parentIdRaw;
+      let nextStage: unknown = stageRaw === undefined ? current.stage : stageRaw;
+      if (nextType === 'project' || nextType === 'global') {
+        nextParentId = null;
+        nextStage = null;
+      } else if (nextType === 'folder' || nextType === 'requirement') {
+        nextStage = null;
+      }
+      const parent = await resolveFolderParent(
+        { query },
+        access.access.projectId,
+        {
+          parentType: nextType,
+          parentId: nextParentId,
+          stage: nextStage
+        },
+        { defaultToProject: false }
+      );
+      if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+      nextParent = parent.parent;
+
+      if (nextParent.parentType === 'folder' && nextParent.parentId) {
+        if (nextParent.parentId === folderId) {
+          return res.status(400).json({ success: false, error: '不能把文件夹移动到自身下面' });
+        }
+        const cycle = await query(
+          `WITH RECURSIVE descendants AS (
+             SELECT id
+             FROM folders
+             WHERE id = $1 AND project_id = $2
+             UNION ALL
+             SELECT f.id
+             FROM folders f
+             JOIN descendants d ON f.parent_type = 'folder' AND f.parent_id = d.id
+             WHERE f.project_id = $2
+           )
+           SELECT id FROM descendants WHERE id = $3
+           LIMIT 1`,
+          [folderId, access.access.projectId, nextParent.parentId]
+        );
+        if (cycle.rows.length > 0) {
+          return res.status(400).json({ success: false, error: '不能把文件夹移动到其子孙文件夹下' });
+        }
+      }
+    }
+
+    const existing = await query(
+      `SELECT id FROM folders
+       WHERE project_id = $1
+         AND parent_type = $2
+         AND parent_id IS NOT DISTINCT FROM $3
+         AND stage IS NOT DISTINCT FROM $4
+         AND name = $5
+         AND id <> $6
+       LIMIT 1`,
+      [
+        access.access.projectId,
+        nextParent.parentType,
+        nextParent.parentId,
+        nextParent.stage,
+        nextName,
+        folderId
+      ]
+    );
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文件夹' });
+    }
+
+    const result = await query(
+      `UPDATE folders
+       SET name = $1,
+           parent_type = $2,
+           parent_id = $3,
+           stage = $4,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $5 AND project_id = $6
+       RETURNING *`,
+      [
+        nextName,
+        nextParent.parentType,
+        nextParent.parentId,
+        nextParent.stage,
+        folderId,
+        access.access.projectId
+      ]
+    );
+    const folder = mapProjectFolder(result.rows[0]);
+    await emitFolderEvent(access.access.projectId, WSEventType.FolderUpdated, folder, userIdOf(req));
+    res.json({ success: true, data: folder });
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文件夹' });
+    }
+    console.error('移动文件夹错误:', error);
+    res.status(500).json({ success: false, error: '移动文件夹失败' });
   }
 });
 

@@ -345,6 +345,7 @@ export enum WSEventType {
 
   // 文件夹事件（资料库树/列表实时刷新）
   FolderCreated = 'folder:created',
+  FolderUpdated = 'folder:updated',
   FolderDeleted = 'folder:deleted',
   
   // 需求事件

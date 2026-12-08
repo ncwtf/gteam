@@ -74,14 +74,16 @@ export function toolTextResult(data: unknown) {
 
 export const createFolderTool = {
   name: 'create_folder',
-  description: '在项目组中创建文件夹，可指定父级文件夹。调用 POST /api/projects/:projectId/folders',
+  description:
+    '在项目组中创建文件夹。parentType=global 进全局文档树；parentType=project（或省略）与项目组根并列；parentType=folder 时用 parentId 挂到已有文件夹。调用 POST /api/projects/:projectId/folders',
   inputProperties: {
     projectId: { type: 'string', description: '项目组 ID' },
     name: { type: 'string', description: '文件夹名称' },
     parentType: {
       type: 'string',
       enum: ['project', 'global', 'requirement', 'stage', 'folder'],
-      description: '父级类型。省略时按现有接口默认放到项目组下'
+      description:
+        '父级类型。global=全局文档区；project=项目组根（与需求并列，省略时默认）；folder=挂到 parentId 文件夹；requirement/stage=挂到需求或阶段'
     },
     parentId: { type: 'string', description: '父级 ID。父级为文件夹、需求或阶段时需要' },
     stage: { type: 'string', description: '父级为阶段时的阶段名称' }
@@ -115,6 +117,112 @@ export const uploadFileTool = {
   },
   required: ['projectId', 'filePath']
 };
+
+export type ListFoldersArgs = {
+  projectId: string;
+  parentType?: string;
+  parentId?: string;
+  stage?: string;
+};
+
+export type MoveFolderArgs = ParentFields & {
+  projectId: string;
+  folderId: string;
+  name?: string;
+};
+
+export const listFoldersTool = {
+  name: 'list_folders',
+  description:
+    '列出项目组文件夹。不带父级条件时返回项目组内全部，方便自己组树；也可按 parentType/parentId/stage 过滤。调用 GET /api/projects/:projectId/folders',
+  inputProperties: {
+    projectId: { type: 'string', description: '项目组 ID' },
+    parentType: {
+      type: 'string',
+      enum: ['project', 'global', 'requirement', 'stage', 'folder'],
+      description: '按父级类型过滤；省略则返回全部'
+    },
+    parentId: { type: 'string', description: '父级 ID' },
+    stage: { type: 'string', description: '父级为阶段时的阶段名称' }
+  },
+  required: ['projectId']
+};
+
+export const moveFolderTool = {
+  name: 'move_folder',
+  description:
+    '移动（并可重命名）文件夹到新的父级位置。parentType=global 移到全局文档区，project 移到项目组根，folder 移到另一文件夹下。调用 PATCH /api/projects/:projectId/folders/:folderId',
+  inputProperties: {
+    projectId: { type: 'string', description: '项目组 ID' },
+    folderId: { type: 'string', description: '要移动的文件夹 ID' },
+    parentType: {
+      type: 'string',
+      enum: ['project', 'global', 'requirement', 'stage', 'folder'],
+      description: '新的父级类型'
+    },
+    parentId: { type: 'string', description: '新父级 ID。父级为文件夹、需求或阶段时需要' },
+    stage: { type: 'string', description: '父级为阶段时的阶段名称' },
+    name: { type: 'string', description: '可选，同时重命名' }
+  },
+  required: ['projectId', 'folderId', 'parentType']
+};
+
+/** 未显式传 mimeType 时按扩展名推断，避免 .md 落成 application/octet-stream。 */
+export function guessUploadMimeType(fileName: string, explicit?: string): string | undefined {
+  if (hasText(explicit)) return String(explicit);
+  const base = fileName.replace(/^.*[\\/]/, '').toLowerCase();
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return undefined;
+  const ext = base.slice(dot + 1);
+  const map: Record<string, string> = {
+    md: 'text/markdown',
+    markdown: 'text/markdown',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    json: 'application/json',
+    html: 'text/html',
+    htm: 'text/html',
+    css: 'text/css',
+    xml: 'application/xml',
+    pdf: 'application/pdf',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    svg: 'image/svg+xml',
+    zip: 'application/zip'
+  };
+  return map[ext];
+}
+
+export async function listFolders(api: AxiosInstance, args: ListFoldersArgs) {
+  if (!hasText(args.projectId)) throw new Error('缺少必要字段');
+  const params = new URLSearchParams();
+  if (hasText(args.parentType)) params.set('parentType', String(args.parentType));
+  if (hasText(args.parentId)) params.set('parentId', String(args.parentId));
+  if (hasText(args.stage)) params.set('stage', String(args.stage));
+  const query = params.toString();
+  const response = await api.get(
+    `/api/projects/${args.projectId}/folders${query ? `?${query}` : ''}`
+  );
+  return response.data;
+}
+
+export async function moveFolder(api: AxiosInstance, args: MoveFolderArgs) {
+  if (!hasText(args.projectId) || !hasText(args.folderId) || !hasText(args.parentType)) {
+    throw new Error('缺少必要字段');
+  }
+  const body: Record<string, string> = {
+    ...parentPayload(args)
+  };
+  if (hasText(args.name)) body.name = String(args.name);
+  const response = await api.patch(
+    `/api/projects/${args.projectId}/folders/${args.folderId}`,
+    body
+  );
+  return response.data;
+}
 
 export async function createFolder(api: AxiosInstance, args: CreateFolderArgs) {
   if (!hasText(args.projectId) || args.name == null) {
@@ -162,7 +270,10 @@ export async function openLocalUpload(args: UploadFileArgs): Promise<LocalUpload
   return {
     fileName: hasText(args.fileName) ? String(args.fileName) : path.basename(filePath) || 'file',
     size: stat.size,
-    mimeType: hasText(args.mimeType) ? String(args.mimeType) : undefined,
+    mimeType: guessUploadMimeType(
+      hasText(args.fileName) ? String(args.fileName) : path.basename(filePath) || 'file',
+      hasText(args.mimeType) ? String(args.mimeType) : undefined
+    ),
     async read(start, end) {
       const length = Math.max(0, end - start);
       if (length === 0) return Buffer.alloc(0);
@@ -178,7 +289,7 @@ async function uploadDirect(api: AxiosInstance, args: UploadFileArgs, file: Loca
   const bytes = await file.read(0, file.size);
   const form = new FormData();
   const fileName = hasText(args.fileName) ? String(args.fileName) : file.fileName || 'file';
-  const mimeType = hasText(args.mimeType) ? String(args.mimeType) : file.mimeType;
+  const mimeType = guessUploadMimeType(fileName, hasText(args.mimeType) ? String(args.mimeType) : file.mimeType);
   form.append('file', new File([bytes], fileName, mimeType ? { type: mimeType } : undefined));
   form.append('projectId', args.projectId);
   form.append('filename', fileName);
@@ -211,7 +322,7 @@ async function uploadSession(
     ...parentPayload(args)
   };
   if (hasText(args.title)) body.title = args.title;
-  const mimeType = hasText(args.mimeType) ? String(args.mimeType) : file.mimeType;
+  const mimeType = guessUploadMimeType(fileName, hasText(args.mimeType) ? String(args.mimeType) : file.mimeType);
   if (mimeType) body.mimeType = mimeType;
   if (hasText(args.partition)) body.partition = args.partition;
   if (args.metadata != null && args.metadata !== '') body.metadata = args.metadata;

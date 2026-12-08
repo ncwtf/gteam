@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readDoc, searchDocs, writeDoc } from './docTools.ts';
+import { listGlobalDocs, readDoc, searchDocs, writeDoc } from './docTools.ts';
 
-type Call = { method: string; url: string; body?: unknown };
+type Call = { method: string; url: string; body?: unknown; config?: unknown };
 
 function mockApi(handler: (call: Call) => unknown | Promise<unknown>) {
   const calls: Call[] = [];
-  const run = async (method: string, url: string, body?: unknown) => {
-    const call = { method, url, body };
+  const run = async (method: string, url: string, body?: unknown, config?: unknown) => {
+    const call = { method, url, body, config };
     calls.push(call);
     const result = await handler(call);
     if (result && typeof result === 'object' && 'status' in (result as object) && 'error' in (result as object)) {
@@ -21,7 +21,7 @@ function mockApi(handler: (call: Call) => unknown | Promise<unknown>) {
   return {
     calls,
     api: {
-      get: (url: string) => run('GET', url),
+      get: (url: string, config?: unknown) => run('GET', url, undefined, config),
       post: (url: string, body?: unknown) => run('POST', url, body),
       put: (url: string, body?: unknown) => run('PUT', url, body)
     } as any
@@ -42,6 +42,21 @@ test('search_docs 默认同时搜版本文档和图书馆文档', async () => {
   assert.equal(calls.length, 2);
   assert.match(calls[0].url, /\/api\/projects\/p1\/docs\?.*q=%E7%99%BB%E5%BD%95/);
   assert.match(calls[1].url, /\/api\/documents\?.*projectId=p1.*q=%E7%99%BB%E5%BD%95/);
+});
+
+test('search_docs 无关键词时列出可见材料', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    if (call.url.includes('/api/projects/')) return { data: { data: [{ id: 'v1' }] } };
+    return { data: { data: [{ id: 'l1', parentType: 'global' }] } };
+  });
+  const result = await searchDocs(api, { projectId: 'p1' });
+  assert.equal(result.source, 'all');
+  assert.equal(result.query, null);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].url, /scope=all/);
+  assert.doesNotMatch(calls[0].url, /[?&]q=/);
+  assert.match(calls[1].url, /projectId=p1/);
+  assert.doesNotMatch(calls[1].url, /[?&]q=/);
 });
 
 test('search_docs 指定 partition 时只搜图书馆并带上分区', async () => {
@@ -71,12 +86,68 @@ test('read_doc 版本文档命中时不再读图书馆', async () => {
 test('read_doc 版本 404 时回退图书馆权限接口', async () => {
   const { api, calls } = mockApi(async (call) => {
     if (call.url.startsWith('/api/docs/')) return { status: 404, error: '文档不存在' };
-    return { data: { data: { id: 'd1', partition: 'shared' } } };
+    return { data: { data: { id: 'd1', partition: 'shared', content: '正文' } } };
   });
   const result = await readDoc(api, { documentId: 'd1' });
   assert.equal(result.source, 'library');
-  assert.deepEqual(result.document, { id: 'd1', partition: 'shared' });
+  assert.deepEqual(result.document, { id: 'd1', partition: 'shared', content: '正文' });
   assert.equal(calls.length, 2);
+});
+
+test('read_doc 图书馆空 content + contentUrl 时自动拉正文', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    if (call.url.startsWith('/api/docs/')) return { status: 404, error: '文档不存在' };
+    if (call.url === '/api/documents/d1') {
+      return {
+        data: {
+          data: {
+            id: 'd1',
+            kind: 'file',
+            mimeType: 'text/markdown',
+            fileName: '说明.md',
+            content: '',
+            contentUrl: '/api/documents/d1/content'
+          }
+        }
+      };
+    }
+    if (call.url === '/api/documents/d1/content') {
+      return { data: Buffer.from('# 功能说明\n', 'utf8') };
+    }
+    return { status: 500, error: `意外请求 ${call.url}` };
+  });
+  const result = await readDoc(api, { documentId: 'd1' });
+  assert.equal(result.source, 'library');
+  assert.equal((result.document as any).content, '# 功能说明\n');
+  assert.equal(calls.length, 3);
+});
+
+test('read_doc 文件夹 ID 给出明确错误', async () => {
+  const { api } = mockApi(async (call) => {
+    if (call.url.startsWith('/api/docs/') || call.url.startsWith('/api/documents/')) {
+      return { status: 404, error: '文档不存在' };
+    }
+    if (call.url.includes('/folders')) {
+      return { data: { data: [{ id: 'f1', name: '资料' }] } };
+    }
+    return { status: 500, error: '意外' };
+  });
+  await assert.rejects(
+    () => readDoc(api, { documentId: 'f1', projectId: 'p1' }),
+    /是文件夹/
+  );
+});
+
+test('list_global_docs 同时返回版本全局文档和图书馆 global 材料', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    if (call.url.includes('/docs?')) return { data: { data: [{ id: 'v1' }] } };
+    return { data: { data: [{ id: 'l1', parentType: 'global', title: '功能说明' }] } };
+  });
+  const result = await listGlobalDocs(api, { projectId: 'p1' });
+  assert.deepEqual(result.versioned, [{ id: 'v1' }]);
+  assert.deepEqual(result.library, [{ id: 'l1', parentType: 'global', title: '功能说明' }]);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].url, /parentType=global/);
 });
 
 test('write_doc 带 partition 创建走图书馆，更新走 PUT', async () => {
@@ -88,7 +159,9 @@ test('write_doc 带 partition 创建走图书馆，更新走 PUT', async () => {
     projectId: 'p1',
     title: '协作笔记',
     content: '正文',
-    partition: 'collaborative'
+    partition: 'collaborative',
+    parentType: 'folder',
+    parentId: 'folder-1'
   });
   assert.equal(created.source, 'library');
   assert.equal(calls[0].method, 'POST');
@@ -98,7 +171,9 @@ test('write_doc 带 partition 创建走图书馆，更新走 PUT', async () => {
     title: '协作笔记',
     content: '正文',
     partition: 'collaborative',
-    metadata: undefined
+    metadata: undefined,
+    parentType: 'folder',
+    parentId: 'folder-1'
   });
 
   const updated = await writeDoc(api, {

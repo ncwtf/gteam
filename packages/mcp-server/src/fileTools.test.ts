@@ -9,6 +9,11 @@ import {
   UPLOAD_CHUNK_BYTES,
   createFolder,
   createFolderTool,
+  guessUploadMimeType,
+  listFolders,
+  listFoldersTool,
+  moveFolder,
+  moveFolderTool,
   openLocalUpload,
   parentPayload,
   uploadFile,
@@ -40,8 +45,10 @@ function mockApi(handler: (call: Call) => unknown | Promise<unknown>) {
   return {
     calls,
     api: {
+      get: (url: string, body?: unknown, config?: Call['config']) => run('GET', url, body, config),
       post: (url: string, body?: unknown, config?: Call['config']) => run('POST', url, body, config),
       put: (url: string, body?: unknown, config?: Call['config']) => run('PUT', url, body, config),
+      patch: (url: string, body?: unknown, config?: Call['config']) => run('PATCH', url, body, config),
       delete: (url: string, body?: unknown, config?: Call['config']) => run('DELETE', url, body, config)
     }
   };
@@ -71,8 +78,15 @@ function sizedFile(size: number, fileName = 'large.bin') {
 test('工具名和必填参数按约定暴露', () => {
   assert.equal(createFolderTool.name, 'create_folder');
   assert.deepEqual(createFolderTool.required, ['projectId', 'name']);
+  assert.match(createFolderTool.description, /global/);
+  assert.equal(listFoldersTool.name, 'list_folders');
+  assert.deepEqual(listFoldersTool.required, ['projectId']);
+  assert.equal(moveFolderTool.name, 'move_folder');
+  assert.deepEqual(moveFolderTool.required, ['projectId', 'folderId', 'parentType']);
   assert.equal(uploadFileTool.name, 'upload_file');
   assert.deepEqual(uploadFileTool.required, ['projectId', 'filePath']);
+  assert.equal(guessUploadMimeType('说明.md'), 'text/markdown');
+  assert.equal(guessUploadMimeType('说明.md', 'text/plain'), 'text/plain');
 });
 
 test('uploadMode 按 100MB / 1GB 分界选择接口', () => {
@@ -272,4 +286,48 @@ test('openLocalUpload 能按路径读文件，缺失路径报文件不存在', a
     await file.close?.();
   }
   await assert.rejects(() => openLocalUpload({ projectId: 'project-1', filePath: path.join(root, 'missing.txt') }), /文件不存在/);
+});
+
+
+test('list_folders 调用 GET /api/projects/:projectId/folders', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    assert.equal(call.method, 'GET');
+    assert.equal(call.url, '/api/projects/project-1/folders');
+    return { data: { success: true, data: [{ id: 'f1', name: '资料' }] } };
+  });
+  const result = await listFolders(api as any, { projectId: 'project-1' });
+  assert.deepEqual(result, { success: true, data: [{ id: 'f1', name: '资料' }] });
+  assert.equal(calls.length, 1);
+});
+
+test('move_folder 调用 PATCH /api/projects/:projectId/folders/:folderId', async () => {
+  const folder = { id: 'folder-1', name: '资料', parentType: 'global', parentId: null };
+  const { api, calls } = mockApi(async (call) => {
+    assert.equal(call.method, 'PATCH');
+    assert.equal(call.url, '/api/projects/project-1/folders/folder-1');
+    return { data: { success: true, data: folder } };
+  });
+  const result = await moveFolder(api as any, {
+    projectId: 'project-1',
+    folderId: 'folder-1',
+    parentType: 'global'
+  });
+  assert.deepEqual(result, { success: true, data: folder });
+  assert.deepEqual(calls[0].body, { parentType: 'global' });
+});
+
+test('upload_file 对 .md 自动带 text/markdown', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    assert.equal(call.method, 'POST');
+    assert.equal(call.url, '/api/documents/upload');
+    const body = call.body as FormData;
+    assert.equal(body.get('mimeType'), 'text/markdown');
+    return { data: { success: true, data: { id: 'doc-1', mimeType: 'text/markdown' } } };
+  });
+  await uploadFile(
+    api as any,
+    { projectId: 'project-1', fileName: '说明.md' },
+    { file: memoryFile(Buffer.from('# hi\n'), '说明.md') }
+  );
+  assert.equal(calls.length, 1);
 });

@@ -24,11 +24,18 @@ import { mergeTeamsWithCredentials } from './credentials.js';
 import {
   createFolder,
   createFolderTool,
+  listFolders,
+  listFoldersTool,
+  moveFolder,
+  moveFolderTool,
   toolTextResult,
   uploadFile,
   uploadFileTool
 } from './fileTools.js';
 import {
+  listGlobalDocs as listGlobalDocsRequest,
+  listGlobalDocsTool,
+  listProjectLibraryDocs,
   readDoc as readDocRequest,
   readDocTool,
   searchDocs as searchDocsRequest,
@@ -229,6 +236,12 @@ class GteamMCPServer {
           case 'create_folder':
             return await this.createFolder(args as any);
 
+          case 'list_folders':
+            return await this.listFolders(args as any);
+
+          case 'move_folder':
+            return await this.moveFolder(args as any);
+
           case 'upload_file':
             return await this.uploadFile(args as any);
           
@@ -311,7 +324,7 @@ class GteamMCPServer {
       },
       {
         name: 'get_project_context',
-        description: '获取项目的完整上下文信息',
+        description: '获取项目的完整上下文：项目信息、版本文档、图书馆可见文档、需求列表',
         inputSchema: {
           type: 'object',
           properties: {
@@ -346,15 +359,15 @@ class GteamMCPServer {
         }
       },
       {
-        name: 'list_global_docs',
-        description: '列出项目组的全局文档，默认每份只返回最新已完成版本',
+        name: listGlobalDocsTool.name,
+        description: listGlobalDocsTool.description,
         inputSchema: {
           type: 'object',
           properties: {
-            projectId: { type: 'string', description: '项目组 ID' },
+            ...listGlobalDocsTool.inputProperties,
             ...teamParam
           },
-          required: ['projectId']
+          required: [...listGlobalDocsTool.required]
         }
       },
       {
@@ -414,19 +427,19 @@ class GteamMCPServer {
       },
       {
         name: 'create_draft',
-        description: '用本机 git diff 和会话摘要生成交接草稿并挂到指定需求和阶段。只做交接草稿，不是写入 gteam-rules 的前提；写规则请先 ensure_repo_rules 预览，用户同意后再 apply_repo_rules。',
+        description: '用本机 git diff 和会话摘要生成交接/底稿。可挂到指定需求和阶段；若项目组暂无需求，也可省略 requirementId/stage，写成项目组级草稿以便发布与交接。只做草稿，不是写入 gteam-rules 的前提；写规则请先 ensure_repo_rules 预览，用户同意后再 apply_repo_rules。',
         inputSchema: {
           type: 'object',
           properties: {
             projectId: { type: 'string', description: '项目组 ID' },
-            requirementId: { type: 'string', description: '需求 ID' },
-            stage: { type: 'string', description: '阶段名称' },
+            requirementId: { type: 'string', description: '需求 ID；与 stage 一起省略时写项目组级草稿' },
+            stage: { type: 'string', description: '阶段名称；与 requirementId 一起省略时写项目组级草稿' },
             summary: { type: 'string', description: '这次会话做了什么' },
             title: { type: 'string', description: '草稿标题' },
             repoRoot: { type: 'string', description: '当前仓库根目录，必须由调用方传入，不能使用 MCP 进程目录' },
             ...teamParam
           },
-          required: ['projectId', 'requirementId', 'stage', 'summary', 'repoRoot']
+          required: ['projectId', 'summary', 'repoRoot']
         }
       },
       {
@@ -478,6 +491,30 @@ class GteamMCPServer {
             ...teamParam
           },
           required: [...createFolderTool.required]
+        }
+      },
+      {
+        name: listFoldersTool.name,
+        description: listFoldersTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...listFoldersTool.inputProperties,
+            ...teamParam
+          },
+          required: [...listFoldersTool.required]
+        }
+      },
+      {
+        name: moveFolderTool.name,
+        description: moveFolderTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...moveFolderTool.inputProperties,
+            ...teamParam
+          },
+          required: [...moveFolderTool.required]
         }
       },
       {
@@ -606,7 +643,7 @@ class GteamMCPServer {
       },
       {
         name: 'apply_repo_rules',
-        description: '在用户已于对话中明确同意后，把 gteam-rules 写入当前仓库（创建 .gteam/AGENTS.md；已有 AGENTS.md/CLAUDE.md/.cursorrules 仅追加；.gitignore 加 .gteam/）。未获用户同意前不要调用。不要求 create_draft，也不要求已有需求。',
+        description: '在用户已于对话中明确同意后，把 gteam-rules 写入当前仓库（创建 .gteam/AGENTS.md 与根 AGENTS.md 链接或副本；已有 CLAUDE.md/.cursorrules 仅追加；.gitignore 加 .gteam/）。written 会包含根 AGENTS.md。未获用户同意前不要调用。不要求 create_draft，也不要求已有需求。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -679,10 +716,11 @@ class GteamMCPServer {
 
   private async getProjectContext(args: { projectId: string; team?: string }) {
     const { api, teamConfig } = this.getApiClient(args.team);
-    
-    const [project, docs, requirements] = await Promise.all([
+
+    const [project, docs, library, requirements] = await Promise.all([
       api.get(`/api/projects/${args.projectId}`),
       api.get(`/api/projects/${args.projectId}/docs?scope=all`),
+      listProjectLibraryDocs(api, { projectId: args.projectId }),
       api.get(`/api/projects/${args.projectId}/requirements`)
     ]);
 
@@ -690,6 +728,7 @@ class GteamMCPServer {
       team: teamConfig.teamName || teamConfig.serverUrl,
       project: project.data.data,
       documents: docs.data.data,
+      libraryDocuments: library,
       requirements: requirements.data.data
     };
 
@@ -703,7 +742,7 @@ class GteamMCPServer {
     };
   }
 
-  private async searchDocs(args: { projectId: string; query: string; partition?: string; team?: string }) {
+  private async searchDocs(args: { projectId: string; query?: string; partition?: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     return this.textResult(await searchDocsRequest(api, args));
   }
@@ -726,8 +765,7 @@ class GteamMCPServer {
 
   private async listGlobalDocs(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
-    const response = await api.get(`/api/projects/${args.projectId}/docs?scope=global`);
-    return this.textResult(response.data.data);
+    return this.textResult(await listGlobalDocsRequest(api, args));
   }
 
   private async listRequirementDocs(args: { projectId: string; requirementId: string; stage?: string; team?: string }) {
@@ -824,8 +862,8 @@ class GteamMCPServer {
 
   private async createDraft(args: {
     projectId: string;
-    requirementId: string;
-    stage: string;
+    requirementId?: string;
+    stage?: string;
     summary: string;
     title?: string;
     repoRoot?: string;
@@ -836,14 +874,22 @@ class GteamMCPServer {
     const paths = localDiffPaths(root);
     const summary = draftSummary(args.summary, paths);
     const body = buildHandoffBody(readTemplate('handoff.md'), args.summary, paths);
-    const response = await api.post('/api/docs', {
+    const requirementId = typeof args.requirementId === 'string' ? args.requirementId.trim() : '';
+    const stage = typeof args.stage === 'string' ? args.stage.trim() : '';
+    if ((requirementId && !stage) || (!requirementId && stage)) {
+      throw new Error('requirementId 与 stage 需同时提供，或同时省略以创建项目组级草稿');
+    }
+    const payload: Record<string, unknown> = {
       projectId: args.projectId,
-      requirementId: args.requirementId,
-      stage: args.stage,
       title: args.title || args.summary,
       summary,
       body
-    });
+    };
+    if (requirementId) {
+      payload.requirementId = requirementId;
+      payload.stage = stage;
+    }
+    const response = await api.post('/api/docs', payload);
     return this.textResult(response.data.data);
   }
 
@@ -884,6 +930,30 @@ class GteamMCPServer {
   }) {
     const { api } = this.getApiClient(args.team);
     return toolTextResult(await createFolder(api, args));
+  }
+
+  private async listFolders(args: {
+    projectId: string;
+    parentType?: string;
+    parentId?: string;
+    stage?: string;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    return toolTextResult(await listFolders(api, args));
+  }
+
+  private async moveFolder(args: {
+    projectId: string;
+    folderId: string;
+    parentType?: string;
+    parentId?: string;
+    stage?: string;
+    name?: string;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    return toolTextResult(await moveFolder(api, args));
   }
 
   private async uploadFile(args: {

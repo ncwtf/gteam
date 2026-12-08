@@ -75,20 +75,32 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`get_project_context`** - 获取项目完整上下文
   - 参数: `projectId`, `team?`
   
-- **`search_docs`** - 按当前账号权限搜索文档（版本文档 + 图书馆；可按 partition 限定）
-  - 参数: `projectId`, `query`, `partition?`, `team?`
+- **`search_docs`** - 按当前账号权限搜索或列出文档（版本文档 + 图书馆；可按 partition 限定；`query` 可空）
+  - 参数: `projectId`, `query?`, `partition?`, `team?`
   
-- **`read_doc`** - 读取文档（先版本后图书馆，权限由服务端校验）
-  - 参数: `documentId`, `team?`
-  
-- **`write_doc`** - 按权限创建/更新文档（带 partition 走图书馆；否则写版本草稿）
-  - 参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `metadata?`, `team?`
+- **`read_doc`** - 读取文档（先版本后图书馆；图书馆空 content 时自动拉 `/content`；文件夹 ID 会明确报错）
+  - 参数: `documentId`, `version?`, `projectId?`, `team?`
 
-- **`create_folder`** - 在项目组中创建文件夹，可指定父级
+- **`list_global_docs`** - 列出全局版本文档 + 图书馆 `parentType=global` 材料
+  - 参数: `projectId`, `team?`
+  
+- **`write_doc`** - 按权限创建/更新文档（带 partition 走图书馆，可传 `parentType`/`parentId`；否则写版本草稿）
+  - 参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `metadata?`, `parentType?`, `parentId?`, `team?`
+
+- **`create_folder`** - 创建文件夹。`parentType=global` 进全局文档区，`project`（默认）在项目组根，`folder` 挂到已有文件夹
   - 参数: `projectId`, `name`, `parentType?`, `parentId?`, `stage?`, `team?`
   - 调用现有 `POST /api/projects/:projectId/folders`，成功返回 `{ success: true, data }`
 
-- **`upload_file`** - 把本地文件上传到项目组指定目录
+- **`list_folders`** - 列出项目组文件夹（可过滤父级）
+  - 参数: `projectId`, `parentType?`, `parentId?`, `stage?`, `team?`
+
+- **`move_folder`** - 移动/重命名文件夹
+  - 参数: `projectId`, `folderId`, `parentType`, `parentId?`, `stage?`, `name?`, `team?`
+
+- **`create_draft`** - 交接/底稿；`requirementId`/`stage` 可省略以写项目组级草稿
+  - 参数: `projectId`, `summary`, `repoRoot`, `requirementId?`, `stage?`, `title?`, `team?`
+
+- **`upload_file`** - 把本地文件上传到项目组指定目录（`.md` 默认 `text/markdown`）
   - 参数: `projectId`, `filePath`, `parentType?`, `parentId?`, `stage?`, `title?`, `fileName?`, `mimeType?`, `partition?`, `metadata?`, `team?`
   - 不超过 100MB 走现有 `POST /api/documents/upload`；大于 100MB 且不超过 1GB 走现有分片上传会话（5MB 一片，最后一片可以更短）
 

@@ -369,6 +369,7 @@ export const useStore = create<AppState>()(
               wsEvent.type === WSEventType.DocumentUpdated ||
               wsEvent.type === WSEventType.DocumentDeleted ||
               wsEvent.type === WSEventType.FolderCreated ||
+              wsEvent.type === WSEventType.FolderUpdated ||
               wsEvent.type === WSEventType.FolderDeleted;
             if (isContentEvent) {
               set((current) => ({

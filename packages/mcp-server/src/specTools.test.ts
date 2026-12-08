@@ -167,6 +167,17 @@ test('applyRepoBootstrap 在确认后写入软链接和 gitignore', () => {
   assert.equal(fs.existsSync(path.join(root, 'AGENTS.md')), false);
   const applied = applyRepoBootstrap(root, configDir);
   assert.equal(applied.written.includes(path.join('.gteam', 'AGENTS.md')), true);
+  assert.equal(applied.written.includes('AGENTS.md'), true);
   assert.equal(fs.lstatSync(path.join(root, 'AGENTS.md')).isSymbolicLink(), true);
   assert.match(fs.readFileSync(path.join(root, '.gitignore'), 'utf8'), /\.gteam\//);
+});
+
+test('applyRepoBootstrap 已有普通 AGENTS.md 时追加后 written 仍含根 AGENTS.md', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-rules-agents-file-'));
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-cfg-agents-file-'));
+  initRepo(root);
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), '# 已有\n');
+  const applied = applyRepoBootstrap(root, configDir);
+  assert.equal(applied.written.includes('AGENTS.md'), true);
+  assert.match(fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8'), /gteam-rules/);
 });
