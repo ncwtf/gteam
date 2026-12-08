@@ -64,7 +64,10 @@ import {
   treeNeedsFolders
 } from '../lib/folderDrop';
 import { ensureLibraryFolder, folderToParent } from '../lib/libraryFolders';
-import { isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
+import { canOpenPreviewWindow, isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
+import { openPreviewWindow } from '../lib/previewWindow';
+import { payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
+import { basenamePath } from '../lib/simpleMarkdown';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
@@ -117,6 +120,31 @@ interface FileItem {
   author: string;
   data: VersionedDocument | Issue | AppNotification | Requirement | RequirementStage | any;
   itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder' | 'library';
+  relativePath?: string;
+}
+
+type PendingMarkdownOpen = {
+  location: Location;
+  fileName: string;
+  hash: string | null;
+};
+
+function parseResolvedMdPath(resolved: string): { ups: number; dirs: string[]; fileName: string } | null {
+  const parts = String(resolved || '').replace(/\\/g, '/').split('/').filter((part) => part && part !== '.');
+  if (!parts.length) return null;
+  let ups = 0;
+  while (parts[0] === '..') {
+    ups += 1;
+    parts.shift();
+    if (!parts.length) return null;
+  }
+  const fileName = parts.pop();
+  if (!fileName) return null;
+  return { ups, dirs: parts, fileName };
+}
+
+function markdownFileNameOf(doc: Document): string {
+  return basenamePath(String(doc.kind === 'file' ? (doc.fileName || doc.title || '') : (doc.title || doc.fileName || '')));
 }
 
 function libraryParentOf(location: Location): LibraryParent | null {
@@ -162,6 +190,83 @@ function samePlace(a: Location | null, b: Location | null): boolean {
     return a.projectId === b.projectId && a.folder.id === b.folder.id;
   }
   return false;
+}
+
+type ProjectLocation = Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>;
+
+function parentLocationOf(
+  location: ProjectLocation,
+  folders: ProjectFolder[],
+  requirements: Requirement[]
+): ProjectLocation | null {
+  if (location.type !== 'folder') return null;
+  const folder = location.folder;
+  if (folder.parentType === 'folder' && folder.parentId) {
+    const parent = folders.find((item) => item.id === folder.parentId);
+    if (!parent) return null;
+    return {
+      type: 'folder',
+      projectId: location.projectId,
+      projectName: location.projectName,
+      folder: parent
+    };
+  }
+  if (folder.parentType === 'global') {
+    return { type: 'global', projectId: location.projectId, projectName: location.projectName };
+  }
+  if (folder.parentType === 'project') {
+    return { type: 'project', projectId: location.projectId, projectName: location.projectName };
+  }
+  if (folder.parentType === 'requirement' && folder.parentId) {
+    const requirement = requirements.find((item) => item.id === folder.parentId);
+    if (!requirement) return null;
+    return {
+      type: 'requirement',
+      projectId: location.projectId,
+      projectName: location.projectName,
+      requirement
+    };
+  }
+  if (folder.parentType === 'stage' && folder.parentId) {
+    const requirement = requirements.find((item) => item.id === folder.parentId);
+    if (!requirement || !folder.stage) return null;
+    return {
+      type: 'stage',
+      projectId: location.projectId,
+      projectName: location.projectName,
+      requirement,
+      stageName: folder.stage
+    };
+  }
+  return null;
+}
+
+function childFolderLocationOf(
+  location: ProjectLocation,
+  folderName: string,
+  folders: ProjectFolder[]
+): ProjectLocation | null {
+  const parent = libraryParentOf(location);
+  if (!parent) return null;
+  const child = folders.find((folder) => {
+    if (folder.projectId !== location.projectId || folder.name !== folderName) return false;
+    if (parent.type === 'project') return folder.parentType === 'project' && !folder.parentId;
+    if (parent.type === 'global') return folder.parentType === 'global' && !folder.parentId;
+    if (parent.type === 'requirement') {
+      return folder.parentType === 'requirement' && folder.parentId === parent.requirementId && !folder.stage;
+    }
+    if (parent.type === 'stage') {
+      return folder.parentType === 'stage' && folder.parentId === parent.requirementId && folder.stage === parent.stage;
+    }
+    return folder.parentType === 'folder' && folder.parentId === parent.folderId;
+  });
+  if (!child) return null;
+  return {
+    type: 'folder',
+    projectId: location.projectId,
+    projectName: location.projectName,
+    folder: child
+  };
 }
 
 function canCreateTextDocument(location: Location | null): boolean {
@@ -314,6 +419,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [todos, setTodos] = useState<StageTodo[]>([]);
   const [allFolders, setAllFolders] = useState<ProjectFolder[]>([]);
   const [libraryDocs, setLibraryDocs] = useState<Document[]>([]);
+  const pendingMarkdownOpenRef = useRef<PendingMarkdownOpen | null>(null);
+  const [externalDocHash, setExternalDocHash] = useState<{ fileId: string; hash: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [paneView, setPaneView] = useState<'list' | 'grid'>(() => {
     try {
@@ -1303,6 +1410,162 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const selectedFileMap = new Map(filteredFiles.map((file) => [file.id, file]));
   const selectedFiles = selectedIds.map((id) => selectedFileMap.get(id)).filter((file): file is FileItem => !!file);
+
+  const openLibraryDocPreviewWindow = async (doc: Document, hash: string | null) => {
+    const title = doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title;
+    const body = typeof doc.content === 'string' ? doc.content : '';
+    if (doc.kind !== 'file' && body) {
+      const kind = storedPreviewKind({ title, fileName: doc.fileName || title });
+      const sibling: PreviewSibling = {
+        id: `library-${doc.id}`,
+        title,
+        kind: kind === 'markdown' || kind === 'html' || kind === 'text' ? kind : 'markdown',
+        connectionId: connection.id,
+        text: body,
+        fileName: title,
+        itemType: 'library'
+      };
+      await openPreviewWindow(sibling.id, {
+        ...payloadFromSibling(sibling, [sibling]),
+        initialHash: hash || undefined
+      });
+      return;
+    }
+    const kind = storedPreviewKind({
+      fileName: doc.fileName,
+      title: doc.title,
+      mimeType: doc.mimeType
+    });
+    if (!canOpenPreviewWindow(kind)) {
+      setError('该文件无法在预览窗口打开');
+      return;
+    }
+    const sibling: PreviewSibling = {
+      id: doc.id,
+      title: doc.fileName || doc.title || '预览',
+      kind,
+      connectionId: connection.id,
+      documentId: doc.id,
+      fileName: doc.fileName,
+      mimeType: doc.mimeType,
+      size: typeof doc.size === 'number' ? doc.size : null,
+      itemType: 'library'
+    };
+    await openPreviewWindow(sibling.id, {
+      ...payloadFromSibling(sibling, [sibling]),
+      initialHash: hash || undefined
+    });
+  };
+
+  const resolveTargetLocation = (
+    resolvedPath: string
+  ): { location: ProjectLocation; fileName: string } | null => {
+    if (!currentLocation || currentLocation.type === 'messages' || currentLocation.type === 'issues' || currentLocation.type === 'settings') {
+      return null;
+    }
+    const parsed = parseResolvedMdPath(resolvedPath);
+    if (!parsed) return null;
+    const requirements = projectRequirements[currentLocation.projectId] || [];
+    let loc: ProjectLocation = currentLocation;
+    for (let i = 0; i < parsed.ups; i += 1) {
+      const parent = parentLocationOf(loc, allFolders, requirements);
+      if (!parent) return null;
+      loc = parent;
+    }
+    for (const dir of parsed.dirs) {
+      const child = childFolderLocationOf(loc, dir, allFolders);
+      if (!child) return null;
+      loc = child;
+    }
+    return { location: loc, fileName: parsed.fileName };
+  };
+
+  const handleResolveMarkdownPath = async (
+    resolvedPath: string,
+    hash: string | null,
+    opts?: { newWindow?: boolean }
+  ) => {
+    const target = resolveTargetLocation(resolvedPath);
+    if (!target) {
+      setError(`找不到文档：${resolvedPath}`);
+      return false;
+    }
+    const { location, fileName } = target;
+    const wantName = fileName.toLowerCase();
+
+    if (opts?.newWindow) {
+      try {
+        const parent = libraryParentOf(location);
+        if (!parent) {
+          setError(`找不到文档：${resolvedPath}`);
+          return false;
+        }
+        const api = createApiClient(connection);
+        const res = await api.get(libraryListPath(location.projectId, parent));
+        if (res.data?.success === false) throw new Error(res.data.error || '读取文档失败');
+        const docs = (Array.isArray(res.data?.data) ? res.data.data : [])
+          .map(normalizeDocument)
+          .filter((doc: Document) => documentInLocation(doc, location));
+        const doc = docs.find((item: Document) => markdownFileNameOf(item).toLowerCase() === wantName);
+        if (!doc) {
+          setError(`找不到文档：${resolvedPath}`);
+          return false;
+        }
+        await openLibraryDocPreviewWindow(doc, hash);
+        return true;
+      } catch (err) {
+        setError(getApiErrorMessage(err, '打开文档失败'));
+        return false;
+      }
+    }
+
+    if (samePlace(currentLocation, location)) {
+      const file = filteredFiles.find((item) => {
+        if (item.itemType === 'folder') return false;
+        const data: any = item.data || {};
+        const names = [item.name, data.title, data.fileName, item.relativePath]
+          .filter(Boolean)
+          .map((value) => basenamePath(String(value)).toLowerCase());
+        return names.includes(wantName);
+      });
+      if (!file) {
+        setError(`找不到文档：${resolvedPath}`);
+        return false;
+      }
+      setSelectedFile(file);
+      setSelectedIds([file.id]);
+      setSelectionAnchor(file.id);
+      if (hash) setExternalDocHash({ fileId: file.id, hash });
+      else setExternalDocHash(null);
+      return true;
+    }
+
+    pendingMarkdownOpenRef.current = { location, fileName, hash };
+    setCurrentLocation(location);
+    return true;
+  };
+
+  useEffect(() => {
+    const pending = pendingMarkdownOpenRef.current;
+    if (!pending || loading) return;
+    if (!samePlace(currentLocation, pending.location)) return;
+    const wantName = pending.fileName.toLowerCase();
+    const file = filteredFiles.find((item) => {
+      if (item.itemType === 'folder') return false;
+      const data: any = item.data || {};
+      const names = [item.name, data.title, data.fileName, item.relativePath]
+        .filter(Boolean)
+        .map((value) => basenamePath(String(value)).toLowerCase());
+      return names.includes(wantName);
+    });
+    if (!file) return;
+    pendingMarkdownOpenRef.current = null;
+    setSelectedFile(file);
+    setSelectedIds([file.id]);
+    setSelectionAnchor(file.id);
+    if (pending.hash) setExternalDocHash({ fileId: file.id, hash: pending.hash });
+    else setExternalDocHash(null);
+  }, [loading, currentLocation, filteredFiles, libraryDocs]);
 
   const syncSegmentsFor = (location: Location | null, file?: FileItem | null): string[] | null => {
     if (!location || !('projectName' in location)) {
@@ -3403,6 +3666,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               onDelete={() => void handleDelete(selectedFile)}
               onCopyContent={() => copyContent(selectedFile)}
               onExtract={() => void handleExtractArchive(selectedFile)}
+              externalDocHash={externalDocHash?.fileId === selectedFile.id ? externalDocHash.hash : null}
+              onExternalDocHashApplied={() => setExternalDocHash(null)}
+              onResolveMarkdownPath={(path, hash, opts) => handleResolveMarkdownPath(path, hash, opts)}
               onOpenSiblingFile={(file) => {
                 setSelectedFile(file);
                 setSelectedIds([file.id]);

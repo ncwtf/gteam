@@ -9,7 +9,11 @@ import {
   type PreviewPayload
 } from '../lib/previewWindow';
 import { neighborSibling, payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
-import { basenamePath } from '../lib/simpleMarkdown';
+import {
+  basenamePath,
+  findByResolvedPath,
+  resolveMarkdownLinkPath
+} from '../lib/simpleMarkdown';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { restoreConnection } from '../lib/session';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
@@ -18,16 +22,19 @@ import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
 
-function matchSiblingMarkdown(siblings: PreviewSibling[], path: string): PreviewSibling | null {
-  const base = basenamePath(path).toLowerCase();
-  if (!base) return null;
-  for (const item of siblings) {
-    const candidates = [item.title, item.fileName].filter(Boolean).map((value) => String(value));
-    if (candidates.some((name) => name.toLowerCase() === base || basenamePath(name).toLowerCase() === base)) {
-      return item;
-    }
-  }
-  return null;
+function siblingRelativePath(item: PreviewSibling): string {
+  const raw = item.fileName || item.title || '';
+  return basenamePath(String(raw));
+}
+
+function matchSiblingMarkdown(
+  siblings: PreviewSibling[],
+  linkPath: string,
+  currentFilePath: string
+): PreviewSibling | null {
+  const resolved = resolveMarkdownLinkPath(currentFilePath, linkPath);
+  const candidates = siblings.map((item) => ({ item, path: siblingRelativePath(item) }));
+  return findByResolvedPath(candidates, resolved)?.item || null;
 }
 
 function TextPreview({
@@ -69,7 +76,8 @@ function TextPreview({
             initialHash={initialHash}
             onInitialHashApplied={onInitialHashApplied}
             onDocLink={(target) => {
-              const next = matchSiblingMarkdown(siblings, target.path);
+              const currentPath = payload.fileName || payload.title || '';
+              const next = matchSiblingMarkdown(siblings, target.path, currentPath);
               if (!next) return;
               onOpenSibling(next, target.hash);
             }}
@@ -91,7 +99,11 @@ function PreviewWindowApp() {
   const [payload, setPayload] = useState<PreviewPayload | null>(() => (
     initialId ? readPreviewPayload(initialId) : null
   ));
-  const [pendingDocHash, setPendingDocHash] = useState<{ id: string; hash: string } | null>(null);
+  const [pendingDocHash, setPendingDocHash] = useState<{ id: string; hash: string } | null>(() => {
+    const initial = initialId ? readPreviewPayload(initialId) : null;
+    if (initialId && initial?.initialHash) return { id: initialId, hash: initial.initialHash };
+    return null;
+  });
   const connections = useStore((state) => state.connections);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   const [tokenReady, setTokenReady] = useState(false);
@@ -101,6 +113,9 @@ function PreviewWindowApp() {
     savePreviewPayload(id, next);
     setPreviewId(id);
     setPayload(next);
+    if (next.initialHash) {
+      setPendingDocHash({ id, hash: next.initialHash });
+    }
     const hash = previewHash(id);
     if (window.location.hash !== hash) {
       window.history.replaceState(null, '', hash);
@@ -246,20 +261,36 @@ function PreviewWindowApp() {
     if (!connection.token || !tokenReady) {
       return <div className="preview-window-page"><div className="loading">正在读取登录令牌...</div></div>;
     }
+    const storedHash = pendingDocHash?.id === currentId ? pendingDocHash.hash : null;
     return (
       <div className="preview-window-page">
         <div className="preview-header">
           <h3 className="preview-title">{payload.title}</h3>
           {nav}
         </div>
-        <StoredFilePreview document={{
-          id: payload.documentId,
-          title: payload.title,
-          fileName: payload.fileName,
-          mimeType: payload.mimeType || undefined,
-          size: payload.size ?? undefined,
-          kind: 'file'
-        } as any} connection={connection} showOpenWindow={false} enableImageZoom key={payload.documentId} />
+        <StoredFilePreview
+          document={{
+            id: payload.documentId,
+            title: payload.title,
+            fileName: payload.fileName,
+            mimeType: payload.mimeType || undefined,
+            size: payload.size ?? undefined,
+            kind: 'file'
+          } as any}
+          connection={connection}
+          showOpenWindow={false}
+          enableImageZoom
+          key={payload.documentId}
+          siblings={siblings}
+          initialHash={storedHash}
+          onInitialHashApplied={() => setPendingDocHash((current) => (current?.id === currentId ? null : current))}
+          onDocLink={(target) => {
+            const currentPath = payload.fileName || payload.title || '';
+            const next = matchSiblingMarkdown(siblings, target.path, currentPath);
+            if (!next) return;
+            goTo(next, target.hash);
+          }}
+        />
       </div>
     );
   }

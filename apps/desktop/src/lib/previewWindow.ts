@@ -10,6 +10,8 @@ export type PreviewPayload = {
   fileName?: string | null;
   size?: number | null;
   itemType?: string;
+  /** 打开时滚到的标题锚点（不含 #） */
+  initialHash?: string | null;
   siblings?: Array<{
     id: string;
     title: string;

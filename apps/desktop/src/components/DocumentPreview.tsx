@@ -13,9 +13,14 @@ import { messageAuthorLabel } from '../lib/normalize';
 import { payloadFromSibling, previewSiblingsFromFolderItems, type PreviewSibling } from '../lib/previewNav';
 import { openPreviewWindow } from '../lib/previewWindow';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
-import { basenamePath } from '../lib/simpleMarkdown';
+import {
+  basenamePath,
+  findByResolvedPath,
+  resolveMarkdownLinkPath
+} from '../lib/simpleMarkdown';
 import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
@@ -28,6 +33,8 @@ interface FileItem {
   author: string;
   data: VersionedDocument | Issue | AppNotification | any;
   itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder' | 'library';
+  /** 相对当前目录的路径；缺省时按 name/fileName 的 basename 视为同目录 */
+  relativePath?: string;
 }
 
 interface DocumentPreviewProps {
@@ -45,6 +52,18 @@ interface DocumentPreviewProps {
   folderFiles?: FileItem[];
   /** 预览内点击其它 .md 链接时，切到同目录文件 */
   onOpenSiblingFile?: (file: FileItem) => void;
+  /**
+   * 同目录列表匹配不到、且链接含目录段时调用（如 ../a.md、subdir/b.md）。
+   * 返回 true 表示已处理。
+   */
+  onResolveMarkdownPath?: (
+    resolvedPath: string,
+    hash: string | null,
+    opts?: { newWindow?: boolean }
+  ) => boolean | void | Promise<boolean | void>;
+  /** 外部导航后带入的锚点（跨目录打开） */
+  externalDocHash?: string | null;
+  onExternalDocHashApplied?: () => void;
 }
 
 function sourceLabel(todo: StageTodo) {
@@ -77,18 +96,24 @@ function detectFormat(title: string, content: string): 'markdown' | 'html' | 'te
 
 
 
-function matchFolderMarkdownFile(files: FileItem[], path: string): FileItem | null {
-  const base = basenamePath(path).toLowerCase();
-  if (!base) return null;
-  for (const item of files) {
-    if (item.itemType === 'folder') continue;
-    const data: any = item.data || {};
-    const candidates = [item.name, data.title, data.fileName].filter(Boolean).map((value) => String(value));
-    if (candidates.some((name) => name.toLowerCase() === base || basenamePath(name).toLowerCase() === base)) {
-      return item;
-    }
-  }
-  return null;
+function fileRelativePath(item: FileItem): string {
+  if (item.relativePath) return item.relativePath.replace(/\\/g, '/');
+  const data: any = item.data || {};
+  const raw = item.name || data.fileName || data.title || '';
+  return basenamePath(String(raw));
+}
+
+function matchFolderMarkdownFile(
+  files: FileItem[],
+  linkPath: string,
+  currentFilePath: string
+): FileItem | null {
+  const resolved = resolveMarkdownLinkPath(currentFilePath, linkPath);
+  const candidates = files
+    .filter((item) => item.itemType !== 'folder')
+    .map((item) => ({ item, path: fileRelativePath(item) }));
+  const hit = findByResolvedPath(candidates, resolved);
+  return hit?.item || null;
 }
 
 async function openTextPreviewWindow(
@@ -97,7 +122,8 @@ async function openTextPreviewWindow(
   kind: string,
   text: string,
   connection: TeamConnection,
-  siblings: PreviewSibling[] = []
+  siblings: PreviewSibling[] = [],
+  initialHash?: string | null
 ) {
   const current: PreviewSibling = {
     id,
@@ -111,10 +137,13 @@ async function openTextPreviewWindow(
   const list = siblings.some((item) => item.id === id)
     ? siblings
     : [current, ...siblings];
-  await openPreviewWindow(id, payloadFromSibling(
-    list.find((item) => item.id === id) || current,
-    list
-  ));
+  await openPreviewWindow(id, {
+    ...payloadFromSibling(
+      list.find((item) => item.id === id) || current,
+      list
+    ),
+    initialHash: initialHash || undefined
+  });
 }
 
 function fileTextBody(data: any): string {
@@ -179,20 +208,79 @@ function RenderedOrSource({
   );
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [], onOpenSiblingFile }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [], onOpenSiblingFile, onResolveMarkdownPath, externalDocHash = null, onExternalDocHashApplied }: DocumentPreviewProps) {
   const previewSiblings = previewSiblingsFromFolderItems(folderFiles, connection.id);
   const [pendingDocHash, setPendingDocHash] = useState<{ fileId: string; hash: string } | null>(null);
-  const openSiblingInNewWindow = (next: FileItem) => {
-    const body = fileTextBody(next.data);
-    if (!body) return;
-    void openTextPreviewWindow(next.id, next.name, detectFormat(next.name, body), body, connection, previewSiblings);
+  const currentFilePath = fileRelativePath(file);
+  const openSiblingInNewWindow = (next: FileItem, hash?: string | null) => {
+    const data: any = next.data || {};
+    const docId = typeof data.id === 'string' ? data.id : null;
+    const body = fileTextBody(data);
+    // 已有内联正文（草稿/完成版/图书馆文本）直接开文本窗，并带上锚点
+    if (body) {
+      void openTextPreviewWindow(
+        next.id,
+        next.name,
+        detectFormat(next.name, body),
+        body,
+        connection,
+        previewSiblings,
+        hash
+      );
+      return;
+    }
+
+    const sibling = previewSiblings.find(
+      (item) => item.id === next.id || item.id === docId || item.documentId === docId
+    ) || null;
+
+    // 图书馆二进制 MD：列表里通常没有 body，走 documentId 让新窗口拉取 content
+    const openByDocumentId = (target: PreviewSibling) => {
+      void openPreviewWindow(target.id, {
+        ...payloadFromSibling(target, previewSiblings.some((item) => item.id === target.id)
+          ? previewSiblings
+          : [target, ...previewSiblings]),
+        initialHash: hash || undefined
+      }).catch(() => {});
+    };
+
+    if (sibling?.documentId) {
+      openByDocumentId(sibling);
+      return;
+    }
+
+    if (next.itemType === 'library' && docId) {
+      const kind = storedPreviewKind({
+        fileName: data.fileName,
+        title: data.title || next.name,
+        mimeType: data.mimeType
+      });
+      if (!canOpenPreviewWindow(kind)) return;
+      openByDocumentId({
+        id: docId,
+        title: data.fileName || data.title || next.name,
+        kind,
+        connectionId: connection.id,
+        documentId: docId,
+        fileName: data.fileName || next.name,
+        mimeType: data.mimeType ?? null,
+        size: typeof data.size === 'number' ? data.size : null,
+        itemType: 'library'
+      });
+    }
   };
   const handleDocLink = (target: { path: string; hash: string | null }, opts?: { newWindow?: boolean }) => {
-    const next = matchFolderMarkdownFile(folderFiles, target.path);
-    if (!next) return;
+    const next = matchFolderMarkdownFile(folderFiles, target.path, currentFilePath);
+    if (!next) {
+      const resolved = resolveMarkdownLinkPath(currentFilePath, target.path);
+      if (resolved.includes('/') && onResolveMarkdownPath) {
+        void onResolveMarkdownPath(resolved, target.hash, opts);
+      }
+      return;
+    }
     if (opts?.newWindow || !onOpenSiblingFile) {
       // Ctrl/Cmd/中键，或没有同预览切换回调时：新窗口打开
-      openSiblingInNewWindow(next);
+      openSiblingInNewWindow(next, target.hash);
       return;
     }
     if (target.hash) {
@@ -202,9 +290,12 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     }
     onOpenSiblingFile(next);
   };
-  const initialHash = pendingDocHash?.fileId === file.id ? pendingDocHash.hash : null;
+  const initialHash =
+    (pendingDocHash?.fileId === file.id ? pendingDocHash.hash : null)
+    || (externalDocHash || null);
   const clearPendingHash = () => {
     setPendingDocHash((current) => (current?.fileId === file.id ? null : current));
+    if (externalDocHash) onExternalDocHashApplied?.();
   };
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');

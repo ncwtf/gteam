@@ -49,7 +49,6 @@ export function parseMarkdownDocLink(href: string): MarkdownDocTarget | null {
     /* keep raw */
   }
   if (!path || path.includes('://') || path.startsWith('/')) return null;
-  if (path.includes('..')) return null;
   if (!/\.md$/i.test(path) && !/\.markdown$/i.test(path)) return null;
   return { path, hash };
 }
@@ -58,6 +57,55 @@ export function basenamePath(path: string): string {
   const cleaned = path.replace(/\\/g, '/');
   const parts = cleaned.split('/');
   return parts[parts.length - 1] || cleaned;
+}
+
+/** 当前文件所在目录（posix）；根目录文件返回空串。 */
+export function dirnamePath(path: string): string {
+  const cleaned = String(path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = cleaned.lastIndexOf('/');
+  if (idx < 0) return '';
+  return cleaned.slice(0, idx);
+}
+
+/** 折叠 . / ..，保留无法再上溯的前导 ..。 */
+export function normalizePosixPath(path: string): string {
+  const parts = String(path || '').replace(/\\/g, '/').split('/');
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else out.push('..');
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join('/');
+}
+
+/**
+ * 相对当前 Markdown 文件解析链接路径。
+ * 例：当前 `交互说明.md` + `../角色/安装.md` → `../角色/安装.md`；
+ * 当前 `docs/a.md` + `../b.md` → `b.md`。
+ */
+export function resolveMarkdownLinkPath(currentFilePath: string, linkPath: string): string {
+  const link = String(linkPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const baseDir = dirnamePath(currentFilePath);
+  const joined = baseDir ? `${baseDir}/${link}` : link;
+  return normalizePosixPath(joined);
+}
+
+/** 按解析后的相对路径精确匹配（大小写不敏感）；不再用 basename 兜底。 */
+export function findByResolvedPath<T extends { path: string }>(
+  candidates: T[],
+  resolvedPath: string
+): T | null {
+  const target = normalizePosixPath(resolvedPath).toLowerCase();
+  if (!target) return null;
+  for (const item of candidates) {
+    if (normalizePosixPath(item.path).toLowerCase() === target) return item;
+  }
+  return null;
 }
 
 function inlineFormat(text: string): string {

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   basenamePath,
+  findByResolvedPath,
   parseMarkdownDocLink,
   renderSimpleMarkdown,
+  resolveMarkdownLinkPath,
   slugifyHeading
 } from '../src/lib/simpleMarkdown.ts';
 
@@ -55,6 +57,14 @@ test('文档间 .md 链接解析与标记', () => {
     path: '角色说明.md',
     hash: '安装'
   });
+  assert.deepEqual(parseMarkdownDocLink('../父目录/说明.md#节'), {
+    path: '../父目录/说明.md',
+    hash: '节'
+  });
+  assert.deepEqual(parseMarkdownDocLink('subdir/bar.md'), {
+    path: 'subdir/bar.md',
+    hash: null
+  });
   assert.equal(parseMarkdownDocLink('https://a.com/x.md'), null);
   assert.equal(parseMarkdownDocLink('#only'), null);
   const html = renderSimpleMarkdown('详见 [角色说明](角色说明.md) 与 [第二节](./其它.md#二)。');
@@ -63,6 +73,27 @@ test('文档间 .md 链接解析与标记', () => {
   assert.match(html, /data-md-doc="其它.md"/);
   assert.match(html, /data-md-hash="二"/);
   assert.equal(basenamePath('docs/交互说明.md'), '交互说明.md');
+});
+
+test('相对路径解析与精确匹配，不用 basename 兜底', () => {
+  assert.equal(resolveMarkdownLinkPath('交互说明.md', '../角色/安装.md'), '../角色/安装.md');
+  assert.equal(resolveMarkdownLinkPath('docs/a.md', '../b.md'), 'b.md');
+  assert.equal(resolveMarkdownLinkPath('docs/a.md', 'subdir/bar.md'), 'docs/subdir/bar.md');
+  assert.equal(resolveMarkdownLinkPath('a.md', './b.md'), 'b.md');
+
+  const files = [
+    { path: 'bar.md', id: 'same-dir' },
+    { path: 'subdir/bar.md', id: 'nested' },
+    { path: '../foo.md', id: 'parent' }
+  ];
+  assert.equal(findByResolvedPath(files, 'subdir/bar.md')?.id, 'nested');
+  assert.equal(findByResolvedPath(files, '../foo.md')?.id, 'parent');
+  // 不能把 subdir/bar.md 误匹配成同目录 bar.md
+  assert.equal(
+    findByResolvedPath([{ path: 'bar.md', id: 'only-base' }], 'subdir/bar.md'),
+    null
+  );
+  assert.equal(findByResolvedPath(files, 'bar.md')?.id, 'same-dir');
 });
 
 test('slugify 稳定', () => {
