@@ -94,7 +94,7 @@ export const createFolderTool = {
 export const uploadFileTool = {
   name: 'upload_file',
   description:
-    '把本地文件上传到项目组指定目录。不超过 100MB 走 POST /api/documents/upload；大于 100MB 且不超过 1GB 走分片上传会话（5MB 一片，最后一片可以更短）。通过 parentType / parentId 放到指定文件夹',
+    '把本地文件上传到项目组指定目录（图书馆文件）。未显式传 mimeType 时按扩展名推断：.md/.markdown → text/markdown，避免落成 application/octet-stream。不超过 100MB 走 POST /api/documents/upload；大于 100MB 且不超过 1GB 走分片上传会话（5MB 一片，最后一片可以更短）。通过 parentType / parentId 放到指定文件夹。写 Markdown 正文文本文档请用 write_doc；MIME 归属在本工具。',
   inputProperties: {
     projectId: { type: 'string', description: '项目组 ID' },
     filePath: { type: 'string', description: '本机文件路径' },
@@ -107,7 +107,10 @@ export const uploadFileTool = {
     stage: { type: 'string', description: '父级为阶段时的阶段名称' },
     title: { type: 'string', description: '文档标题，默认使用文件名' },
     fileName: { type: 'string', description: '上传文件名，默认使用路径中的文件名' },
-    mimeType: { type: 'string', description: 'MIME 类型' },
+    mimeType: {
+      type: 'string',
+      description: 'MIME 类型；省略时按扩展名推断（.md/.markdown → text/markdown）。这是 upload_file 的职责，不是 write_doc'
+    },
     partition: {
       type: 'string',
       enum: ['personal', 'shared', 'collaborative'],

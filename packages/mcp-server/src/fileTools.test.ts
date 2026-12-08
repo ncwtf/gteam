@@ -316,6 +316,13 @@ test('move_folder 调用 PATCH /api/projects/:projectId/folders/:folderId', asyn
   assert.deepEqual(calls[0].body, { parentType: 'global' });
 });
 
+
+test('upload_file 工具说明标明 .md → text/markdown 归属本工具', () => {
+  assert.match(uploadFileTool.description, /text\/markdown/);
+  assert.match(uploadFileTool.description, /octet-stream|MIME/);
+  assert.match(String(uploadFileTool.inputProperties.mimeType.description), /text\/markdown/);
+});
+
 test('upload_file 对 .md 自动带 text/markdown', async () => {
   const { api, calls } = mockApi(async (call) => {
     assert.equal(call.method, 'POST');

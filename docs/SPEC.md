@@ -139,18 +139,18 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 | `list_global_docs` | 项目组的全局文档，默认每份只返回最新已完成版本 |
 | `list_requirement_docs` | 参数 `requirementId`、可选 `stage`。同样默认只返回最新已完成版本 |
 | `search_docs` | 按当前账号权限搜索。默认同时搜版本文档和图书馆文档；带 `partition` 时只搜图书馆对应分区。非项目组成员会被拒绝 |
-| `read_doc` | 参数 `documentId`、可选 `version`。先读版本文档，不存在再读图书馆文档；图书馆读写受分区权限约束 |
-| `write_doc` | 带 `partition` 时按分区权限创建或更新图书馆文档；不带则写版本草稿。非成员或无写权限时服务端拒绝 |
+| `read_doc` | 参数 `documentId`、可选 `version`。先读版本文档，不存在再读图书馆文档；图书馆空 content 时尽量拉正文，仍无则返回明确提示；读写受分区权限约束 |
+| `write_doc` | 带 `partition` 时按分区权限创建或更新图书馆 Markdown 文本文档（kind=text）；不带则写版本草稿。本地 `.md` 文件上传 MIME（`.md`→`text/markdown`）在 `upload_file`。非成员或无写权限时服务端拒绝 |
 | `list_my_todos` | 当前用户角色在该项目组中 `open` 的阶段待办 |
 | `get_my_role` | 查询当前账号在团队里保存的工作角色 |
 | `set_my_role` | 设置当前账号的工作角色并保存。不能用此工具给自己开管理员权限 |
 | `ensure_repo_rules` | 预览当前仓库需要写入的 gteam-rules 文件清单与摘要，不写盘；请把摘要问用户 |
 | `apply_repo_rules` | 用户对话同意后写入 `.gteam/AGENTS.md`、追加 AGENTS.md/CLAUDE.md/.cursorrules、更新 `.gitignore` |
-| `create_draft` | 用当前仓库的 git diff 和调用方给的会话摘要生成草稿，挂到指定需求和阶段 |
+| `create_draft` | 用当前仓库的 git diff 和调用方给的会话摘要生成草稿；可挂到指定需求和阶段，也可同时省略 `requirementId`/`stage` 写成项目组级草稿 |
 | `publish` | 参数 `documentId`、`unverified`、`needsConfirmation`。两项都空则拒绝。成功后写消息并生成下一阶段待办 |
 | `list_messages` | 当前用户收到的提醒 |
 
-`create_draft` 在本机执行 git，不把仓库上传到服务器。摘要和 diff 路径列表写入草稿，正文用交接模板。
+`create_draft` 在本机执行 git，不把仓库上传到服务器。摘要和 diff 路径列表写入草稿，正文用交接模板。`requirementId` 与 `stage` 需同时提供或同时省略。
 
 ## 9. 草稿正文
 

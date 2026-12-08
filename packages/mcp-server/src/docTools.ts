@@ -64,12 +64,15 @@ function looksTextualDocument(doc: Record<string, unknown>): boolean {
   return /\.(md|markdown|txt|json|csv|xml|yml|yaml|ts|tsx|js|jsx|py|go|rs|java|c|h|cpp|cs|html|css|scss|sql|sh|toml|ini|log)$/.test(name);
 }
 
-function needsContentHydration(doc: Record<string, unknown>): boolean {
-  const content = doc.content;
-  if (typeof content === 'string' && content.length > 0) return false;
-  const contentUrl = doc.contentUrl ?? doc.content_url;
-  return typeof contentUrl === 'string' && contentUrl.length > 0;
+function hasNonEmptyContent(doc: Record<string, unknown>): boolean {
+  return typeof doc.content === 'string' && doc.content.length > 0;
 }
+
+function documentContentUrl(doc: Record<string, unknown>): string {
+  const contentUrl = doc.contentUrl ?? doc.content_url;
+  return typeof contentUrl === 'string' ? contentUrl : '';
+}
+
 
 /** 拉取图书馆文档正文（文本类）。二进制仍保留 contentUrl，不硬解码。 */
 export async function fetchLibraryDocumentContent(api: AxiosInstance, documentId: string): Promise<string> {
@@ -129,7 +132,7 @@ export async function searchDocs(api: AxiosInstance, args: SearchDocsArgs) {
   };
 }
 
-/** 先读版本文档；404 再读图书馆文档。图书馆空 content + contentUrl 时自动拉正文。 */
+/** 先读版本文档；404 再读图书馆文档。图书馆空 content 时尽量拉正文；仍无正文则给出明确提示，不静默只回元数据。 */
 export async function readDoc(api: AxiosInstance, args: ReadDocArgs) {
   if (!args.documentId) throw new Error('缺少文档 ID');
   const version = args.version == null ? '' : `?version=${encodeURIComponent(String(args.version))}`;
@@ -141,26 +144,54 @@ export async function readDoc(api: AxiosInstance, args: ReadDocArgs) {
     try {
       const library = await api.get(`/api/documents/${args.documentId}`);
       const document = (library.data?.data ?? {}) as Record<string, unknown>;
-      if (needsContentHydration(document) && looksTextualDocument(document)) {
-        try {
-          const content = await fetchLibraryDocumentContent(api, args.documentId);
-          return { source: 'library' as const, document: { ...document, content } };
-        } catch (contentError) {
-          return {
-            source: 'library' as const,
-            document,
-            contentError: axiosErrorMessage(contentError, '拉取文档正文失败')
-          };
-        }
+      if (hasNonEmptyContent(document)) {
+        return { source: 'library' as const, document };
       }
-      if (needsContentHydration(document) && !looksTextualDocument(document)) {
+
+      const contentUrl = documentContentUrl(document);
+      const textual = looksTextualDocument(document);
+
+      if (!textual && contentUrl) {
         return {
           source: 'library' as const,
           document,
           note: '该图书馆文件不是纯文本；请用 contentUrl 下载原始字节'
         };
       }
-      return { source: 'library' as const, document };
+
+      if (!textual && !contentUrl) {
+        return {
+          source: 'library' as const,
+          document,
+          warning:
+            '该文档没有 content 也没有 contentUrl，无法读取正文。若是二进制文件请确认上传是否成功；文本文档可改试 read_doc 带 projectId，或在桌面端打开。'
+        };
+      }
+
+      // 文本类：有 contentUrl 或没有都尝试拉 /content，避免静默只回元数据
+      try {
+        const content = await fetchLibraryDocumentContent(api, args.documentId);
+        if (typeof content === 'string' && content.length > 0) {
+          return { source: 'library' as const, document: { ...document, content } };
+        }
+        return {
+          source: 'library' as const,
+          document,
+          warning:
+            contentUrl
+              ? '已请求 contentUrl，但正文为空。请确认文档是否确有内容，或改用桌面端打开。'
+              : '文档没有 content/contentUrl，且 GET /api/documents/:id/content 也返回空正文。请确认文档 ID，或改用桌面端打开。'
+        };
+      } catch (contentError) {
+        return {
+          source: 'library' as const,
+          document,
+          contentError: axiosErrorMessage(contentError, '拉取文档正文失败'),
+          hint: contentUrl
+            ? '自动拉取正文失败；可重试，或用 contentUrl 手动下载后再 read。'
+            : '无 content/contentUrl，尝试 GET /api/documents/:id/content 也失败。请确认文档存在且有正文，或改用桌面端打开。'
+        };
+      }
     } catch (libraryError) {
       if (!isAxiosNotFound(libraryError)) throw libraryError;
       if (hasText(args.projectId)) {
@@ -275,7 +306,7 @@ export const searchDocsTool = {
 export const readDocTool = {
   name: 'read_doc',
   description:
-    '读取文档。优先读版本文档（可指定 version）；若不存在则读图书馆文档。图书馆文件若只返回 contentUrl，会自动拉取正文。若 ID 实际是文件夹，会返回明确错误（建议同时传 projectId）。',
+    '读取文档。优先读版本文档（可指定 version）；若不存在则读图书馆文档。图书馆空 content 时会尽量拉 /content 正文；仍无正文时返回 warning/hint，不静默只回元数据。若 ID 实际是文件夹，会返回明确错误（建议同时传 projectId）。',
   inputProperties: {
     documentId: { type: 'string', description: '文档 ID' },
     version: { type: 'number', description: '版本号；仅对版本文档有效' },
@@ -287,11 +318,11 @@ export const readDocTool = {
 export const writeDocTool = {
   name: 'write_doc',
   description:
-    '按权限创建或更新文档。提供 partition 时写入图书馆文档（可用 parentType/parentId 指定文件夹或 global/project；更新需 documentId，shared/personal 非所有者会被拒绝）；不提供 partition 时创建或追加版本草稿。',
+    '按权限创建或更新 Markdown 文本文档（kind=text，正文走 content/body，不设上传 MIME）。提供 partition 时写入图书馆文档（可用 parentType/parentId 指定文件夹或 global/project；更新需 documentId，shared/personal 非所有者会被拒绝）；不提供 partition 时创建或追加版本草稿。若要把本地 .md 文件作为图书馆文件上传并带 MIME，请用 upload_file（.md → text/markdown），不要指望 write_doc 设置 mimeType。',
   inputProperties: {
     projectId: { type: 'string', description: '项目组 ID' },
     title: { type: 'string', description: '文档标题' },
-    content: { type: 'string', description: '文档正文（Markdown）' },
+    content: { type: 'string', description: 'Markdown 正文（写入 kind=text；不是 upload_file 的 mimeType）' },
     partition: {
       type: 'string',
       enum: ['personal', 'shared', 'collaborative'],

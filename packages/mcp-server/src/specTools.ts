@@ -50,6 +50,39 @@ export function draftSummary(summary: string, paths: string[]): string {
   return [summary.trim(), ...paths].filter(Boolean).join('\n');
 }
 
+export const CREATE_DRAFT_REQUIREMENT_PAIR =
+  'requirementId 与 stage 需同时提供，或同时省略以创建项目组级草稿';
+
+/**
+ * 组装 create_draft 的 POST /api/docs 载荷。
+ * requirementId/stage 可同时省略，写成项目组级草稿；只给其中一个则报错。
+ */
+export function buildCreateDraftApiPayload(args: {
+  projectId: string;
+  requirementId?: string | null;
+  stage?: string | null;
+  title: string;
+  summary: string;
+  body: string;
+}): Record<string, unknown> {
+  const requirementId = typeof args.requirementId === 'string' ? args.requirementId.trim() : '';
+  const stage = typeof args.stage === 'string' ? args.stage.trim() : '';
+  if ((requirementId && !stage) || (!requirementId && stage)) {
+    throw new Error(CREATE_DRAFT_REQUIREMENT_PAIR);
+  }
+  const payload: Record<string, unknown> = {
+    projectId: args.projectId,
+    title: args.title,
+    summary: args.summary,
+    body: args.body
+  };
+  if (requirementId) {
+    payload.requirementId = requirementId;
+    payload.stage = stage;
+  }
+  return payload;
+}
+
 export function repoRoot(cwd: string): string | null {
   try {
     const output = execFileSync('git', ['rev-parse', '--show-toplevel'], {

@@ -78,13 +78,13 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`search_docs`** - 按当前账号权限搜索或列出文档（版本文档 + 图书馆；可按 partition 限定；`query` 可空）
   - 参数: `projectId`, `query?`, `partition?`, `team?`
   
-- **`read_doc`** - 读取文档（先版本后图书馆；图书馆空 content 时自动拉 `/content`；文件夹 ID 会明确报错）
+- **`read_doc`** - 读取文档（先版本后图书馆；图书馆空 content 时尽量拉 `/content`；仍无正文返回 warning/hint，不静默只回元数据；文件夹 ID 会明确报错）
   - 参数: `documentId`, `version?`, `projectId?`, `team?`
 
 - **`list_global_docs`** - 列出全局版本文档 + 图书馆 `parentType=global` 材料
   - 参数: `projectId`, `team?`
   
-- **`write_doc`** - 按权限创建/更新文档（带 partition 走图书馆，可传 `parentType`/`parentId`；否则写版本草稿）
+- **`write_doc`** - 按权限创建/更新 Markdown 文本文档（kind=text；带 partition 走图书馆，可传 `parentType`/`parentId`；否则写版本草稿）。本地 `.md` 文件上传并带 MIME 请用 `upload_file`
   - 参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `metadata?`, `parentType?`, `parentId?`, `team?`
 
 - **`create_folder`** - 创建文件夹。`parentType=global` 进全局文档区，`project`（默认）在项目组根，`folder` 挂到已有文件夹
@@ -100,7 +100,7 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`create_draft`** - 交接/底稿；`requirementId`/`stage` 可省略以写项目组级草稿
   - 参数: `projectId`, `summary`, `repoRoot`, `requirementId?`, `stage?`, `title?`, `team?`
 
-- **`upload_file`** - 把本地文件上传到项目组指定目录（`.md` 默认 `text/markdown`）
+- **`upload_file`** - 把本地文件上传到项目组指定目录；**MIME 归属本工具**：未传 `mimeType` 时 `.md`/`.markdown` → `text/markdown`（避免 `application/octet-stream`）
   - 参数: `projectId`, `filePath`, `parentType?`, `parentId?`, `stage?`, `title?`, `fileName?`, `mimeType?`, `partition?`, `metadata?`, `team?`
   - 不超过 100MB 走现有 `POST /api/documents/upload`；大于 100MB 且不超过 1GB 走现有分片上传会话（5MB 一片，最后一片可以更短）
 

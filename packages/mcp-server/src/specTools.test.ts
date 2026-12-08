@@ -5,11 +5,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  CREATE_DRAFT_REQUIREMENT_PAIR,
   PUBLISH_FIELDS_REQUIRED,
   TOKEN_EXPIRED,
   applyRepoBootstrap,
   assertPublishFields,
   bootstrapRepoRules,
+  buildCreateDraftApiPayload,
   buildHandoffBody,
   draftSummary,
   ensureRepoRules,
@@ -180,4 +182,57 @@ test('applyRepoBootstrap 已有普通 AGENTS.md 时追加后 written 仍含根 A
   const applied = applyRepoBootstrap(root, configDir);
   assert.equal(applied.written.includes('AGENTS.md'), true);
   assert.match(fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8'), /gteam-rules/);
+});
+
+test('create_draft 可同时省略 requirementId 与 stage 写项目组级草稿', () => {
+  const payload = buildCreateDraftApiPayload({
+    projectId: 'p1',
+    title: '无需求底稿',
+    summary: '01_标签管理交接',
+    body: '# 交接\n'
+  });
+  assert.deepEqual(payload, {
+    projectId: 'p1',
+    title: '无需求底稿',
+    summary: '01_标签管理交接',
+    body: '# 交接\n'
+  });
+  assert.equal('requirementId' in payload, false);
+  assert.equal('stage' in payload, false);
+});
+
+test('create_draft 同时提供 requirementId 与 stage 时写入载荷', () => {
+  const payload = buildCreateDraftApiPayload({
+    projectId: 'p1',
+    requirementId: 'r1',
+    stage: '产品原型',
+    title: '有需求草稿',
+    summary: '改了登录',
+    body: '# 交接\n'
+  });
+  assert.equal(payload.requirementId, 'r1');
+  assert.equal(payload.stage, '产品原型');
+});
+
+test('create_draft 只给 requirementId 或只给 stage 时拒绝', () => {
+  assert.throws(
+    () => buildCreateDraftApiPayload({
+      projectId: 'p1',
+      requirementId: 'r1',
+      title: 'x',
+      summary: 'y',
+      body: 'z'
+    }),
+    new RegExp(CREATE_DRAFT_REQUIREMENT_PAIR)
+  );
+  assert.throws(
+    () => buildCreateDraftApiPayload({
+      projectId: 'p1',
+      stage: '产品原型',
+      title: 'x',
+      summary: 'y',
+      body: 'z'
+    }),
+    new RegExp(CREATE_DRAFT_REQUIREMENT_PAIR)
+  );
 });

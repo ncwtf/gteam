@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { listGlobalDocs, readDoc, searchDocs, writeDoc } from './docTools.ts';
+import { listGlobalDocs, readDoc, searchDocs, writeDoc, writeDocTool, readDocTool } from './docTools.ts';
 
 type Call = { method: string; url: string; body?: unknown; config?: unknown };
 
@@ -216,4 +216,63 @@ test('write_doc 图书馆写权限不足时抛出服务端错误', async () => {
     () => writeDoc(api, { projectId: 'p1', title: 'x', content: 'y', partition: 'shared', documentId: 'd1' }),
     /共享文档只有所有者可以编辑/
   );
+});
+
+test('read_doc 图书馆无 content/contentUrl 时尝试拉正文，失败则给出明确提示', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    if (call.url.startsWith('/api/docs/')) return { status: 404, error: '文档不存在' };
+    if (call.url === '/api/documents/d1') {
+      return {
+        data: {
+          data: {
+            id: 'd1',
+            kind: 'text',
+            title: '空正文',
+            content: ''
+          }
+        }
+      };
+    }
+    if (call.url === '/api/documents/d1/content') {
+      return { status: 404, error: '正文不存在' };
+    }
+    return { status: 500, error: `意外请求 ${call.url}` };
+  });
+  const result = await readDoc(api, { documentId: 'd1' });
+  assert.equal(result.source, 'library');
+  assert.match(String((result as any).contentError || (result as any).hint || ''), /正文|contentUrl|content/);
+  assert.equal(calls.some((c) => c.url === '/api/documents/d1/content'), true);
+});
+
+test('read_doc 图书馆无 content/contentUrl 但 /content 有正文时补齐', async () => {
+  const { api } = mockApi(async (call) => {
+    if (call.url.startsWith('/api/docs/')) return { status: 404, error: '文档不存在' };
+    if (call.url === '/api/documents/d2') {
+      return {
+        data: {
+          data: {
+            id: 'd2',
+            kind: 'text',
+            title: '可补齐',
+            mimeType: 'text/markdown',
+            content: ''
+          }
+        }
+      };
+    }
+    if (call.url === '/api/documents/d2/content') {
+      return { data: Buffer.from('# 补齐正文\n', 'utf8') };
+    }
+    return { status: 500, error: `意外请求 ${call.url}` };
+  });
+  const result = await readDoc(api, { documentId: 'd2' });
+  assert.equal(result.source, 'library');
+  assert.equal((result.document as any).content, '# 补齐正文\n');
+  assert.equal((result as any).warning, undefined);
+});
+
+test('write_doc 工具说明区分 upload_file MIME', () => {
+  assert.match(writeDocTool.description, /upload_file/);
+  assert.match(writeDocTool.description, /text\/markdown|MIME|mimeType/);
+  assert.match(readDocTool.description, /warning|hint|元数据/);
 });

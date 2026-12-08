@@ -12,6 +12,7 @@ import { z } from 'zod';
 import {
   assertPublishFields,
   applyRepoBootstrap,
+  buildCreateDraftApiPayload,
   buildHandoffBody,
   draftSummary,
   localDiffPaths,
@@ -874,21 +875,14 @@ class GteamMCPServer {
     const paths = localDiffPaths(root);
     const summary = draftSummary(args.summary, paths);
     const body = buildHandoffBody(readTemplate('handoff.md'), args.summary, paths);
-    const requirementId = typeof args.requirementId === 'string' ? args.requirementId.trim() : '';
-    const stage = typeof args.stage === 'string' ? args.stage.trim() : '';
-    if ((requirementId && !stage) || (!requirementId && stage)) {
-      throw new Error('requirementId 与 stage 需同时提供，或同时省略以创建项目组级草稿');
-    }
-    const payload: Record<string, unknown> = {
+    const payload = buildCreateDraftApiPayload({
       projectId: args.projectId,
+      requirementId: args.requirementId,
+      stage: args.stage,
       title: args.title || args.summary,
       summary,
       body
-    };
-    if (requirementId) {
-      payload.requirementId = requirementId;
-      payload.stage = stage;
-    }
+    });
     const response = await api.post('/api/docs', payload);
     return this.textResult(response.data.data);
   }
