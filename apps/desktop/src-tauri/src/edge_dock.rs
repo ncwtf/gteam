@@ -5,8 +5,9 @@ use tauri::{AppHandle, Manager, Runtime};
 #[cfg(windows)]
 use tauri::{PhysicalPosition, PhysicalSize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DockSide {
+    #[default]
     None,
     Left,
     Right,
