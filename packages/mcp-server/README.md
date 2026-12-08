@@ -1,4 +1,4 @@
-# gteam (God Team) MCP Server - 多团队版本
+# gteam MCP Server - 多团队版本
 
 为 AI IDE 提供团队上下文访问能力的 MCP 服务器，**支持同时连接多个团队**。
 

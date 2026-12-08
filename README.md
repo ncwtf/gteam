@@ -1,400 +1,182 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/svg/lockup-horizontal-on-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="brand/svg/lockup-horizontal-on-light.svg">
-  <img alt="gteam" src="brand/svg/lockup-horizontal-on-dark.svg" width="300">
+  <img alt="GTeam" src="brand/svg/lockup-horizontal-on-dark.svg" width="300">
 </picture>
 
-# gteam (God Team)
+# GTeam
 
-**AI 时代的去中心化团队协作工具** - 跨平台桌面应用 + 自托管服务 + MCP 服务器
+人和 AI 一起做项目的协作工具：跨平台桌面客户端 + 自托管团队服务器 + MCP。
 
-gteam 帮助团队成员和他们的 AI 助手无缝共享上下文信息，解决多人多 AI 协作中信息流失的问题。
+每个团队自己跑服务器，客户端可以同时连多个团队。文档、需求、任务清单和 Git 进度都在团队里，AI 通过 MCP 按权限读写，不把密钥写进仓库或配置文件。
 
-## ✨ 核心特性
+## 核心能力
 
-- 🌐 **去中心化架构** - 每个团队自托管独立服务器，无中心化 SaaS
-- 🎯 **Discord 风格多团队** - 一个客户端同时连接多个团队，自由切换
-- 📁 **项目和文档管理** - 结构化的团队知识库，为 AI 优化
-- ✅ **需求追踪** - 需求与 Git 分支绑定，实时同步进度
-- 🔔 **聚合实时通知** - 跨团队聚合通知，带团队标识和筛选
-- 🤖 **MCP 多团队集成** - AI 助手可跨团队读写上下文，支持多种 IDE
-- 🔒 **权限分区** - Personal（个人）/ Shared（只读）/ Collaborative（协作）三层模型
-- 🌿 **Git 监控** - 自动追踪本地代码提交，团队可见工作进度
-- 🖥️ **跨平台桌面应用** - macOS / Windows / Linux，浮动窗口 + 系统托盘
-- 🔗 **深链接支持** - gteam:// 协议和邀请链接，一键加入团队
+- **多团队客户端** — 一个桌面应用连接多个自托管团队，侧边栏切换
+- **项目组与文档** — 项目组下管理全局文档、需求、阶段文档与文件夹；支持本地双向同步
+- **需求与阶段** — 按阶段推进，发布已完成版本；阶段待办按角色分发
+- **任务清单 / 测试反馈** — 可放在项目组任意文件夹；支持状态、紧急程度、标签、图片；可分享链接（只读勾选或读写）
+- **时效分享** — 文档/文件夹可生成时效链接（只读或读写，最长 7 天），可续期且 URL 不变；分享响应附带外部可调 API 说明
+- **项目组归档** — 归档后按时间排序，显示名带年月日前缀，不改本名
+- **MCP 集成** — Cursor 等 IDE；桌面一键写入 IDE 配置；令牌在系统凭据库，不进 `mcp.json`
+- **仓库规则** — AI 可将仓库登记到项目组；用户在桌面「同意写入」后写入 `AGENTS.md` 等规则（不强制先建需求或交接草稿）
+- **交接草稿** — `create_draft` 根据本地 diff 与摘要生成交接文档草稿
+- **Git 监控** — 跟踪本地或远程仓库提交进度
+- **代理动态** — 已登记 AI 使用受限令牌上报活动（不能用密码登录冒充 AI）
+- **跨平台** — Windows / macOS / Linux；Windows 支持 WSL 侧 MCP；系统托盘
 
-## 🏗️ 架构
-
-### 去中心化多团队架构
+## 架构
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│  桌面客户端 (Tauri + React)                              │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐                │
-│  │  Team A  │ │  Team B  │ │  Team C  │  (Discord 风格)│
-│  └─────┬────┘ └─────┬────┘ └─────┬────┘                │
-│        │            │            │                      │
-└────────┼────────────┼────────────┼──────────────────────┘
-         │            │            │
-         ↓            ↓            ↓
-    ┌────────┐   ┌────────┐   ┌────────┐
-    │Server A│   │Server B│   │Server C│  (每个团队自托管)
-    └────────┘   └────────┘   └────────┘
-         │            │            │
-         ↓            ↓            ↓
-    PostgreSQL   PostgreSQL   PostgreSQL
+桌面客户端 (Tauri + React)
+  ├── 团队 A ──► 自托管 Server A + PostgreSQL
+  ├── 团队 B ──► 自托管 Server B + PostgreSQL
+  └── MCP (gteam-mcp) ──► 按团队 JWT / AI 令牌调 REST
 ```
 
-### 项目结构
+### 仓库结构
 
 ```
 gteam/
 ├── apps/
-│   ├── server/          # 后端服务 (每个团队部署一份)
-│   │   ├── REST API     # 项目/文档/需求/问题 CRUD
-│   │   └── WebSocket    # 实时事件推送
-│   └── desktop/         # 桌面应用 (连接多个团队)
-│       ├── 团队侧边栏    # Discord 风格团队切换
-│       ├── 浮动通知窗口  # 聚合所有团队通知
-│       └── 数据隔离      # 按团队分离本地缓存
+│   ├── server/     # 团队后端：REST + WebSocket
+│   └── desktop/    # 桌面客户端
 ├── packages/
-│   ├── shared/          # 共享类型定义
-│   └── mcp-server/      # MCP 服务器 (多团队感知)
-└── docs/                # 文档
+│   ├── shared/     # 共享类型
+│   └── mcp-server/ # MCP（含 gteam-cred 凭据助手）
+├── docs/           # SPEC 与说明
+└── scripts/        # 安装与部署脚本
 ```
 
-### 数据模型 (每个服务器独立)
+### 名词
 
-```
-Organization / Team (自托管服务器)
-  ├── Projects (可互相链接)
-  │   ├── Documents (三层权限分区)
-  │   ├── Requirements (绑定 Git 分支)
-  │   └── Issues (人工 + AI 提问)
-  └── Members (角色: UI / 产品 / 后端 / 前端)
-```
+| 名称 | 含义 |
+|------|------|
+| 团队 | 一台自托管服务器上的组织空间 |
+| 项目组 | 一组需求、文档与已登记 Git 仓库（界面里的「项目」） |
+| Git 项目 | 登记在项目组下的仓库地址，不托管源码 |
+| 需求 | 按阶段推进的工作单元 |
+| 全局文档 | 属于项目组、不挂在单个需求上的文档 |
 
-### 权限模型
+## 快速开始
 
-| 分区 | 所有者 | 团队成员 | 说明 |
-|-----|--------|---------|------|
-| **Personal** | 读写 | 只读 | 个人工作空间 |
-| **Shared** | 读写 | 只读 | 策划文档、规范 |
-| **Collaborative** | 读写 | 读写 | 协作区域 |
-
-## 🚀 快速开始
-
-### 架构概览
-
-1. **服务器**: 每个团队自托管一个服务器实例
-2. **客户端**: 一个桌面客户端可连接多个团队服务器
-3. **MCP**: AI 可通过 MCP 服务器跨团队访问上下文
-
-### 环境要求
+### 环境
 
 - Node.js 18+
 - pnpm 8+
-- Rust (用于桌面应用构建)
-- Docker + Docker Compose (推荐，用于部署团队服务器)
-- PostgreSQL 16+ (每个团队服务器一个数据库)
+- Rust（构建桌面端）
+- Docker + Docker Compose（推荐部署服务器）
+- PostgreSQL 16+
 
 ### 安装依赖
 
 ```bash
-# 安装 pnpm (如果未安装)
-npm install -g pnpm
-
-# 安装项目依赖
 pnpm install
-
-# 构建所有包
 pnpm build
 ```
 
-### 启动开发环境
-
-#### 1. 启动数据库
+### 本地开发
 
 ```bash
-# 使用 Docker
+# 数据库
 docker-compose up postgres
 
-# 或手动启动 PostgreSQL
-# 确保创建数据库: gteam
-```
-
-#### 2. 启动后端服务
-
-```bash
-# 复制环境变量
-cp apps/server/.env.example apps/server/.env
-
-# 编辑 .env 配置数据库连接
-
-# 启动服务器
+# 后端（先复制 apps/server/.env.example → .env）
 pnpm dev:server
-```
+# HTTP :3000  WebSocket :3001
 
-服务器将运行在:
-- HTTP API: http://localhost:3000
-- WebSocket: ws://localhost:3001
-
-#### 3. 启动桌面应用
-
-```bash
+# 桌面端
 pnpm dev:desktop
 ```
 
-#### 4. 启动 MCP 服务器 (用于 IDE 集成)
+MCP 一般由**已安装的桌面客户端**在「设置 → IDE 连接」写入配置，使用随包的 `gteam-mcp`，本机不必再装 Node 跑 MCP。令牌只进系统凭据库。
 
-```bash
-cd packages/mcp-server
-export GTEAM_TEAMS='[{"serverUrl":"http://localhost:3000","token":"your-jwt-token","teamName":"MyTeam"}]'
-export GTEAM_DEFAULT_TEAM=MyTeam
-pnpm dev
-```
+## IDE / MCP
 
-## 🔌 IDE 集成 (多团队)
+桌面端写入 IDE 配置后即可在 Cursor 等环境使用。也可用环境变量手工配置多团队（令牌仍建议走凭据库，不要把 token 写进仓库）：
 
-### Cursor - 多团队配置
+- `GTEAM_TEAMS`：团队列表 JSON（`serverUrl`、`teamName` 等）
+- `GTEAM_DEFAULT_TEAM`：默认团队
+- `GTEAM_AGENT_NAME` / `GTEAM_AGENT_ID`：对准已登记 AI（可选）
+- `GTEAM_CRED_HELPER`：凭据助手路径（桌面安装版会写好）
 
-编辑 `~/.cursor/mcp.json`:
+常用能力包括：列项目组与文档、搜索/读写文档、创建文件夹与上传、需求与待办、交接草稿、登记仓库与写入规则、分享任务清单的查看/勾选、问题与 Git 进度等。细节见 [packages/mcp-server/README.md](./packages/mcp-server/README.md) 与 [docs/SPEC.md](./docs/SPEC.md)。
 
-```json
-{
-  "mcpServers": {
-    "gteam": {
-      "command": "node",
-      "args": ["/path/to/gteam/packages/mcp-server/dist/cli.js"],
-      "env": {
-        "GTEAM_TEAMS": "[{\"serverUrl\":\"https://team1.com\",\"token\":\"token1\",\"teamName\":\"MyTeam\"},{\"serverUrl\":\"https://team2.com\",\"token\":\"token2\",\"teamName\":\"ClientTeam\"}]",
-        "GTEAM_DEFAULT_TEAM": "MyTeam"
-      }
-    }
-  }
-}
-```
+**安全要点**
 
-### 配置说明
+- 不要把 JWT / AI 令牌写进 git、`mcp.json` 或安装包
+- AI 令牌范围受限，不能当普通用户 WebSocket 会话使用
+- 仓库规则写入前必须经过桌面「同意写入」
 
-- `GTEAM_TEAMS`: JSON 数组，包含所有团队配置
-  - `serverUrl`: 团队服务器 URL
-  - `token`: 该服务器的 JWT token
-  - `teamName`: 团队名称（用于识别）
-- `GTEAM_DEFAULT_TEAM`: 默认团队（可选）
+## 部署团队服务器
 
-### Claude Desktop / Claude Code
+### 一键安装
 
-编辑 `~/.config/claude/mcp.json` 或 `~/.claude.json` (使用相同配置)
-
-### VS Code Copilot / Windsurf
-
-参考各 IDE 的 MCP 配置文档。
-
-### 可用 MCP 工具 (多团队感知)
-
-所有工具接受可选的 `team` 参数（serverUrl 或 teamName），不提供则使用默认团队：
-
-- `list_teams` - 列出所有已连接的团队 🆕
-- `list_projects` - 列出项目 (参数: `team?`)
-- `get_project_context` - 获取项目完整上下文 (参数: `projectId`, `team?`)
-- `search_docs` - 按权限搜索文档 (参数: `projectId`, `query`, `partition?`, `team?`)
-- `read_doc` - 读取文档 (参数: `documentId`, `team?`)
-- `write_doc` - 按权限创建/更新文档 (参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `team?`)
-- `list_requirements` - 列出需求 (参数: `projectId`, `team?`)
-- `get_requirement` - 获取需求详情 (参数: `requirementId`, `team?`)
-- `post_issue` - AI 报告问题 (参数: `projectId`, `title`, `description`, `team?`)
-- `list_issues` - 列出问题 (参数: `projectId`, `team?`)
-- `reply_issue` - 回复问题 (参数: `issueId`, `content`, `team?`)
-- `get_git_progress` - 获取 Git 进度 (参数: `requirementId`, `team?`)
-
-**使用示例**:
-
-```typescript
-// 查看所有团队
-await mcp.callTool('list_teams', {});
-
-// 从特定团队读取文档
-await mcp.callTool('read_doc', { documentId: 'doc-123', team: 'MyTeam' });
-
-// 使用默认团队
-await mcp.callTool('list_projects', {});
-```
-
-## 🐳 部署团队服务器
-
-### 一键安装 (推荐)
-
-服务器需要装好 Docker、Docker Compose 和 git，然后运行：
+机器需已安装 Docker、Docker Compose 和 git：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash
 ```
 
-脚本会把代码下载到 `/opt/gteam`（非 root 用户放在 `~/gteam`），依次询问 HTTP、WebSocket、数据库端口，再自动生成 JWT 密钥和数据库密码并启动。可选地启用 HTTPS（见下文）。
-
-带参数、跳过询问：
+默认装到 `/opt/gteam`（非 root 为 `~/gteam`）。可指定端口与服务器 URL：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash -s -- --yes --http-port 8080 --ws-port 8081 --server-url http://your.server:8080
+curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash -s -- \
+  --yes --http-port 8080 --ws-port 8081 --server-url http://your.server:8080
 ```
 
-再次运行同一条命令会更新代码并重启，沿用原来的 `.env`，并且不再检查端口（这些端口可能正被正在运行的容器占用）。想重新配置就加 `--reinstall`。
-
-已经有仓库副本时，也可以手动复制 `.env.example` 为 `.env`，改好密钥和端口后再执行 `docker compose up -d --build`。
+再次运行会更新代码并重启，沿用已有 `.env`。加 `--reinstall` 可重新配置。
 
 ### HTTPS（可选）
-
-不传域名时只暴露 HTTP，行为和以前一样。加上 `--domain` 和 `--email` 后，安装脚本会用 Compose profile `https` 启动 Caddy，由 Let's Encrypt 自动签证书，并把 API 以及服务器 HTTP 端口上的 WebSocket 路径 `/ws` 反代出去。选择写在 `.env` 的 `HTTPS_ENABLED`、`CADDY_DOMAIN`、`CADDY_EMAIL` 里，之后再跑安装脚本会继续带上这个 profile。
-
-新机器：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash -s -- \
   --domain team.example.com --email you@example.com
 ```
 
-已经装在 `/opt/gteam` 的实例，保留现有密钥和端口、打开 HTTPS：
+需保证 80/443 可达。客户端填写 `https://team.example.com`，WebSocket 使用 `wss://…/ws`。
 
-```bash
-cd /opt/gteam
-sudo bash scripts/install.sh --domain team.example.com --email you@example.com
-```
+生产环境请更换 `JWT_SECRET`，不要把数据库端口暴露到公网，并做好备份。
 
-机器的 80 和 443 要能从公网访问，域名要解析到这台机器。全新安装会像检查其他端口一样检查 80 和 443；已有 `.env` 的再次运行会跳过端口检查。证书第一次申请可能要一两分钟。桌面客户端的服务器地址填 `https://team.example.com`，WebSocket 会自动使用 `wss://team.example.com/ws`。
-
-### 生产部署建议
-
-1. **域名和 HTTPS**: 用上面的 `--domain` / `--email` 交给 Caddy。不要把 5432 暴露到公网
-2. **数据备份**: 定期备份 PostgreSQL 数据库
-3. **环境变量**: 更改默认的 JWT_SECRET
-4. **防火墙**: 限制数据库端口仅内网访问
-5. **监控**: 配置日志和性能监控
-
-### 邀请成员
-
-部署后，管理员可生成邀请链接：
-
-```bash
-# 生成邀请码
-curl -X POST https://your-team-server.com/api/auth/create-invite \
-  -H "Authorization: Bearer admin-token" \
-  -H "Content-Type: application/json" \
-  -d '{"maxUses": 10, "expiresInDays": 7}'
-
-# 分享邀请链接给团队成员
-# gteam://your-team-server.com?invite=abc123xyz
-```
-
-### 手动部署
-
-1. 构建生产版本:
-
-```bash
-pnpm build
-```
-
-2. 配置环境变量 (参考 `apps/server/.env.example`)
-
-3. 运行数据库迁移:
-
-```bash
-cd apps/server
-pnpm db:migrate
-```
-
-4. 启动服务器:
-
-```bash
-pnpm start
-```
-
-## 🧪 测试
-
-```bash
-# 运行所有测试
-pnpm test
-
-# 运行类型检查
-pnpm typecheck
-
-# 运行 lint
-pnpm lint
-```
-
-## 📦 构建桌面应用
+## 构建桌面应用
 
 ```bash
 cd apps/desktop
-
-# macOS
-pnpm tauri build
-
-# Windows
-pnpm tauri build
-
-# Linux
 pnpm tauri build
 ```
 
-构建产物位于 `apps/desktop/src-tauri/target/release/bundle/`
+产物在 `apps/desktop/src-tauri/target/release/bundle/`。
 
-### 发布桌面端
+合并到 `main` 会跑检查与 Linux 构建，**不会**自动发版。发版请在 GitHub Actions 对 `main` 手动跑 **CI**（或 `gh workflow run ci.yml --ref main`），按仓库约定生成安装包与 `latest.json`。贡献说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
-合并到 `main` 会跑测试、服务端 Docker 检查，以及 Linux 桌面构建，**不会**自动改版本号或发布安装包。
+## 测试
 
-要发布新版本：
+```bash
+pnpm test
+pnpm typecheck
+pnpm lint
+```
 
-1. 打开 GitHub 仓库的 Actions，选择 **CI**，点 **Run workflow**，分支选 `main`。
-2. 或者在本机执行：`gh workflow run ci.yml --ref main`
+## 技术栈
 
-这次运行会把版本号在最新的 `vX.Y.Z` 上加一个补丁号，打四个平台的安装包，并根据自上次正式版以来每个 PR 的「更新说明」生成 Release 和 `latest.json`。桌面端自动更新读的就是这个文件。
+- 后端：Node.js、Express、WebSocket、PostgreSQL
+- 桌面：Tauri 2、React、TypeScript、Zustand
+- MCP：`@modelcontextprotocol/sdk`
+- 工具链：pnpm workspaces、Vite、Cargo、GitHub Actions
 
-如果推送的是已有的 `v*` 标签，流水线会按该标签再发布一次，不会把版本号再加一。
+## 文档
 
-贡献说明也写在 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+- [开发说明 / SPEC](./docs/SPEC.md)
+- [API](./docs/API.md)
+- [MCP](./packages/mcp-server/README.md)
+- [路线图](./docs/ROADMAP.md)
+- [权限](./docs/PERMISSIONS.md)
 
-## 🛠️ 技术栈
+## 许可证
 
-- **后端**: Node.js, Express, WebSocket, PostgreSQL
-- **桌面应用**: Tauri 2, React, TypeScript, Zustand
-- **MCP 服务器**: @modelcontextprotocol/sdk
-- **构建工具**: pnpm workspaces, Vite, Cargo
-- **CI/CD**: GitHub Actions
+双重许可，详见 [LICENSING.md](./LICENSING.md)：
 
-## 📚 文档
+- Apache-2.0：`apps/desktop/`、`packages/mcp-server/`、`packages/shared/`
+- AGPL-3.0-only：`apps/server/`（商业许可可联系 [@ncwtf](https://github.com/ncwtf)）
 
-- [API 文档](./docs/API.md)
-- [MCP 工具文档](./packages/mcp-server/README.md)
-- [开发路线图](./docs/ROADMAP.md)
-- [权限模型详解](./docs/PERMISSIONS.md)
-
-## 🤝 贡献
-
-欢迎提交 Issue 和 Pull Request!
-
-## 📄 许可证 (License)
-
-gteam 采用基于组件的双重许可证模型：
-
-### Apache-2.0 组件
-
-- **桌面应用** (`apps/desktop/`)
-- **MCP 服务器** (`packages/mcp-server/`)
-- **共享库** (`packages/shared/`)
-
-这些组件使用 **Apache License 2.0** 许可。
-
-### AGPL-3.0 组件
-
-- **服务器** (`apps/server/`)
-
-服务器组件使用 **GNU Affero General Public License v3.0 (AGPL-3.0-only)** 许可。
-
-如果您需要服务器组件的商业许可证，请通过 [@ncwtf](https://github.com/ncwtf) 联系作者。
-
-详细信息请参阅 [LICENSING.md](./LICENSING.md)。
-
-### 商标声明
-
-**gteam** 名称和标志是 Hunter (ncwtf) 的商标，不在上述许可证范围内。使用 gteam 名称和标志需要单独授权。
+**GTeam** 名称与标志为商标，不在上述开源许可范围内。
