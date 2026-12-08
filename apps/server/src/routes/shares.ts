@@ -64,7 +64,7 @@ function itemShareApi(token: string, permission: string) {
       path: `${base}/expiry`,
       auth: 'Bearer JWT',
       body: { expiresInSeconds: 86400 },
-      description: '登录创建者延长/修改过期时间，URL 与 token 不变；最长 7 天'
+      description: '持有明文 token 时延长过期；URL 与 token 不变；最长 7 天。管理列表请用 PATCH /api/shares/id/{shareId}/expiry'
     }
   };
   if (permission === 'write') {
@@ -216,14 +216,16 @@ router.post('/', authenticateToken, async (req, res) => {
 
     const { token, tokenHash } = mintShareToken();
     const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
-    await query(
-      `INSERT INTO item_shares (target_type, target_id, permission, token_hash, token, expires_at, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [targetType, targetId, permission.permission, tokenHash, token, expiresAt.toISOString(), userId]
+    const inserted = await query(
+      `INSERT INTO item_shares (target_type, target_id, permission, token_hash, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id`,
+      [targetType, targetId, permission.permission, tokenHash, expiresAt.toISOString(), userId]
     );
     return res.json({
       success: true,
       data: {
+        id: String(inserted.rows[0].id),
         token,
         url: shareUrl(req, token),
         expiresAt: expiresAt.toISOString(),
@@ -242,9 +244,8 @@ router.get('/', authenticateToken, async (req, res) => {
   const userId = String((req as any).user?.userId || '');
   if (!userId) return res.status(401).json({ success: false, error: '未提供认证令牌' });
   try {
-    const origin = requestOrigin(req);
     const result = await query(
-      `SELECT s.token, s.target_type, s.target_id, s.permission, s.expires_at,
+      `SELECT s.id, s.target_type, s.target_id, s.permission, s.expires_at,
               CASE
                 WHEN s.target_type = 'document' THEN d.title
                 WHEN s.target_type = 'folder' THEN f.name
@@ -253,13 +254,13 @@ router.get('/', authenticateToken, async (req, res) => {
        FROM item_shares s
        LEFT JOIN documents d ON s.target_type = 'document' AND d.id = s.target_id
        LEFT JOIN folders f ON s.target_type = 'folder' AND f.id = s.target_id
-       WHERE s.created_by = $1 AND s.token IS NOT NULL
+       WHERE s.created_by = $1
        ORDER BY s.expires_at DESC`,
       [userId]
     );
+    // 列表只返回记录 id 与元数据；明文 token/完整 URL 仅创建时返回一次
     const data = result.rows.map((row: any) => ({
-      token: String(row.token),
-      url: `${origin}/api/shares/${row.token}`,
+      id: String(row.id),
       targetType: row.target_type === 'folder' ? 'folder' : 'document',
       targetId: String(row.target_id),
       name: String(row.target_name || (row.target_type === 'folder' ? '文件夹' : '文件')),
@@ -313,6 +314,75 @@ router.get('/:token', async (req, res) => {
   }
 });
 
+
+
+router.patch('/id/:shareId/expiry', authenticateToken, async (req, res) => {
+  try {
+    const shareId = String(req.params.shareId || '');
+    if (!isUuid(shareId)) {
+      return res.status(400).json({ success: false, error: '分享 ID 无效' });
+    }
+    const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds', 'expires_in_seconds'));
+    if (!ttl.ok) {
+      return res.status(400).json({ success: false, error: ttl.error });
+    }
+    const userId = (req as any).user.userId as string;
+    const found = await query(
+      `SELECT id, target_type, target_id, permission, created_by
+       FROM item_shares WHERE id = $1`,
+      [shareId]
+    );
+    const row = found.rows[0] as
+      | {
+          id?: string;
+          target_type?: string;
+          target_id?: string;
+          permission?: string;
+          created_by?: string | null;
+        }
+      | undefined;
+    if (!row?.id || !row.target_type || !row.target_id) {
+      return res.status(404).json({ success: false, error: '分享不存在' });
+    }
+    const createdBy = row.created_by ? String(row.created_by) : null;
+    if (createdBy && createdBy !== userId) {
+      return res.status(403).json({ success: false, error: '无权修改此分享' });
+    }
+    if (!createdBy) {
+      if (row.target_type === 'document') {
+        const doc = await loadLibraryDocument(String(row.target_id));
+        if (!(await authorizeDocument(userId, doc, 'write', res))) return;
+      } else {
+        const folder = await query('SELECT project_id FROM folders WHERE id = $1', [row.target_id]);
+        const projectId = folder.rows[0]?.project_id;
+        if (!projectId) {
+          return res.status(404).json({ success: false, error: '分享的文件夹不存在' });
+        }
+        const access = await loadProjectAccess(userId, String(projectId));
+        if (!access.ok) return sendAccessError(res, access);
+      }
+    }
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+    const updated = await query(
+      `UPDATE item_shares SET expires_at = $1 WHERE id = $2 RETURNING id, expires_at, permission, target_type, target_id`,
+      [expiresAt.toISOString(), row.id]
+    );
+    const permission = String(updated.rows[0].permission || row.permission || 'read');
+    return res.json({
+      success: true,
+      data: {
+        id: String(updated.rows[0].id),
+        expiresAt: new Date(updated.rows[0].expires_at).toISOString(),
+        permission,
+        targetType: updated.rows[0].target_type === 'folder' ? 'folder' : 'document',
+        targetId: String(updated.rows[0].target_id)
+      }
+    });
+  } catch (error) {
+    console.error('按 id 延长通用分享失败:', error);
+    return res.status(500).json({ success: false, error: '延长通用分享失败' });
+  }
+});
 
 router.patch('/:token/expiry', authenticateToken, async (req, res) => {
   try {

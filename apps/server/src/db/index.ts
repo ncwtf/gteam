@@ -479,12 +479,16 @@ export const initDatabase = async () => {
     `);
 
     await client.query(`
-      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS token TEXT;
-      ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS token TEXT;
       ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
-      ALTER TABLE user_task_list_shares ADD COLUMN IF NOT EXISTS token TEXT;
       CREATE INDEX IF NOT EXISTS idx_item_shares_created_by ON item_shares(created_by);
       CREATE INDEX IF NOT EXISTS idx_document_task_list_shares_created_by ON document_task_list_shares(created_by);
+    `);
+
+    // 分享列表可管理，但库内不再落明文 token（仅 token_hash）
+    await client.query(`
+      ALTER TABLE item_shares DROP COLUMN IF EXISTS token;
+      ALTER TABLE document_task_list_shares DROP COLUMN IF EXISTS token;
+      ALTER TABLE user_task_list_shares DROP COLUMN IF EXISTS token;
     `);
 
     await client.query(`

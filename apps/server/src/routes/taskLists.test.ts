@@ -40,6 +40,7 @@ type DocShareRow = {
   token_hash: string;
   expires_at: Date;
   created_at: Date;
+  created_by?: string;
 };
 type DocRow = {
   id: string;
@@ -107,14 +108,16 @@ async function interpret(sql: string, params: any[] = []) {
   }
 
   if (text.startsWith('INSERT INTO user_task_list_shares')) {
-    shares.push({
+    expect(text).not.toMatch(/token_hash,\s*token,/);
+    const row = {
       id: crypto.randomUUID(),
       user_id: params[0],
       token_hash: params[1],
       expires_at: new Date(params[2]),
       created_at: new Date()
-    });
-    return { rows: [] };
+    };
+    shares.push(row);
+    return { rows: [row] };
   }
 
   if (text.startsWith('SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash')) {
@@ -123,14 +126,17 @@ async function interpret(sql: string, params: any[] = []) {
   }
 
   if (text.startsWith('INSERT INTO document_task_list_shares')) {
-    docShares.push({
+    expect(text).not.toMatch(/token_hash,\s*token,/);
+    const row = {
       id: crypto.randomUUID(),
       document_id: params[0],
       token_hash: params[1],
       expires_at: new Date(params[2]),
+      created_by: params[3],
       created_at: new Date()
-    });
-    return { rows: [] };
+    };
+    docShares.push(row);
+    return { rows: [row] };
   }
 
   if (text.startsWith('SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash')) {
@@ -138,18 +144,51 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: row ? [{ document_id: row.document_id, expires_at: row.expires_at }] : [] };
   }
 
-  if (text.startsWith('UPDATE document_task_list_shares SET expires_at')) {
-    const row = docShares.find((item) => item.token_hash === params[1]);
+  if (text.startsWith('UPDATE document_task_list_shares SET expires_at') || (text.startsWith('UPDATE document_task_list_shares') && text.includes('SET expires_at'))) {
+    const byId = text.includes('WHERE id');
+    const row: any = docShares.find((item) => (byId ? item.id === params[1] : item.token_hash === params[1]));
     if (!row) return { rows: [] };
     row.expires_at = new Date(params[0]);
-    return { rows: [{ expires_at: row.expires_at }] };
+    return { rows: [{ id: row.id, expires_at: row.expires_at, document_id: row.document_id }] };
   }
 
   if (text.startsWith('UPDATE user_task_list_shares SET expires_at')) {
-    const row = shares.find((item) => item.token_hash === params[1]);
+    const byId = text.includes('WHERE id');
+    const row = shares.find((item) => (byId ? item.id === params[1] : item.token_hash === params[1]));
     if (!row) return { rows: [] };
     row.expires_at = new Date(params[0]);
-    return { rows: [{ expires_at: row.expires_at }] };
+    return { rows: [{ id: row.id, expires_at: row.expires_at, user_id: row.user_id }] };
+  }
+
+  if (text.includes('FROM document_task_list_shares s') && text.includes('created_by')) {
+    return {
+      rows: docShares
+        .filter((item: any) => item.created_by === params[0])
+        .map((item: any) => ({
+          id: item.id,
+          expires_at: item.expires_at,
+          document_id: item.document_id,
+          title: documents.get(item.document_id)?.title || '测试反馈'
+        }))
+    };
+  }
+
+  if (text.startsWith('SELECT id, expires_at FROM user_task_list_shares')) {
+    return {
+      rows: shares
+        .filter((item) => item.user_id === params[0])
+        .map((item) => ({ id: item.id, expires_at: item.expires_at }))
+    };
+  }
+
+  if (text.startsWith('SELECT id, document_id, created_by FROM document_task_list_shares WHERE id')) {
+    const row: any = docShares.find((item) => item.id === params[0]);
+    return { rows: row ? [row] : [] };
+  }
+
+  if (text.startsWith('SELECT id, user_id FROM user_task_list_shares WHERE id')) {
+    const row = shares.find((item) => item.id === params[0]);
+    return { rows: row ? [{ id: row.id, user_id: row.user_id }] : [] };
   }
 
   if (text.startsWith('SELECT * FROM documents d WHERE d.id')) {
@@ -603,4 +642,31 @@ describe('文档任务清单分享 /api/task-lists/:documentId/shares', () => {
     });
     expect(outsider.status).toBe(403);
   });
+  it('任务清单分享列表与按 id 续期不回发明文 token', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 },
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
+    });
+    expect(created.status).toBe(200);
+    expect(created.body.data.id).toBeTruthy();
+    expect(created.body.data.token).toBeTruthy();
+
+    const listed = await call('GET', '/api/task-lists/shares', { auth: tokenA });
+    expect(listed.status).toBe(200);
+    expect(listed.body.data[0].id).toBe(created.body.data.id);
+    expect(listed.body.data[0].token).toBeUndefined();
+    expect(listed.body.data[0].url).toBeUndefined();
+    expect(JSON.stringify(listed.body)).not.toContain(created.body.data.token);
+
+    const renewed = await call('PATCH', `/api/task-lists/shares/id/${created.body.data.id}`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 7200 }
+    });
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.data.id).toBe(created.body.data.id);
+    expect(renewed.body.data.token).toBeUndefined();
+    expect(renewed.body.data.url).toBeUndefined();
+  });
+
 });

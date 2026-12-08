@@ -160,15 +160,17 @@ router.post('/me/shares', authenticateToken, async (req, res) => {
   const { token, tokenHash } = mintShareToken();
   const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
   try {
-    await query(
-      `INSERT INTO user_task_list_shares (user_id, token_hash, token, expires_at)
-       VALUES ($1, $2, $3, $4)`,
-      [userId, tokenHash, token, expiresAt.toISOString()]
+    const inserted = await query(
+      `INSERT INTO user_task_list_shares (user_id, token_hash, expires_at)
+       VALUES ($1, $2, $3)
+       RETURNING id`,
+      [userId, tokenHash, expiresAt.toISOString()]
     );
     const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
     return res.json({
       success: true,
       data: {
+        id: String(inserted.rows[0].id),
         token,
         url,
         expiresAt: expiresAt.toISOString()
@@ -230,27 +232,26 @@ router.get('/shares', authenticateToken, async (req, res) => {
     return res.status(401).json({ success: false, error: '未提供认证令牌' });
   }
   try {
-    const origin = requestOrigin(req);
     const docs = await query(
-      `SELECT s.token, s.expires_at, s.document_id, d.title
+      `SELECT s.id, s.expires_at, s.document_id, d.title
        FROM document_task_list_shares s
        JOIN documents d ON d.id = s.document_id
-       WHERE s.created_by = $1 AND s.token IS NOT NULL
+       WHERE s.created_by = $1
        ORDER BY s.expires_at DESC`,
       [userId]
     );
     const users = await query(
-      `SELECT token, expires_at
+      `SELECT id, expires_at
        FROM user_task_list_shares
-       WHERE user_id = $1 AND token IS NOT NULL
+       WHERE user_id = $1
        ORDER BY expires_at DESC`,
       [userId]
     );
+    // 列表只返回记录 id 与元数据；明文 token/完整 URL 仅创建时返回一次
     const data = [
       ...docs.rows.map((row: any) => ({
+        id: String(row.id),
         kind: 'document' as const,
-        token: String(row.token),
-        url: `${origin}/api/task-lists/shares/${row.token}`,
         targetType: 'document' as const,
         targetId: String(row.document_id),
         name: String(row.title || '测试反馈'),
@@ -259,9 +260,8 @@ router.get('/shares', authenticateToken, async (req, res) => {
         expired: new Date(row.expires_at).getTime() <= Date.now()
       })),
       ...users.rows.map((row: any) => ({
+        id: String(row.id),
         kind: 'user' as const,
-        token: String(row.token),
-        url: `${origin}/api/task-lists/shares/${row.token}`,
         targetType: 'user' as const,
         targetId: userId,
         name: '我的任务清单',
@@ -437,6 +437,89 @@ router.post('/shares/:token/items', async (req, res) => {
 });
 
 
+
+router.patch('/shares/id/:shareId', authenticateToken, async (req, res) => {
+  try {
+    const shareId = String(req.params.shareId || '');
+    if (!isUuid(shareId)) {
+      return res.status(400).json({ success: false, error: '分享 ID 无效' });
+    }
+    const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds'));
+    if (!ttl.ok) {
+      return res.status(400).json({ success: false, error: ttl.error });
+    }
+    const userId = (req as any).user.userId as string;
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+
+    const docShare = await query(
+      `SELECT id, document_id, created_by FROM document_task_list_shares WHERE id = $1`,
+      [shareId]
+    );
+    const docRow = docShare.rows[0] as
+      | { id?: string; document_id?: string; created_by?: string | null }
+      | undefined;
+    if (docRow?.id && docRow.document_id) {
+      const createdBy = docRow.created_by ? String(docRow.created_by) : null;
+      if (createdBy && createdBy !== userId) {
+        return res.status(403).json({ success: false, error: '无权修改此分享' });
+      }
+      const row = await loadDocumentRow(String(docRow.document_id));
+      if (!(await authorizeDocument(userId, row, 'write', res))) return;
+      const updated = await query(
+        `UPDATE document_task_list_shares
+         SET expires_at = $1
+         WHERE id = $2
+         RETURNING id, expires_at, document_id`,
+        [expiresAt.toISOString(), shareId]
+      );
+      return res.json({
+        success: true,
+        data: {
+          id: String(updated.rows[0].id),
+          kind: 'document',
+          targetType: 'document',
+          targetId: String(updated.rows[0].document_id),
+          expiresAt: toIsoZ(updated.rows[0].expires_at),
+          permission: 'write'
+        }
+      });
+    }
+
+    const userShare = await query(
+      `SELECT id, user_id FROM user_task_list_shares WHERE id = $1`,
+      [shareId]
+    );
+    const userRow = userShare.rows[0] as { id?: string; user_id?: string } | undefined;
+    if (!userRow?.id || !userRow.user_id) {
+      return res.status(404).json({ success: false, error: '分享不存在或已过期' });
+    }
+    if (String(userRow.user_id) !== userId) {
+      return res.status(403).json({ success: false, error: '无权修改此分享' });
+    }
+    const updated = await query(
+      `UPDATE user_task_list_shares
+       SET expires_at = $1
+       WHERE id = $2
+       RETURNING id, expires_at, user_id`,
+      [expiresAt.toISOString(), shareId]
+    );
+    return res.json({
+      success: true,
+      data: {
+        id: String(updated.rows[0].id),
+        kind: 'user',
+        targetType: 'user',
+        targetId: String(updated.rows[0].user_id),
+        expiresAt: toIsoZ(updated.rows[0].expires_at),
+        permission: 'write'
+      }
+    });
+  } catch (error) {
+    console.error('按 id 延长任务清单分享失败:', error);
+    return res.status(500).json({ success: false, error: '延长任务清单分享失败' });
+  }
+});
+
 router.patch('/shares/:token', authenticateToken, async (req, res) => {
   try {
     const token = String(req.params.token || '');
@@ -534,15 +617,17 @@ router.post('/:documentId/shares', authenticateToken, async (req, res) => {
 
     const { token, tokenHash } = mintShareToken();
     const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
-    await query(
-      `INSERT INTO document_task_list_shares (document_id, token_hash, token, expires_at, created_by)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [documentId, tokenHash, token, expiresAt.toISOString(), userId]
+    const inserted = await query(
+      `INSERT INTO document_task_list_shares (document_id, token_hash, expires_at, created_by)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id`,
+      [documentId, tokenHash, expiresAt.toISOString(), userId]
     );
     const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
     return res.json({
       success: true,
       data: {
+        id: String(inserted.rows[0].id),
         token,
         url,
         expiresAt: expiresAt.toISOString()

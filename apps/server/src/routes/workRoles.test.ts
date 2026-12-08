@@ -49,7 +49,7 @@ beforeEach(() => {
     }
     if (text.includes('INSERT INTO team_work_roles')) {
       const row = {
-        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        id: cryptoRandom(),
         team_id: String(params?.[0]),
         name: String(params?.[1]),
         sort_order: Number(params?.[2] || 0),
@@ -63,13 +63,40 @@ beforeEach(() => {
       roles.push(row);
       return { rows: [row] } as any;
     }
+    if (text.includes('UPDATE team_work_roles SET name')) {
+      const name = String(params?.[0]);
+      const roleId = String(params?.[1]);
+      const teamId = String(params?.[2]);
+      const row = roles.find((r) => r.id === roleId && r.team_id === teamId);
+      if (!row) return { rows: [] } as any;
+      if (roles.some((r) => r.team_id === teamId && r.name === name && r.id !== roleId)) {
+        const err: any = new Error('duplicate');
+        err.code = '23505';
+        throw err;
+      }
+      row.name = name;
+      if (params?.[3] !== undefined) row.sort_order = Number(params[3]);
+      return { rows: [row] } as any;
+    }
+    if (text.includes('DELETE FROM team_work_roles')) {
+      const roleId = String(params?.[0]);
+      const teamId = String(params?.[1]);
+      const idx = roles.findIndex((r) => r.id === roleId && r.team_id === teamId);
+      if (idx < 0) return { rows: [] } as any;
+      const [removed] = roles.splice(idx, 1);
+      return { rows: [{ id: removed.id }] } as any;
+    }
     if (text.includes('SELECT id FROM teams')) return { rows: [{ id: TEAM }] } as any;
     return { rows: [] } as any;
   });
 });
 
+function cryptoRandom() {
+  return 'bbbbbbbb-bbbb-4bbb-8bbb-' + String(roles.length + 1).padStart(12, '0');
+}
+
 describe('团队工作角色 CRUD', () => {
-  it('无自定义时返回默认角色；管理员可添加', async () => {
+  it('无自定义时返回默认角色；管理员可添加/重命名/删除', async () => {
     const listed = await call('GET', `/api/teams/${TEAM}/work-roles`);
     expect(listed.status).toBe(200);
     expect(listed.body.data.custom).toBe(false);
@@ -78,5 +105,15 @@ describe('团队工作角色 CRUD', () => {
     const created = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: '测试' });
     expect(created.status).toBe(200);
     expect(created.body.data.name).toBe('测试');
+    const roleId = created.body.data.id;
+    expect(roleId).toBeTruthy();
+
+    const renamed = await call('PUT', `/api/teams/${TEAM}/work-roles/${roleId}`, { name: '测试工程师' });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.data.name).toBe('测试工程师');
+
+    const deleted = await call('DELETE', `/api/teams/${TEAM}/work-roles/${roleId}`);
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.data.id).toBe(roleId);
   });
 });

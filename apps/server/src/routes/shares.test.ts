@@ -48,6 +48,7 @@ type ShareRow = {
   token_hash: string;
   expires_at: Date;
   created_by: string;
+  token?: string;
 };
 
 const shares: ShareRow[] = [];
@@ -170,18 +171,20 @@ beforeEach(() => {
       return { rows: [{ team_id: TEAM, member_id: USER, is_admin: true, role: '管理员' }] } as any;
     }
     if (text.includes('INSERT INTO item_shares')) {
-      // (... token_hash, token?, expires, created_by) 兼容新旧参数顺序
-      const hasTokenCol = text.includes('token_hash, token,');
-      const row: ShareRow & { token?: string } = {
+      expect(text).not.toMatch(/token_hash,\s*token,/);
+      expect(text).not.toContain(', token,');
+      const row: ShareRow = {
         id: crypto.randomUUID(),
         target_type: String(params?.[0]),
         target_id: String(params?.[1]),
         permission: String(params?.[2]),
         token_hash: String(params?.[3]),
-        expires_at: new Date(String(params?.[hasTokenCol ? 5 : 4])),
-        created_by: String(params?.[hasTokenCol ? 6 : 5]),
-        token: hasTokenCol ? String(params?.[4]) : undefined
+        expires_at: new Date(String(params?.[4])),
+        created_by: String(params?.[5])
       };
+      // 证明 INSERT 参数里没有把明文 token 落库：hash 之后应是 expires、created_by
+      expect(params?.[3]).toBe(row.token_hash);
+      expect(String(params?.[3])).not.toEqual(String(params?.[4]));
       shares.push(row);
       return { rows: [row] } as any;
     }
@@ -190,7 +193,7 @@ beforeEach(() => {
         rows: shares
           .filter((item) => item.created_by === String(params?.[0]))
           .map((item) => ({
-            token: (item as any).token || 'missing',
+            id: item.id,
             target_type: item.target_type,
             target_id: item.target_id,
             permission: item.permission,
@@ -198,6 +201,10 @@ beforeEach(() => {
             target_name: item.target_type === 'folder' ? '反馈' : '测试反馈'
           }))
       } as any;
+    }
+    if (text.includes('FROM item_shares WHERE id')) {
+      const row = shares.find((item) => item.id === String(params?.[0]));
+      return { rows: row ? [row] : [] } as any;
     }
     if (text.includes('FROM item_shares') && text.includes('token_hash')) {
       const row = shares.find((item) => item.token_hash === String(params?.[0]));
@@ -235,7 +242,15 @@ beforeEach(() => {
       const row = shares.find((item) => item.id === String(params?.[1]));
       if (!row) return { rows: [] } as any;
       row.expires_at = new Date(String(params?.[0]));
-      return { rows: [{ expires_at: row.expires_at, permission: row.permission }] } as any;
+      return {
+        rows: [{
+          id: row.id,
+          expires_at: row.expires_at,
+          permission: row.permission,
+          target_type: row.target_type,
+          target_id: row.target_id
+        }]
+      } as any;
     }
     throw new Error(`未模拟的 SQL: ${text}`);
   });
@@ -319,7 +334,7 @@ describe('通用分享 /api/shares', () => {
     expect(new Date(renewed.body.data.expiresAt).getTime()).toBeGreaterThan(Date.now() + 7000 * 1000);
   });
 
-  it('GET /api/shares 列出我创建的分享', async () => {
+  it('GET /api/shares 列出我创建的分享（无明文 token/url）', async () => {
     const created = await call('POST', '/api/shares', {
       auth: token,
       body: {
@@ -331,12 +346,45 @@ describe('通用分享 /api/shares', () => {
       headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
     });
     expect(created.status).toBe(200);
+    expect(created.body.data.id).toBeTruthy();
+    expect(created.body.data.token).toBeTruthy();
     const listed = await call('GET', '/api/shares', { auth: token });
     expect(listed.status).toBe(200);
     expect(listed.body.success).toBe(true);
-    expect(listed.body.data[0].token).toBe(created.body.data.token);
+    expect(listed.body.data[0].id).toBe(created.body.data.id);
     expect(listed.body.data[0].permission).toBe('write');
-    expect(listed.body.data[0].url).toContain('/api/shares/');
+    expect(listed.body.data[0].token).toBeUndefined();
+    expect(listed.body.data[0].url).toBeUndefined();
+    expect(JSON.stringify(listed.body)).not.toContain(created.body.data.token);
+  });
+
+  it('PATCH /id/:shareId/expiry 按记录 id 续期且不回发明文 token', async () => {
+    const created = await call('POST', '/api/shares', {
+      auth: token,
+      body: {
+        targetType: 'document',
+        targetId: DOC,
+        permission: 'read',
+        expiresInSeconds: 3600
+      }
+    });
+    const shareId = created.body.data.id;
+    const renewed = await call('PATCH', `/api/shares/id/${shareId}/expiry`, {
+      auth: token,
+      body: { expiresInSeconds: 7200 }
+    });
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.data.id).toBe(shareId);
+    expect(renewed.body.data.token).toBeUndefined();
+    expect(renewed.body.data.url).toBeUndefined();
+    expect(new Date(renewed.body.data.expiresAt).getTime()).toBeGreaterThan(Date.now() + 7000 * 1000);
+    // 旧的按 token 续期路径仍可用
+    const byToken = await call('PATCH', `/api/shares/${created.body.data.token}/expiry`, {
+      auth: token,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(byToken.status).toBe(200);
+    expect(byToken.body.data.token).toBe(created.body.data.token);
   });
 });
 
