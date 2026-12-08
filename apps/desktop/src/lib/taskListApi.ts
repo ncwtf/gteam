@@ -16,6 +16,8 @@ export type TaskListShareListItem = {
   permission: 'read' | 'write';
   expiresAt: string;
   expired?: boolean;
+  viewCount: number;
+  lastViewedAt: string | null;
 };
 
 export async function saveTaskListDocument(api: AxiosInstance, documentId: string, markdown: string): Promise<unknown> {
@@ -111,7 +113,11 @@ export async function listTaskListShares(api: AxiosInstance): Promise<TaskListSh
       targetId: String(row.targetId || ''),
       name: String(row.name || ''),
       permission: (row.permission === 'read' ? 'read' : 'write') as 'read' | 'write',
-      expired: Boolean(row.expired)
+      expired: Boolean(row.expired),
+      viewCount: Number(row.viewCount ?? row.view_count ?? 0),
+      lastViewedAt: row.lastViewedAt || row.last_viewed_at
+        ? String(row.lastViewedAt || row.last_viewed_at)
+        : null
     }))
     .filter((row: TaskListShareListItem) => row.id);
 }

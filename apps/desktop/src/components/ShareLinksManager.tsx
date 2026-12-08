@@ -70,7 +70,15 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
 
   const renderRow = (
     kind: 'library' | 'taskList',
-    item: { id: string; name: string; permission: string; expiresAt: string; expired?: boolean }
+    item: {
+      id: string;
+      name: string;
+      permission: string;
+      expiresAt: string;
+      expired?: boolean;
+      viewCount?: number;
+      lastViewedAt?: string | null;
+    }
   ) => (
     <li key={item.id}>
       <div className="share-links-page-item-main">
@@ -78,6 +86,11 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
         <span className="share-links-page-item-meta">· {item.permission === 'write' ? '读写' : '只读'}</span>
         <span className={`share-links-page-item-meta${item.expired ? ' expired' : ''}`}>
           · {expiryText(item.expiresAt, item.expired)}
+        </span>
+        <span className="share-links-page-item-meta">· id {item.id}</span>
+        <span className="share-links-page-item-meta">· 查看 {item.viewCount ?? 0} 次</span>
+        <span className="share-links-page-item-meta">
+          · 最后查看 {item.lastViewedAt ? formatDate(item.lastViewedAt) : '—'}
         </span>
       </div>
       <button

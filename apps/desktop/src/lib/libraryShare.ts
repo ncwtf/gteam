@@ -95,6 +95,8 @@ export type LibraryShareListItem = {
   permission: SharePermission;
   expiresAt: string;
   expired?: boolean;
+  viewCount: number;
+  lastViewedAt: string | null;
 };
 
 export async function listLibraryShares(api: AxiosInstance): Promise<LibraryShareListItem[]> {
@@ -109,7 +111,11 @@ export async function listLibraryShares(api: AxiosInstance): Promise<LibraryShar
       targetType: (row.targetType === 'folder' ? 'folder' : 'document') as 'document' | 'folder',
       targetId: String(row.targetId || ''),
       name: String(row.name || ''),
-      expired: Boolean(row.expired)
+      expired: Boolean(row.expired),
+      viewCount: Number(row.viewCount ?? row.view_count ?? 0),
+      lastViewedAt: row.lastViewedAt || row.last_viewed_at
+        ? String(row.lastViewedAt || row.last_viewed_at)
+        : null
     }))
     .filter((row: LibraryShareListItem) => row.id);
 }

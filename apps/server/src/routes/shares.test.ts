@@ -48,6 +48,8 @@ type ShareRow = {
   token_hash: string;
   expires_at: Date;
   created_by: string;
+  view_count: number;
+  last_viewed_at: Date | null;
   token?: string;
 };
 
@@ -180,7 +182,9 @@ beforeEach(() => {
         permission: String(params?.[2]),
         token_hash: String(params?.[3]),
         expires_at: new Date(String(params?.[4])),
-        created_by: String(params?.[5])
+        created_by: String(params?.[5]),
+        view_count: 0,
+        last_viewed_at: null
       };
       // 证明 INSERT 参数里没有把明文 token 落库：hash 之后应是 expires、created_by
       expect(params?.[3]).toBe(row.token_hash);
@@ -198,6 +202,8 @@ beforeEach(() => {
             target_id: item.target_id,
             permission: item.permission,
             expires_at: item.expires_at,
+            view_count: item.view_count,
+            last_viewed_at: item.last_viewed_at,
             target_name: item.target_type === 'folder' ? '反馈' : '测试反馈'
           }))
       } as any;
@@ -251,6 +257,13 @@ beforeEach(() => {
           target_id: row.target_id
         }]
       } as any;
+    }
+    if (text.includes('UPDATE item_shares') && text.includes('view_count')) {
+      const row = shares.find((item) => item.id === String(params?.[0]));
+      if (!row) return { rows: [] } as any;
+      row.view_count = (row.view_count || 0) + 1;
+      row.last_viewed_at = new Date();
+      return { rows: [{ id: row.id }] } as any;
     }
     throw new Error(`未模拟的 SQL: ${text}`);
   });
@@ -353,9 +366,17 @@ describe('通用分享 /api/shares', () => {
     expect(listed.body.success).toBe(true);
     expect(listed.body.data[0].id).toBe(created.body.data.id);
     expect(listed.body.data[0].permission).toBe('write');
+    expect(listed.body.data[0].viewCount).toBe(0);
+    expect(listed.body.data[0].lastViewedAt).toBeNull();
     expect(listed.body.data[0].token).toBeUndefined();
     expect(listed.body.data[0].url).toBeUndefined();
     expect(JSON.stringify(listed.body)).not.toContain(created.body.data.token);
+
+    const opened = await call('GET', `/api/shares/${created.body.data.token}`);
+    expect(opened.status).toBe(200);
+    const listedAfter = await call('GET', '/api/shares', { auth: token });
+    expect(listedAfter.body.data[0].viewCount).toBe(1);
+    expect(listedAfter.body.data[0].lastViewedAt).toBeTruthy();
   });
 
   it('PATCH /id/:shareId/expiry 按记录 id 续期且不回发明文 token', async () => {

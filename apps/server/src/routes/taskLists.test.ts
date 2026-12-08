@@ -33,7 +33,15 @@ const tokenA = jwt.sign({ userId: USER_A, email: 'a@example.com' }, SECRET);
 const tokenB = jwt.sign({ userId: USER_B, email: 'b@example.com' }, SECRET);
 
 type ListRow = { markdown: string; updated_at: Date };
-type ShareRow = { id: string; user_id: string; token_hash: string; expires_at: Date; created_at: Date };
+type ShareRow = {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  expires_at: Date;
+  created_at: Date;
+  view_count: number;
+  last_viewed_at: Date | null;
+};
 type DocShareRow = {
   id: string;
   document_id: string;
@@ -41,6 +49,8 @@ type DocShareRow = {
   expires_at: Date;
   created_at: Date;
   created_by?: string;
+  view_count: number;
+  last_viewed_at: Date | null;
 };
 type DocRow = {
   id: string;
@@ -114,15 +124,24 @@ async function interpret(sql: string, params: any[] = []) {
       user_id: params[0],
       token_hash: params[1],
       expires_at: new Date(params[2]),
-      created_at: new Date()
+      created_at: new Date(),
+      view_count: 0,
+      last_viewed_at: null as Date | null
     };
     shares.push(row);
     return { rows: [row] };
   }
 
-  if (text.startsWith('SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash')) {
+  if (
+    text.startsWith('SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash')
+    || text.startsWith('SELECT id, user_id, expires_at FROM user_task_list_shares WHERE token_hash')
+  ) {
     const row = shares.find((item) => item.token_hash === params[0]);
-    return { rows: row ? [{ user_id: row.user_id, expires_at: row.expires_at }] : [] };
+    return {
+      rows: row
+        ? [{ id: row.id, user_id: row.user_id, expires_at: row.expires_at }]
+        : []
+    };
   }
 
   if (text.startsWith('INSERT INTO document_task_list_shares')) {
@@ -133,15 +152,24 @@ async function interpret(sql: string, params: any[] = []) {
       token_hash: params[1],
       expires_at: new Date(params[2]),
       created_by: params[3],
-      created_at: new Date()
+      created_at: new Date(),
+      view_count: 0,
+      last_viewed_at: null as Date | null
     };
     docShares.push(row);
     return { rows: [row] };
   }
 
-  if (text.startsWith('SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash')) {
+  if (
+    text.startsWith('SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash')
+    || text.startsWith('SELECT id, document_id, expires_at FROM document_task_list_shares WHERE token_hash')
+  ) {
     const row = docShares.find((item) => item.token_hash === params[0]);
-    return { rows: row ? [{ document_id: row.document_id, expires_at: row.expires_at }] : [] };
+    return {
+      rows: row
+        ? [{ id: row.id, document_id: row.document_id, expires_at: row.expires_at }]
+        : []
+    };
   }
 
   if (text.startsWith('UPDATE document_task_list_shares SET expires_at') || (text.startsWith('UPDATE document_task_list_shares') && text.includes('SET expires_at'))) {
@@ -168,17 +196,43 @@ async function interpret(sql: string, params: any[] = []) {
           id: item.id,
           expires_at: item.expires_at,
           document_id: item.document_id,
+          view_count: item.view_count || 0,
+          last_viewed_at: item.last_viewed_at || null,
           title: documents.get(item.document_id)?.title || '测试反馈'
         }))
     };
   }
 
-  if (text.startsWith('SELECT id, expires_at FROM user_task_list_shares')) {
+  if (
+    text.startsWith('SELECT id, expires_at FROM user_task_list_shares')
+    || text.startsWith('SELECT id, expires_at, view_count, last_viewed_at FROM user_task_list_shares')
+  ) {
     return {
       rows: shares
         .filter((item) => item.user_id === params[0])
-        .map((item) => ({ id: item.id, expires_at: item.expires_at }))
+        .map((item) => ({
+          id: item.id,
+          expires_at: item.expires_at,
+          view_count: item.view_count || 0,
+          last_viewed_at: item.last_viewed_at || null
+        }))
     };
+  }
+
+  if (text.includes('UPDATE document_task_list_shares') && text.includes('view_count')) {
+    const row: any = docShares.find((item) => item.id === params[0]);
+    if (!row) return { rows: [] };
+    row.view_count = (row.view_count || 0) + 1;
+    row.last_viewed_at = new Date();
+    return { rows: [{ id: row.id }] };
+  }
+
+  if (text.includes('UPDATE user_task_list_shares') && text.includes('view_count')) {
+    const row = shares.find((item) => item.id === params[0]);
+    if (!row) return { rows: [] };
+    row.view_count = (row.view_count || 0) + 1;
+    row.last_viewed_at = new Date();
+    return { rows: [{ id: row.id }] };
   }
 
   if (text.startsWith('SELECT id, document_id, created_by FROM document_task_list_shares WHERE id')) {
@@ -655,9 +709,17 @@ describe('文档任务清单分享 /api/task-lists/:documentId/shares', () => {
     const listed = await call('GET', '/api/task-lists/shares', { auth: tokenA });
     expect(listed.status).toBe(200);
     expect(listed.body.data[0].id).toBe(created.body.data.id);
+    expect(listed.body.data[0].viewCount).toBe(0);
+    expect(listed.body.data[0].lastViewedAt).toBeNull();
     expect(listed.body.data[0].token).toBeUndefined();
     expect(listed.body.data[0].url).toBeUndefined();
     expect(JSON.stringify(listed.body)).not.toContain(created.body.data.token);
+
+    const opened = await call('GET', `/api/task-lists/shares/${created.body.data.token}`);
+    expect(opened.status).toBe(200);
+    const listedAfter = await call('GET', '/api/task-lists/shares', { auth: tokenA });
+    expect(listedAfter.body.data[0].viewCount).toBe(1);
+    expect(listedAfter.body.data[0].lastViewedAt).toBeTruthy();
 
     const renewed = await call('PATCH', `/api/task-lists/shares/id/${created.body.data.id}`, {
       auth: tokenA,

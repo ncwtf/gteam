@@ -10,7 +10,8 @@ import {
   loadDocumentRow
 } from '../documentAccess';
 import {
-  canAccessReferencedImage
+  canAccessReferencedImage,
+  recordShareView
 } from '../shareAccess';
 import { sendDocumentContent } from '../documentContent';
 
@@ -183,8 +184,8 @@ router.post('/me/shares', authenticateToken, async (req, res) => {
 });
 
 type LiveShare =
-  | { ok: true; kind: 'document'; documentId: string; expiresAt: Date }
-  | { ok: true; kind: 'user'; userId: string; expiresAt: Date }
+  | { ok: true; kind: 'document'; id: string; documentId: string; expiresAt: Date }
+  | { ok: true; kind: 'user'; id: string; userId: string; expiresAt: Date }
   | { ok: false; status: number; error: string };
 
 async function loadLiveShare(token: string): Promise<LiveShare> {
@@ -194,36 +195,43 @@ async function loadLiveShare(token: string): Promise<LiveShare> {
   const tokenHash = hashToken(token);
 
   const docShare = await query(
-    `SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash = $1`,
+    `SELECT id, document_id, expires_at FROM document_task_list_shares WHERE token_hash = $1`,
     [tokenHash]
   );
   const docRow = docShare.rows[0] as
-    | { document_id?: string; expires_at?: Date | string }
+    | { id?: string; document_id?: string; expires_at?: Date | string }
     | undefined;
-  if (docRow?.document_id && docRow.expires_at) {
+  if (docRow?.id && docRow?.document_id && docRow.expires_at) {
     if (isExpired(docRow.expires_at)) {
       return { ok: false, status: 410, error: '分享已过期' };
     }
     return {
       ok: true,
       kind: 'document',
+      id: String(docRow.id),
       documentId: String(docRow.document_id),
       expiresAt: new Date(docRow.expires_at)
     };
   }
 
   const result = await query(
-    `SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash = $1`,
+    `SELECT id, user_id, expires_at FROM user_task_list_shares WHERE token_hash = $1`,
     [tokenHash]
   );
-  const row = result.rows[0] as { user_id?: string; expires_at?: Date | string } | undefined;
-  if (!row?.user_id || !row.expires_at) {
+  const row = result.rows[0] as { id?: string; user_id?: string; expires_at?: Date | string } | undefined;
+  if (!row?.id || !row?.user_id || !row.expires_at) {
     return { ok: false, status: 404, error: '分享不存在' };
   }
   if (isExpired(row.expires_at)) {
     return { ok: false, status: 410, error: '分享已过期' };
   }
-  return { ok: true, kind: 'user', userId: String(row.user_id), expiresAt: new Date(row.expires_at) };
+  return {
+    ok: true,
+    kind: 'user',
+    id: String(row.id),
+    userId: String(row.user_id),
+    expiresAt: new Date(row.expires_at)
+  };
 }
 
 router.get('/shares', authenticateToken, async (req, res) => {
@@ -233,7 +241,7 @@ router.get('/shares', authenticateToken, async (req, res) => {
   }
   try {
     const docs = await query(
-      `SELECT s.id, s.expires_at, s.document_id, d.title
+      `SELECT s.id, s.expires_at, s.document_id, s.view_count, s.last_viewed_at, d.title
        FROM document_task_list_shares s
        JOIN documents d ON d.id = s.document_id
        WHERE s.created_by = $1
@@ -241,7 +249,7 @@ router.get('/shares', authenticateToken, async (req, res) => {
       [userId]
     );
     const users = await query(
-      `SELECT id, expires_at
+      `SELECT id, expires_at, view_count, last_viewed_at
        FROM user_task_list_shares
        WHERE user_id = $1
        ORDER BY expires_at DESC`,
@@ -257,7 +265,9 @@ router.get('/shares', authenticateToken, async (req, res) => {
         name: String(row.title || '测试反馈'),
         permission: 'write' as const,
         expiresAt: toIsoZ(row.expires_at),
-        expired: new Date(row.expires_at).getTime() <= Date.now()
+        expired: new Date(row.expires_at).getTime() <= Date.now(),
+        viewCount: Number(row.view_count || 0),
+        lastViewedAt: row.last_viewed_at ? toIsoZ(row.last_viewed_at) : null
       })),
       ...users.rows.map((row: any) => ({
         id: String(row.id),
@@ -267,7 +277,9 @@ router.get('/shares', authenticateToken, async (req, res) => {
         name: '我的任务清单',
         permission: 'write' as const,
         expiresAt: toIsoZ(row.expires_at),
-        expired: new Date(row.expires_at).getTime() <= Date.now()
+        expired: new Date(row.expires_at).getTime() <= Date.now(),
+        viewCount: Number(row.view_count || 0),
+        lastViewedAt: row.last_viewed_at ? toIsoZ(row.last_viewed_at) : null
       }))
     ];
     return res.json({ success: true, data });
@@ -283,6 +295,10 @@ router.get('/shares/:token', async (req, res) => {
     if (!share.ok) {
       return res.status(share.status).json({ success: false, error: share.error });
     }
+    await recordShareView(
+      share.kind === 'document' ? 'document_task_list_shares' : 'user_task_list_shares',
+      share.id
+    );
 
     if (share.kind === 'document') {
       const row = await loadDocumentRow(share.documentId);

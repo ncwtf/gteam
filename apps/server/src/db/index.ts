@@ -492,6 +492,15 @@ export const initDatabase = async () => {
     `);
 
     await client.query(`
+      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;
+      ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;
+      ALTER TABLE user_task_list_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE user_task_list_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;
+    `);
+
+    await client.query(`
       CREATE TABLE IF NOT EXISTS team_work_roles (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,

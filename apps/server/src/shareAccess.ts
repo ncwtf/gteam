@@ -133,3 +133,18 @@ export function shareTokenFromRequest(req: { query?: any; get?: (name: string) =
 export function isLibraryDocument(row: any): boolean {
   return Boolean(row) && !row.author_id && isUuid(String(row.id || ''));
 }
+
+export type ShareViewTable = 'item_shares' | 'document_task_list_shares' | 'user_task_list_shares';
+
+/** 公开分享页成功打开一次就记一次：次数 +1，并刷新最后查看时间。 */
+export async function recordShareView(table: ShareViewTable, id: string): Promise<void> {
+  if (!id) return;
+  await query(
+    `UPDATE ${table}
+     SET view_count = COALESCE(view_count, 0) + 1,
+         last_viewed_at = CURRENT_TIMESTAMP
+     WHERE id = $1`,
+    [id]
+  );
+}
+

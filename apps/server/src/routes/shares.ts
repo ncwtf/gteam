@@ -32,6 +32,7 @@ import {
   extractMarkdownDocumentIds,
   loadFolderSubtreeIds,
   loadLiveItemShare,
+  recordShareView,
   type ItemShare
 } from '../shareAccess';
 
@@ -246,6 +247,7 @@ router.get('/', authenticateToken, async (req, res) => {
   try {
     const result = await query(
       `SELECT s.id, s.target_type, s.target_id, s.permission, s.expires_at,
+              s.view_count, s.last_viewed_at,
               CASE
                 WHEN s.target_type = 'document' THEN d.title
                 WHEN s.target_type = 'folder' THEN f.name
@@ -266,7 +268,9 @@ router.get('/', authenticateToken, async (req, res) => {
       name: String(row.target_name || (row.target_type === 'folder' ? '文件夹' : '文件')),
       permission: row.permission === 'write' ? 'write' : 'read',
       expiresAt: new Date(row.expires_at).toISOString(),
-      expired: new Date(row.expires_at).getTime() <= Date.now()
+      expired: new Date(row.expires_at).getTime() <= Date.now(),
+      viewCount: Number(row.view_count || 0),
+      lastViewedAt: row.last_viewed_at ? new Date(row.last_viewed_at).toISOString() : null
     }));
     return res.json({ success: true, data });
   } catch (error) {
@@ -279,6 +283,7 @@ router.get('/:token', async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
+    await recordShareView('item_shares', share.id);
     const token = String(req.params.token);
     if (share.targetType === 'document') {
       const row = await loadLibraryDocument(share.targetId);

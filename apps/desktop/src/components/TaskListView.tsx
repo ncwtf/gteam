@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react
 import type { Document, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
+import { formatDate } from '../lib/normalize';
 import { fetchDocumentBytes, type LibraryParent, uploadLibraryFile } from '../lib/libraryFiles';
 import {
   createTaskListShare,
@@ -327,24 +328,27 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       <div className="task-list-toolbar">
         <div className="task-list-title">
           <h2>{document.title || TEST_FEEDBACK_LABEL}</h2>
-          <p>写问题、粘贴图片，也可以用标题分组和嵌套 <code>* [ ]</code>。状态在每条待办上，不是整份共用。</p>
+          <p>默认看渲染列表；需要时再点「编辑源码」。可用标题分组，状态在每条待办上。</p>
         </div>
-        <div className="task-list-share">
+        <div className="task-list-actions">
           <button type="button" className="btn btn-secondary" onClick={() => setShowSource((v) => !v)}>
             {showSource ? '隐藏源码' : '编辑源码'}
           </button>
-          <select
-            value={expiresInSeconds}
-            onChange={(event) => setExpiresInSeconds(Number(event.target.value))}
-            aria-label="链接有效期"
-          >
-            {SHARE_TTL_OPTIONS.map((option) => (
-              <option key={option.seconds} value={option.seconds}>{option.label}</option>
-            ))}
-          </select>
+          <label className="task-list-ttl">
+            时效
+            <select
+              value={expiresInSeconds}
+              onChange={(event) => setExpiresInSeconds(Number(event.target.value))}
+              aria-label="链接有效期"
+            >
+              {SHARE_TTL_OPTIONS.map((option) => (
+                <option key={option.seconds} value={option.seconds}>{option.label}</option>
+              ))}
+            </select>
+          </label>
           {!share ? (
             <button type="button" className="btn" onClick={() => void handleShare()} disabled={sharing}>
-              {sharing ? '正在生成…' : '生成时效链接'}
+              {sharing ? '正在生成…' : '生成链接'}
             </button>
           ) : (
             <button type="button" className="btn" onClick={() => void handleRenewShare()} disabled={sharing}>
@@ -364,7 +368,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
               void refreshShareList();
             }}
           >
-            已分享链接
+            已分享
           </button>
         </div>
       </div>
@@ -409,21 +413,27 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       {share && (
         <div className="task-list-share-url">
           <code>{share.url}</code>
-          <span>读写（勾选），有效至 {share.expiresAt}</span>
+          <span>读写，有效至 {formatDate(share.expiresAt)}</span>
         </div>
       )}
       {showShareManager && (
-        <div className="task-list-share-manager" aria-label="已分享链接">
+        <div className="task-list-share-manager" aria-label="已分享">
           <strong>本份反馈的分享记录</strong>
-          <p>完整链接仅创建时可见；此处可按记录续期。</p>
+          <p>完整链接仅创建时可见；此处可按记录续期，不回显令牌。</p>
           {docShares.length === 0 ? (
-            <p>还没有可找回的分享记录（新生成的会出现在这里）。</p>
+            <p>暂无</p>
           ) : (
             <ul>
               {docShares.map((item) => (
                 <li key={item.id}>
-                  <span>{item.permission === 'write' ? '读写' : '只读'} · 有效至 {item.expiresAt}{item.expired ? '（已过期）' : ''}</span>
-                  <button type="button" className="btn" onClick={() => void handleRenewShare(item.id)} disabled={sharing}>续期</button>
+                  <span>
+                    id {item.id}
+                    {' · '}{item.permission === 'write' ? '读写' : '只读'}
+                    {' · '}有效至 {formatDate(item.expiresAt)}{item.expired ? '（已过期）' : ''}
+                    {' · '}查看 {item.viewCount ?? 0} 次
+                    {' · '}最后查看 {item.lastViewedAt ? formatDate(item.lastViewedAt) : '—'}
+                  </span>
+                  <button type="button" className="btn btn-secondary" onClick={() => void handleRenewShare(item.id)} disabled={sharing}>续期</button>
                 </li>
               ))}
             </ul>
