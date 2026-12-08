@@ -179,6 +179,12 @@ function installScenario(next: Scenario = {}) {
     if (text.includes('UPDATE documents SET')) {
       return { rows: [documentRow({ title: params?.[0] })] } as any;
     }
+    if (text.includes('DELETE FROM item_shares')) {
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text.includes('DELETE FROM document_task_list_shares')) {
+      return { rows: [], rowCount: 0 } as any;
+    }
     if (text.includes('DELETE FROM documents')) {
       return { rows: scenario.document ? [{ project_id: PROJECT }] : [] } as any;
     }

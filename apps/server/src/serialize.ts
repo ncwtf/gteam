@@ -110,7 +110,8 @@ export function mapProject(row: any) {
     gitRepoUrl: row.gitRepoUrl ?? row.git_repo_url ?? null,
     linkedProjectIds: row.linkedProjectIds ?? row.linked_project_ids ?? [],
     createdAt: toIso(row.createdAt ?? row.created_at),
-    updatedAt: toIso(row.updatedAt ?? row.updated_at)
+    updatedAt: toIso(row.updatedAt ?? row.updated_at),
+    archivedAt: toIso(row.archivedAt ?? row.archived_at)
   };
 }
 

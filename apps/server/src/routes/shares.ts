@@ -1,0 +1,526 @@
+import { randomUUID } from 'crypto';
+import { Router } from 'express';
+import multer from 'multer';
+import { MAX_UPLOAD_BYTES } from '@gteam/shared';
+import { query } from '../db';
+import { field, isUuid } from '../http';
+import { authenticateToken } from './auth';
+import { authorizeDocument, emitDocumentEvent, loadDocumentRow } from '../documentAccess';
+import { loadProjectAccess, sendAccessError } from '../access';
+import { documentTitleTaken, normalizeDocumentTitle } from '../documents';
+import { normalizeFolderName } from '../folders';
+import { sendDocumentContent } from '../documentContent';
+import { WSEventType } from '@gteam/shared';
+import { mapDocument, mapProjectFolder } from '../serialize';
+import { normalizeDocumentMetadata } from '../testFeedback';
+import {
+  normalizeMime,
+  normalizeUploadFilename,
+  saveUpload,
+  uploadByteLimit,
+  uploadLimitError
+} from '../files';
+import {
+  mintShareToken,
+  parseExpiresInSeconds,
+  parseSharePermission,
+  requestOrigin
+} from '../shareTokens';
+import {
+  canAccessDocumentThroughShare,
+  extractMarkdownDocumentIds,
+  loadFolderSubtreeIds,
+  loadLiveItemShare,
+  type ItemShare
+} from '../shareAccess';
+
+const router = Router();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 }
+});
+
+function shareUrl(req: Parameters<typeof requestOrigin>[0], token: string): string {
+  return `${requestOrigin(req)}/api/shares/${token}`;
+}
+
+function sendShareError(res: any, result: { status: number; error: string }) {
+  return res.status(result.status).json({ success: false, error: result.error });
+}
+
+async function requireLiveShare(req: any, res: any): Promise<ItemShare | null> {
+  const result = await loadLiveItemShare(String(req.params.token || ''));
+  if (!result.ok) {
+    sendShareError(res, result);
+    return null;
+  }
+  return result.share;
+}
+
+function requireWrite(share: ItemShare, res: any): boolean {
+  if (share.permission !== 'write') {
+    res.status(403).json({ success: false, error: '此分享链接是只读的' });
+    return false;
+  }
+  return true;
+}
+
+async function loadLibraryDocument(documentId: string) {
+  if (!isUuid(documentId)) return null;
+  const row = await loadDocumentRow(documentId);
+  if (!row || row.author_id) return null;
+  return row;
+}
+
+async function referencedFiles(share: ItemShare, shareToken: string, doc: any) {
+  const ids = extractMarkdownDocumentIds(doc?.content);
+  if (ids.length === 0) return [];
+  const result = await query(
+    `SELECT * FROM documents d WHERE d.id = ANY($1::uuid[]) AND d.author_id IS NULL`,
+    [ids]
+  );
+  const files = [];
+  for (const row of result.rows) {
+    if (!(await canAccessDocumentThroughShare(share, row))) continue;
+    files.push({
+      id: row.id,
+      fileName: row.file_name ?? row.title,
+      mimeType: row.mime_type ?? null,
+      size: row.file_size == null ? null : Number(row.file_size),
+      contentUrl: `/api/shares/${shareToken}/documents/${row.id}/content`
+    });
+  }
+  return files;
+}
+
+async function presentDocument(share: ItemShare, shareToken: string, row: any) {
+  const document = mapDocument(row);
+  return {
+    ...document,
+    contentUrl: `/api/shares/${shareToken}/documents/${row.id}/content`,
+    referencedFiles: await referencedFiles(share, shareToken, row)
+  };
+}
+
+async function listFolderShare(share: ItemShare, shareToken: string) {
+  const folderResult = await query('SELECT * FROM folders WHERE id = $1', [share.targetId]);
+  const folder = folderResult.rows[0];
+  if (!folder) return null;
+  const tree = await loadFolderSubtreeIds(String(folder.project_id), share.targetId);
+  if (!tree) return null;
+  const folderIds = [...tree];
+  const folders = await query(
+    `SELECT * FROM folders WHERE project_id = $1 AND id = ANY($2::uuid[]) ORDER BY name ASC`,
+    [folder.project_id, folderIds]
+  );
+  const documents = await query(
+    `SELECT * FROM documents
+     WHERE author_id IS NULL
+       AND parent_type = 'folder'
+       AND parent_id = ANY($1::uuid[])
+     ORDER BY title ASC`,
+    [folderIds]
+  );
+  return {
+    folder: mapProjectFolder(folder),
+    folders: folders.rows.map(mapProjectFolder),
+    documents: await Promise.all(documents.rows.map((row: any) => presentDocument(share, shareToken, row)))
+  };
+}
+
+router.post('/', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) return res.status(401).json({ success: false, error: '未提供认证令牌' });
+
+  const targetType = field(req.body, 'targetType', 'target_type');
+  const targetId = field(req.body, 'targetId', 'target_id');
+  const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds', 'expires_in_seconds'));
+  const permission = parseSharePermission(field(req.body, 'permission'));
+
+  if (targetType !== 'document' && targetType !== 'folder') {
+    return res.status(400).json({ success: false, error: 'targetType 只能是 document 或 folder' });
+  }
+  if (!targetId || !isUuid(String(targetId))) {
+    return res.status(400).json({ success: false, error: 'targetId 无效' });
+  }
+  if (!ttl.ok) return res.status(400).json({ success: false, error: ttl.error });
+  if (!permission.ok) return res.status(400).json({ success: false, error: permission.error });
+
+  try {
+    if (targetType === 'document') {
+      const row = await loadLibraryDocument(String(targetId));
+      if (!(await authorizeDocument(userId, row, 'write', res))) return;
+    } else {
+      const folder = await query('SELECT * FROM folders WHERE id = $1', [targetId]);
+      if (folder.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '文件夹不存在' });
+      }
+      const access = await loadProjectAccess(userId, String(folder.rows[0].project_id));
+      if (!access.ok) return sendAccessError(res, access);
+    }
+
+    const { token, tokenHash } = mintShareToken();
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+    await query(
+      `INSERT INTO item_shares (target_type, target_id, permission, token_hash, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [targetType, targetId, permission.permission, tokenHash, expiresAt.toISOString(), userId]
+    );
+    return res.json({
+      success: true,
+      data: {
+        token,
+        url: shareUrl(req, token),
+        expiresAt: expiresAt.toISOString(),
+        permission: permission.permission,
+        targetType,
+        targetId
+      }
+    });
+  } catch (error) {
+    console.error('创建分享失败:', error);
+    return res.status(500).json({ success: false, error: '创建分享链接失败' });
+  }
+});
+
+router.get('/:token', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    const token = String(req.params.token);
+    if (share.targetType === 'document') {
+      const row = await loadLibraryDocument(share.targetId);
+      if (!row) return res.status(404).json({ success: false, error: '分享的文件不存在' });
+      return res.json({
+        success: true,
+        data: {
+          targetType: share.targetType,
+          targetId: share.targetId,
+          permission: share.permission,
+          expiresAt: share.expiresAt.toISOString(),
+          document: await presentDocument(share, token, row)
+        }
+      });
+    }
+    const listed = await listFolderShare(share, token);
+    if (!listed) return res.status(404).json({ success: false, error: '分享的文件夹不存在' });
+    return res.json({
+      success: true,
+      data: {
+        targetType: share.targetType,
+        targetId: share.targetId,
+        permission: share.permission,
+        expiresAt: share.expiresAt.toISOString(),
+        ...listed
+      }
+    });
+  } catch (error) {
+    console.error('读取分享失败:', error);
+    return res.status(500).json({ success: false, error: '读取分享失败' });
+  }
+});
+
+router.get('/:token/documents/:documentId', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    const row = await loadLibraryDocument(req.params.documentId);
+    if (!row || !(await canAccessDocumentThroughShare(share, row))) {
+      return res.status(404).json({ success: false, error: '文件不存在' });
+    }
+    return res.json({
+      success: true,
+      data: await presentDocument(share, String(req.params.token), row)
+    });
+  } catch (error) {
+    console.error('读取分享文件失败:', error);
+    return res.status(500).json({ success: false, error: '读取分享文件失败' });
+  }
+});
+
+router.get('/:token/documents/:documentId/content', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    const row = await loadLibraryDocument(req.params.documentId);
+    if (!row || !(await canAccessDocumentThroughShare(share, row))) {
+      return res.status(404).json({ success: false, error: '文件不存在' });
+    }
+    return sendDocumentContent(res, row);
+  } catch (error) {
+    console.error('下载分享文件失败:', error);
+    return res.status(500).json({ success: false, error: '下载分享文件失败' });
+  }
+});
+
+router.put('/:token', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    if (!requireWrite(share, res)) return;
+    if (share.targetType !== 'document') {
+      return res.status(400).json({ success: false, error: '文件夹分享请使用文件写入接口' });
+    }
+    const updated = await updateSharedDocument(share.targetId, req.body, share);
+    if (!updated.ok) return res.status(updated.status).json({ success: false, error: updated.error });
+    return res.json({ success: true, data: await presentDocument(share, String(req.params.token), updated.row) });
+  } catch (error) {
+    console.error('更新分享文件失败:', error);
+    return res.status(500).json({ success: false, error: '更新分享文件失败' });
+  }
+});
+
+router.put('/:token/documents/:documentId', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    if (!requireWrite(share, res)) return;
+    const existing = await loadLibraryDocument(req.params.documentId);
+    if (!existing || !(await canAccessDocumentThroughShare(share, existing))) {
+      return res.status(404).json({ success: false, error: '文件不存在' });
+    }
+    if (share.targetType === 'document' && String(existing.id) !== share.targetId) {
+      return res.status(403).json({ success: false, error: '不能修改正文引用的图片文件' });
+    }
+    const updated = await updateSharedDocument(String(existing.id), req.body, share);
+    if (!updated.ok) return res.status(updated.status).json({ success: false, error: updated.error });
+    return res.json({ success: true, data: await presentDocument(share, String(req.params.token), updated.row) });
+  } catch (error) {
+    console.error('更新分享文件失败:', error);
+    return res.status(500).json({ success: false, error: '更新分享文件失败' });
+  }
+});
+
+router.post('/:token/documents', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    if (!requireWrite(share, res)) return;
+    const parent = await resolveShareParent(share, field(req.body, 'parentId', 'parent_id'));
+    if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    const title = normalizeDocumentTitle(field(req.body, 'title'));
+    if (!title.ok) return res.status(400).json({ success: false, error: title.error });
+    const content = field(req.body, 'content');
+    if (content == null || content === '') {
+      return res.status(400).json({ success: false, error: '缺少必要字段' });
+    }
+    const metadata = normalizeDocumentMetadata(field(req.body, 'metadata'));
+    if (!metadata.ok) return res.status(400).json({ success: false, error: metadata.error });
+    if (await documentTitleTaken({ query }, parent.projectId, parent.parent, title.title)) {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
+    }
+    const result = await query(
+      `INSERT INTO documents (
+         project_id, title, content, partition, owner_id, metadata,
+         kind, parent_type, parent_id, parent_stage
+       ) VALUES ($1, $2, $3, $4, $5, $6, 'text', $7, $8, $9)
+       RETURNING *`,
+      [
+        parent.projectId,
+        title.title,
+        String(content),
+        parent.partition,
+        share.createdBy,
+        JSON.stringify(metadata.value),
+        parent.parent?.parentType ?? null,
+        parent.parent?.parentId ?? null,
+        parent.parent?.stage ?? null
+      ]
+    );
+    await emitDocumentEvent(parent.projectId, WSEventType.DocumentCreated, mapDocument(result.rows[0]), share.createdBy || undefined);
+    return res.json({ success: true, data: await presentDocument(share, String(req.params.token), result.rows[0]) });
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
+    }
+    console.error('分享创建文档失败:', error);
+    return res.status(500).json({ success: false, error: '创建文档失败' });
+  }
+});
+
+router.post('/:token/upload', (req, res) => {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err) {
+      if ((err as any)?.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ success: false, error: uploadLimitError() });
+      }
+      return res.status(400).json({ success: false, error: '上传内容无效' });
+    }
+    void completeShareUpload(req, res);
+  });
+});
+
+router.post('/:token/folders', async (req, res) => {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    if (!requireWrite(share, res)) return;
+    if (share.targetType !== 'folder') {
+      return res.status(400).json({ success: false, error: '只有文件夹分享才能新建子文件夹' });
+    }
+    const parent = await resolveShareParent(share, field(req.body, 'parentId', 'parent_id'));
+    if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    const name = normalizeFolderName(field(req.body, 'name'));
+    if (!name.ok) return res.status(400).json({ success: false, error: name.error });
+    const created = await query(
+      `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by)
+       VALUES ($1, $2, 'folder', $3, NULL, $4)
+       RETURNING *`,
+      [parent.projectId, name.name, parent.folderId, share.createdBy]
+    );
+    return res.json({ success: true, data: mapProjectFolder(created.rows[0]) });
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文件夹' });
+    }
+    console.error('分享创建文件夹失败:', error);
+    return res.status(500).json({ success: false, error: '创建文件夹失败' });
+  }
+});
+
+async function completeShareUpload(req: any, res: any) {
+  try {
+    const share = await requireLiveShare(req, res);
+    if (!share) return;
+    if (!requireWrite(share, res)) return;
+    const file = req.file as { buffer?: Buffer; originalname?: string; mimetype?: string } | undefined;
+    if (!file?.buffer) return res.status(400).json({ success: false, error: '缺少文件' });
+    if (file.buffer.length > uploadByteLimit()) {
+      return res.status(413).json({ success: false, error: uploadLimitError() });
+    }
+    const parent = await resolveShareParent(share, field(req.body, 'parentId', 'parent_id'));
+    if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    const mime = normalizeMime(field(req.body, 'mimeType', 'mime_type', 'mime') || file.mimetype);
+    const fileName = normalizeUploadFilename(file.originalname, mime);
+    const title = normalizeDocumentTitle(field(req.body, 'title') || fileName);
+    if (!title.ok) return res.status(400).json({ success: false, error: title.error });
+    if (await documentTitleTaken({ query }, parent.projectId, parent.parent, title.title)) {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
+    }
+    const documentId = randomUUID();
+    const storagePath = await saveUpload(parent.projectId, documentId, file.buffer);
+    const result = await query(
+      `INSERT INTO documents (
+         id, project_id, title, content, partition, owner_id, metadata,
+         kind, parent_type, parent_id, parent_stage,
+         file_name, mime_type, file_size, storage_path
+       ) VALUES ($1, $2, $3, '', $4, $5, $6, 'file', $7, $8, $9, $10, $11, $12, $13)
+       RETURNING *`,
+      [
+        documentId,
+        parent.projectId,
+        title.title,
+        parent.partition,
+        share.createdBy,
+        JSON.stringify({}),
+        parent.parent?.parentType ?? null,
+        parent.parent?.parentId ?? null,
+        parent.parent?.stage ?? null,
+        fileName,
+        mime,
+        file.buffer.length,
+        storagePath
+      ]
+    );
+    await emitDocumentEvent(parent.projectId, WSEventType.DocumentCreated, mapDocument(result.rows[0]), share.createdBy || undefined);
+    return res.json({ success: true, data: await presentDocument(share, String(req.params.token), result.rows[0]) });
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
+    }
+    console.error('分享上传失败:', error);
+    return res.status(500).json({ success: false, error: '上传失败' });
+  }
+}
+
+async function updateSharedDocument(
+  documentId: string,
+  body: any,
+  share: ItemShare
+): Promise<{ ok: true; row: any } | { ok: false; status: number; error: string }> {
+  const existing = await loadLibraryDocument(documentId);
+  if (!existing) return { ok: false, status: 404, error: '文件不存在' };
+  const title = field(body, 'title');
+  const content = field(body, 'content');
+  const metadata = field(body, 'metadata');
+  const currentKind = existing.kind === 'file' ? 'file' : 'text';
+  if (currentKind === 'file' && content !== undefined) {
+    return { ok: false, status: 400, error: '文件内容不能通过此接口修改' };
+  }
+  const patch: string[] = [];
+  const params: unknown[] = [];
+  if (title !== undefined) {
+    const normalized = normalizeDocumentTitle(title);
+    if (!normalized.ok) return { ok: false, status: 400, error: normalized.error === '缺少必要字段' ? '标题不能为空' : normalized.error };
+    params.push(normalized.title);
+    patch.push(`title = $${params.length}`);
+  }
+  if (content !== undefined) {
+    if (!String(content)) return { ok: false, status: 400, error: '内容不能为空' };
+    params.push(String(content));
+    patch.push(`content = $${params.length}`);
+  }
+  if (metadata !== undefined) {
+    const normalized = normalizeDocumentMetadata(metadata);
+    if (!normalized.ok) return { ok: false, status: 400, error: normalized.error };
+    params.push(JSON.stringify(normalized.value));
+    patch.push(`metadata = $${params.length}`);
+  }
+  if (patch.length === 0) return { ok: false, status: 400, error: '没有可更新的字段' };
+  params.push(documentId);
+  const result = await query(
+    `UPDATE documents SET ${patch.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = $${params.length} RETURNING *`,
+    params
+  );
+  if (result.rows.length === 0) return { ok: false, status: 404, error: '文件不存在' };
+  await emitDocumentEvent(result.rows[0].project_id, WSEventType.DocumentUpdated, mapDocument(result.rows[0]), share.createdBy || undefined);
+  return { ok: true, row: result.rows[0] };
+}
+
+type ShareParent =
+  | {
+      ok: true;
+      projectId: string;
+      partition: string;
+      parent: { parentType: any; parentId: string | null; stage: string | null };
+      folderId: string | null;
+    }
+  | { ok: false; status: number; error: string };
+
+async function resolveShareParent(share: ItemShare, requestedParentId: unknown): Promise<ShareParent> {
+  if (share.targetType === 'document') {
+    const doc = await loadLibraryDocument(share.targetId);
+    if (!doc) return { ok: false, status: 404, error: '分享的文件不存在' };
+    if (requestedParentId && String(requestedParentId) !== String(doc.parent_id ?? '')) {
+      return { ok: false, status: 403, error: '不能上传到其他目录' };
+    }
+    return {
+      ok: true,
+      projectId: String(doc.project_id),
+      partition: String(doc.partition || 'collaborative'),
+      parent: {
+        parentType: doc.parent_type ?? null,
+        parentId: doc.parent_id ?? null,
+        stage: doc.parent_stage ?? null
+      },
+      folderId: doc.parent_type === 'folder' ? String(doc.parent_id) : null
+    };
+  }
+  const folder = await query('SELECT * FROM folders WHERE id = $1', [share.targetId]);
+  if (folder.rows.length === 0) return { ok: false, status: 404, error: '分享的文件夹不存在' };
+  const rootId = String(folder.rows[0].id);
+  const projectId = String(folder.rows[0].project_id);
+  const tree = await loadFolderSubtreeIds(projectId, rootId);
+  if (!tree) return { ok: false, status: 404, error: '分享的文件夹不存在' };
+  const parentId = requestedParentId ? String(requestedParentId) : rootId;
+  if (!tree.has(parentId)) return { ok: false, status: 403, error: '不能上传到分享范围之外' };
+  return {
+    ok: true,
+    projectId,
+    partition: 'collaborative',
+    parent: { parentType: 'folder', parentId, stage: null },
+    folderId: parentId
+  };
+}
+
+export default router;

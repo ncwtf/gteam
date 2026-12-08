@@ -252,6 +252,12 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 
 `GET /api/documents` 只返回调用方作为成员可见的图书馆文档，可用 `q` 按标题和正文检索，并用 `partition` 过滤；读写单份图书馆文档时按 personal/shared/collaborative 分区权限校验。
 
+- `POST /api/projects/:id/archive` / `POST /api/projects/:id/unarchive` 归档或取消归档项目组（需项目写权限）。只写 `archivedAt`，不改本名。`GET /api/projects` 同时返回未归档与已归档项。
+- `POST /api/shares` 登录用户为图书馆文档或用户文件夹生成临时分享：`{ targetType: 'document'|'folder', targetId, permission: 'read'|'write', expiresInSeconds }`（最长 7 天）。令牌只存哈希。返回 `{ token, url, expiresAt, permission }`。
+- `GET /api/shares/:token` 免登录打开分享；文档分享返回文档与正文引用图片列表，文件夹分享返回该文件夹子树。
+- 写权限额外提供：`PUT /api/shares/:token`（文档分享改正文/metadata）、`GET|PUT /api/shares/:token/documents/:documentId`、`GET /api/shares/:token/documents/:documentId/content`、`POST /api/shares/:token/documents`、`POST /api/shares/:token/upload`、`POST /api/shares/:token/folders`。
+- `GET /api/documents/:id/content` 除 JWT 外可用 `?shareToken=` 或 `X-Share-Token`；仅当通用分享令牌覆盖该文档或其正文引用的同目录图片时放行。`GET /api/task-lists/shares/:token/documents/:documentId/content` 同理覆盖任务清单/测试反馈正文里的图片。
+
 发布成功后的 WebSocket 事件：
 
 - `document.published`
@@ -271,7 +277,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - 打开本地同步目录时，先运行时授权该路径（拒绝盘符根/系统根），再用主窗口专用命令打开**已授权的目录**（Windows 用资源管理器，不把文件当程序执行）；不放宽 `shell.open` 的 URL 正则。扫描本地同步树时，读目录或读文件失败要报错并展示，不能当成空目录而漏推送。sync-tree 没有「全局文档 / 需求 / 阶段」节点，拼路径时要补上这些虚拟层；这些约定目录不能建成服务端文件夹。往这些虚拟目录下新建文件或文件夹时，父级要落在对应的全局文档、需求或阶段，不能落到项目组根。同步时若发现文件还在旧的项目组根路径，而服务端属于全局文档、需求或阶段，要把本地文件挪到约定路径，使磁盘路径与应用里的路径一致；不要把项目组根下本来属于根目录的文件显示或挪进「全局文档」。此前误建成的重复「全局文档」（以及同名需求、阶段）文件夹要在项目组里手动处理，不要自动删除：界面会把它们标成「重复，可手动删除」，并给出说明；先打开这个重复文件夹，把还要用的文件挪到同名的约定项里（或确认那边已经有了），再删除它。也不能再新建与约定目录同名的文件夹。本地同步和普通上传允许空文件，不要把空文件当成失败；超过大小限制的文件仍要拒绝。预览窗口里图片可以放大缩小，同一目录下可预览文件支持上一个/下一个（含方向键），切换时复用同一个预览窗口。设置里检查 WSL 时不要为了读配置而启动已停止的发行版；wsl.exe 调用要限时。一键配置必须给出明确的成功或失败。Windows 写入 IDE/MCP 时，若检测到 WSL，要把 Linux 版 gteam-mcp 和发行版里各 AI 工具的配置真正写好（不只 Cursor），界面只用一个小标签表示 WSL 是否已同步；服务地址写成 WSL 能解析的 IP，不只写 qkk.local；配置里不写令牌。拷进发行版时，要把带扩展前缀的 Windows 路径转成 WSL 能访问的 /mnt 路径，不能把 \\?\ 这种路径原样交给 cp。
 - 测试反馈（显示名可再改）由原来的任务清单改来，仍和普通文档一样，可以在项目组、全局文档、需求、阶段和文件夹里各建多份，存在所在目录，不再是登录用户的一份总清单，也不从左侧树空白处打开。内容是 Markdown：写问题、粘贴图片，也可以用标题分组和 `* [ ]` / `- [ ]` / `* [x]`；源码和预览一起编辑，预览里勾选会改原文。任务组按名称自动排序；删除任务组要先确认，确认后再从原文里删掉。每份反馈有状态（待处理 / 已修复 / 复测通过 / 复测不通过）、可选紧急程度和自定义标签，写在文档 `metadata` 里。前端用 `POST /api/documents` 新建（`metadata.testFeedback: true` 且兼容旧的 `taskList: true`，项目组根要带 `parentType: 'project'`），用 `PUT /api/documents/:id` 保存正文和 metadata。粘贴的图片会先上传成同一目录的文件，再写入指向 `/api/documents/:id/content` 的 Markdown。分享仍可按每一份文档走 `POST /api/task-lists/:documentId/shares`；`GET /api/task-lists/shares/:token` 与 `POST /api/task-lists/shares/:token/items` 在有效期内给任意 AI 查看和改勾选，不必预先登记。分享令牌还应能读取正文里引用的图片。MCP 仍用 `get_shared_task_list` / `set_shared_task_item` 走同一分享令牌。原先 `GET/PUT /api/task-lists/me` 不再作为桌面入口；服务端仍保留 `GET/PUT /api/task-lists/me` 与 `POST /api/task-lists/me/shares` 供旧客户端。
 - 项目组可以归档和取消归档。归档后的项目组按归档时间从新到旧排在「已归档」分组里，显示名以年月日为前缀（例如 `2026-12-07 原名称`），不改项目组本名。前端调用 `POST /api/projects/:id/archive` 与 `POST /api/projects/:id/unarchive`，列表里的项目带 `archivedAt`。
-- 几乎所有用户文件夹和图书馆文件都可以生成临时分享链接：`POST /api/shares`，参数为 `targetType`（`document` 或 `folder`）、`targetId`、`permission`（`read` 或 `write`）、`expiresInSeconds`（最长 7 天）。`GET /api/shares/:token` 在有效期内给外部打开，不必预先登记。令牌只存哈希。读写权限的写入接口由服务端补齐。约定目录（全局文档、需求、阶段）和项目组根不生成这种链接。本条不涉及企业知识库和贴边收起。
+- 几乎所有用户文件夹和图书馆文件都可以生成临时分享链接：`POST /api/shares`，参数为 `targetType`（`document` 或 `folder`）、`targetId`、`permission`（`read` 或 `write`）、`expiresInSeconds`（最长 7 天）。`GET /api/shares/:token` 在有效期内给外部打开，不必预先登记。令牌只存哈希。读写权限的写入接口见 §11（`PUT /api/shares/:token` 等）。约定目录（全局文档、需求、阶段）和项目组根不生成这种链接。本条不涉及企业知识库和贴边收起。
 - 每个登录用户都能选择自己的工作角色（产品、UI、后端、前端、全栈、其他），保存在该账号的团队成员记录里。通过 MCP 连进来的 AI 用 `get_my_role` / `set_my_role` 做同样的事。这不是管理员权限。
 
 ## 13. 实现顺序

@@ -9,6 +9,10 @@ import {
   emitDocumentUpdated,
   loadDocumentRow
 } from '../documentAccess';
+import {
+  canAccessReferencedImage
+} from '../shareAccess';
+import { sendDocumentContent } from '../documentContent';
 
 const router = Router();
 
@@ -231,6 +235,35 @@ router.get('/shares/:token', async (req, res) => {
   } catch (error) {
     console.error('读取分享任务清单失败:', error);
     return res.status(500).json({ success: false, error: '读取分享任务清单失败' });
+  }
+});
+
+
+router.get('/shares/:token/documents/:documentId/content', async (req, res) => {
+  try {
+    const share = await loadLiveShare(String(req.params.token || ''));
+    if (!share.ok) {
+      return res.status(share.status).json({ success: false, error: share.error });
+    }
+    if (share.kind !== 'document') {
+      return res.status(404).json({ success: false, error: '文件不存在' });
+    }
+    const shared = await loadDocumentRow(share.documentId);
+    if (!shared || !isTextDocument(shared)) {
+      return res.status(404).json({ success: false, error: '分享不存在' });
+    }
+    const imageId = String(req.params.documentId || '');
+    if (!isUuid(imageId)) {
+      return res.status(400).json({ success: false, error: '文档 ID 无效' });
+    }
+    const image = await loadDocumentRow(imageId);
+    if (!image || !(await canAccessReferencedImage(shared, image))) {
+      return res.status(404).json({ success: false, error: '文件不存在' });
+    }
+    return sendDocumentContent(res, image);
+  } catch (error) {
+    console.error('下载分享任务清单图片失败:', error);
+    return res.status(500).json({ success: false, error: '下载分享文件失败' });
   }
 });
 

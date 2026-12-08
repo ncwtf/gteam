@@ -198,10 +198,28 @@ export async function cascadeDeleteFolder(db: Queryable, projectId: string, fold
      RETURNING id`,
     [folderId, projectId]
   );
+  const folderIds = folders.rows.map((row) => row.id as string);
+  const documentIds = documents.rows.map((row) => row.id as string);
+  if (documentIds.length > 0) {
+    await db.query(
+      `DELETE FROM item_shares WHERE target_type = 'document' AND target_id = ANY($1::uuid[])`,
+      [documentIds]
+    );
+    await db.query(
+      `DELETE FROM document_task_list_shares WHERE document_id = ANY($1::uuid[])`,
+      [documentIds]
+    );
+  }
+  if (folderIds.length > 0) {
+    await db.query(
+      `DELETE FROM item_shares WHERE target_type = 'folder' AND target_id = ANY($1::uuid[])`,
+      [folderIds]
+    );
+  }
   await removeStoredFiles(documents.rows.map((row) => row.storage_path));
   return {
-    folderIds: folders.rows.map((row) => row.id as string),
-    documentIds: documents.rows.map((row) => row.id as string)
+    folderIds,
+    documentIds
   };
 }
 

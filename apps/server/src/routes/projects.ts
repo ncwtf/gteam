@@ -28,7 +28,7 @@ router.get('/', async (req, res) => {
     const userId = (req as any).user.userId;
 
     const result = await query(
-      `SELECT DISTINCT p.* 
+      `SELECT DISTINCT p.*
        FROM projects p
        JOIN teams t ON p.team_id = t.id
        JOIN team_members tm ON t.id = tm.team_id
@@ -234,6 +234,100 @@ router.post('/:id/migrate', async (req, res) => {
   } catch (error) {
     console.error('迁移项目组错误:', error);
     res.status(500).json({ success: false, error: '迁移项目组失败' });
+  }
+});
+
+// 归档项目组（团队管理员）。只写 archivedAt，不改项目组本名。
+router.post('/:id/archive', async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const projectId = req.params.id;
+    if (!isUuid(projectId)) {
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
+    }
+
+    const permission = await PermissionChecker.check({
+      userId,
+      resourceType: 'project',
+      resourceId: projectId,
+      action: 'write'
+    });
+    if (!permission.allowed) {
+      return sendPermission(res, permission);
+    }
+
+    const existing = await query('SELECT * FROM projects WHERE id = $1', [projectId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '项目组不存在' });
+    }
+    if (existing.rows[0].archived_at) {
+      return res.status(409).json({ success: false, error: '项目组已经归档' });
+    }
+
+    const result = await query(
+      `UPDATE projects
+       SET archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND archived_at IS NULL
+       RETURNING *`,
+      [projectId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(409).json({ success: false, error: '项目组已经归档' });
+    }
+
+    const project = mapProject(result.rows[0]);
+    emitProject(result.rows[0].team_id, project.id, WSEventType.ProjectUpdated, project, userId);
+    res.json({ success: true, data: project });
+  } catch (error) {
+    console.error('归档项目组错误:', error);
+    res.status(500).json({ success: false, error: '归档项目组失败' });
+  }
+});
+
+// 取消归档（团队管理员）。本名保持不变。
+router.post('/:id/unarchive', async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const projectId = req.params.id;
+    if (!isUuid(projectId)) {
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
+    }
+
+    const permission = await PermissionChecker.check({
+      userId,
+      resourceType: 'project',
+      resourceId: projectId,
+      action: 'write'
+    });
+    if (!permission.allowed) {
+      return sendPermission(res, permission);
+    }
+
+    const existing = await query('SELECT * FROM projects WHERE id = $1', [projectId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '项目组不存在' });
+    }
+    if (!existing.rows[0].archived_at) {
+      return res.status(409).json({ success: false, error: '项目组未归档' });
+    }
+
+    const result = await query(
+      `UPDATE projects
+       SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND archived_at IS NOT NULL
+       RETURNING *`,
+      [projectId]
+    );
+    if (result.rows.length === 0) {
+      return res.status(409).json({ success: false, error: '项目组未归档' });
+    }
+
+    const project = mapProject(result.rows[0]);
+    emitProject(result.rows[0].team_id, project.id, WSEventType.ProjectUpdated, project, userId);
+    res.json({ success: true, data: project });
+  } catch (error) {
+    console.error('取消归档项目组错误:', error);
+    res.status(500).json({ success: false, error: '取消归档失败' });
   }
 });
 

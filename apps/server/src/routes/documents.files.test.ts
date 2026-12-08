@@ -491,7 +491,13 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: [{ project_id: row.project_id, storage_path: row.storage_path }] };
   }
 
-  throw new Error(`未模拟的 SQL: ${text}`);
+    if (text.startsWith('DELETE FROM item_shares') || text.includes('DELETE FROM item_shares')) {
+    return { rows: [], rowCount: 0 } as any;
+  }
+  if (text.startsWith('DELETE FROM document_task_list_shares') || text.includes('DELETE FROM document_task_list_shares')) {
+    return { rows: [], rowCount: 0 } as any;
+  }
+throw new Error(`未模拟的 SQL: ${text}`);
 }
 
 async function call(method: string, path: string, body?: unknown, auth?: string) {

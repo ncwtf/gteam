@@ -12,6 +12,7 @@ import feedbackRoutes from './feedback';
 import { inboxProjectRouter, notificationRouter, subscriptionRouter } from './inbox';
 import { agentsRouter, mcpSessionsRouter, teamAgentsRouter } from './agents';
 import taskListRoutes from './taskLists';
+import shareRoutes from './shares';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
@@ -31,4 +32,5 @@ export function setupRoutes(app: Express) {
   app.use('/api/mcp/sessions', mcpSessionsRouter);
   app.use('/api/teams', teamAgentsRouter);
   app.use('/api/task-lists', taskListRoutes);
+  app.use('/api/shares', shareRoutes);
 }

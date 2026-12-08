@@ -376,6 +376,12 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: hit ? [{ id: hit.id }] : [] };
   }
 
+  if (text.startsWith("DELETE FROM item_shares")) {
+    return { rows: [], rowCount: 0 } as any;
+  }
+  if (text.startsWith("DELETE FROM document_task_list_shares")) {
+    return { rows: [], rowCount: 0 } as any;
+  }
   throw new Error(`未模拟的 SQL: ${text}`);
 }
 

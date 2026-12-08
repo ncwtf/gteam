@@ -164,7 +164,7 @@ export interface DocumentMetadata {
   taskList?: boolean;
   testFeedback?: boolean;
   status?: 'pending' | 'fixed' | 'retest_passed' | 'retest_failed';
-  urgency?: 'low' | 'medium' | 'high' | 'urgent';
+  urgency?: 'low' | 'medium' | 'high' | 'urgent' | null;
 }
 
 export interface Document {

@@ -27,6 +27,12 @@ import {
   uploadSessionByteLimit,
   uploadSessionLimitError
 } from '../files';
+import { normalizeDocumentMetadata } from '../testFeedback';
+import {
+  canAccessDocumentThroughShare,
+  loadLiveItemShare,
+  shareTokenFromRequest
+} from '../shareAccess';
 import {
   SessionRecord,
   assembleSession,
@@ -40,6 +46,75 @@ import {
 } from '../uploadSessions';
 
 const router = Router();
+
+async function authenticateOrShareContent(req: any, res: any, next: any) {
+  const shareToken = shareTokenFromRequest(req);
+  if (shareToken) {
+    (req as any).shareToken = shareToken;
+    return next();
+  }
+  return authenticateToken(req, res, next);
+}
+
+// 内容下载允许 JWT 或分享令牌；其余接口仍要登录。
+router.get('/:id/content', authenticateOrShareContent, async (req, res) => {
+  try {
+    const documentId = req.params.id;
+    if (!isUuid(documentId)) {
+      return res.status(400).json({ success: false, error: '文档 ID 无效' });
+    }
+    const row = await loadDocumentRow(documentId);
+    if (!row || row.author_id) {
+      return res.status(404).json({ success: false, error: '文档不存在' });
+    }
+
+    if ((req as any).shareToken) {
+      const live = await loadLiveItemShare(String((req as any).shareToken));
+      if (!live.ok) {
+        return res.status(live.status).json({ success: false, error: live.error });
+      }
+      if (!(await canAccessDocumentThroughShare(live.share, row))) {
+        return res.status(404).json({ success: false, error: '文档不存在' });
+      }
+    } else {
+      const userId = (req as any).user.userId;
+      if (!(await authorizeDocument(userId, row, 'read', res))) return;
+    }
+
+    const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    if ((row.kind ?? 'text') === 'file') {
+      const stored = row.storage_path ? await statStoredFile(row.storage_path) : null;
+      if (!stored) return res.status(404).json({ success: false, error: '文件内容不存在' });
+      const filename = row.file_name || 'file';
+      res.setHeader('Content-Type', normalizeMime(row.mime_type));
+      res.setHeader('Content-Disposition', contentDisposition(filename, disposition));
+      return sendByteBody(req, res, stored.size, (start, end) => {
+        const stream = openStoredRange(stored.absolute, start, end);
+        if (!stream) return res.end();
+        stream.on('error', (error) => {
+          console.error('下载文档内容错误:', error);
+          if (!res.headersSent) res.status(500).json({ success: false, error: '下载文档内容失败' });
+          else res.destroy();
+        });
+        stream.pipe(res);
+      });
+    }
+
+    const body = Buffer.from(String(row.content ?? ''), 'utf8');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', contentDisposition(`${row.title || 'document'}.txt`, disposition));
+    return sendByteBody(req, res, body.length, (start, end) => {
+      res.end(body.subarray(start, end + 1));
+    });
+  } catch (error) {
+    console.error('下载文档内容错误:', error);
+    res.status(500).json({ success: false, error: '下载文档内容失败' });
+  }
+});
 
 router.use(authenticateToken);
 
@@ -179,50 +254,6 @@ router.get('/', async (req, res) => {
 });
 
 // 下载文本或文件字节。必须登录，且是项目组成员。
-router.get('/:id/content', async (req, res) => {
-  try {
-    const userId = (req as any).user.userId;
-    const documentId = req.params.id;
-    if (!isUuid(documentId)) {
-      return res.status(400).json({ success: false, error: '文档 ID 无效' });
-    }
-    const row = await loadDocumentRow(documentId);
-    if (!(await authorizeDocument(userId, row, 'read', res))) return;
-
-    const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private');
-    res.setHeader('Accept-Ranges', 'bytes');
-
-    if ((row.kind ?? 'text') === 'file') {
-      const stored = row.storage_path ? await statStoredFile(row.storage_path) : null;
-      if (!stored) return res.status(404).json({ success: false, error: '文件内容不存在' });
-      const filename = row.file_name || 'file';
-      res.setHeader('Content-Type', normalizeMime(row.mime_type));
-      res.setHeader('Content-Disposition', contentDisposition(filename, disposition));
-      return sendByteBody(req, res, stored.size, (start, end) => {
-        const stream = openStoredRange(stored.absolute, start, end);
-        if (!stream) return res.end();
-        stream.on('error', (error) => {
-          console.error('下载文档内容错误:', error);
-          if (!res.headersSent) res.status(500).json({ success: false, error: '下载文档内容失败' });
-          else res.destroy();
-        });
-        stream.pipe(res);
-      });
-    }
-
-    const body = Buffer.from(String(row.content ?? ''), 'utf8');
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', contentDisposition(`${row.title || 'document'}.txt`, disposition));
-    return sendByteBody(req, res, body.length, (start, end) => {
-      res.end(body.subarray(start, end + 1));
-    });
-  } catch (error) {
-    console.error('下载文档内容错误:', error);
-    res.status(500).json({ success: false, error: '下载文档内容失败' });
-  }
-});
 
 // 获取文档详情
 router.get('/:id', async (req, res) => {
@@ -249,8 +280,12 @@ router.post('/', async (req, res) => {
     const title = field(req.body, 'title');
     const content = field(req.body, 'content');
     const partition = field(req.body, 'partition');
-    const metadata = field(req.body, 'metadata');
+    const metadataRaw = field(req.body, 'metadata');
     const kind = field(req.body, 'kind');
+    const metadata = normalizeDocumentMetadata(metadataRaw);
+    if (!metadata.ok) {
+      return res.status(400).json({ success: false, error: metadata.error });
+    }
 
     if (kind === 'file') {
       return res.status(400).json({ success: false, error: '文件请使用上传接口' });
@@ -299,7 +334,7 @@ router.post('/', async (req, res) => {
         String(content),
         partition,
         userId,
-        JSON.stringify(metadata || {}),
+        JSON.stringify(metadata.value),
         parent.parent?.parentType ?? null,
         parent.parent?.parentId ?? null,
         parent.parent?.stage ?? null
@@ -538,7 +573,13 @@ router.put('/:id', async (req, res) => {
     if (title !== undefined) patch.title = nextTitle;
     if (content !== undefined) patch.content = String(content);
     if (partition !== undefined) patch.partition = String(partition);
-    if (metadata !== undefined) patch.metadata = JSON.stringify(metadata ?? {});
+    if (metadata !== undefined) {
+      const normalizedMeta = normalizeDocumentMetadata(metadata);
+      if (!normalizedMeta.ok) {
+        return res.status(400).json({ success: false, error: normalizedMeta.error });
+      }
+      patch.metadata = JSON.stringify(normalizedMeta.value);
+    }
     if (parentKeysPresent(req.body)) {
       patch.parent_type = nextParent?.parentType ?? null;
       patch.parent_id = nextParent?.parentId ?? null;
@@ -587,6 +628,14 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: '文档不存在' });
     }
 
+    await query(
+      `DELETE FROM item_shares WHERE target_type = 'document' AND target_id = $1`,
+      [documentId]
+    );
+    await query(
+      `DELETE FROM document_task_list_shares WHERE document_id = $1`,
+      [documentId]
+    );
     await removeStoredFiles([result.rows[0].storage_path]);
     await emitDocumentEvent(
       result.rows[0].project_id,
