@@ -1,5 +1,6 @@
 export const TEST_FEEDBACK_LABEL = '测试反馈';
 
+/** @deprecated 状态已改为按待办行；保留常量供旧 UI/测试对照。 */
 export const TEST_FEEDBACK_STATUSES = [
   { value: 'pending', label: '待处理' },
   { value: 'fixed', label: '已修复' },
@@ -21,11 +22,13 @@ export type TestFeedbackUrgency = 'low' | 'medium' | 'high' | 'urgent';
 
 export const DEFAULT_TEST_FEEDBACK_MARKDOWN = `## 问题描述
 
+* [ ] 待办 <!--gteam-status:pending-->
 `;
 
 export type TestFeedbackMetadata = {
   taskList?: boolean;
   testFeedback?: boolean;
+  /** @deprecated 整份文档级状态已废弃，改用行内 <!--gteam-status:…--> */
   status?: unknown;
   urgency?: unknown;
   tags?: unknown;
@@ -34,12 +37,6 @@ export type TestFeedbackMetadata = {
 export function isTestFeedbackDocument(doc: { metadata?: TestFeedbackMetadata | null } | null | undefined): boolean {
   const metadata = doc?.metadata;
   return metadata?.testFeedback === true || metadata?.taskList === true;
-}
-
-export function testFeedbackStatus(metadata: TestFeedbackMetadata | null | undefined): TestFeedbackStatus {
-  const value = metadata?.status;
-  if (value === 'fixed' || value === 'retest_passed' || value === 'retest_failed' || value === 'pending') return value;
-  return 'pending';
 }
 
 export function testFeedbackUrgency(metadata: TestFeedbackMetadata | null | undefined): TestFeedbackUrgency | '' {
@@ -56,23 +53,25 @@ export function testFeedbackTags(metadata: TestFeedbackMetadata | null | undefin
     .filter(Boolean);
 }
 
+/** 只写 urgency/tags；故意不写 status。 */
 export function testFeedbackMetadataPatch(
   current: TestFeedbackMetadata | null | undefined,
   patch: {
-    status?: TestFeedbackStatus;
     urgency?: TestFeedbackUrgency | '';
     tags?: string[];
   }
 ): Record<string, unknown> {
   const urgency = patch.urgency !== undefined ? patch.urgency : testFeedbackUrgency(current);
-  return {
+  const next: Record<string, unknown> = {
     ...(current || {}),
     taskList: true,
     testFeedback: true,
-    status: patch.status ?? testFeedbackStatus(current),
-    ...(urgency ? { urgency } : { urgency: undefined }),
     tags: patch.tags ?? testFeedbackTags(current)
   };
+  delete next.status;
+  if (urgency) next.urgency = urgency;
+  else delete next.urgency;
+  return next;
 }
 
 export function documentImageMarkdown(fileName: string, documentId: string): string {

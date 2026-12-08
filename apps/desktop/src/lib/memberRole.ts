@@ -64,3 +64,35 @@ export async function setMyWorkRole(
     throw err;
   }
 }
+
+export type TeamWorkRole = {
+  id: string | null;
+  teamId: string;
+  name: string;
+  sortOrder: number;
+  createdAt?: string | null;
+};
+
+export async function fetchTeamWorkRoles(connection: TeamConnection): Promise<TeamWorkRole[]> {
+  const base = connection.serverUrl.replace(/\/$/, '');
+  const teamId = connection.teamId;
+  if (!teamId) return WORK_ROLES.map((name, index) => ({ id: null, teamId: '', name, sortOrder: index }));
+  try {
+    const response = await axios.get(`${base}/api/teams/${teamId}/work-roles`, {
+      headers: { Authorization: `Bearer ${connection.token}` }
+    });
+    const roles = response.data?.data?.roles;
+    if (!Array.isArray(roles) || roles.length === 0) {
+      return WORK_ROLES.map((name, index) => ({ id: null, teamId, name, sortOrder: index }));
+    }
+    return roles.map((row: any, index: number) => ({
+      id: row.id == null ? null : String(row.id),
+      teamId: String(row.teamId || teamId),
+      name: String(row.name || ''),
+      sortOrder: Number(row.sortOrder ?? index),
+      createdAt: row.createdAt ?? null
+    })).filter((row: TeamWorkRole) => row.name);
+  } catch {
+    return WORK_ROLES.map((name, index) => ({ id: null, teamId, name, sortOrder: index }));
+  }
+}

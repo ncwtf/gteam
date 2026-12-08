@@ -14,22 +14,19 @@ import {
   parseMarkdownImageLine,
   TEST_FEEDBACK_LABEL,
   testFeedbackMetadataPatch,
-  testFeedbackStatus,
-  testFeedbackTags,
+    testFeedbackTags,
   testFeedbackUrgency
 } from '../src/lib/testFeedback';
 
-test('测试反馈有状态、紧急程度和自定义标签', () => {
+test('测试反馈紧急程度和自定义标签写在文档 metadata；状态按行', () => {
   assert.equal(TEST_FEEDBACK_LABEL, '测试反馈');
-  assert.equal(testFeedbackStatus({}), 'pending');
-  assert.equal(testFeedbackStatus({ status: 'retest_failed' }), 'retest_failed');
   assert.equal(testFeedbackUrgency({}), '');
   assert.equal(testFeedbackUrgency({ urgency: 'urgent' }), 'urgent');
   assert.deepEqual(testFeedbackTags({ tags: ['登录', '  ', '支付'] }), ['登录', '支付']);
-  const metadata = testFeedbackMetadataPatch({ taskList: true, tags: ['旧'] }, { status: 'fixed', urgency: 'high', tags: ['登录'] });
+  const metadata = testFeedbackMetadataPatch({ taskList: true, tags: ['旧'], status: 'fixed' }, { urgency: 'high', tags: ['登录'] });
   assert.equal(metadata.testFeedback, true);
   assert.equal(metadata.taskList, true);
-  assert.equal(metadata.status, 'fixed');
+  assert.equal(metadata.status, undefined);
   assert.equal(metadata.urgency, 'high');
   assert.deepEqual(metadata.tags, ['登录']);
 });

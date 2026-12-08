@@ -6,7 +6,7 @@ export { isTestFeedbackDocument };
 /** 兼容旧名称：目录里的测试反馈（含旧任务清单）。 */
 export const isTaskListDocument = isTestFeedbackDocument;
 
-export const TASK_LIST_METADATA = { taskList: true, testFeedback: true, status: 'pending' as const };
+export const TASK_LIST_METADATA = { taskList: true, testFeedback: true };
 
 export function taskListKindLabel(): '测试反馈' {
   return '测试反馈';

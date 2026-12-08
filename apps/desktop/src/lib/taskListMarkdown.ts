@@ -1,9 +1,23 @@
+export type TestFeedbackItemStatus = 'pending' | 'fixed' | 'retest_passed' | 'retest_failed';
+
+export const TEST_FEEDBACK_ITEM_STATUSES: { value: TestFeedbackItemStatus; label: string }[] = [
+  { value: 'pending', label: '待处理' },
+  { value: 'fixed', label: '已修复' },
+  { value: 'retest_passed', label: '复测通过' },
+  { value: 'retest_failed', label: '复测不通过' }
+];
+
 export type TaskListItem = {
   line: number;
   checked: boolean;
   text: string;
+  /** 去掉状态注解后的可见文案 */
+  displayText: string;
+  status: TestFeedbackItemStatus;
   marker: '-' | '*';
   indent: string;
+  /** 缩进空格数，用于嵌套预览 */
+  indentLevel: number;
 };
 
 export type TaskListSection = {
@@ -22,6 +36,29 @@ export type TaskListBlock = {
 
 const TASK_LINE = /^(\s*)([-*])\s+\[([ xX])\]\s+(.*)$/;
 const HEADING_LINE = /^(#{1,6})\s+(.+?)\s*$/;
+const STATUS_ANNOTATION = /\s*<!--gteam-status:(pending|fixed|retest_passed|retest_failed)-->\s*$/;
+const STATUS_SET = new Set(['pending', 'fixed', 'retest_passed', 'retest_failed']);
+
+export function parseItemStatus(text: string): TestFeedbackItemStatus {
+  const match = text.match(STATUS_ANNOTATION);
+  if (match && STATUS_SET.has(match[1])) return match[1] as TestFeedbackItemStatus;
+  return 'pending';
+}
+
+export function stripItemStatus(text: string): string {
+  return text.replace(STATUS_ANNOTATION, '').trimEnd();
+}
+
+export function applyItemStatus(text: string, status: TestFeedbackItemStatus): string {
+  const base = stripItemStatus(text);
+  return `${base} <!--gteam-status:${status}-->`;
+}
+
+function indentLevelOf(indent: string): number {
+  // 每 2 个空格或 1 个 tab 算一层
+  const expanded = indent.replace(/\t/g, '  ');
+  return Math.floor(expanded.length / 2);
+}
 
 export function parseTaskList(markdown: string): TaskListSection[] {
   const sections: TaskListSection[] = [{ heading: null, headingLevel: 0, startLine: 0, items: [] }];
@@ -39,28 +76,46 @@ export function parseTaskList(markdown: string): TaskListSection[] {
     }
     const task = lines[index].match(TASK_LINE);
     if (task) {
+      const rawText = task[4];
       sections[sections.length - 1].items.push({
         line: index,
         checked: task[3].toLowerCase() === 'x',
-        text: task[4],
+        text: rawText,
+        displayText: stripItemStatus(rawText),
+        status: parseItemStatus(rawText),
         marker: task[2] as '-' | '*',
-        indent: task[1]
+        indent: task[1],
+        indentLevel: indentLevelOf(task[1])
       });
     }
   }
   return sections;
 }
 
-export function toggleTaskAtLine(markdown: string, line: number, checked?: boolean): string {
+export function toggleTaskAtLine(
+  markdown: string,
+  line: number,
+  checked?: boolean,
+  status?: TestFeedbackItemStatus
+): string {
   const lines = markdown.split(/\r?\n/);
   if (line < 0 || line >= lines.length) return markdown;
   const match = lines[line].match(TASK_LINE);
   if (!match) return markdown;
   const nextChecked = checked ?? match[3].toLowerCase() !== 'x';
-  lines[line] = `${match[1]}${match[2]} [${nextChecked ? 'x' : ' '}] ${match[4]}`;
+  const body = status ? applyItemStatus(match[4], status) : match[4];
+  lines[line] = `${match[1]}${match[2]} [${nextChecked ? 'x' : ' '}] ${body}`;
   return lines.join('\n');
 }
 
+export function setTaskStatusAtLine(markdown: string, line: number, status: TestFeedbackItemStatus): string {
+  const lines = markdown.split(/\r?\n/);
+  if (line < 0 || line >= lines.length) return markdown;
+  const match = lines[line].match(TASK_LINE);
+  if (!match) return markdown;
+  lines[line] = `${match[1]}${match[2]} [${match[3]}] ${applyItemStatus(match[4], status)}`;
+  return lines.join('\n');
+}
 
 export function compareTaskGroupName(a: string, b: string): number {
   return a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' });

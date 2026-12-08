@@ -76,10 +76,14 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
       <div className="share-link-dialog-row">
         <label>
           权限
-          <select value={permission} onChange={(event) => setPermission(event.target.value as SharePermission)} aria-label="分享权限" disabled={Boolean(share)}>
-            <option value="read">只读</option>
-            <option value="write">读写</option>
-          </select>
+          {share ? (
+            <span aria-label="分享权限">权限：{share.permission === 'write' ? '读写' : '只读'}</span>
+          ) : (
+            <select value={permission} onChange={(event) => setPermission(event.target.value as SharePermission)} aria-label="分享权限">
+              <option value="read">只读</option>
+              <option value="write">读写</option>
+            </select>
+          )}
         </label>
         <label>
           有效期

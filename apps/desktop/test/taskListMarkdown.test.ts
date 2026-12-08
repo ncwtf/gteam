@@ -6,7 +6,8 @@ import {
   removeTaskListSection,
   sortParsedTaskGroups,
   sortTaskListByHeading,
-  toggleTaskAtLine
+  toggleTaskAtLine,
+  setTaskStatusAtLine
 } from '../src/lib/taskListMarkdown.ts';
 import {
   canAutoSaveTaskList,
@@ -97,7 +98,7 @@ test('任务清单可在项目组、全局文档、需求、阶段和文件夹�
   assert.equal(isTaskListDocument({ metadata: {} }), false);
   const payload = taskListCreatePayload('p1', '本周任务', { type: 'project' }, 'collaborative');
   assert.equal(payload?.parentType, 'project');
-  assert.deepEqual(payload?.metadata, { taskList: true, testFeedback: true, status: 'pending' });
+  assert.deepEqual(payload?.metadata, { taskList: true, testFeedback: true });
   assert.match(String(payload?.content), /问题描述/);
 });
 
@@ -181,4 +182,18 @@ test('删除任务组要先弹出确认，确认后才改原文', () => {
   assert.match(src, /是否删除任务组/);
   assert.doesNotMatch(src.slice(askAt, confirmAt), /removeTaskListSection/);
   assert.match(src.slice(confirmAt), /removeTaskListSection/);
+});
+
+test('识别嵌套 * [ ] 子任务与按行状态注解', () => {
+  const markdown = `## 组\n\n* [ ] 父任务 <!--gteam-status:pending-->\n  * [ ] 子任务 <!--gteam-status:fixed-->\n`;
+  const sections = parseTaskList(markdown);
+  const items = sections[1]?.items || [];
+  assert.equal(items.length, 2);
+  assert.equal(items[0]?.indentLevel, 0);
+  assert.equal(items[1]?.indentLevel, 1);
+  assert.equal(items[0]?.status, 'pending');
+  assert.equal(items[1]?.status, 'fixed');
+  assert.equal(items[1]?.displayText, '子任务');
+  const next = setTaskStatusAtLine(markdown, items[0].line, 'retest_failed');
+  assert.match(next, /<!--gteam-status:retest_failed-->/);
 });

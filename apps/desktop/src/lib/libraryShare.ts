@@ -62,3 +62,26 @@ export async function renewLibraryShare(
     permission: (data.permission === 'write' ? 'write' : 'read') as SharePermission
   };
 }
+
+export type LibraryShareListItem = LibraryShare & {
+  targetType: 'document' | 'folder';
+  targetId: string;
+  name: string;
+  expired?: boolean;
+};
+
+export async function listLibraryShares(api: AxiosInstance): Promise<LibraryShareListItem[]> {
+  const response = await api.get('/api/shares');
+  if (response.data?.success === false) throw new Error(response.data.error || '读取分享列表失败');
+  const rows = Array.isArray(response.data?.data) ? response.data.data : [];
+  return rows.map((row: any) => ({
+    token: String(row.token),
+    url: String(row.url),
+    expiresAt: String(row.expiresAt),
+    permission: row.permission === 'write' ? 'write' : 'read',
+    targetType: row.targetType === 'folder' ? 'folder' : 'document',
+    targetId: String(row.targetId || ''),
+    name: String(row.name || ''),
+    expired: Boolean(row.expired)
+  }));
+}

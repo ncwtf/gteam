@@ -69,6 +69,9 @@ import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
 import ShareLinkDialog from './ShareLinkDialog';
+import RoleOnboardingModal from './RoleOnboardingModal';
+import { fetchMyWorkRole } from '../lib/memberRole';
+import ShareLinksManager from './ShareLinksManager';
 import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
 import { TEST_FEEDBACK_LABEL } from '../lib/testFeedback';
@@ -363,6 +366,21 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     return saved ? parseInt(saved, 10) : 400;
   });
   const [resizing, setResizing] = useState<'tree' | 'preview' | null>(null);
+  const [roleOnboardingOpen, setRoleOnboardingOpen] = useState(false);
+  useEffect(() => {
+    if (!connection?.id) return;
+    const key = `gteam.role-onboarding:${connection.id}`;
+    try {
+      if (localStorage.getItem(key)) return;
+    } catch { /* ignore */ }
+    void fetchMyWorkRole(connection).then((role) => {
+      if (!role) {
+        setRoleOnboardingOpen(true);
+        try { localStorage.setItem(key, '1'); } catch { /* ignore */ }
+      }
+    });
+  }, [connection.id, connection.token]);
+  const [shareManagerOpen, setShareManagerOpen] = useState(false);
   const [shareDialog, setShareDialog] = useState<{ targetType: 'document' | 'folder'; targetId: string; name: string } | null>(null);
   const [reposDialog, setReposDialog] = useState<{ projectId: string; projectName: string } | null>(null);
 
@@ -2960,6 +2978,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           >
             设置
           </button>
+          <button
+            type="button"
+            className="toolbar-button"
+            onClick={() => setRoleOnboardingOpen(true)}
+            title="选择角色、配置 MCP、复制提示词"
+          >
+            角色教程
+          </button>
+          <button
+            type="button"
+            className="toolbar-button"
+            onClick={() => setShareManagerOpen(true)}
+            title="查看并续期已生成的分享链接"
+          >
+            我的分享
+          </button>
         </div>
         
         <div className="toolbar-right">
@@ -3031,6 +3065,10 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     return (
                       <>
                         {activeNodes.map((node) => renderTreeNode(node))}
+                        {/* 归档入口：项目组右键也可归档；下方为已归档分区 */}
+                        <div className="tree-hint" style={{ padding: '4px 10px', fontSize: 12, color: 'var(--text-secondary)' }}>
+                              提示：在项目组上右键可「归档 / 取消归档」；归档后显示在下方，名称带日期前缀。
+                            </div>
                         {archivedNodes.length > 0 && (
                           <>
                             <div className="tree-section-label">已归档</div>
@@ -3320,6 +3358,20 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         )}
       </div>
 
+            {roleOnboardingOpen && (
+        <RoleOnboardingModal
+          connection={connection}
+          open={roleOnboardingOpen}
+          onClose={() => setRoleOnboardingOpen(false)}
+          isAdmin={Boolean((connection as any).isAdmin)}
+        />
+      )}
+      {shareManagerOpen && (
+        <ShareLinksManager
+          connection={connection}
+          onClose={() => setShareManagerOpen(false)}
+        />
+      )}
       {shareDialog && (
         <ShareLinkDialog
           connection={connection}

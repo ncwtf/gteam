@@ -2094,3 +2094,72 @@ body {
   font-size: 13px;
   color: var(--text-secondary);
 }
+
+
+.task-list-panes.preview-only {
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
+}
+.task-list-panes.with-source {
+  grid-template-columns: 1fr 1fr;
+}
+.file-manager-preview .task-list-panes.with-source {
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr 1fr;
+}
+.file-manager-preview .task-list-panes.preview-only {
+  grid-template-rows: 1fr;
+}
+.task-list-item-status {
+  margin-left: auto;
+  font-size: 12px;
+}
+.task-list-share-manager {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 13px;
+}
+.task-list-share-manager ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+.task-list-share-manager li {
+  margin-bottom: 8px;
+}
+.share-links-manager,
+.role-onboarding-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 80;
+}
+.share-links-manager,
+.role-onboarding-modal {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  max-width: 920px;
+  width: calc(100% - 48px);
+  max-height: calc(100% - 48px);
+  overflow: auto;
+  padding: 16px;
+}
+.role-onboarding-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.role-onboarding-grid textarea {
+  width: 100%;
+  font-size: 12px;
+}
+.simple-markdown .md-task {
+  margin: 2px 0;
+}
+.simple-markdown .md-task.checked {
+  color: var(--text-secondary);
+  text-decoration: line-through;
+}
