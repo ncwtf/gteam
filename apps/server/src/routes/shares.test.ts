@@ -170,17 +170,34 @@ beforeEach(() => {
       return { rows: [{ team_id: TEAM, member_id: USER, is_admin: true, role: '管理员' }] } as any;
     }
     if (text.includes('INSERT INTO item_shares')) {
-      const row: ShareRow = {
+      // (... token_hash, token?, expires, created_by) 兼容新旧参数顺序
+      const hasTokenCol = text.includes('token_hash, token,');
+      const row: ShareRow & { token?: string } = {
         id: crypto.randomUUID(),
         target_type: String(params?.[0]),
         target_id: String(params?.[1]),
         permission: String(params?.[2]),
         token_hash: String(params?.[3]),
-        expires_at: new Date(String(params?.[4])),
-        created_by: String(params?.[5])
+        expires_at: new Date(String(params?.[hasTokenCol ? 5 : 4])),
+        created_by: String(params?.[hasTokenCol ? 6 : 5]),
+        token: hasTokenCol ? String(params?.[4]) : undefined
       };
       shares.push(row);
       return { rows: [row] } as any;
+    }
+    if (text.includes('FROM item_shares s') && text.includes('created_by')) {
+      return {
+        rows: shares
+          .filter((item) => item.created_by === String(params?.[0]))
+          .map((item) => ({
+            token: (item as any).token || 'missing',
+            target_type: item.target_type,
+            target_id: item.target_id,
+            permission: item.permission,
+            expires_at: item.expires_at,
+            target_name: item.target_type === 'folder' ? '反馈' : '测试反馈'
+          }))
+      } as any;
     }
     if (text.includes('FROM item_shares') && text.includes('token_hash')) {
       const row = shares.find((item) => item.token_hash === String(params?.[0]));
@@ -269,13 +286,14 @@ describe('通用分享 /api/shares', () => {
     const shareToken = created.body.data.token;
     const updated = await call('PUT', `/api/shares/${shareToken}`, {
       body: {
-        content: '已修复\n',
+        content: '* [x] 已修复 <!--gteam-status:fixed-->\n',
         metadata: { testFeedback: true, status: 'fixed', urgency: 'medium', tags: ['ui'] }
       }
     });
     expect(updated.status).toBe(200);
-    expect(updated.body.data.content).toBe('已修复\n');
-    expect(updated.body.data.metadata.status).toBe('fixed');
+    expect(updated.body.data.content).toContain('<!--gteam-status:fixed-->');
+    expect(updated.body.data.metadata.status).toBeUndefined();
+    expect(updated.body.data.metadata.urgency).toBe('medium');
   });
 
   it('PATCH /:token/expiry 延长过期且 token/url 不变', async () => {
@@ -300,4 +318,25 @@ describe('通用分享 /api/shares', () => {
     expect(renewed.body.data.url).toBe(`https://team.example.com/api/shares/${shareToken}`);
     expect(new Date(renewed.body.data.expiresAt).getTime()).toBeGreaterThan(Date.now() + 7000 * 1000);
   });
+
+  it('GET /api/shares 列出我创建的分享', async () => {
+    const created = await call('POST', '/api/shares', {
+      auth: token,
+      body: {
+        targetType: 'document',
+        targetId: DOC,
+        permission: 'write',
+        expiresInSeconds: 3600
+      },
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
+    });
+    expect(created.status).toBe(200);
+    const listed = await call('GET', '/api/shares', { auth: token });
+    expect(listed.status).toBe(200);
+    expect(listed.body.success).toBe(true);
+    expect(listed.body.data[0].token).toBe(created.body.data.token);
+    expect(listed.body.data[0].permission).toBe('write');
+    expect(listed.body.data[0].url).toContain('/api/shares/');
+  });
 });
+

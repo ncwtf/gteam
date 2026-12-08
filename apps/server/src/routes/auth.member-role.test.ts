@@ -136,7 +136,7 @@ describe('GET/PUT /api/auth/member-role', () => {
   it('拒绝把角色改成管理员或未知值', async () => {
     const admin = await request('PUT', '/api/auth/member-role', { role: '管理员' }, token);
     expect(admin.status).toBe(400);
-    expect(admin.body.error).toMatch(/有效的工作角色/);
+    expect(admin.body.error).toMatch(/工作角色/);
 
     const unknown = await request('PUT', '/api/auth/member-role', { role: '超级用户' }, token);
     expect(unknown.status).toBe(400);

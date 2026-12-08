@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import { Router, Request } from 'express';
 import { query } from '../db';
 import { field, isUuid } from '../http';
-import { toggleTaskAtLine } from '../taskListMarkdown';
+import { normalizeItemStatus, toggleTaskAtLine } from '../taskListMarkdown';
 import { authenticateToken } from './auth';
 import {
   authorizeDocument,
@@ -161,9 +161,9 @@ router.post('/me/shares', authenticateToken, async (req, res) => {
   const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
   try {
     await query(
-      `INSERT INTO user_task_list_shares (user_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [userId, tokenHash, expiresAt.toISOString()]
+      `INSERT INTO user_task_list_shares (user_id, token_hash, token, expires_at)
+       VALUES ($1, $2, $3, $4)`,
+      [userId, tokenHash, token, expiresAt.toISOString()]
     );
     const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
     return res.json({
@@ -223,6 +223,59 @@ async function loadLiveShare(token: string): Promise<LiveShare> {
   }
   return { ok: true, kind: 'user', userId: String(row.user_id), expiresAt: new Date(row.expires_at) };
 }
+
+router.get('/shares', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) {
+    return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  }
+  try {
+    const origin = requestOrigin(req);
+    const docs = await query(
+      `SELECT s.token, s.expires_at, s.document_id, d.title
+       FROM document_task_list_shares s
+       JOIN documents d ON d.id = s.document_id
+       WHERE s.created_by = $1 AND s.token IS NOT NULL
+       ORDER BY s.expires_at DESC`,
+      [userId]
+    );
+    const users = await query(
+      `SELECT token, expires_at
+       FROM user_task_list_shares
+       WHERE user_id = $1 AND token IS NOT NULL
+       ORDER BY expires_at DESC`,
+      [userId]
+    );
+    const data = [
+      ...docs.rows.map((row: any) => ({
+        kind: 'document' as const,
+        token: String(row.token),
+        url: `${origin}/api/task-lists/shares/${row.token}`,
+        targetType: 'document' as const,
+        targetId: String(row.document_id),
+        name: String(row.title || '测试反馈'),
+        permission: 'write' as const,
+        expiresAt: toIsoZ(row.expires_at),
+        expired: new Date(row.expires_at).getTime() <= Date.now()
+      })),
+      ...users.rows.map((row: any) => ({
+        kind: 'user' as const,
+        token: String(row.token),
+        url: `${origin}/api/task-lists/shares/${row.token}`,
+        targetType: 'user' as const,
+        targetId: userId,
+        name: '我的任务清单',
+        permission: 'write' as const,
+        expiresAt: toIsoZ(row.expires_at),
+        expired: new Date(row.expires_at).getTime() <= Date.now()
+      }))
+    ];
+    return res.json({ success: true, data });
+  } catch (error) {
+    console.error('列出任务清单分享失败:', error);
+    return res.status(500).json({ success: false, error: '列出任务清单分享失败' });
+  }
+});
 
 router.get('/shares/:token', async (req, res) => {
   try {
@@ -313,6 +366,16 @@ router.post('/shares/:token/items', async (req, res) => {
       return res.status(400).json({ success: false, error: 'checked 必须是布尔值' });
     }
     const checked = typeof checkedRaw === 'boolean' ? checkedRaw : undefined;
+    const statusRaw = field(req.body, 'status');
+    let status: 'pending' | 'fixed' | 'retest_passed' | 'retest_failed' | undefined;
+    if (statusRaw !== undefined && statusRaw !== null && statusRaw !== '') {
+      const statusNorm = normalizeItemStatus(statusRaw);
+      if (!statusNorm.ok) {
+        return res.status(400).json({ success: false, error: statusNorm.error });
+      }
+      status = statusNorm.value;
+    }
+
 
     if (share.kind === 'document') {
       const row = await loadDocumentRow(share.documentId);
@@ -320,7 +383,7 @@ router.post('/shares/:token/items', async (req, res) => {
         return res.status(404).json({ success: false, error: '分享不存在' });
       }
       const current = asMarkdown(row.content) ?? '';
-      const toggled = toggleTaskAtLine(current, lineRaw, checked);
+      const toggled = toggleTaskAtLine(current, lineRaw, checked, status);
       if (!toggled.ok) {
         return res.status(400).json({ success: false, error: toggled.error });
       }
@@ -353,7 +416,7 @@ router.post('/shares/:token/items', async (req, res) => {
       [share.userId]
     );
     const current = asMarkdown(list.rows[0]?.markdown) ?? '';
-    const toggled = toggleTaskAtLine(current, lineRaw, checked);
+    const toggled = toggleTaskAtLine(current, lineRaw, checked, status);
     if (!toggled.ok) {
       return res.status(400).json({ success: false, error: toggled.error });
     }
@@ -472,9 +535,9 @@ router.post('/:documentId/shares', authenticateToken, async (req, res) => {
     const { token, tokenHash } = mintShareToken();
     const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
     await query(
-      `INSERT INTO document_task_list_shares (document_id, token_hash, expires_at)
-       VALUES ($1, $2, $3)`,
-      [documentId, tokenHash, expiresAt.toISOString()]
+      `INSERT INTO document_task_list_shares (document_id, token_hash, token, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [documentId, tokenHash, token, expiresAt.toISOString(), userId]
     );
     const url = `${requestOrigin(req)}/api/task-lists/shares/${token}`;
     return res.json({

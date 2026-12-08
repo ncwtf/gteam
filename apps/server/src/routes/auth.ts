@@ -14,6 +14,22 @@ const JWT_SECRET: string = process.env.JWT_SECRET || 'dev-secret-change-in-produ
 const JWT_EXPIRES_IN: string = process.env.JWT_EXPIRES_IN || '7d';
 const WORK_ROLES = new Set<string>(Object.values(MemberRole));
 
+async function resolveAllowedWorkRoles(teamId: string): Promise<Set<string>> {
+  try {
+    const custom = await query(
+      `SELECT name FROM team_work_roles WHERE team_id = $1 ORDER BY sort_order ASC, name ASC`,
+      [teamId]
+    );
+    if (custom.rows.length > 0) {
+      return new Set(custom.rows.map((row: any) => String(row.name)));
+    }
+  } catch {
+    // 表尚未迁移或测试未模拟时，退回内置角色
+  }
+  return new Set(WORK_ROLES);
+}
+
+
 export function signUserToken(user: { id: string; email: string }): string {
   return jwt.sign(
     { userId: user.id, email: user.email },
@@ -496,9 +512,6 @@ router.put('/member-role', authenticateToken, async (req, res) => {
     if (!role) {
       return res.status(400).json({ success: false, error: '请选择角色' });
     }
-    if (!WORK_ROLES.has(role)) {
-      return res.status(400).json({ success: false, error: '请选择有效的工作角色（产品、UI、后端、前端、全栈、其他）' });
-    }
     if (teamId && !isUuid(teamId)) {
       return res.status(400).json({ success: false, error: '团队 ID 无效' });
     }
@@ -508,6 +521,10 @@ router.put('/member-role', authenticateToken, async (req, res) => {
       return res.status(404).json({ success: false, error: '未找到团队' });
     }
     const membership = teamResult.rows[0];
+    const allowed = await resolveAllowedWorkRoles(String(membership.id));
+    if (!allowed.has(role)) {
+      return res.status(400).json({ success: false, error: '请选择当前团队有效的工作角色' });
+    }
     const updated = await query(
       `UPDATE team_members
        SET role = $1

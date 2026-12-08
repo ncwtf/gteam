@@ -217,9 +217,9 @@ router.post('/', authenticateToken, async (req, res) => {
     const { token, tokenHash } = mintShareToken();
     const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
     await query(
-      `INSERT INTO item_shares (target_type, target_id, permission, token_hash, expires_at, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [targetType, targetId, permission.permission, tokenHash, expiresAt.toISOString(), userId]
+      `INSERT INTO item_shares (target_type, target_id, permission, token_hash, token, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [targetType, targetId, permission.permission, tokenHash, token, expiresAt.toISOString(), userId]
     );
     return res.json({
       success: true,
@@ -235,6 +235,42 @@ router.post('/', authenticateToken, async (req, res) => {
   } catch (error) {
     console.error('创建分享失败:', error);
     return res.status(500).json({ success: false, error: '创建分享链接失败' });
+  }
+});
+
+router.get('/', authenticateToken, async (req, res) => {
+  const userId = String((req as any).user?.userId || '');
+  if (!userId) return res.status(401).json({ success: false, error: '未提供认证令牌' });
+  try {
+    const origin = requestOrigin(req);
+    const result = await query(
+      `SELECT s.token, s.target_type, s.target_id, s.permission, s.expires_at,
+              CASE
+                WHEN s.target_type = 'document' THEN d.title
+                WHEN s.target_type = 'folder' THEN f.name
+                ELSE NULL
+              END AS target_name
+       FROM item_shares s
+       LEFT JOIN documents d ON s.target_type = 'document' AND d.id = s.target_id
+       LEFT JOIN folders f ON s.target_type = 'folder' AND f.id = s.target_id
+       WHERE s.created_by = $1 AND s.token IS NOT NULL
+       ORDER BY s.expires_at DESC`,
+      [userId]
+    );
+    const data = result.rows.map((row: any) => ({
+      token: String(row.token),
+      url: `${origin}/api/shares/${row.token}`,
+      targetType: row.target_type === 'folder' ? 'folder' : 'document',
+      targetId: String(row.target_id),
+      name: String(row.target_name || (row.target_type === 'folder' ? '文件夹' : '文件')),
+      permission: row.permission === 'write' ? 'write' : 'read',
+      expiresAt: new Date(row.expires_at).toISOString(),
+      expired: new Date(row.expires_at).getTime() <= Date.now()
+    }));
+    return res.json({ success: true, data });
+  } catch (error) {
+    console.error('列出分享失败:', error);
+    return res.status(500).json({ success: false, error: '列出分享失败' });
   }
 });
 

@@ -478,6 +478,27 @@ export const initDatabase = async () => {
         ON item_shares(expires_at);
     `);
 
+    await client.query(`
+      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS token TEXT;
+      ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS token TEXT;
+      ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE user_task_list_shares ADD COLUMN IF NOT EXISTS token TEXT;
+      CREATE INDEX IF NOT EXISTS idx_item_shares_created_by ON item_shares(created_by);
+      CREATE INDEX IF NOT EXISTS idx_document_task_list_shares_created_by ON document_task_list_shares(created_by);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS team_work_roles (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        name VARCHAR(40) NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (team_id, name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_team_work_roles_team ON team_work_roles(team_id, sort_order);
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

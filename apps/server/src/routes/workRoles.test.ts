@@ -1,0 +1,82 @@
+import http from 'http';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import { query } from '../db';
+import { setupRoutes } from './index';
+
+jest.mock('../db', () => ({
+  query: jest.fn(),
+  getClient: jest.fn()
+}));
+
+const mockQuery = query as jest.MockedFunction<typeof query>;
+const USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const TEAM = '33333333-3333-4333-8333-333333333333';
+const SECRET = 'dev-secret-change-in-production';
+const token = jwt.sign({ userId: USER, email: 'a@example.com' }, SECRET);
+
+const roles: any[] = [];
+
+async function call(method: string, path: string, body?: unknown) {
+  const app = express();
+  app.use(express.json());
+  setupRoutes(app);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('no port');
+  const res = await fetch(`http://127.0.0.1:${addr.port}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: body !== undefined ? JSON.stringify(body) : undefined
+  });
+  const data = await res.json();
+  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  return { status: res.status, body: data as any };
+}
+
+beforeEach(() => {
+  roles.length = 0;
+  mockQuery.mockReset();
+  mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
+    const text = sql.replace(/\s+/g, ' ').trim();
+    if (text.includes('revoked_tokens')) return { rows: [] } as any;
+    if (text.includes('FROM teams t') && text.includes('JOIN team_members')) {
+      return { rows: [{ team_id: TEAM, is_admin: true, role: '产品' }] } as any;
+    }
+    if (text.includes('FROM team_work_roles') && text.includes('WHERE team_id')) {
+      return { rows: roles.filter((r) => r.team_id === String(params?.[0])) } as any;
+    }
+    if (text.includes('INSERT INTO team_work_roles')) {
+      const row = {
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        team_id: String(params?.[0]),
+        name: String(params?.[1]),
+        sort_order: Number(params?.[2] || 0),
+        created_at: new Date()
+      };
+      const existing = roles.find((r) => r.team_id === row.team_id && r.name === row.name);
+      if (existing) {
+        existing.sort_order = row.sort_order;
+        return { rows: [existing] } as any;
+      }
+      roles.push(row);
+      return { rows: [row] } as any;
+    }
+    if (text.includes('SELECT id FROM teams')) return { rows: [{ id: TEAM }] } as any;
+    return { rows: [] } as any;
+  });
+});
+
+describe('团队工作角色 CRUD', () => {
+  it('无自定义时返回默认角色；管理员可添加', async () => {
+    const listed = await call('GET', `/api/teams/${TEAM}/work-roles`);
+    expect(listed.status).toBe(200);
+    expect(listed.body.data.custom).toBe(false);
+    expect(listed.body.data.roles.some((r: any) => r.name === '前端')).toBe(true);
+
+    const created = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: '测试' });
+    expect(created.status).toBe(200);
+    expect(created.body.data.name).toBe('测试');
+  });
+});

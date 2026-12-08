@@ -11,6 +11,8 @@ export type SharedTaskListArgs = {
 export type SetSharedTaskItemArgs = SharedTaskListArgs & {
   line: number;
   checked?: boolean;
+  /** 待办行状态；写入行内 <!--gteam-status:…-->，不写整份文档 metadata.status */
+  status?: 'pending' | 'fixed' | 'retest_passed' | 'retest_failed';
 };
 
 export const getSharedTaskListTool = {
@@ -35,6 +37,10 @@ export const setSharedTaskItemTool = {
     url: { type: 'string', description: '完整分享 URL（也可只填 token）' },
     line: { type: 'number', description: '任务行号（从 0 开始，与桌面端一致）' },
     checked: { type: 'boolean', description: '设为已勾选或未勾选；省略则切换' },
+    status: {
+      type: 'string',
+      description: '待办行状态：pending / fixed / retest_passed / retest_failed；写入该行注解，不写整份文档 status'
+    },
     team: {
       type: 'string',
       description: '团队标识（serverUrl 或 teamName），不提供则使用默认团队；若传入完整 URL 则优先用该 URL 的 origin'
@@ -134,10 +140,15 @@ export async function setSharedTaskItem(
   if (args.checked !== undefined && typeof args.checked !== 'boolean') {
     throw new Error('checked 必须是布尔值');
   }
+  const allowed = new Set(['pending', 'fixed', 'retest_passed', 'retest_failed']);
+  if (args.status !== undefined && !allowed.has(args.status)) {
+    throw new Error('status 无效');
+  }
   const { token, baseUrl } = resolveTokenAndOrigin(args, fallbackBaseUrl);
   const api = publicClient(baseUrl);
-  const body: { line: number; checked?: boolean } = { line: args.line };
+  const body: { line: number; checked?: boolean; status?: string } = { line: args.line };
   if (typeof args.checked === 'boolean') body.checked = args.checked;
+  if (args.status) body.status = args.status;
   const response = await api.post(
     `/api/task-lists/shares/${encodeURIComponent(token)}/items`,
     body

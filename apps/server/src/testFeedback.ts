@@ -10,7 +10,6 @@ export const TEST_FEEDBACK_URGENCIES = ['low', 'medium', 'high', 'urgent'] as co
 export type TestFeedbackStatus = (typeof TEST_FEEDBACK_STATUSES)[number];
 export type TestFeedbackUrgency = (typeof TEST_FEEDBACK_URGENCIES)[number];
 
-const STATUS_SET = new Set<string>(TEST_FEEDBACK_STATUSES);
 const URGENCY_SET = new Set<string>(TEST_FEEDBACK_URGENCIES);
 const MAX_TAGS = 20;
 const MAX_TAG_LENGTH = 40;
@@ -44,7 +43,7 @@ export function normalizeTags(
 
 /**
  * 普通文档的 metadata 原样保存。
- * 只有标记了 testFeedback 的文档才校验状态、紧急程度和标签。
+ * 测试反馈只校验紧急程度和标签；状态改挂在各待办行（<!--gteam-status:…-->），不再写整份文档 status。
  */
 export function normalizeDocumentMetadata(
   raw: unknown
@@ -64,14 +63,8 @@ export function normalizeDocumentMetadata(
   meta.testFeedback = true;
   if (meta.taskList === true) meta.taskList = true;
   delete meta.test_feedback;
-
-  const status = meta.status === undefined || meta.status === null || meta.status === ''
-    ? 'pending'
-    : meta.status;
-  if (typeof status !== 'string' || !STATUS_SET.has(status)) {
-    return { ok: false, error: '测试反馈状态无效' };
-  }
-  meta.status = status;
+  // 状态按待办行持久化，丢弃整份文档级 status，避免分享/MCP 误写。
+  delete meta.status;
 
   if (meta.urgency === undefined || meta.urgency === null || meta.urgency === '') {
     if (meta.urgency === '') meta.urgency = null;
