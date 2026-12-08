@@ -5,10 +5,14 @@ import { getApiErrorMessage } from '../lib/apiError';
 import {
   SHARE_TTL_OPTIONS,
   listLibraryShares,
-  renewLibraryShare,
+  renewLibraryShareById,
   type LibraryShareListItem
 } from '../lib/libraryShare';
-import { listTaskListShares, renewTaskListShare, type TaskListShareListItem } from '../lib/taskListApi';
+import {
+  listTaskListShares,
+  renewTaskListShareById,
+  type TaskListShareListItem
+} from '../lib/taskListApi';
 
 type ShareLinksManagerProps = {
   connection: TeamConnection;
@@ -40,15 +44,6 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
     void reload();
   }, [connection.id, connection.token]);
 
-  const copy = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
-      setNotice('已复制链接');
-    } catch {
-      setNotice('复制失败');
-    }
-  };
-
   return (
     <div className="share-links-manager" role="dialog" aria-label="我的分享链接">
       <div className="share-link-dialog-title">
@@ -64,6 +59,9 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
         <button type="button" className="btn btn-secondary" onClick={() => void reload()}>刷新</button>
         <button type="button" className="btn btn-secondary" onClick={onClose}>关闭</button>
       </div>
+      <p className="share-links-manager-hint">
+        完整链接仅在创建时返回一次；此处按记录管理目标、权限与过期，可续期，不回显令牌。
+      </p>
       {notice && <div className="task-list-notice" role="status">{notice}</div>}
       <div className="share-links-manager-body">
         <section>
@@ -71,19 +69,26 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
           {library.length === 0 ? <p>暂无</p> : (
             <ul>
               {library.map((item) => (
-                <li key={item.token}>
-                  <div><strong>{item.name}</strong> · {item.permission === 'write' ? '读写' : '只读'} · {item.expired ? '已过期' : '有效至 ' + item.expiresAt}</div>
-                  <code>{item.url}</code>
+                <li key={item.id}>
                   <div>
-                    <button type="button" className="btn btn-secondary" onClick={() => void copy(item.url)}>复制</button>
+                    <strong>{item.name}</strong>
+                    {' · '}
+                    {item.permission === 'write' ? '读写' : '只读'}
+                    {' · '}
+                    {item.expired ? '已过期' : `有效至 ${item.expiresAt}`}
+                  </div>
+                  <div>
                     <button
                       type="button"
                       className="btn"
                       disabled={busy}
                       onClick={() => {
                         setBusy(true);
-                        void renewLibraryShare(createApiClient(connection), item.token, expiresInSeconds)
-                          .then(() => reload())
+                        void renewLibraryShareById(createApiClient(connection), item.id, expiresInSeconds)
+                          .then(() => {
+                            setNotice('已续期（链接地址不变；完整 URL 请用创建时保存的那份）。');
+                            return reload();
+                          })
                           .catch((error) => setNotice(getApiErrorMessage(error, '续期失败')))
                           .finally(() => setBusy(false));
                       }}
@@ -99,19 +104,26 @@ function ShareLinksManager({ connection, onClose }: ShareLinksManagerProps) {
           {taskLists.length === 0 ? <p>暂无</p> : (
             <ul>
               {taskLists.map((item) => (
-                <li key={item.token}>
-                  <div><strong>{item.name}</strong> · {item.permission === 'write' ? '读写' : '只读'} · {item.expired ? '已过期' : '有效至 ' + item.expiresAt}</div>
-                  <code>{item.url}</code>
+                <li key={item.id}>
                   <div>
-                    <button type="button" className="btn btn-secondary" onClick={() => void copy(item.url)}>复制</button>
+                    <strong>{item.name}</strong>
+                    {' · '}
+                    {item.permission === 'write' ? '读写' : '只读'}
+                    {' · '}
+                    {item.expired ? '已过期' : `有效至 ${item.expiresAt}`}
+                  </div>
+                  <div>
                     <button
                       type="button"
                       className="btn"
                       disabled={busy}
                       onClick={() => {
                         setBusy(true);
-                        void renewTaskListShare(createApiClient(connection), item.token, expiresInSeconds)
-                          .then(() => reload())
+                        void renewTaskListShareById(createApiClient(connection), item.id, expiresInSeconds)
+                          .then(() => {
+                            setNotice('已续期（链接地址不变；完整 URL 请用创建时保存的那份）。');
+                            return reload();
+                          })
                           .catch((error) => setNotice(getApiErrorMessage(error, '续期失败')))
                           .finally(() => setBusy(false));
                       }}

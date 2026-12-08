@@ -2163,3 +2163,30 @@ body {
   color: var(--text-secondary);
   text-decoration: line-through;
 }
+
+.role-onboarding-admin {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.role-onboarding-admin-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.role-onboarding-admin-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.role-onboarding-admin-hint,
+.share-links-manager-hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+  margin: 8px 0;
+}

@@ -8,6 +8,7 @@ import {
   isTaskListApiMissing,
   listTaskListShares,
   renewTaskListShare,
+  renewTaskListShareById,
   saveTaskListDocument,
   saveTaskListMetadata,
   TASK_LIST_API_MISSING_MESSAGE,
@@ -244,14 +245,21 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     }
   };
 
-  const handleRenewShare = async (token?: string) => {
-    const target = token || share?.token;
-    if (!target) return;
+  const handleRenewShare = async (shareId?: string) => {
     setSharing(true);
     setNotice(null);
     try {
-      const renewed = await renewTaskListShare(createApiClient(connection), target, expiresInSeconds);
-      setShare(renewed);
+      if (shareId) {
+        const renewedMeta = await renewTaskListShareById(createApiClient(connection), shareId, expiresInSeconds);
+        if (share?.id === shareId) {
+          setShare((prev) => (prev ? { ...prev, expiresAt: renewedMeta.expiresAt } : prev));
+        }
+      } else if (share?.token) {
+        const renewed = await renewTaskListShare(createApiClient(connection), share.token, expiresInSeconds);
+        setShare(renewed);
+      } else {
+        return;
+      }
       setNotice('已延长/修改有效期，链接地址不变。');
       await refreshShareList();
     } catch (error) {
@@ -406,17 +414,16 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       )}
       {showShareManager && (
         <div className="task-list-share-manager" aria-label="已分享链接">
-          <strong>本份反馈的分享链接</strong>
+          <strong>本份反馈的分享记录</strong>
+          <p>完整链接仅创建时可见；此处可按记录续期。</p>
           {docShares.length === 0 ? (
-            <p>还没有可找回的分享链接（新生成的会出现在这里）。</p>
+            <p>还没有可找回的分享记录（新生成的会出现在这里）。</p>
           ) : (
             <ul>
               {docShares.map((item) => (
-                <li key={item.token}>
-                  <code>{item.url}</code>
+                <li key={item.id}>
                   <span>{item.permission === 'write' ? '读写' : '只读'} · 有效至 {item.expiresAt}{item.expired ? '（已过期）' : ''}</span>
-                  <button type="button" className="btn btn-secondary" onClick={() => void copyShareUrl(item.url)}>复制</button>
-                  <button type="button" className="btn" onClick={() => void handleRenewShare(item.token)} disabled={sharing}>续期</button>
+                  <button type="button" className="btn" onClick={() => void handleRenewShare(item.id)} disabled={sharing}>续期</button>
                 </li>
               ))}
             </ul>

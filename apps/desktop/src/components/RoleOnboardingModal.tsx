@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import type { TeamConnection } from '@gteam/shared';
-import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
 import {
   WORK_ROLES,
+  createTeamWorkRole,
+  deleteTeamWorkRole,
   fetchMyWorkRole,
   fetchTeamWorkRoles,
   setMyWorkRole,
+  updateTeamWorkRole,
   type TeamWorkRole
 } from '../lib/memberRole';
 import { buildRoleInitialPrompt } from '../lib/rolePrompts';
@@ -27,6 +29,14 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [newRoleName, setNewRoleName] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+
+  const reloadRoles = async () => {
+    const list = await fetchTeamWorkRoles(connection);
+    setRoles(list);
+    return list;
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -97,12 +107,10 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
     if (!name) return;
     setBusy(true);
     try {
-      const api = createApiClient(connection);
-      const response = await api.post(`/api/teams/${connection.teamId}/work-roles`, { name });
-      if (response.data?.success === false) throw new Error(response.data.error || '添加失败');
-      const list = await fetchTeamWorkRoles(connection);
-      setRoles(list);
+      await createTeamWorkRole(connection, name);
+      const list = await reloadRoles();
       setNewRoleName('');
+      if (!role && list[0]?.name) setRole(list[0].name);
       setNotice('已添加角色。');
     } catch (error) {
       setNotice(getApiErrorMessage(error, '添加角色失败'));
@@ -110,6 +118,49 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
       setBusy(false);
     }
   };
+
+  const saveEditedRole = async () => {
+    if (!editingId) return;
+    const name = editingName.trim();
+    if (!name) return;
+    const previous = roles.find((item) => item.id === editingId)?.name;
+    setBusy(true);
+    try {
+      const updated = await updateTeamWorkRole(connection, editingId, name);
+      await reloadRoles();
+      if (previous && role === previous) setRole(updated.name);
+      setEditingId(null);
+      setEditingName('');
+      setNotice('角色已重命名。');
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '重命名角色失败'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeRole = async (roleId: string, name: string) => {
+    if (!window.confirm(`删除角色「${name}」？`)) return;
+    setBusy(true);
+    try {
+      await deleteTeamWorkRole(connection, roleId);
+      const list = await reloadRoles();
+      if (role === name) {
+        setRole(list[0]?.name || WORK_ROLES[0]);
+      }
+      if (editingId === roleId) {
+        setEditingId(null);
+        setEditingName('');
+      }
+      setNotice('角色已删除。');
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '删除角色失败'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selectableNames = roles.length ? roles.map((item) => item.name) : [...WORK_ROLES];
 
   return (
     <div className="role-onboarding-backdrop" role="dialog" aria-label="角色与使用教程">
@@ -122,7 +173,7 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
           <section>
             <h3>① 选角色</h3>
             <select value={role} onChange={(e) => setRole(e.target.value)} aria-label="工作角色">
-              {(roles.length ? roles.map((r) => r.name) : WORK_ROLES).map((name) => (
+              {selectableNames.map((name) => (
                 <option key={name} value={name}>{name}</option>
               ))}
             </select>
@@ -131,6 +182,53 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
               <div className="role-onboarding-admin">
                 <input value={newRoleName} onChange={(e) => setNewRoleName(e.target.value)} placeholder="新角色名" aria-label="新角色名" />
                 <button type="button" className="btn btn-secondary" onClick={() => void addRole()} disabled={busy}>添加角色</button>
+                <ul className="role-onboarding-admin-list" aria-label="团队角色维护">
+                  {roles.filter((item) => item.id).map((item) => (
+                    <li key={item.id!}>
+                      {editingId === item.id ? (
+                        <>
+                          <input
+                            value={editingName}
+                            onChange={(e) => setEditingName(e.target.value)}
+                            aria-label={`重命名 ${item.name}`}
+                          />
+                          <button type="button" className="btn" onClick={() => void saveEditedRole()} disabled={busy}>保存</button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => {
+                              setEditingId(null);
+                              setEditingName('');
+                            }}
+                            disabled={busy}
+                          >取消</button>
+                        </>
+                      ) : (
+                        <>
+                          <span>{item.name}</span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => {
+                              setEditingId(item.id);
+                              setEditingName(item.name);
+                            }}
+                            disabled={busy}
+                          >重命名</button>
+                          <button
+                            type="button"
+                            className="btn btn-danger"
+                            onClick={() => void removeRole(item.id!, item.name)}
+                            disabled={busy}
+                          >删除</button>
+                        </>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {roles.every((item) => !item.id) && (
+                  <p className="role-onboarding-admin-hint">当前仍是默认角色列表；添加任一角色后即可重命名/删除自定义项。</p>
+                )}
               </div>
             )}
           </section>

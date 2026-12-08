@@ -96,3 +96,64 @@ export async function fetchTeamWorkRoles(connection: TeamConnection): Promise<Te
     return WORK_ROLES.map((name, index) => ({ id: null, teamId, name, sortOrder: index }));
   }
 }
+
+export async function createTeamWorkRole(
+  connection: TeamConnection,
+  name: string,
+  sortOrder = 0
+): Promise<TeamWorkRole> {
+  const base = connection.serverUrl.replace(/\/$/, '');
+  const teamId = connection.teamId;
+  if (!teamId) throw new Error('缺少团队 ID');
+  const response = await axios.post(
+    `${base}/api/teams/${teamId}/work-roles`,
+    { name, sortOrder },
+    { headers: { Authorization: `Bearer ${connection.token}` } }
+  );
+  if (response.data?.success === false) throw new Error(response.data.error || '添加角色失败');
+  const row = response.data?.data || {};
+  return {
+    id: row.id == null ? null : String(row.id),
+    teamId: String(row.teamId || teamId),
+    name: String(row.name || name),
+    sortOrder: Number(row.sortOrder ?? sortOrder),
+    createdAt: row.createdAt ?? null
+  };
+}
+
+export async function updateTeamWorkRole(
+  connection: TeamConnection,
+  roleId: string,
+  name: string,
+  sortOrder?: number
+): Promise<TeamWorkRole> {
+  const base = connection.serverUrl.replace(/\/$/, '');
+  const teamId = connection.teamId;
+  if (!teamId) throw new Error('缺少团队 ID');
+  const body: Record<string, unknown> = { name };
+  if (typeof sortOrder === 'number') body.sortOrder = sortOrder;
+  const response = await axios.put(
+    `${base}/api/teams/${teamId}/work-roles/${roleId}`,
+    body,
+    { headers: { Authorization: `Bearer ${connection.token}` } }
+  );
+  if (response.data?.success === false) throw new Error(response.data.error || '更新角色失败');
+  const row = response.data?.data || {};
+  return {
+    id: row.id == null ? null : String(row.id),
+    teamId: String(row.teamId || teamId),
+    name: String(row.name || name),
+    sortOrder: Number(row.sortOrder ?? 0),
+    createdAt: row.createdAt ?? null
+  };
+}
+
+export async function deleteTeamWorkRole(connection: TeamConnection, roleId: string): Promise<void> {
+  const base = connection.serverUrl.replace(/\/$/, '');
+  const teamId = connection.teamId;
+  if (!teamId) throw new Error('缺少团队 ID');
+  const response = await axios.delete(`${base}/api/teams/${teamId}/work-roles/${roleId}`, {
+    headers: { Authorization: `Bearer ${connection.token}` }
+  });
+  if (response.data?.success === false) throw new Error(response.data.error || '删除角色失败');
+}
