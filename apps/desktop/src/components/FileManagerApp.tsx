@@ -69,6 +69,7 @@ import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
 import ShareLinkDialog from './ShareLinkDialog';
+import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
 import { TEST_FEEDBACK_LABEL } from '../lib/testFeedback';
 import {
@@ -363,6 +364,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   });
   const [resizing, setResizing] = useState<'tree' | 'preview' | null>(null);
   const [shareDialog, setShareDialog] = useState<{ targetType: 'document' | 'folder'; targetId: string; name: string } | null>(null);
+  const [reposDialog, setReposDialog] = useState<{ projectId: string; projectName: string } | null>(null);
 
   // 项目列表变化时重建树，但保留已展开节点和已加载的子树。
   // projects 必须是稳定引用（useMemo）；若每次 render 都是新数组，这里会反复把树折回去。
@@ -2051,6 +2053,13 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           }
         });
         items.push({
+          label: 'Git 项目（备用）',
+          onClick: () => {
+            setContextMenu(null);
+            setReposDialog({ projectId: node.projectId, projectName: node.projectName });
+          }
+        });
+        items.push({
           label: '迁移到其他空间',
           onClick: () => {
             setContextMenu(null);
@@ -3318,6 +3327,14 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           targetId={shareDialog.targetId}
           name={shareDialog.name}
           onClose={() => setShareDialog(null)}
+        />
+      )}
+      {reposDialog && (
+        <ProjectReposDialog
+          connection={connection}
+          projectId={reposDialog.projectId}
+          projectName={reposDialog.projectName}
+          onClose={() => setReposDialog(null)}
         />
       )}
       {contextMenu && (

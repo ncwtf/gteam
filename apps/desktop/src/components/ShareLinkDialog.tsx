@@ -7,6 +7,7 @@ import {
   SHARE_TTL_OPTIONS,
   createLibraryShare,
   isShareApiMissing,
+  renewLibraryShare,
   type LibraryShare,
   type SharePermission
 } from '../lib/libraryShare';
@@ -40,6 +41,21 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
     }
   };
 
+  const handleRenew = async () => {
+    if (!share) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const renewed = await renewLibraryShare(createApiClient(connection), share.token, expiresInSeconds);
+      setShare(renewed);
+      setNotice('已延长/修改有效期，链接地址不变。');
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '延长分享失败'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const copyUrl = async () => {
     if (!share) return;
     try {
@@ -60,7 +76,7 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
       <div className="share-link-dialog-row">
         <label>
           权限
-          <select value={permission} onChange={(event) => setPermission(event.target.value as SharePermission)} aria-label="分享权限">
+          <select value={permission} onChange={(event) => setPermission(event.target.value as SharePermission)} aria-label="分享权限" disabled={Boolean(share)}>
             <option value="read">只读</option>
             <option value="write">读写</option>
           </select>
@@ -73,9 +89,15 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
             ))}
           </select>
         </label>
-        <button type="button" className="btn" onClick={() => void handleCreate()} disabled={busy}>
-          {busy ? '正在生成…' : '生成链接'}
-        </button>
+        {!share ? (
+          <button type="button" className="btn" onClick={() => void handleCreate()} disabled={busy}>
+            {busy ? '正在生成…' : '生成链接'}
+          </button>
+        ) : (
+          <button type="button" className="btn" onClick={() => void handleRenew()} disabled={busy}>
+            {busy ? '正在延长…' : '延长有效期'}
+          </button>
+        )}
         {share && (
           <button type="button" className="btn btn-secondary" onClick={() => void copyUrl()}>复制链接</button>
         )}

@@ -6,6 +6,7 @@ import { fetchDocumentBytes, type LibraryParent, uploadLibraryFile } from '../li
 import {
   createTaskListShare,
   isTaskListApiMissing,
+  renewTaskListShare,
   saveTaskListDocument,
   saveTaskListMetadata,
   TASK_LIST_API_MISSING_MESSAGE,
@@ -229,7 +230,22 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     }
   };
 
-  const copyShareUrl = async () => {
+  const handleRenewShare = async () => {
+    if (!share) return;
+    setSharing(true);
+    setNotice(null);
+    try {
+      const renewed = await renewTaskListShare(createApiClient(connection), share.token, expiresInSeconds);
+      setShare(renewed);
+      setNotice('已延长/修改有效期，链接地址不变。');
+    } catch (error) {
+      setNotice(getApiErrorMessage(error, '延长分享失败'));
+    } finally {
+      setSharing(false);
+    }
+  };
+
+    const copyShareUrl = async () => {
     if (!share) return;
     try {
       await navigator.clipboard.writeText(share.url);
@@ -296,9 +312,15 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
               <option key={option.seconds} value={option.seconds}>{option.label}</option>
             ))}
           </select>
-          <button type="button" className="btn" onClick={() => void handleShare()} disabled={sharing}>
-            {sharing ? '正在生成…' : '生成时效链接'}
-          </button>
+          {!share ? (
+            <button type="button" className="btn" onClick={() => void handleShare()} disabled={sharing}>
+              {sharing ? '正在生成…' : '生成时效链接'}
+            </button>
+          ) : (
+            <button type="button" className="btn" onClick={() => void handleRenewShare()} disabled={sharing}>
+              {sharing ? '正在延长…' : '延长有效期'}
+            </button>
+          )}
           {share && (
             <button type="button" className="btn btn-secondary" onClick={() => void copyShareUrl()}>
               复制链接

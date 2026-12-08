@@ -451,7 +451,7 @@ function Home({
       <p className="card-content">全局文档属于这个项目组，不挂在单个需求上。</p>
 
       <h2 className="section-title">Git 项目</h2>
-      <p className="card-content" style={{ marginBottom: 12 }}>只登记仓库名称和地址，不托管源码，也不在这里浏览文件。</p>
+      <p className="card-content" style={{ marginBottom: 12 }}>只登记仓库名称和地址，不托管源码，也不在这里浏览文件。日常优先用 MCP <code>register_project_repo</code>；这里作备用入口。</p>
       <form onSubmit={(event) => void registerRepo(event)} className="card">
         {repoError && <div className="error">{repoError}</div>}
         <div className="form-group">
