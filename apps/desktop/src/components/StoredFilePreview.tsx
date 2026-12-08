@@ -54,7 +54,9 @@ export function StoredFilePreview({
   enableImageZoom = false,
   siblings,
   onExtract,
-  onDocLink
+  onDocLink,
+  initialHash,
+  onInitialHashApplied
 }: {
   document: Document;
   connection: TeamConnection;
@@ -62,7 +64,9 @@ export function StoredFilePreview({
   enableImageZoom?: boolean;
   siblings?: PreviewSibling[];
   onExtract?: () => void;
-  onDocLink?: (target: { path: string; hash: string | null }) => void;
+  onDocLink?: (target: { path: string; hash: string | null }, opts?: { newWindow?: boolean }) => void;
+  initialHash?: string | null;
+  onInitialHashApplied?: () => void;
 }) {
   const kind = storedPreviewKind(document);
   const needsBytes = kind === 'image' || kind === 'video' || kind === 'pdf' || kind === 'text' || kind === 'markdown' || kind === 'html';
@@ -207,7 +211,13 @@ export function StoredFilePreview({
       )}
       {kind === 'markdown' && !loading && showRendered && (
         <div className="preview-markdown">
-          <SimpleMarkdown onDocLink={onDocLink}>{text}</SimpleMarkdown>
+          <SimpleMarkdown
+            onDocLink={onDocLink}
+            initialHash={initialHash}
+            onInitialHashApplied={onInitialHashApplied}
+          >
+            {text}
+          </SimpleMarkdown>
         </div>
       )}
       {(kind === 'text' || ((kind === 'html' || kind === 'markdown') && showSource)) && !loading && (

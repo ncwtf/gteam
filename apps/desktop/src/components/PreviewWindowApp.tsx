@@ -9,6 +9,7 @@ import {
   type PreviewPayload
 } from '../lib/previewWindow';
 import { neighborSibling, payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
+import { basenamePath } from '../lib/simpleMarkdown';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { restoreConnection } from '../lib/session';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
@@ -17,7 +18,31 @@ import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
 
-function TextPreview({ payload }: { payload: PreviewPayload }) {
+function matchSiblingMarkdown(siblings: PreviewSibling[], path: string): PreviewSibling | null {
+  const base = basenamePath(path).toLowerCase();
+  if (!base) return null;
+  for (const item of siblings) {
+    const candidates = [item.title, item.fileName].filter(Boolean).map((value) => String(value));
+    if (candidates.some((name) => name.toLowerCase() === base || basenamePath(name).toLowerCase() === base)) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function TextPreview({
+  payload,
+  siblings,
+  initialHash,
+  onInitialHashApplied,
+  onOpenSibling
+}: {
+  payload: PreviewPayload;
+  siblings: PreviewSibling[];
+  initialHash?: string | null;
+  onInitialHashApplied?: () => void;
+  onOpenSibling: (sibling: PreviewSibling, hash?: string | null) => void;
+}) {
   const [showSource, setShowSource] = useState(false);
   const kind = payload.kind || 'text';
   const text = payload.text || '';
@@ -40,7 +65,17 @@ function TextPreview({ payload }: { payload: PreviewPayload }) {
       )}
       {kind === 'markdown' && showRendered && (
         <div className="preview-markdown">
-          <SimpleMarkdown>{text}</SimpleMarkdown>
+          <SimpleMarkdown
+            initialHash={initialHash}
+            onInitialHashApplied={onInitialHashApplied}
+            onDocLink={(target) => {
+              const next = matchSiblingMarkdown(siblings, target.path);
+              if (!next) return;
+              onOpenSibling(next, target.hash);
+            }}
+          >
+            {text}
+          </SimpleMarkdown>
         </div>
       )}
       {(!canToggle || showSource || (kind !== 'html' && kind !== 'markdown')) && (
@@ -56,6 +91,7 @@ function PreviewWindowApp() {
   const [payload, setPayload] = useState<PreviewPayload | null>(() => (
     initialId ? readPreviewPayload(initialId) : null
   ));
+  const [pendingDocHash, setPendingDocHash] = useState<{ id: string; hash: string } | null>(null);
   const connections = useStore((state) => state.connections);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   const [tokenReady, setTokenReady] = useState(false);
@@ -149,8 +185,10 @@ function PreviewWindowApp() {
   const previous = currentId ? neighborSibling(siblings, currentId, -1) : null;
   const next = currentId ? neighborSibling(siblings, currentId, 1) : null;
 
-  const goTo = (sibling: PreviewSibling | null) => {
+  const goTo = (sibling: PreviewSibling | null, hash?: string | null) => {
     if (!sibling || !payload) return;
+    if (hash) setPendingDocHash({ id: sibling.id, hash });
+    else setPendingDocHash((current) => (current?.id === sibling.id ? current : null));
     applyPreview(sibling.id, payloadFromSibling(sibling, siblings));
   };
 
@@ -232,7 +270,14 @@ function PreviewWindowApp() {
         <h3 className="preview-title">{payload.title}</h3>
         {nav}
       </div>
-      <TextPreview key={currentId} payload={payload} />
+      <TextPreview
+        key={currentId}
+        payload={payload}
+        siblings={siblings}
+        initialHash={pendingDocHash?.id === currentId ? pendingDocHash.hash : null}
+        onInitialHashApplied={() => setPendingDocHash((current) => (current?.id === currentId ? null : current))}
+        onOpenSibling={goTo}
+      />
     </div>
   );
 }

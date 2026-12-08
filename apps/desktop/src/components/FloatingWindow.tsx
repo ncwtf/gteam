@@ -25,6 +25,8 @@ function FloatingWindow() {
       [WSEventType.DocumentCreated]: '📄 新文档',
       [WSEventType.DocumentUpdated]: '📝 文档更新',
       [WSEventType.DocumentDeleted]: '🗑️ 文档删除',
+      [WSEventType.FolderCreated]: '📁 新文件夹',
+      [WSEventType.FolderDeleted]: '🗑️ 文件夹删除',
       [WSEventType.RequirementCreated]: '✅ 新需求',
       [WSEventType.RequirementUpdated]: '📋 需求更新',
       [WSEventType.RequirementStatusChanged]: '🔄 需求状态变更',

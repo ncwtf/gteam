@@ -117,20 +117,32 @@ async function openTextPreviewWindow(
   ));
 }
 
+function fileTextBody(data: any): string {
+  if (!data) return '';
+  if (typeof data.content === 'string') return data.content;
+  if (typeof data.version?.body === 'string') return data.version.body;
+  if (typeof data.draft?.body === 'string') return data.draft.body;
+  return '';
+}
+
 function RenderedOrSource({
   format,
   content,
   title,
   showSource,
   onToggle,
-  onDocLink
+  onDocLink,
+  initialHash,
+  onInitialHashApplied
 }: {
   format: 'markdown' | 'html' | 'text' | 'image' | 'office';
   content: string;
   title: string;
   showSource: boolean;
   onToggle: () => void;
-  onDocLink?: (target: { path: string; hash: string | null }) => void;
+  onDocLink?: (target: { path: string; hash: string | null }, opts?: { newWindow?: boolean }) => void;
+  initialHash?: string | null;
+  onInitialHashApplied?: () => void;
 }) {
   const canToggle = format === 'markdown' || format === 'html';
   return (
@@ -152,7 +164,13 @@ function RenderedOrSource({
         <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={sanitizeHtml(content)} />
       ) : format === 'markdown' && !showSource ? (
         <div className="preview-markdown">
-          <SimpleMarkdown onDocLink={onDocLink}>{content || ''}</SimpleMarkdown>
+          <SimpleMarkdown
+            onDocLink={onDocLink}
+            initialHash={initialHash}
+            onInitialHashApplied={onInitialHashApplied}
+          >
+            {content || ''}
+          </SimpleMarkdown>
         </div>
       ) : (
         <SourceCodeView code={content || ''} language={sourceLanguage(title)} />
@@ -163,26 +181,30 @@ function RenderedOrSource({
 
 function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [], onOpenSiblingFile }: DocumentPreviewProps) {
   const previewSiblings = previewSiblingsFromFolderItems(folderFiles, connection.id);
-  const handleDocLink = (target: { path: string; hash: string | null }) => {
+  const [pendingDocHash, setPendingDocHash] = useState<{ fileId: string; hash: string } | null>(null);
+  const openSiblingInNewWindow = (next: FileItem) => {
+    const body = fileTextBody(next.data);
+    if (!body) return;
+    void openTextPreviewWindow(next.id, next.name, detectFormat(next.name, body), body, connection, previewSiblings);
+  };
+  const handleDocLink = (target: { path: string; hash: string | null }, opts?: { newWindow?: boolean }) => {
     const next = matchFolderMarkdownFile(folderFiles, target.path);
-    if (next && onOpenSiblingFile) {
-      onOpenSiblingFile(next);
+    if (!next) return;
+    if (opts?.newWindow || !onOpenSiblingFile) {
+      // Ctrl/Cmd/中键，或没有同预览切换回调时：新窗口打开
+      openSiblingInNewWindow(next);
       return;
     }
-    if (next) {
-      // 无回调时至少尝试新窗口打开文本预览
-      const data: any = next.data || {};
-      const body = typeof data.content === 'string'
-        ? data.content
-        : typeof data.version?.body === 'string'
-          ? data.version.body
-          : typeof data.draft?.body === 'string'
-            ? data.draft.body
-            : '';
-      if (body) {
-        void openTextPreviewWindow(next.id, next.name, detectFormat(next.name, body), body, connection, previewSiblings);
-      }
+    if (target.hash) {
+      setPendingDocHash({ fileId: next.id, hash: target.hash });
+    } else {
+      setPendingDocHash(null);
     }
+    onOpenSiblingFile(next);
+  };
+  const initialHash = pendingDocHash?.fileId === file.id ? pendingDocHash.hash : null;
+  const clearPendingHash = () => {
+    setPendingDocHash((current) => (current?.fileId === file.id ? null : current));
   };
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
@@ -199,6 +221,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
   useEffect(() => {
     setEditing(false);
     setError('');
+    setPendingDocHash((current) => (current && current.fileId !== file.id ? null : current));
   }, [file.id]);
   
   const handleContextMenu = (e: React.MouseEvent) => {
@@ -538,6 +561,8 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             showSource={showMarkdownSource}
             onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
             onDocLink={handleDocLink}
+            initialHash={initialHash}
+            onInitialHashApplied={clearPendingHash}
           />
         )}
         {contextMenu && (
@@ -648,9 +673,11 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             showSource={showMarkdownSource}
             onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
             onDocLink={handleDocLink}
+            initialHash={initialHash}
+            onInitialHashApplied={clearPendingHash}
           />
         ) : (
-          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} siblings={previewSiblings} onDocLink={handleDocLink} />
+          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} siblings={previewSiblings} onDocLink={handleDocLink} initialHash={initialHash} onInitialHashApplied={clearPendingHash} />
         )}
         {contextMenu && (
           <ContextMenu
@@ -733,6 +760,8 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           showSource={showMarkdownSource}
           onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
           onDocLink={handleDocLink}
+          initialHash={initialHash}
+          onInitialHashApplied={clearPendingHash}
         />
         
         {version.unverified && (

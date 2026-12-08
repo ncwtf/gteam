@@ -49,8 +49,17 @@ type FolderPreviewItem = {
     mimeType?: string | null;
     size?: number | null;
     content?: string;
+    version?: { body?: string } | null;
+    draft?: { body?: string } | null;
   };
 };
+
+function folderItemText(data: NonNullable<FolderPreviewItem['data']>): string | null {
+  if (typeof data.content === 'string') return data.content;
+  if (typeof data.version?.body === 'string') return data.version.body;
+  if (typeof data.draft?.body === 'string') return data.draft.body;
+  return null;
+}
 
 export function previewSiblingsFromFolderItems(
   items: FolderPreviewItem[],
@@ -86,7 +95,8 @@ export function previewSiblingsFromFolderItems(
       const title = data.title || item.name || '预览';
       const kind = storedPreviewKind({ title, fileName: data.fileName });
       if (kind !== 'text' && kind !== 'markdown' && kind !== 'html') continue;
-      if (typeof data.content !== 'string') continue;
+      const body = folderItemText(data);
+      if (body == null) continue;
       const id = data.id || item.id;
       if (!id) continue;
       siblings.push({
@@ -94,7 +104,7 @@ export function previewSiblingsFromFolderItems(
         title,
         kind,
         connectionId,
-        text: data.content,
+        text: body,
         fileName: data.fileName || title,
         itemType: item.itemType
       });
