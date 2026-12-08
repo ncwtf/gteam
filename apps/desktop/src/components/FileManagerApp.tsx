@@ -2944,12 +2944,30 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           >
             + 添加团队
           </button>
+          <span className="toolbar-team-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="toolbar-button"
+            onClick={() => setRoleOnboardingOpen(true)}
+            title="选择角色、配置 MCP、复制提示词"
+          >
+            角色教程
+          </button>
+          <button
+            type="button"
+            className={`toolbar-button ${shareManagerOpen ? 'active' : ''}`}
+            onClick={() => setShareManagerOpen((open) => !open)}
+            aria-pressed={shareManagerOpen}
+            title="查看并续期已生成的分享链接"
+          >
+            我的分享
+          </button>
         </div>
         
         <div className="toolbar-center">
           <button
             className={`toolbar-button ${topView === 'files' ? 'active' : ''}`}
-            onClick={() => setTopView('files')}
+            onClick={() => { setTopView('files'); setShareManagerOpen(false); }}
           >
             文件
           </button>
@@ -2957,6 +2975,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             className={`toolbar-button ${topView === 'messages' ? 'active' : ''}`}
             onClick={() => {
               setTopView('messages');
+              setShareManagerOpen(false);
               setLastViewedMessagesTime(Date.now());
             }}
             style={{ position: 'relative' }}
@@ -2968,31 +2987,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           </button>
           <button
             className={`toolbar-button ${topView === 'issues' ? 'active' : ''}`}
-            onClick={() => setTopView('issues')}
+            onClick={() => { setTopView('issues'); setShareManagerOpen(false); }}
           >
             问题
           </button>
           <button
             className={`toolbar-button ${topView === 'settings' ? 'active' : ''}`}
-            onClick={() => setTopView('settings')}
+            onClick={() => { setTopView('settings'); setShareManagerOpen(false); }}
           >
             设置
-          </button>
-          <button
-            type="button"
-            className="toolbar-button"
-            onClick={() => setRoleOnboardingOpen(true)}
-            title="选择角色、配置 MCP、复制提示词"
-          >
-            角色教程
-          </button>
-          <button
-            type="button"
-            className="toolbar-button"
-            onClick={() => setShareManagerOpen(true)}
-            title="查看并续期已生成的分享链接"
-          >
-            我的分享
           </button>
         </div>
         
@@ -3015,7 +3018,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       )}
 
       <div className="file-manager-body">
-        {topView === 'settings' ? (
+        {topView === 'settings' && !shareManagerOpen ? (
           <div className="settings-container settings-full">
             <SettingsView onSyncStateChange={setSyncState} />
           </div>
@@ -3065,10 +3068,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     return (
                       <>
                         {activeNodes.map((node) => renderTreeNode(node))}
-                        {/* 归档入口：项目组右键也可归档；下方为已归档分区 */}
-                        <div className="tree-hint" style={{ padding: '4px 10px', fontSize: 12, color: 'var(--text-secondary)' }}>
-                              提示：在项目组上右键可「归档 / 取消归档」；归档后显示在下方，名称带日期前缀。
-                            </div>
                         {archivedNodes.length > 0 && (
                           <>
                             <div className="tree-section-label">已归档</div>
@@ -3090,6 +3089,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
         <>
         {/* Middle file list */}
+        {shareManagerOpen ? (
+          <ShareLinksManager
+            connection={connection}
+            onClose={() => setShareManagerOpen(false)}
+          />
+        ) : (
         <div
           className={`file-manager-list${dragOver ? ' drag-over' : ''}`}
           tabIndex={0}
@@ -3317,6 +3322,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             </div>
           )}
         </div>
+        )}
 
         {/* Right preview pane */}
         <div
@@ -3364,12 +3370,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           open={roleOnboardingOpen}
           onClose={() => setRoleOnboardingOpen(false)}
           isAdmin={Boolean((connection as any).isAdmin)}
-        />
-      )}
-      {shareManagerOpen && (
-        <ShareLinksManager
-          connection={connection}
-          onClose={() => setShareManagerOpen(false)}
         />
       )}
       {shareDialog && (
