@@ -43,3 +43,18 @@ export function isTaskListApiMissing(error: unknown): boolean {
 
 export const TASK_LIST_API_MISSING_MESSAGE =
   '这份清单的分享链接需要服务端按文档提供接口。接口好了之后就可以生成时效链接，并用同一令牌通过 MCP 发给任意 AI。';
+
+export async function renewTaskListShare(
+  api: { patch: (url: string, body: unknown) => Promise<{ data: any }> },
+  token: string,
+  expiresInSeconds: number
+): Promise<TaskListShare> {
+  const response = await api.patch(`/api/task-lists/shares/${encodeURIComponent(token)}`, {
+    expiresInSeconds
+  });
+  const data = response.data?.data ?? response.data;
+  if (!data?.token || !data?.url || !data?.expiresAt) {
+    throw new Error('服务端没有返回完整的分享信息');
+  }
+  return { token: String(data.token), url: String(data.url), expiresAt: String(data.expiresAt) };
+}

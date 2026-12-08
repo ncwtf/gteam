@@ -33,7 +33,7 @@
 | 正在查看 | 不做这个状态，也不做查看锁。会话中断不能把文件锁死 |
 | 正在编辑 | 只标在草稿上，表示内容还不准 |
 | 交接从哪来 | MCP 用 git diff 和会话摘要生成草稿。人只补「没验证什么」和「需要确认的点」 |
-| 规则从哪来 | agent 第一次调用该项目组的 MCP 时，向仓库里的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules` 追加一段标记。已有内容不覆盖，已有标记不重复写 |
+| 规则从哪来 | MCP `register_project_repo` / `ensure_repo_rules`（或仍兼容的 `create_draft`）在用户于桌面弹窗点「同意写入」后，向仓库追加 `AGENTS.md` / `CLAUDE.md` / `.cursorrules` 标记段。不要求先建需求或先 create_draft。已有内容不覆盖，已有标记不重复写 |
 | 消息 | 软件内置消息。发布文档时自动产生一条。用户单独订阅某些人或某个角色，只有订阅命中才提醒 |
 | 问答文件夹 | 不做。下游要做的事写在发布内容里，并变成下一阶段的待办 |
 
@@ -223,7 +223,9 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 错误体保持 `{ success: false, error: string }`。401 令牌无效，403 不是该项目组成员，404 对象不存在，409 该文档已有草稿，400 缺字段或发布时两项必填为空。
 
 - `GET /api/projects/:projectId/repos`
-- `POST /api/projects/:projectId/repos`
+- `POST /api/projects/:projectId/repos`（同 git URL 已登记则幂等返回已有记录；https/ssh 归一化后相同视为同一仓库）
+- `POST /api/projects/:projectId/repos/verify`
+- MCP：`register_project_repo` 读本地 `git remote` 后核对或登记；`ensure_repo_rules` 仅写规则。`create_draft` 只做交接草稿。
 - `GET /api/projects/:projectId/requirements`
 - `POST /api/projects/:projectId/requirements`
 - `GET /api/projects/:projectId/docs?scope=global|requirement&requirementId&stage`
@@ -273,11 +275,12 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - 消息页列出收到的提醒，能按人、角色、需求筛选。
 - 订阅在成员和角色上单独开关。
 - 收到 `notification.created` 时发系统通知。标题用「{作者或角色} 更新了 {需求或全局文档}」。
+- 桌面通知铃铛与未读角标只收 `notification.created`、`issue:created`、`issue:replied`、`document.published`（并过滤自己发布）。`document.updated` / `document.created`（含打开或勾选分享清单触发的事件）不进通知，避免误报刷屏。
 - 设置页提供「意见反馈」。点开弹框收集标题和建议，提交到 `POST /api/feedback`。
 - 打开本地同步目录时，先运行时授权该路径（拒绝盘符根/系统根），再用主窗口专用命令打开**已授权的目录**（Windows 用资源管理器，不把文件当程序执行）；不放宽 `shell.open` 的 URL 正则。扫描本地同步树时，读目录或读文件失败要报错并展示，不能当成空目录而漏推送。sync-tree 没有「全局文档 / 需求 / 阶段」节点，拼路径时要补上这些虚拟层；这些约定目录不能建成服务端文件夹。往这些虚拟目录下新建文件或文件夹时，父级要落在对应的全局文档、需求或阶段，不能落到项目组根。同步时若发现文件还在旧的项目组根路径，而服务端属于全局文档、需求或阶段，要把本地文件挪到约定路径，使磁盘路径与应用里的路径一致；不要把项目组根下本来属于根目录的文件显示或挪进「全局文档」。此前误建成的重复「全局文档」（以及同名需求、阶段）文件夹要在项目组里手动处理，不要自动删除：界面会把它们标成「重复，可手动删除」，并给出说明；先打开这个重复文件夹，把还要用的文件挪到同名的约定项里（或确认那边已经有了），再删除它。也不能再新建与约定目录同名的文件夹。本地同步和普通上传允许空文件，不要把空文件当成失败；超过大小限制的文件仍要拒绝。预览窗口里图片可以放大缩小，同一目录下可预览文件支持上一个/下一个（含方向键），切换时复用同一个预览窗口。设置里检查 WSL 时不要为了读配置而启动已停止的发行版；wsl.exe 调用要限时。一键配置必须给出明确的成功或失败。Windows 写入 IDE/MCP 时，若检测到 WSL，要把 Linux 版 gteam-mcp 和发行版里各 AI 工具的配置真正写好（不只 Cursor），界面只用一个小标签表示 WSL 是否已同步；服务地址写成 WSL 能解析的 IP，不只写 qkk.local；配置里不写令牌。拷进发行版时，要把带扩展前缀的 Windows 路径转成 WSL 能访问的 /mnt 路径，不能把 \\?\ 这种路径原样交给 cp。
-- 测试反馈（显示名可再改）由原来的任务清单改来，仍和普通文档一样，可以在项目组、全局文档、需求、阶段和文件夹里各建多份，存在所在目录，不再是登录用户的一份总清单，也不从左侧树空白处打开。内容是 Markdown：写问题、粘贴图片，也可以用标题分组和 `* [ ]` / `- [ ]` / `* [x]`；源码和预览一起编辑，预览里勾选会改原文。任务组按名称自动排序；删除任务组要先确认，确认后再从原文里删掉。每份反馈有状态（待处理 / 已修复 / 复测通过 / 复测不通过）、可选紧急程度和自定义标签，写在文档 `metadata` 里。前端用 `POST /api/documents` 新建（`metadata.testFeedback: true` 且兼容旧的 `taskList: true`，项目组根要带 `parentType: 'project'`），用 `PUT /api/documents/:id` 保存正文和 metadata。粘贴的图片会先上传成同一目录的文件，再写入指向 `/api/documents/:id/content` 的 Markdown。分享仍可按每一份文档走 `POST /api/task-lists/:documentId/shares`；`GET /api/task-lists/shares/:token` 与 `POST /api/task-lists/shares/:token/items` 在有效期内给任意 AI 查看和改勾选，不必预先登记。分享令牌还应能读取正文里引用的图片。MCP 仍用 `get_shared_task_list` / `set_shared_task_item` 走同一分享令牌。原先 `GET/PUT /api/task-lists/me` 不再作为桌面入口；服务端仍保留 `GET/PUT /api/task-lists/me` 与 `POST /api/task-lists/me/shares` 供旧客户端。
+- 测试反馈（显示名可再改）由原来的任务清单改来，仍和普通文档一样，可以在项目组、全局文档、需求、阶段和文件夹里各建多份，存在所在目录，不再是登录用户的一份总清单，也不从左侧树空白处打开。内容是 Markdown：写问题、粘贴图片，也可以用标题分组和 `* [ ]` / `- [ ]` / `* [x]`；源码和预览一起编辑，预览里勾选会改原文。任务组按名称自动排序；删除任务组要先确认，确认后再从原文里删掉。每份反馈有状态（待处理 / 已修复 / 复测通过 / 复测不通过）、可选紧急程度和自定义标签，写在文档 `metadata` 里。前端用 `POST /api/documents` 新建（`metadata.testFeedback: true` 且兼容旧的 `taskList: true`，项目组根要带 `parentType: 'project'`），用 `PUT /api/documents/:id` 保存正文和 metadata。粘贴的图片会先上传成同一目录的文件，再写入指向 `/api/documents/:id/content` 的 Markdown。分享仍可按每一份文档走 `POST /api/task-lists/:documentId/shares`；`GET /api/task-lists/shares/:token` 与 `POST /api/task-lists/shares/:token/items` 在有效期内给任意 AI 查看和改勾选，不必预先登记。`GET` 响应带 `api`（含 setItem/getImage/renew）。登录有权限用户可用 `PATCH /api/task-lists/shares/:token`（`expiresInSeconds`）延长或修改过期时间，URL 与 token 不变。分享令牌还应能读取正文里引用的图片。MCP 仍用 `get_shared_task_list` / `set_shared_task_item` 走同一分享令牌。原先 `GET/PUT /api/task-lists/me` 不再作为桌面入口；服务端仍保留 `GET/PUT /api/task-lists/me` 与 `POST /api/task-lists/me/shares` 供旧客户端。
 - 项目组可以归档和取消归档。归档后的项目组按归档时间从新到旧排在「已归档」分组里，显示名以年月日为前缀（例如 `2026-12-07 原名称`），不改项目组本名。前端调用 `POST /api/projects/:id/archive` 与 `POST /api/projects/:id/unarchive`，列表里的项目带 `archivedAt`。
-- 几乎所有用户文件夹和图书馆文件都可以生成临时分享链接：`POST /api/shares`，参数为 `targetType`（`document` 或 `folder`）、`targetId`、`permission`（`read` 或 `write`）、`expiresInSeconds`（最长 7 天）。`GET /api/shares/:token` 在有效期内给外部打开，不必预先登记。令牌只存哈希。读写权限的写入接口见 §11（`PUT /api/shares/:token` 等）。约定目录（全局文档、需求、阶段）和项目组根不生成这种链接。本条不涉及企业知识库和贴边收起。
+- 几乎所有用户文件夹和图书馆文件都可以生成临时分享链接：`POST /api/shares`，参数为 `targetType`（`document` 或 `folder`）、`targetId`、`permission`（`read` 或 `write`）、`expiresInSeconds`（最长 7 天）。`GET /api/shares/:token` 在有效期内给外部打开，不必预先登记；响应带 `api` 字段，写明更新/续期等路径，方便没有 MCP 的外部 AI 直接调。令牌只存哈希。读写权限的写入接口见 §11（`PUT /api/shares/:token` 等）。登录创建者可用 `PATCH /api/shares/:token/expiry` 在不改 URL/token 的前提下延长或修改过期时间（含已过期续期，最长仍 7 天）。约定目录（全局文档、需求、阶段）和项目组根不生成这种链接。本条不涉及企业知识库和贴边收起。
 - 每个登录用户都能选择自己的工作角色（产品、UI、后端、前端、全栈、其他），保存在该账号的团队成员记录里。通过 MCP 连进来的 AI 用 `get_my_role` / `set_my_role` 做同样的事。这不是管理员权限。
 
 ## 13. 实现顺序
@@ -285,7 +288,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 1. 项目组、Git 项目、需求阶段、文档版本、发布和默认阅读。
 2. 阶段待办。
 3. 订阅、消息、提醒和桌面通知。
-4. MCP：列文档、读文档、生成草稿、发布、首次追加规则标记。
+4. MCP：列文档、读文档、登记仓库、写入规则（经桌面同意）、生成交接草稿、发布。
 5. 草稿超时作废，以及 Git 上报不再因为缺少需求 ID 而丢弃。
 
 完成时至少满足：产品阶段发布后，订阅了该产品用户的桌面收到一条提醒；UI 角色看到一条指向该版本的待办；UI 的默认阅读列表里没有产品的草稿。

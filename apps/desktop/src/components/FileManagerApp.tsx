@@ -430,14 +430,24 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     count += wsNotifications.filter(n => {
       const timestamp = typeof n.timestamp === 'number' ? n.timestamp : new Date(n.timestamp).getTime();
       if (timestamp <= lastViewedMessagesTime) return false;
-      
+
+      // 与 store 一致：文档更新等不计入未读，避免打开/勾选分享清单刷角标
+      if (
+        n.type !== WSEventType.NotificationCreated &&
+        n.type !== WSEventType.IssueCreated &&
+        n.type !== WSEventType.IssueReplied &&
+        n.type !== WSEventType.DocumentPublished
+      ) {
+        return false;
+      }
+
       // If this is a NotificationCreated event and its ID matches an API message, skip it (dedupe)
       if (n.type === WSEventType.NotificationCreated && n.payload?.id) {
         if (apiMessageIds.has(n.payload.id)) {
           return false;
         }
       }
-      
+
       return true;
     }).length;
     

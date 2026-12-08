@@ -77,6 +77,32 @@ function isTextDocument(row: { kind?: string | null }): boolean {
   return (row.kind ?? 'text') !== 'file';
 }
 
+function taskListShareApi(token: string) {
+  const base = `/api/task-lists/shares/${token}`;
+  return {
+    get: { method: 'GET', path: base, description: '读取清单 Markdown 与过期时间' },
+    setItem: {
+      method: 'POST',
+      path: `${base}/items`,
+      body: { line: 0, checked: true },
+      description: '按行号勾选/取消勾选；无 MCP 的外部 AI 可直接调用'
+    },
+    getImage: {
+      method: 'GET',
+      path: `${base}/documents/{documentId}/content`,
+      description: '下载正文引用的图片'
+    },
+    renew: {
+      method: 'PATCH',
+      path: base,
+      auth: 'Bearer JWT',
+      body: { expiresInSeconds: 86400 },
+      description: '登录用户延长/修改过期时间，URL 与 token 不变；最长 7 天'
+    }
+  };
+}
+
+
 router.get('/me', authenticateToken, async (req, res) => {
   const userId = String((req as any).user?.userId || '');
   if (!userId) {
@@ -211,11 +237,13 @@ router.get('/shares/:token', async (req, res) => {
         return res.status(404).json({ success: false, error: '分享不存在' });
       }
       const markdown = asMarkdown(row.content) ?? '';
+      const token = String(req.params.token || '');
       return res.json({
         success: true,
         data: {
           markdown,
-          expiresAt: toIsoZ(share.expiresAt)
+          expiresAt: toIsoZ(share.expiresAt),
+          api: taskListShareApi(token)
         }
       });
     }
@@ -225,11 +253,13 @@ router.get('/shares/:token', async (req, res) => {
       [share.userId]
     );
     const markdown = asMarkdown(list.rows[0]?.markdown) ?? '';
+    const token = String(req.params.token || '');
     return res.json({
       success: true,
       data: {
         markdown,
-        expiresAt: toIsoZ(share.expiresAt)
+        expiresAt: toIsoZ(share.expiresAt),
+        api: taskListShareApi(token)
       }
     });
   } catch (error) {
@@ -340,6 +370,80 @@ router.post('/shares/:token/items', async (req, res) => {
   } catch (error) {
     console.error('更新分享任务勾选失败:', error);
     return res.status(500).json({ success: false, error: '更新任务勾选失败' });
+  }
+});
+
+
+router.patch('/shares/:token', authenticateToken, async (req, res) => {
+  try {
+    const token = String(req.params.token || '');
+    if (!token) {
+      return res.status(404).json({ success: false, error: '分享不存在或已过期' });
+    }
+    const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds'));
+    if (!ttl.ok) {
+      return res.status(400).json({ success: false, error: ttl.error });
+    }
+    const userId = (req as any).user.userId as string;
+    const tokenHash = hashToken(token);
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+
+    const docShare = await query(
+      `SELECT document_id, expires_at FROM document_task_list_shares WHERE token_hash = $1`,
+      [tokenHash]
+    );
+    const docRow = docShare.rows[0] as { document_id?: string; expires_at?: Date | string } | undefined;
+    if (docRow?.document_id) {
+      const row = await loadDocumentRow(String(docRow.document_id));
+      if (!(await authorizeDocument(userId, row, 'write', res))) return;
+      const updated = await query(
+        `UPDATE document_task_list_shares
+         SET expires_at = $1
+         WHERE token_hash = $2
+         RETURNING expires_at`,
+        [expiresAt.toISOString(), tokenHash]
+      );
+      return res.json({
+        success: true,
+        data: {
+          token,
+          url: `${requestOrigin(req)}/api/task-lists/shares/${token}`,
+          expiresAt: toIsoZ(updated.rows[0].expires_at),
+          api: taskListShareApi(token)
+        }
+      });
+    }
+
+    const userShare = await query(
+      `SELECT user_id, expires_at FROM user_task_list_shares WHERE token_hash = $1`,
+      [tokenHash]
+    );
+    const userRow = userShare.rows[0] as { user_id?: string; expires_at?: Date | string } | undefined;
+    if (!userRow?.user_id) {
+      return res.status(404).json({ success: false, error: '分享不存在或已过期' });
+    }
+    if (String(userRow.user_id) !== userId) {
+      return res.status(403).json({ success: false, error: '无权修改此分享' });
+    }
+    const updated = await query(
+      `UPDATE user_task_list_shares
+       SET expires_at = $1
+       WHERE token_hash = $2
+       RETURNING expires_at`,
+      [expiresAt.toISOString(), tokenHash]
+    );
+    return res.json({
+      success: true,
+      data: {
+        token,
+        url: `${requestOrigin(req)}/api/task-lists/shares/${token}`,
+        expiresAt: toIsoZ(updated.rows[0].expires_at),
+        api: taskListShareApi(token)
+      }
+    });
+  } catch (error) {
+    console.error('延长任务清单分享失败:', error);
+    return res.status(500).json({ success: false, error: '延长任务清单分享失败' });
   }
 });
 

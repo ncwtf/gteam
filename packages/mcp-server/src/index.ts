@@ -11,14 +11,16 @@ import axios, { AxiosInstance } from 'axios';
 import { z } from 'zod';
 import {
   assertPublishFields,
+  applyRepoBootstrapIfGranted,
   buildHandoffBody,
   draftSummary,
   injectRulesIntoRepo,
   localDiffPaths,
   readTemplate,
+  requestRepoBootstrap,
   restErrorMessage
 } from './specTools.js';
-import { assertRegisteredRepo } from './repoGuard.js';
+import { assertRegisteredRepo, registerProjectRepo } from './repoGuard.js';
 import { mergeTeamsWithCredentials } from './credentials.js';
 import {
   createFolder,
@@ -255,6 +257,12 @@ class GteamMCPServer {
           case 'set_shared_task_item':
             return await this.setSharedTaskItem(args as any);
 
+          case 'register_project_repo':
+            return await this.registerProjectRepoTool(args as any);
+
+          case 'ensure_repo_rules':
+            return await this.ensureRepoRulesTool(args as any);
+
           default:
             throw new Error(`未知工具: ${name}`);
         }
@@ -404,7 +412,7 @@ class GteamMCPServer {
       },
       {
         name: 'create_draft',
-        description: '用本机 git diff 和会话摘要生成草稿，不上传仓库',
+        description: '用本机 git diff 和会话摘要生成交接草稿并挂到指定需求和阶段。只做交接草稿，不是写入 gteam-rules 的前提；写规则请用 register_project_repo / ensure_repo_rules，并经桌面「同意写入」。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -569,6 +577,32 @@ class GteamMCPServer {
         }
       },
       {
+        name: 'register_project_repo',
+        description: '把当前本地仓库（从 git remote 读取地址，https/ssh 归一化后比对）登记到指定项目组；已登记则直接返回。登记后按桌面「首次连接：是否允许修改这个仓库？」弹窗同意写入 gteam-rules，不必先 create_draft 或先建需求。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            projectId: { type: 'string', description: '项目组 ID' },
+            repoRoot: { type: 'string', description: '当前仓库根目录，必须由调用方传入' },
+            name: { type: 'string', description: '可选显示名；默认取远程路径最后一段' },
+            ...teamParam
+          },
+          required: ['projectId', 'repoRoot']
+        }
+      },
+      {
+        name: 'ensure_repo_rules',
+        description: '在用户已于桌面弹窗点「同意写入」后，把 gteam-rules 写入当前仓库。不要求 create_draft，也不要求已有需求。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            repoRoot: { type: 'string', description: '当前仓库根目录，必须由调用方传入' },
+            ...teamParam
+          },
+          required: ['repoRoot']
+        }
+      },
+      {
         name: getSharedTaskListTool.name,
         description: getSharedTaskListTool.description,
         inputSchema: {
@@ -712,6 +746,51 @@ class GteamMCPServer {
       teamId: args.teamId
     });
     return this.textResult(response.data.data);
+  }
+
+  private async registerProjectRepoTool(args: {
+    projectId: string;
+    repoRoot?: string;
+    name?: string;
+    team?: string;
+  }) {
+    const { api } = this.getApiClient(args.team);
+    const registered = await registerProjectRepo(api, args.projectId, args.repoRoot, args.name);
+    const rules = requestRepoBootstrap(registered.root);
+    return this.textResult({
+      projectId: args.projectId,
+      repoRoot: registered.root,
+      gitUrl: registered.gitUrl,
+      alreadyRegistered: registered.alreadyRegistered,
+      repo: registered.repo,
+      rules: {
+        consent: rules.inspection.consent,
+        needed: rules.inspection.needed,
+        written: rules.written,
+        changes: rules.inspection.changes,
+        summary: rules.inspection.summary
+      }
+    });
+  }
+
+  private async ensureRepoRulesTool(args: { repoRoot?: string; team?: string }) {
+    const requested = String(args.repoRoot || '').trim();
+    if (!requested) {
+      throw new Error('请传入当前仓库根目录 repoRoot，不能使用 MCP 进程的当前目录');
+    }
+    const applied = applyRepoBootstrapIfGranted(requested);
+    const pending =
+      applied.inspection.consent !== 'granted' && applied.inspection.needed
+        ? requestRepoBootstrap(requested)
+        : applied;
+    return this.textResult({
+      repoRoot: pending.inspection.root,
+      consent: pending.inspection.consent,
+      needed: pending.inspection.needed,
+      written: pending.written,
+      changes: pending.inspection.changes,
+      summary: pending.inspection.summary
+    });
   }
 
   private async createDraft(args: {

@@ -138,6 +138,20 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: row ? [{ document_id: row.document_id, expires_at: row.expires_at }] : [] };
   }
 
+  if (text.startsWith('UPDATE document_task_list_shares SET expires_at')) {
+    const row = docShares.find((item) => item.token_hash === params[1]);
+    if (!row) return { rows: [] };
+    row.expires_at = new Date(params[0]);
+    return { rows: [{ expires_at: row.expires_at }] };
+  }
+
+  if (text.startsWith('UPDATE user_task_list_shares SET expires_at')) {
+    const row = shares.find((item) => item.token_hash === params[1]);
+    if (!row) return { rows: [] };
+    row.expires_at = new Date(params[0]);
+    return { rows: [{ expires_at: row.expires_at }] };
+  }
+
   if (text.startsWith('SELECT * FROM documents d WHERE d.id')) {
     const row = documents.get(params[0]);
     return { rows: row ? [{ ...row }] : [] };
@@ -559,5 +573,34 @@ describe('文档任务清单分享 /api/task-lists/:documentId/shares', () => {
     const documentGet = await call('GET', `/api/task-lists/shares/${documentToken}`);
     expect(documentGet.body.data.markdown).toContain('文档A任务');
     expect(documentGet.body.data.markdown).not.toContain('个人项');
+  });
+
+  it('GET 分享带 api；PATCH 可延长过期且 token/url 不变', async () => {
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    const shareToken = created.body.data.token;
+    const originalUrl = created.body.data.url;
+
+    const opened = await call('GET', `/api/task-lists/shares/${shareToken}`);
+    expect(opened.status).toBe(200);
+    expect(opened.body.data.api.setItem.path).toContain(`/api/task-lists/shares/${shareToken}/items`);
+    expect(opened.body.data.api.renew.method).toBe('PATCH');
+
+    const renewed = await call('PATCH', `/api/task-lists/shares/${shareToken}`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 7200 }
+    });
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.data.token).toBe(shareToken);
+    expect(renewed.body.data.url).toBe(originalUrl);
+    expect(new Date(renewed.body.data.expiresAt).getTime()).toBeGreaterThan(Date.now() + 7000 * 1000);
+
+    const outsider = await call('PATCH', `/api/task-lists/shares/${shareToken}`, {
+      auth: tokenB,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(outsider.status).toBe(403);
   });
 });

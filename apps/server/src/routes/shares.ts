@@ -21,6 +21,7 @@ import {
   uploadLimitError
 } from '../files';
 import {
+  hashToken,
   mintShareToken,
   parseExpiresInSeconds,
   parseSharePermission,
@@ -43,6 +44,60 @@ const upload = multer({
 function shareUrl(req: Parameters<typeof requestOrigin>[0], token: string): string {
   return `${requestOrigin(req)}/api/shares/${token}`;
 }
+
+function itemShareApi(token: string, permission: string) {
+  const base = `/api/shares/${token}`;
+  const api: Record<string, unknown> = {
+    get: { method: 'GET', path: base, description: '读取分享内容与过期时间' },
+    getDocument: {
+      method: 'GET',
+      path: `${base}/documents/{documentId}`,
+      description: '读取分享树内某文档元数据'
+    },
+    getContent: {
+      method: 'GET',
+      path: `${base}/documents/{documentId}/content`,
+      description: '下载分享树内文件正文'
+    },
+    renew: {
+      method: 'PATCH',
+      path: `${base}/expiry`,
+      auth: 'Bearer JWT',
+      body: { expiresInSeconds: 86400 },
+      description: '登录创建者延长/修改过期时间，URL 与 token 不变；最长 7 天'
+    }
+  };
+  if (permission === 'write') {
+    api.updateDocument = {
+      method: 'PUT',
+      path: base,
+      body: { content: '...', metadata: {} },
+      description: '写权限下更新文档正文/metadata'
+    };
+    api.updateNestedDocument = {
+      method: 'PUT',
+      path: `${base}/documents/{documentId}`,
+      description: '写权限下更新分享树内文档'
+    };
+    api.createDocument = {
+      method: 'POST',
+      path: `${base}/documents`,
+      description: '写权限下在分享文件夹内新建文档'
+    };
+    api.upload = {
+      method: 'POST',
+      path: `${base}/upload`,
+      description: '写权限下上传文件'
+    };
+    api.createFolder = {
+      method: 'POST',
+      path: `${base}/folders`,
+      description: '写权限下新建子文件夹'
+    };
+  }
+  return api;
+}
+
 
 function sendShareError(res: any, result: { status: number; error: string }) {
   return res.status(result.status).json({ success: false, error: result.error });
@@ -198,7 +253,8 @@ router.get('/:token', async (req, res) => {
           targetId: share.targetId,
           permission: share.permission,
           expiresAt: share.expiresAt.toISOString(),
-          document: await presentDocument(share, token, row)
+          document: await presentDocument(share, token, row),
+          api: itemShareApi(token, share.permission)
         }
       });
     }
@@ -211,12 +267,83 @@ router.get('/:token', async (req, res) => {
         targetId: share.targetId,
         permission: share.permission,
         expiresAt: share.expiresAt.toISOString(),
-        ...listed
+        ...listed,
+        api: itemShareApi(token, share.permission)
       }
     });
   } catch (error) {
     console.error('读取分享失败:', error);
     return res.status(500).json({ success: false, error: '读取分享失败' });
+  }
+});
+
+
+router.patch('/:token/expiry', authenticateToken, async (req, res) => {
+  try {
+    const token = String(req.params.token || '');
+    if (!token) {
+      return res.status(404).json({ success: false, error: '分享不存在' });
+    }
+    const ttl = parseExpiresInSeconds(field(req.body, 'expiresInSeconds', 'expires_in_seconds'));
+    if (!ttl.ok) {
+      return res.status(400).json({ success: false, error: ttl.error });
+    }
+    const userId = (req as any).user.userId as string;
+    // 允许对已过期令牌续期，保持同一 URL
+    const found = await query(
+      `SELECT id, target_type, target_id, permission, created_by
+       FROM item_shares WHERE token_hash = $1`,
+      [hashToken(token)]
+    );
+    const row = found.rows[0] as
+      | {
+          id?: string;
+          target_type?: string;
+          target_id?: string;
+          permission?: string;
+          created_by?: string | null;
+        }
+      | undefined;
+    if (!row?.id || !row.target_type || !row.target_id) {
+      return res.status(404).json({ success: false, error: '分享不存在' });
+    }
+    const createdBy = row.created_by ? String(row.created_by) : null;
+    if (createdBy && createdBy !== userId) {
+      return res.status(403).json({ success: false, error: '无权修改此分享' });
+    }
+    if (!createdBy) {
+      if (row.target_type === 'document') {
+        const doc = await loadLibraryDocument(String(row.target_id));
+        if (!(await authorizeDocument(userId, doc, 'write', res))) return;
+      } else {
+        const folder = await query('SELECT project_id FROM folders WHERE id = $1', [row.target_id]);
+        const projectId = folder.rows[0]?.project_id;
+        if (!projectId) {
+          return res.status(404).json({ success: false, error: '分享的文件夹不存在' });
+        }
+        const access = await loadProjectAccess(userId, String(projectId));
+        if (!access.ok) return sendAccessError(res, access);
+      }
+    }
+    const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
+    const updated = await query(
+      `UPDATE item_shares SET expires_at = $1 WHERE id = $2 RETURNING expires_at, permission`,
+      [expiresAt.toISOString(), row.id]
+    );
+    const permission = String(updated.rows[0].permission || row.permission || 'read');
+    return res.json({
+      success: true,
+      data: {
+        token,
+        url: shareUrl(req, token),
+        expiresAt: new Date(updated.rows[0].expires_at).toISOString(),
+        permission,
+        api: itemShareApi(token, permission)
+      }
+    });
+  } catch (error) {
+    console.error('延长通用分享失败:', error);
+    return res.status(500).json({ success: false, error: '延长通用分享失败' });
   }
 });
 

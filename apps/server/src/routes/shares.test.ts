@@ -214,6 +214,12 @@ beforeEach(() => {
       row.updated_at = new Date();
       return { rows: [row] } as any;
     }
+    if (text.includes('UPDATE item_shares SET expires_at')) {
+      const row = shares.find((item) => item.id === String(params?.[1]));
+      if (!row) return { rows: [] } as any;
+      row.expires_at = new Date(String(params?.[0]));
+      return { rows: [{ expires_at: row.expires_at, permission: row.permission }] } as any;
+    }
     throw new Error(`未模拟的 SQL: ${text}`);
   });
 });
@@ -240,6 +246,8 @@ describe('通用分享 /api/shares', () => {
     expect(opened.status).toBe(200);
     expect(opened.body.data.document.id).toBe(DOC);
     expect(opened.body.data.document.referencedFiles[0].id).toBe(IMG);
+    expect(opened.body.data.api.get.path).toContain(`/api/shares/${shareToken}`);
+    expect(opened.body.data.api.renew.method).toBe('PATCH');
 
     const image = await call('GET', `/api/shares/${shareToken}/documents/${IMG}/content`);
     expect(image.status).toBe(200);
@@ -268,5 +276,28 @@ describe('通用分享 /api/shares', () => {
     expect(updated.status).toBe(200);
     expect(updated.body.data.content).toBe('已修复\n');
     expect(updated.body.data.metadata.status).toBe('fixed');
+  });
+
+  it('PATCH /:token/expiry 延长过期且 token/url 不变', async () => {
+    const created = await call('POST', '/api/shares', {
+      auth: token,
+      body: {
+        targetType: 'document',
+        targetId: DOC,
+        permission: 'read',
+        expiresInSeconds: 3600
+      },
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
+    });
+    const shareToken = created.body.data.token;
+    const renewed = await call('PATCH', `/api/shares/${shareToken}/expiry`, {
+      auth: token,
+      body: { expiresInSeconds: 7200 },
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'team.example.com' }
+    });
+    expect(renewed.status).toBe(200);
+    expect(renewed.body.data.token).toBe(shareToken);
+    expect(renewed.body.data.url).toBe(`https://team.example.com/api/shares/${shareToken}`);
+    expect(new Date(renewed.body.data.expiresAt).getTime()).toBeGreaterThan(Date.now() + 7000 * 1000);
   });
 });

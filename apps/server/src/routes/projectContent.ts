@@ -46,11 +46,19 @@ router.post('/:projectId/repos', async (req, res) => {
     if (!name || !String(name).trim() || gitUrl == null || !String(gitUrl).trim()) {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
+    const existing = await query(
+      'SELECT * FROM project_repos WHERE project_id = $1 ORDER BY created_at ASC, name ASC',
+      [access.access.projectId]
+    );
+    const matched = existing.rows.find((row) => gitUrlsMatch(row.git_url, gitUrl));
+    if (matched) {
+      return res.json({ success: true, data: mapProjectRepo(matched), meta: { alreadyRegistered: true } });
+    }
     const result = await query(
       'INSERT INTO project_repos (project_id, name, git_url) VALUES ($1, $2, $3) RETURNING *',
       [access.access.projectId, String(name).trim(), String(gitUrl).trim()]
     );
-    res.json({ success: true, data: mapProjectRepo(result.rows[0]) });
+    res.json({ success: true, data: mapProjectRepo(result.rows[0]), meta: { alreadyRegistered: false } });
   } catch (error) {
     console.error('登记 Git 项目错误:', error);
     res.status(500).json({ success: false, error: '登记 Git 项目失败' });

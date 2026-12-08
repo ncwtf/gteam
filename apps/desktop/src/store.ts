@@ -361,14 +361,20 @@ export const useStore = create<AppState>()(
             wsEvent.serverUrl = connection.serverUrl;
             wsEvent.teamName = connection.teamName;
             
-            // Filter out self-publish notifications
-            const isSelfPublish = 
+            // 通知铃铛只收真正的提醒/问题/发布完成；文档更新（含分享链接勾选、打开清单触发的 DocumentUpdated）不进通知，避免误报刷屏
+            const isSelfPublish =
               (wsEvent.type === WSEventType.DocumentPublished && wsEvent.userId === connection.userId) ||
-              (wsEvent.type === WSEventType.NotificationCreated && 
-               wsEvent.payload?.kind === 'publish' && 
+              (wsEvent.type === WSEventType.NotificationCreated &&
+               wsEvent.payload?.kind === 'publish' &&
                wsEvent.userId === connection.userId);
-            
-            if (!isSelfPublish) {
+
+            const isInboxEvent =
+              wsEvent.type === WSEventType.NotificationCreated ||
+              wsEvent.type === WSEventType.IssueCreated ||
+              wsEvent.type === WSEventType.IssueReplied ||
+              wsEvent.type === WSEventType.DocumentPublished;
+
+            if (isInboxEvent && !isSelfPublish) {
               get().addNotification(connectionId, wsEvent);
 
               if (wsEvent.type === WSEventType.NotificationCreated) {
@@ -378,7 +384,6 @@ export const useStore = create<AppState>()(
               }
             }
 
-            // 发送系统通知
             if (wsEvent.type === WSEventType.IssueCreated) {
               const issue = wsEvent.payload as Issue;
               void showTrayNotification(`[${connection.teamName}] 新问题`, issue.title);
