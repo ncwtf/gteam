@@ -15,6 +15,7 @@ import { openPreviewWindow } from '../lib/previewWindow';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
+import { basenamePath } from '../lib/simpleMarkdown';
 import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
@@ -42,6 +43,8 @@ interface DocumentPreviewProps {
   onCopyContent?: () => void;
   onExtract?: () => void;
   folderFiles?: FileItem[];
+  /** 预览内点击其它 .md 链接时，切到同目录文件 */
+  onOpenSiblingFile?: (file: FileItem) => void;
 }
 
 function sourceLabel(todo: StageTodo) {
@@ -72,6 +75,21 @@ function detectFormat(title: string, content: string): 'markdown' | 'html' | 'te
   return 'text';
 }
 
+
+
+function matchFolderMarkdownFile(files: FileItem[], path: string): FileItem | null {
+  const base = basenamePath(path).toLowerCase();
+  if (!base) return null;
+  for (const item of files) {
+    if (item.itemType === 'folder') continue;
+    const data: any = item.data || {};
+    const candidates = [item.name, data.title, data.fileName].filter(Boolean).map((value) => String(value));
+    if (candidates.some((name) => name.toLowerCase() === base || basenamePath(name).toLowerCase() === base)) {
+      return item;
+    }
+  }
+  return null;
+}
 
 async function openTextPreviewWindow(
   id: string,
@@ -104,13 +122,15 @@ function RenderedOrSource({
   content,
   title,
   showSource,
-  onToggle
+  onToggle,
+  onDocLink
 }: {
   format: 'markdown' | 'html' | 'text' | 'image' | 'office';
   content: string;
   title: string;
   showSource: boolean;
   onToggle: () => void;
+  onDocLink?: (target: { path: string; hash: string | null }) => void;
 }) {
   const canToggle = format === 'markdown' || format === 'html';
   return (
@@ -132,7 +152,7 @@ function RenderedOrSource({
         <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={sanitizeHtml(content)} />
       ) : format === 'markdown' && !showSource ? (
         <div className="preview-markdown">
-          <SimpleMarkdown>{content || ''}</SimpleMarkdown>
+          <SimpleMarkdown onDocLink={onDocLink}>{content || ''}</SimpleMarkdown>
         </div>
       ) : (
         <SourceCodeView code={content || ''} language={sourceLanguage(title)} />
@@ -141,8 +161,29 @@ function RenderedOrSource({
   );
 }
 
-function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [] }: DocumentPreviewProps) {
+function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAIPrompt, onReload, onLibraryTextSaved, onRename, onDelete, onCopyContent, onExtract, folderFiles = [], onOpenSiblingFile }: DocumentPreviewProps) {
   const previewSiblings = previewSiblingsFromFolderItems(folderFiles, connection.id);
+  const handleDocLink = (target: { path: string; hash: string | null }) => {
+    const next = matchFolderMarkdownFile(folderFiles, target.path);
+    if (next && onOpenSiblingFile) {
+      onOpenSiblingFile(next);
+      return;
+    }
+    if (next) {
+      // 无回调时至少尝试新窗口打开文本预览
+      const data: any = next.data || {};
+      const body = typeof data.content === 'string'
+        ? data.content
+        : typeof data.version?.body === 'string'
+          ? data.version.body
+          : typeof data.draft?.body === 'string'
+            ? data.draft.body
+            : '';
+      if (body) {
+        void openTextPreviewWindow(next.id, next.name, detectFormat(next.name, body), body, connection, previewSiblings);
+      }
+    }
+  };
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
@@ -496,6 +537,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             title={file.name}
             showSource={showMarkdownSource}
             onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+            onDocLink={handleDocLink}
           />
         )}
         {contextMenu && (
@@ -605,9 +647,10 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
             title={doc.title}
             showSource={showMarkdownSource}
             onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+            onDocLink={handleDocLink}
           />
         ) : (
-          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} siblings={previewSiblings} />
+          <StoredFilePreview document={doc} connection={connection} onExtract={onExtract} siblings={previewSiblings} onDocLink={handleDocLink} />
         )}
         {contextMenu && (
           <ContextMenu
@@ -689,6 +732,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           title={doc.title}
           showSource={showMarkdownSource}
           onToggle={() => setShowMarkdownSource(!showMarkdownSource)}
+          onDocLink={handleDocLink}
         />
         
         {version.unverified && (

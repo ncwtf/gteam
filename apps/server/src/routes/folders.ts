@@ -1,12 +1,33 @@
 import { Router } from 'express';
+import { WSEventType } from '@gteam/shared';
 import { query } from '../db';
 import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectFolder } from '../serialize';
 import { cascadeDeleteFolder, normalizeFolderName, resolveFolderParent } from '../folders';
+import { broadcastEvent } from '../websocket';
 
 const router = Router();
+
+async function emitFolderEvent(
+  projectId: string,
+  type: WSEventType.FolderCreated | WSEventType.FolderDeleted,
+  payload: unknown,
+  userId?: string
+) {
+  const projectData = await query('SELECT team_id FROM projects WHERE id = $1', [projectId]);
+  if (projectData.rows.length === 0) return;
+  broadcastEvent({
+    type,
+    teamId: projectData.rows[0].team_id,
+    projectId,
+    payload,
+    timestamp: new Date(),
+    userId
+  });
+}
+
 
 router.use(authenticateToken);
 
@@ -113,7 +134,9 @@ router.post('/:projectId/folders', async (req, res) => {
         userIdOf(req)
       ]
     );
-    res.json({ success: true, data: mapProjectFolder(result.rows[0]) });
+    const folder = mapProjectFolder(result.rows[0]);
+    await emitFolderEvent(access.access.projectId, WSEventType.FolderCreated, folder, userIdOf(req));
+    res.json({ success: true, data: folder });
   } catch (error: any) {
     if (error?.code === '23505') {
       return res.status(409).json({ success: false, error: '同一位置已有同名文件夹' });
@@ -145,6 +168,12 @@ router.delete('/:projectId/folders/:folderId', async (req, res) => {
     if (data.folderIds.length === 0) {
       return res.status(404).json({ success: false, error: '文件夹不存在' });
     }
+    await emitFolderEvent(
+      access.access.projectId,
+      WSEventType.FolderDeleted,
+      { id: folderId, ...data },
+      userIdOf(req)
+    );
     res.json({ success: true, data });
   } catch (error) {
     console.error('删除文件夹错误:', error);

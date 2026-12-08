@@ -6,7 +6,7 @@ const ALLOWED_TAGS = new Set([
   'tfoot', 'th', 'thead', 'tr', 'u', 'ul'
 ]);
 
-const GLOBAL_ATTRS = new Set(['title', 'class']);
+const GLOBAL_ATTRS = new Set(['title', 'class', 'id']);
 const TAG_ATTRS: Record<string, Set<string>> = {
   a: new Set(['href', 'target', 'rel']),
   img: new Set(['src', 'alt', 'width', 'height']),
@@ -24,7 +24,13 @@ const DROP_WITH_CONTENT = new Set(['script', 'style', 'iframe', 'object', 'embed
 function isSafeHref(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || trimmed.startsWith('#')) return true;
-  return /^(https?:|mailto:)/i.test(trimmed);
+  if (/^(https?:|mailto:)/i.test(trimmed)) return true;
+  // 允许同目录 Markdown 相对链接（不含 ..）
+  if (!trimmed.includes('://') && !trimmed.startsWith('/') && !trimmed.includes('..')) {
+    const path = trimmed.split('#')[0];
+    if (/\.md$/i.test(path) || /\.markdown$/i.test(path)) return true;
+  }
+  return false;
 }
 
 function isSafeSrc(value: string): boolean {

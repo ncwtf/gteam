@@ -2362,6 +2362,67 @@ body {
 .simple-markdown .md-task {
   margin: 2px 0;
 }
+
+.simple-markdown .md-table,
+.preview-markdown .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+  font-size: 13px;
+}
+
+.simple-markdown .md-table th,
+.simple-markdown .md-table td,
+.preview-markdown .md-table th,
+.preview-markdown .md-table td {
+  border: 1px solid var(--border-color);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.simple-markdown .md-table th,
+.preview-markdown .md-table th {
+  background: rgba(0, 0, 0, 0.04);
+  font-weight: 600;
+}
+
+.simple-markdown pre,
+.preview-markdown pre {
+  background-color: rgba(0, 0, 0, 0.05);
+  padding: 12px;
+  border-radius: 4px;
+  overflow-x: auto;
+}
+
+.simple-markdown blockquote,
+.preview-markdown blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--border-color);
+  color: var(--text-secondary);
+}
+
+.simple-markdown .md-doc-link {
+  color: var(--accent-color, #2563eb);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.simple-markdown ul,
+.simple-markdown ol,
+.preview-markdown ul,
+.preview-markdown ol {
+  padding-left: 1.4em;
+  margin: 8px 0;
+}
+
+.simple-markdown img,
+.preview-markdown img {
+  max-width: 100%;
+  height: auto;
+}
+
 .simple-markdown .md-task.checked {
   color: var(--text-secondary);
   text-decoration: line-through;

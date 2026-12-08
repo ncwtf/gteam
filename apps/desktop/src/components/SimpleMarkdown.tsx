@@ -1,47 +1,71 @@
+import { useEffect, useRef } from 'react';
+import {
+  basenamePath,
+  parseMarkdownDocLink,
+  renderSimpleMarkdown
+} from '../lib/simpleMarkdown';
+
 interface SimpleMarkdownProps {
   children: string;
+  /** 点击指向其他 .md 时回调（文件名或相对路径） */
+  onDocLink?: (target: { path: string; hash: string | null }) => void;
 }
 
-const TASK_LINE = /^(\s*)([-*])\s+\[([ xX])\]\s+(.*)$/;
-const STATUS_ANNOTATION = /\s*<!--gteam-status:(pending|fixed|retest_passed|retest_failed)-->\s*$/;
-
-function escapeHtml(text: string): string {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
-}
-
-function renderLine(line: string): string {
-  const task = line.match(TASK_LINE);
-  if (task) {
-    const indent = task[1].replace(/\t/g, '  ');
-    const level = Math.floor(indent.length / 2);
-    const checked = task[3].toLowerCase() === 'x';
-    const text = escapeHtml(task[4].replace(STATUS_ANNOTATION, '').trimEnd());
-    const pad = level * 16;
-    return `<div class="md-task${checked ? ' checked' : ''}" style="padding-left:${pad}px"><span class="md-task-box">${checked ? '☑' : '☐'}</span> ${text}</div>`;
+function scrollToHash(root: HTMLElement, hash: string | null | undefined) {
+  if (!hash) return;
+  const id = hash.replace(/^#/, '');
+  if (!id) return;
+  const el =
+    root.querySelector(`#${CSS.escape(id)}`) ||
+    root.querySelector(`[id="${id.replace(/"/g, '')}"]`);
+  if (el && 'scrollIntoView' in el) {
+    (el as HTMLElement).scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
-  let html = escapeHtml(line);
-  html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/__(.*?)__/g, '<strong>$1</strong>');
-  html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
-  html = html.replace(/_(.*?)_/g, '<em>$1</em>');
-  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-  html = html.replace(/\[(.*?)\]\((.*?)\)/g, (_, linkText, url) => {
-    const safeUrl = String(url).replace(/"/g, '&quot;');
-    return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${linkText}</a>`;
-  });
-  if (/^### /.test(line)) return `<h3>${escapeHtml(line.slice(4))}</h3>`;
-  if (/^## /.test(line)) return `<h2>${escapeHtml(line.slice(3))}</h2>`;
-  if (/^# /.test(line)) return `<h1>${escapeHtml(line.slice(2))}</h1>`;
-  if (!line.trim()) return '<br/>';
-  return `<p>${html}</p>`;
 }
 
-function SimpleMarkdown({ children }: SimpleMarkdownProps) {
-  const lines = String(children || '').split(/\r?\n/);
-  const html = lines.map(renderLine).join('');
-  return <div className="simple-markdown" dangerouslySetInnerHTML={{ __html: html }} />;
+function SimpleMarkdown({ children, onDocLink }: SimpleMarkdownProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const html = renderSimpleMarkdown(String(children || ''));
+
+  useEffect(() => {
+    // 外部若带初始 hash，可在父级处理；这里仅保证渲染后锚点存在
+  }, [html]);
+
+  return (
+    <div
+      ref={rootRef}
+      className="simple-markdown"
+      dangerouslySetInnerHTML={{ __html: html }}
+      onClick={(event) => {
+        const target = event.target as HTMLElement | null;
+        const anchor = target?.closest?.('a') as HTMLAnchorElement | null;
+        if (!anchor || !rootRef.current?.contains(anchor)) return;
+        const href = anchor.getAttribute('href') || '';
+
+        if (href.startsWith('#')) {
+          event.preventDefault();
+          scrollToHash(rootRef.current, href.slice(1));
+          return;
+        }
+
+        const doc =
+          parseMarkdownDocLink(href) ||
+          (anchor.dataset.mdDoc
+            ? { path: anchor.dataset.mdDoc, hash: anchor.dataset.mdHash || null }
+            : null);
+        if (doc) {
+          event.preventDefault();
+          if (onDocLink) {
+            onDocLink({ path: doc.path, hash: doc.hash });
+          } else if (doc.hash && basenamePath(doc.path)) {
+            // 无跨文档回调时，同页仅有 hash 的情况已在上面处理
+            scrollToHash(rootRef.current, doc.hash);
+          }
+        }
+      }}
+    />
+  );
 }
 
 export default SimpleMarkdown;
+export { scrollToHash };

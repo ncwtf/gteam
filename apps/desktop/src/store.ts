@@ -27,6 +27,8 @@ interface TeamData {
   requirements: Requirement[];
   issues: Issue[];
   notifications: WSEvent[];
+  /** 最近一次资料库/文档变更，供文件管理器刷新树与列表（不进未读角标） */
+  lastContentEvent: WSEvent | null;
   ws: WebSocket | null;
   projectsLoaded: boolean;
   projectsError: string | null;
@@ -85,6 +87,7 @@ const createDefaultTeamData = (): TeamData => ({
   requirements: [],
   issues: [],
   notifications: [],
+  lastContentEvent: null,
   ws: null,
   projectsLoaded: false,
   projectsError: null,
@@ -361,6 +364,24 @@ export const useStore = create<AppState>()(
             wsEvent.serverUrl = connection.serverUrl;
             wsEvent.teamName = connection.teamName;
             
+            const isContentEvent =
+              wsEvent.type === WSEventType.DocumentCreated ||
+              wsEvent.type === WSEventType.DocumentUpdated ||
+              wsEvent.type === WSEventType.DocumentDeleted ||
+              wsEvent.type === WSEventType.FolderCreated ||
+              wsEvent.type === WSEventType.FolderDeleted;
+            if (isContentEvent) {
+              set((current) => ({
+                teamData: {
+                  ...current.teamData,
+                  [connectionId]: {
+                    ...teamBucket(current, connectionId),
+                    lastContentEvent: wsEvent
+                  }
+                }
+              }));
+            }
+
             // 通知铃铛只收真正的提醒/问题/发布完成；文档更新（含分享链接勾选、打开清单触发的 DocumentUpdated）不进通知，避免误报刷屏
             const isSelfPublish =
               (wsEvent.type === WSEventType.DocumentPublished && wsEvent.userId === connection.userId) ||

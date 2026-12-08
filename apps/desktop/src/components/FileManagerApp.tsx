@@ -285,7 +285,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
   const currentLocationRef = useRef<Location | null>(null);
   currentLocationRef.current = currentLocation;
+  const treeNodesRef = useRef<TreeNode[]>([]);
   const libraryRequestSeq = useRef(0);
+  const contentRefreshSeq = useRef(0);
   const [lastFileLocation, setLastFileLocation] = useState<Location | null>(null);
   const [selectedFile, setSelectedFile] = useState<FileItem | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -686,6 +688,53 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       console.error('Failed to load requirements:', err);
     }
   };
+
+  treeNodesRef.current = treeNodes;
+
+  const softRefreshProjectContent = async (projectId: string) => {
+    const requestId = ++contentRefreshSeq.current;
+    const stillCurrent = () => requestId === contentRefreshSeq.current;
+    const projectNode = treeNodesRef.current.find((node) => node.type === 'project' && node.projectId === projectId);
+    if (projectNode?.expanded) {
+      await loadRequirementsForNode(projectNode);
+      if (!stillCurrent()) return;
+    } else {
+      try {
+        const api = createApiClient(connection);
+        const folderRes = await api.get(`/api/projects/${projectId}/folders`);
+        if (!stillCurrent()) return;
+        if (folderRes.data?.success !== false) {
+          const folders: ProjectFolder[] = folderRes.data?.data || [];
+          setAllFolders((prev) => [
+            ...prev.filter((folder) => folder.projectId !== projectId),
+            ...folders
+          ]);
+        }
+      } catch (err) {
+        console.warn('实时刷新文件夹失败', projectId, err);
+      }
+    }
+
+    const location = currentLocationRef.current;
+    if (!location || !('projectId' in location) || location.projectId !== projectId) return;
+    try {
+      await loadDocs(projectId, location);
+    } catch (err) {
+      console.warn('实时刷新文件列表失败', projectId, err);
+    }
+  };
+
+  const contentEvent = bucket?.lastContentEvent || null;
+  const contentEventKey = contentEvent
+    ? `${String(contentEvent.type)}:${String(contentEvent.timestamp)}:${contentEvent.projectId || ''}`
+    : '';
+
+  useEffect(() => {
+    if (!contentEvent?.projectId) return;
+    if (!projects.some((project) => project.id === contentEvent.projectId)) return;
+    void softRefreshProjectContent(contentEvent.projectId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contentEventKey, connection.id]);
 
   const expandNode = (node: TreeNode) => {
     if (node.expanded) return;
@@ -2811,6 +2860,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       [WSEventType.DocumentCreated]: '新文档',
       [WSEventType.DocumentUpdated]: '文档更新',
       [WSEventType.DocumentDeleted]: '文档删除',
+      [WSEventType.FolderCreated]: '新文件夹',
+      [WSEventType.FolderDeleted]: '文件夹删除',
       [WSEventType.RequirementCreated]: '新需求',
       [WSEventType.RequirementUpdated]: '需求更新',
       [WSEventType.RequirementStatusChanged]: '需求状态变更',
@@ -3352,6 +3403,11 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               onDelete={() => void handleDelete(selectedFile)}
               onCopyContent={() => copyContent(selectedFile)}
               onExtract={() => void handleExtractArchive(selectedFile)}
+              onOpenSiblingFile={(file) => {
+                setSelectedFile(file);
+                setSelectedIds([file.id]);
+                setSelectionAnchor(file.id);
+              }}
             />
           ) : (
             <div className="file-manager-preview-empty">

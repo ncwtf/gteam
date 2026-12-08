@@ -27,3 +27,10 @@ test('style 和 meta、form 不会留下', () => {
   assert.match(html, /<p class="ok">字<\/p>/);
   assert.equal(html.includes('meta'), false);
 });
+
+test('允许标题 id 与相对 md 链接', () => {
+  const html = sanitizeHtml('<h2 id="目录">目录</h2><a href="./角色说明.md#安装">角色</a><a href="../evil.md">坏</a>');
+  assert.match(html, /id="目录"/);
+  assert.match(html, /href="\.\/角色说明\.md#安装"/);
+  assert.equal(html.includes('../evil.md'), false);
+});

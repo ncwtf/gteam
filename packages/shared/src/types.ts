@@ -342,6 +342,10 @@ export enum WSEventType {
   DocumentCreated = 'document:created',
   DocumentUpdated = 'document:updated',
   DocumentDeleted = 'document:deleted',
+
+  // 文件夹事件（资料库树/列表实时刷新）
+  FolderCreated = 'folder:created',
+  FolderDeleted = 'folder:deleted',
   
   // 需求事件
   RequirementCreated = 'requirement:created',
