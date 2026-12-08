@@ -10,6 +10,7 @@ mod mcp_sidecar_stop;
 mod wsl_mcp;
 mod local_fs_scope;
 mod process_win;
+mod edge_dock;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -86,6 +87,28 @@ fn main() {
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]
             setup_tray(app)?;
+
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+                let dock = std::sync::Arc::new(edge_dock::EdgeDock::new());
+                app.manage(dock.clone());
+                app.handle().plugin(
+                    tauri_plugin_global_shortcut::Builder::new()
+                        .with_handler(|app, _shortcut, event| {
+                            if event.state == ShortcutState::Pressed {
+                                edge_dock::toggle_main_visibility(app);
+                            }
+                        })
+                        .build(),
+                )?;
+                // 主路径：全局快捷键显示/隐藏主窗口（Win/Mac/Linux）
+                let _ = app.global_shortcut().register("CommandOrControl+Shift+G");
+                // 仅 Windows：贴边收起 + 边缘热区
+                #[cfg(windows)]
+                edge_dock::start_edge_dock_watcher(app.handle().clone(), dock);
+            }
+
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -107,10 +130,11 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let hide = MenuItem::with_id(app, "hide", "隐藏主窗口", true, None::<&str>)?;
     let check_update = MenuItem::with_id(app, "check-update", "检查更新", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &check_update, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &hide, &check_update, &separator, &quit])?;
 
     // The monochrome template glyph disappears on light taskbars and, on Linux,
     // the status icon is not shown at all until a menu is attached.
@@ -124,6 +148,11 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => reveal_main(app),
+            "hide" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             "check-update" => {
                 reveal_main(app);
                 let _ = app.emit("gteam-check-update", ());
@@ -147,7 +176,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 }
             );
             if activate {
-                reveal_main(tray.app_handle());
+                edge_dock::toggle_main_visibility(tray.app_handle());
             }
         })
         .build(app)?;

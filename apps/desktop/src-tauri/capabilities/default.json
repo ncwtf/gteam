@@ -22,6 +22,9 @@
     "updater:default",
     "process:default",
     "window-state:default",
+    "global-shortcut:allow-is-registered",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
     "fs:default",
     {
       "identifier": "fs:allow-read-text-file",

@@ -1,7 +1,7 @@
 [package]
 name = "gteam"
 version = "0.2.9"
-description = "gteam (God Team): AI-first team context hub"
+description = "GTeam: AI-first team context hub"
 authors = ["Hunter (ncwtf)"]
 license = "Apache-2.0"
 edition = "2021"
@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["full"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 tauri-plugin-window-state = "2"
+tauri-plugin-global-shortcut = "2"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
