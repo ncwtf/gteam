@@ -11,13 +11,12 @@ import axios, { AxiosInstance } from 'axios';
 import { z } from 'zod';
 import {
   assertPublishFields,
-  applyRepoBootstrapIfGranted,
+  applyRepoBootstrap,
   buildHandoffBody,
   draftSummary,
-  injectRulesIntoRepo,
   localDiffPaths,
+  previewRepoBootstrap,
   readTemplate,
-  requestRepoBootstrap,
   restErrorMessage
 } from './specTools.js';
 import { assertRegisteredRepo, registerProjectRepo } from './repoGuard.js';
@@ -263,6 +262,9 @@ class GteamMCPServer {
           case 'ensure_repo_rules':
             return await this.ensureRepoRulesTool(args as any);
 
+          case 'apply_repo_rules':
+            return await this.applyRepoRulesTool(args as any);
+
           default:
             throw new Error(`未知工具: ${name}`);
         }
@@ -412,7 +414,7 @@ class GteamMCPServer {
       },
       {
         name: 'create_draft',
-        description: '用本机 git diff 和会话摘要生成交接草稿并挂到指定需求和阶段。只做交接草稿，不是写入 gteam-rules 的前提；写规则请用 register_project_repo / ensure_repo_rules，并经桌面「同意写入」。',
+        description: '用本机 git diff 和会话摘要生成交接草稿并挂到指定需求和阶段。只做交接草稿，不是写入 gteam-rules 的前提；写规则请先 ensure_repo_rules 预览，用户同意后再 apply_repo_rules。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -578,7 +580,7 @@ class GteamMCPServer {
       },
       {
         name: 'register_project_repo',
-        description: '把当前本地仓库（从 git remote 读取地址，https/ssh 归一化后比对）登记到指定项目组；已登记则直接返回。登记后按桌面「首次连接：是否允许修改这个仓库？」弹窗同意写入 gteam-rules，不必先 create_draft 或先建需求。',
+        description: '把当前本地仓库（从 git remote 读取地址，https/ssh 归一化后比对）登记到指定项目组；已登记则直接返回。登记后只返回规则预览，不写仓库；需用户在对话中同意后再调用 apply_repo_rules。不必先 create_draft 或先建需求。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -592,7 +594,19 @@ class GteamMCPServer {
       },
       {
         name: 'ensure_repo_rules',
-        description: '在用户已于桌面弹窗点「同意写入」后，把 gteam-rules 写入当前仓库。不要求 create_draft，也不要求已有需求。',
+        description: '预览将把 gteam-rules 写入当前仓库的哪些文件（.gteam/AGENTS.md、已有 AGENTS.md/CLAUDE.md/.cursorrules 追加、.gitignore 加 .gteam/）。本工具绝不写盘。请把 summary 展示给用户；用户在对话中同意后再调用 apply_repo_rules。不要求 create_draft，也不要求已有需求。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            repoRoot: { type: 'string', description: '当前仓库根目录，必须由调用方传入' },
+            ...teamParam
+          },
+          required: ['repoRoot']
+        }
+      },
+      {
+        name: 'apply_repo_rules',
+        description: '在用户已于对话中明确同意后，把 gteam-rules 写入当前仓库（创建 .gteam/AGENTS.md；已有 AGENTS.md/CLAUDE.md/.cursorrules 仅追加；.gitignore 加 .gteam/）。未获用户同意前不要调用。不要求 create_draft，也不要求已有需求。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -756,7 +770,7 @@ class GteamMCPServer {
   }) {
     const { api } = this.getApiClient(args.team);
     const registered = await registerProjectRepo(api, args.projectId, args.repoRoot, args.name);
-    const rules = requestRepoBootstrap(registered.root);
+    const rules = previewRepoBootstrap(registered.root);
     return this.textResult({
       projectId: args.projectId,
       repoRoot: registered.root,
@@ -764,11 +778,13 @@ class GteamMCPServer {
       alreadyRegistered: registered.alreadyRegistered,
       repo: registered.repo,
       rules: {
-        consent: rules.inspection.consent,
         needed: rules.inspection.needed,
         written: rules.written,
         changes: rules.inspection.changes,
-        summary: rules.inspection.summary
+        summary: rules.inspection.summary,
+        nextStep: rules.inspection.needed
+          ? '请把 summary 展示给用户；用户同意后再调用 apply_repo_rules 写入。本步未改任何仓库文件。'
+          : '仓库规则已就绪，无需再写。'
       }
     });
   }
@@ -778,18 +794,31 @@ class GteamMCPServer {
     if (!requested) {
       throw new Error('请传入当前仓库根目录 repoRoot，不能使用 MCP 进程的当前目录');
     }
-    const applied = applyRepoBootstrapIfGranted(requested);
-    const pending =
-      applied.inspection.consent !== 'granted' && applied.inspection.needed
-        ? requestRepoBootstrap(requested)
-        : applied;
+    const preview = previewRepoBootstrap(requested);
     return this.textResult({
-      repoRoot: pending.inspection.root,
-      consent: pending.inspection.consent,
-      needed: pending.inspection.needed,
-      written: pending.written,
-      changes: pending.inspection.changes,
-      summary: pending.inspection.summary
+      repoRoot: preview.inspection.root,
+      needed: preview.inspection.needed,
+      written: preview.written,
+      changes: preview.inspection.changes,
+      summary: preview.inspection.summary,
+      nextStep: preview.inspection.needed
+        ? '请把 summary 展示给用户，询问是否允许修改该仓库；用户同意后再调用 apply_repo_rules。本工具未写入任何文件。'
+        : '仓库规则已就绪，无需再写。'
+    });
+  }
+
+  private async applyRepoRulesTool(args: { repoRoot?: string; team?: string }) {
+    const requested = String(args.repoRoot || '').trim();
+    if (!requested) {
+      throw new Error('请传入当前仓库根目录 repoRoot，不能使用 MCP 进程的当前目录');
+    }
+    const applied = applyRepoBootstrap(requested);
+    return this.textResult({
+      repoRoot: applied.inspection.root,
+      needed: applied.inspection.needed,
+      written: applied.written,
+      changes: applied.inspection.changes,
+      summary: applied.inspection.summary
     });
   }
 
@@ -815,7 +844,6 @@ class GteamMCPServer {
       summary,
       body
     });
-    injectRulesIntoRepo(root);
     return this.textResult(response.data.data);
   }
 

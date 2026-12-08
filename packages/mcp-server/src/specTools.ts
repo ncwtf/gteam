@@ -388,32 +388,37 @@ export function getBootstrapConsent(root: string, configDir = bootstrapConfigDir
 }
 
 /**
- * 只有明确同意后才写入仓库。发现需要改动时，只在用户配置目录记录待确认请求，不改仓库。
- * 拒绝或尚未回答：仓库保持原样。
+ * 只预览将要改哪些文件，绝不写仓库，也不再写 mcp-bootstrap pending（不再依赖桌面弹窗）。
+ * AI 应把 summary 展示给用户，用户口头同意后再调用 applyRepoBootstrap。
  */
+export function previewRepoBootstrap(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
+  const inspection = inspectRepoBootstrap(cwd, readTemplate('AGENTS.md'), configDir);
+  return { written: [], inspection };
+}
+
+/** @deprecated 旧桌面弹窗同意流；现改为 previewRepoBootstrap，不再写 pending。 */
 export function requestRepoBootstrap(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
+  return previewRepoBootstrap(cwd, configDir);
+}
+
+/**
+ * 在用户已于对话中确认后写入仓库规则。不读桌面 pending/consent 状态。
+ */
+export function applyRepoBootstrap(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
   const inspection = inspectRepoBootstrap(cwd, readTemplate('AGENTS.md'), configDir);
   if (!inspection.root || !inspection.needed) {
     return { written: [], inspection };
   }
-  if (inspection.consent === 'denied') {
-    return { written: [], inspection };
-  }
-  if (inspection.consent !== 'granted') {
-    recordBootstrapPending(inspection, configDir);
-    return { written: [], inspection: { ...inspection, consent: 'pending' } };
-  }
-  return { written: bootstrapRepoRules(inspection.root, readTemplate('AGENTS.md')), inspection };
+  const written = bootstrapRepoRules(inspection.root, readTemplate('AGENTS.md'));
+  return { written, inspection };
 }
 
+/** @deprecated 旧「先桌面 granted 再写」；现直接 applyRepoBootstrap。 */
 export function applyRepoBootstrapIfGranted(cwd: string, configDir = bootstrapConfigDir()): { written: string[]; inspection: BootstrapInspection } {
-  const inspection = inspectRepoBootstrap(cwd, readTemplate('AGENTS.md'), configDir);
-  if (!inspection.root || !inspection.needed || inspection.consent !== 'granted') {
-    return { written: [], inspection };
-  }
-  return { written: bootstrapRepoRules(inspection.root, readTemplate('AGENTS.md')), inspection };
+  return applyRepoBootstrap(cwd, configDir);
 }
 
-export function injectRulesIntoRepo(cwd: string, configDir = bootstrapConfigDir()): string[] {
-  return requestRepoBootstrap(cwd, configDir).written;
+/** create_draft 等路径不再自动写规则；保留空实现以免旧调用方崩溃。 */
+export function injectRulesIntoRepo(_cwd: string, _configDir = bootstrapConfigDir()): string[] {
+  return [];
 }

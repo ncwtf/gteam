@@ -7,7 +7,7 @@
 首次接入：
 
 1. 用 `register_project_repo` 把当前仓库登记到项目组（从本地 git remote 读取，https/ssh 归一化后比对）。
-2. 桌面弹出「首次连接：是否允许修改这个仓库？」时点「同意写入」，再用 `ensure_repo_rules`（或登记时已同意则自动写入）把本段规则写入仓库。不必先 `create_draft`，也不必先建需求。
+2. 用 `ensure_repo_rules` 预览将改哪些文件，把摘要问用户是否允许；用户同意后再用 `apply_repo_rules` 写入本段规则。不必先 `create_draft`，也不必先建需求。
 
 开工时：
 

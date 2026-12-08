@@ -1,4 +1,5 @@
 /**
+ * 已废弃：规则写入改为 MCP ensure_repo_rules 预览 + 对话确认后 apply_repo_rules，桌面不再弹「同意写入」。保留文件以免旧引用崩，勿再接线。
  * 读取 MCP 首次连接写入仓库前的待确认请求。
  * 状态文件在用户目录 ~/.gteam/mcp-bootstrap.json（与 MCP sidecar 约定同一路径），
  * 不在项目仓库里。同意或拒绝也只写这个文件；真正改仓库要等 sidecar 在已同意后执行，

@@ -33,7 +33,7 @@
 | 正在查看 | 不做这个状态，也不做查看锁。会话中断不能把文件锁死 |
 | 正在编辑 | 只标在草稿上，表示内容还不准 |
 | 交接从哪来 | MCP 用 git diff 和会话摘要生成草稿。人只补「没验证什么」和「需要确认的点」 |
-| 规则从哪来 | MCP `register_project_repo` / `ensure_repo_rules`（或仍兼容的 `create_draft`）在用户于桌面弹窗点「同意写入」后，向仓库追加 `AGENTS.md` / `CLAUDE.md` / `.cursorrules` 标记段。不要求先建需求或先 create_draft。已有内容不覆盖，已有标记不重复写 |
+| 规则从哪来 | MCP `ensure_repo_rules` 只预览将改文件；用户在对话中同意后由 `apply_repo_rules` 写入（`register_project_repo` 登记后也只返回预览）。向仓库追加 `AGENTS.md` / `CLAUDE.md` / `.cursorrules` 标记段与 `.gteam/`。不要求先建需求或先 create_draft。已有内容不覆盖，已有标记不重复写 |
 | 消息 | 软件内置消息。发布文档时自动产生一条。用户单独订阅某些人或某个角色，只有订阅命中才提醒 |
 | 问答文件夹 | 不做。下游要做的事写在发布内容里，并变成下一阶段的待办 |
 
@@ -144,6 +144,8 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 | `list_my_todos` | 当前用户角色在该项目组中 `open` 的阶段待办 |
 | `get_my_role` | 查询当前账号在团队里保存的工作角色 |
 | `set_my_role` | 设置当前账号的工作角色并保存。不能用此工具给自己开管理员权限 |
+| `ensure_repo_rules` | 预览当前仓库需要写入的 gteam-rules 文件清单与摘要，不写盘；请把摘要问用户 |
+| `apply_repo_rules` | 用户对话同意后写入 `.gteam/AGENTS.md`、追加 AGENTS.md/CLAUDE.md/.cursorrules、更新 `.gitignore` |
 | `create_draft` | 用当前仓库的 git diff 和调用方给的会话摘要生成草稿，挂到指定需求和阶段 |
 | `publish` | 参数 `documentId`、`unverified`、`needsConfirmation`。两项都空则拒绝。成功后写消息并生成下一阶段待办 |
 | `list_messages` | 当前用户收到的提醒 |
@@ -225,7 +227,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - `GET /api/projects/:projectId/repos`
 - `POST /api/projects/:projectId/repos`（同 git URL 已登记则幂等返回已有记录；https/ssh 归一化后相同视为同一仓库）
 - `POST /api/projects/:projectId/repos/verify`
-- MCP：`register_project_repo` 读本地 `git remote` 后核对或登记；`ensure_repo_rules` 仅写规则。`create_draft` 只做交接草稿。
+- MCP：`register_project_repo` 读本地 `git remote` 后核对或登记；`ensure_repo_rules` 只预览规则改动；`apply_repo_rules` 在用户对话确认后写入。`create_draft` 只做交接草稿。
 - `GET /api/projects/:projectId/requirements`
 - `POST /api/projects/:projectId/requirements`
 - `GET /api/projects/:projectId/docs?scope=global|requirement&requirementId&stage`
@@ -288,7 +290,7 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 1. 项目组、Git 项目、需求阶段、文档版本、发布和默认阅读。
 2. 阶段待办。
 3. 订阅、消息、提醒和桌面通知。
-4. MCP：列文档、读文档、登记仓库、写入规则（经桌面同意）、生成交接草稿、发布。
+4. MCP：列文档、读文档、登记仓库、预览并经对话确认后写入规则、生成交接草稿、发布。
 5. 草稿超时作废，以及 Git 上报不再因为缺少需求 ID 而丢弃。
 
 完成时至少满足：产品阶段发布后，订阅了该产品用户的桌面收到一条提醒；UI 角色看到一条指向该版本的待办；UI 的默认阅读列表里没有产品的草稿。

@@ -1,3 +1,5 @@
+/** 已废弃：见 mcpBootstrapConsent.ts。App 已不再挂载本弹窗。
+ */
 import Modal from './Modal';
 import type { PendingBootstrap } from '../lib/mcpBootstrapConsent';
 
