@@ -15,6 +15,7 @@ import { mapDocument, mapProjectFolder } from '../serialize';
 import { normalizeDocumentMetadata } from '../testFeedback';
 import {
   normalizeMime,
+  resolveUploadMime,
   normalizeUploadFilename,
   saveUpload,
   uploadByteLimit,
@@ -628,8 +629,9 @@ async function completeShareUpload(req: any, res: any) {
     }
     const parent = await resolveShareParent(share, field(req.body, 'parentId', 'parent_id'));
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
-    const mime = normalizeMime(field(req.body, 'mimeType', 'mime_type', 'mime') || file.mimetype);
-    const fileName = normalizeUploadFilename(file.originalname, mime);
+    const provisionalMime = normalizeMime(field(req.body, 'mimeType', 'mime_type', 'mime') || file.mimetype);
+    const fileName = normalizeUploadFilename(file.originalname, provisionalMime);
+    const mime = resolveUploadMime(field(req.body, 'mimeType', 'mime_type', 'mime') || file.mimetype, fileName);
     const title = normalizeDocumentTitle(field(req.body, 'title') || fileName);
     if (!title.ok) return res.status(400).json({ success: false, error: title.error });
     if (await documentTitleTaken({ query }, parent.projectId, parent.parent, title.title)) {

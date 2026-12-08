@@ -28,8 +28,11 @@ function mockApi(handler: (call: Call) => unknown | Promise<unknown>) {
   };
 }
 
-test('search_docs 默认同时搜版本文档和图书馆文档', async () => {
+test('search_docs 默认同时搜版本文档和图书馆文档，并返回匹配文件夹', async () => {
   const { api, calls } = mockApi(async (call) => {
+    if (call.url.includes('/folders')) {
+      return { data: { data: [{ id: 'f1', name: '登录资料' }, { id: 'f2', name: '其他' }] } };
+    }
     if (call.url.includes('/api/projects/')) {
       return { data: { data: [{ id: 'v1', title: '版本登录' }] } };
     }
@@ -39,33 +42,47 @@ test('search_docs 默认同时搜版本文档和图书馆文档', async () => {
   assert.equal(result.source, 'all');
   assert.deepEqual((result as any).versioned, [{ id: 'v1', title: '版本登录' }]);
   assert.deepEqual((result as any).library, [{ id: 'l1', title: '图书馆登录', partition: 'shared' }]);
-  assert.equal(calls.length, 2);
-  assert.match(calls[0].url, /\/api\/projects\/p1\/docs\?.*q=%E7%99%BB%E5%BD%95/);
-  assert.match(calls[1].url, /\/api\/documents\?.*projectId=p1.*q=%E7%99%BB%E5%BD%95/);
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '登录资料' }]);
+  assert.equal(calls.length, 3);
+  assert.equal(calls.filter((c) => c.url.includes('/docs')).length, 1);
+  assert.equal(calls.filter((c) => c.url.includes('/api/documents?')).length, 1);
+  assert.equal(calls.filter((c) => c.url.includes('/folders')).length, 1);
 });
 
-test('search_docs 无关键词时列出可见材料', async () => {
+test('search_docs 无关键词时列出可见材料与全部文件夹', async () => {
   const { api, calls } = mockApi(async (call) => {
+    if (call.url.includes('/folders')) return { data: { data: [{ id: 'f1', name: '资料' }] } };
     if (call.url.includes('/api/projects/')) return { data: { data: [{ id: 'v1' }] } };
     return { data: { data: [{ id: 'l1', parentType: 'global' }] } };
   });
   const result = await searchDocs(api, { projectId: 'p1' });
   assert.equal(result.source, 'all');
   assert.equal(result.query, null);
-  assert.equal(calls.length, 2);
-  assert.match(calls[0].url, /scope=all/);
-  assert.doesNotMatch(calls[0].url, /[?&]q=/);
-  assert.match(calls[1].url, /projectId=p1/);
-  assert.doesNotMatch(calls[1].url, /[?&]q=/);
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '资料' }]);
+  assert.equal(calls.length, 3);
+  const docsCall = calls.find((c) => c.url.includes('/docs'));
+  const libraryCall = calls.find((c) => c.url.includes('/api/documents?'));
+  assert.ok(docsCall);
+  assert.ok(libraryCall);
+  assert.match(docsCall!.url, /scope=all/);
+  assert.doesNotMatch(docsCall!.url, /[?&]q=/);
+  assert.match(libraryCall!.url, /projectId=p1/);
+  assert.doesNotMatch(libraryCall!.url, /[?&]q=/);
 });
 
-test('search_docs 指定 partition 时只搜图书馆并带上分区', async () => {
-  const { api, calls } = mockApi(async () => ({ data: { data: [{ id: 'l1', partition: 'personal' }] } }));
+test('search_docs 指定 partition 时只搜图书馆并带上分区，仍返回文件夹', async () => {
+  const { api, calls } = mockApi(async (call) => {
+    if (call.url.includes('/folders')) return { data: { data: [{ id: 'f1', name: '笔记夹' }] } };
+    return { data: { data: [{ id: 'l1', partition: 'personal' }] } };
+  });
   const result = await searchDocs(api, { projectId: 'p1', query: '笔记', partition: 'personal' });
   assert.equal(result.source, 'library');
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].url, /partition=personal/);
-  assert.doesNotMatch(calls[0].url, /\/api\/projects\//);
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '笔记夹' }]);
+  assert.equal(calls.length, 2);
+  const libraryCall = calls.find((c) => c.url.includes('/api/documents?'));
+  assert.ok(libraryCall);
+  assert.match(libraryCall!.url, /partition=personal/);
+  assert.equal(calls.filter((c) => c.url.includes('/docs')).length, 0);
 });
 
 test('search_docs 非成员 403 原样抛出', async () => {

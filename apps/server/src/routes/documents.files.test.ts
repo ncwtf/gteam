@@ -343,6 +343,22 @@ async function interpret(sql: string, params: any[] = []) {
     return { rows: hit ? [{ stage: hit.parent_stage }] : [] };
   }
 
+  if (
+    text.includes("kind = 'file'")
+    && text.includes('FROM documents')
+    && text.includes('project_id = $1')
+    && text.includes('author_id IS NULL')
+    && !text.includes('SELECT DISTINCT')
+    && !text.includes('INSERT INTO')
+    && !text.includes('UPDATE')
+  ) {
+    const rows = db.documents.filter((doc) => (
+      doc.project_id === params[0]
+      && doc.author_id == null
+      && doc.kind === 'file'
+    ));
+    return { rows };
+  }
   if (text.includes('SELECT DISTINCT d.*')) {
     const userId = params[0];
     const member = db.members.find((row) => row.user_id === userId);
@@ -373,6 +389,7 @@ async function interpret(sql: string, params: any[] = []) {
       rows = rows.filter((doc) => (
         String(doc.title ?? '').toLowerCase().includes(needle)
         || String(doc.content ?? '').toLowerCase().includes(needle)
+        || String(doc.file_name ?? '').toLowerCase().includes(needle)
       ));
     }
     return { rows: rows.sort(byUpdated) };
@@ -974,6 +991,93 @@ describe('文件上传和下载', () => {
     expect(denied.status).toBe(403);
     expect(denied.body.error).toBe('不是该项目组成员');
     expect(existsSync(path.join(dataRoot, 'uploads'))).toBe(false);
+  });
+
+  it('关键词可命中图书馆文件正文与文件名', async () => {
+    const uploaded = await upload(
+      { projectId: PROJECT, partition: 'shared', parentType: 'global' },
+      {
+        name: '功能说明.md',
+        type: 'text/markdown',
+        bytes: Buffer.from('# 功能说明\n支持标签筛选与导出\n', 'utf8')
+      },
+      token
+    );
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body.data.kind).toBe('file');
+    expect(uploaded.body.data.content == null || uploaded.body.data.content === '').toBe(true);
+
+    const byBody = await call(
+      'GET',
+      `/api/documents?projectId=${PROJECT}&q=${encodeURIComponent('标签')}`,
+      undefined,
+      token
+    );
+    expect(byBody.status).toBe(200);
+    expect(byBody.body.data.map((row: { title: string }) => row.title)).toEqual(['功能说明.md']);
+
+    const byFileName = await call(
+      'GET',
+      `/api/documents?projectId=${PROJECT}&q=${encodeURIComponent('功能说明')}`,
+      undefined,
+      token
+    );
+    expect(byFileName.status).toBe(200);
+    expect(byFileName.body.data).toHaveLength(1);
+    expect(byFileName.body.data[0].fileName).toBe('功能说明.md');
+  });
+
+  it('上传 .md 时客户端 octet-stream 会落成 text/markdown', async () => {
+    const uploaded = await upload(
+      { projectId: PROJECT, partition: 'collaborative' },
+      {
+        name: '补看材料.md',
+        type: 'application/octet-stream',
+        bytes: Buffer.from('正文里有标签\n', 'utf8')
+      },
+      token
+    );
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body.data).toMatchObject({
+      fileName: '补看材料.md',
+      mimeType: 'text/markdown',
+      kind: 'file'
+    });
+  });
+
+  it('repair-mimes 把旧 octet-stream 的 md 校正为 text/markdown', async () => {
+    const uploaded = await upload(
+      {
+        projectId: PROJECT,
+        partition: 'shared',
+        mimeType: 'application/octet-stream',
+        filename: 'MCP使用问题.bin'
+      },
+      {
+        name: 'MCP使用问题.bin',
+        type: 'application/octet-stream',
+        bytes: Buffer.from('旧问题\n', 'utf8')
+      },
+      token
+    );
+    expect(uploaded.status).toBe(200);
+    // 模拟历史脏数据：文件名已是 .md，但 mime 仍是 octet-stream
+    const row = db.documents.find((doc) => doc.id === uploaded.body.data.id);
+    expect(row).toBeTruthy();
+    row!.file_name = 'MCP使用问题.md';
+    row!.title = 'MCP使用问题.md';
+    row!.mime_type = 'application/octet-stream';
+
+    const denied = await call('POST', '/api/documents/repair-mimes', { projectId: PROJECT }, outsiderToken);
+    expect(denied.status).toBe(403);
+
+    const repaired = await call('POST', '/api/documents/repair-mimes', { projectId: PROJECT }, token);
+    expect(repaired.status).toBe(200);
+    expect(repaired.body.data.repaired).toBeGreaterThanOrEqual(1);
+    expect(repaired.body.data.documents.some((doc: { id: string; mimeType: string }) => (
+      doc.id === uploaded.body.data.id && doc.mimeType === 'text/markdown'
+    ))).toBe(true);
+    expect(db.documents.find((doc) => doc.id === uploaded.body.data.id)?.mime_type).toBe('text/markdown');
   });
 
   it('成员可以把文件上传到嵌套文件夹，并用正确的类型下载', async () => {

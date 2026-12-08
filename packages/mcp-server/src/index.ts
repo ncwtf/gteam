@@ -29,6 +29,8 @@ import {
   listFoldersTool,
   moveFolder,
   moveFolderTool,
+  repairDocumentMimes as repairDocumentMimesRequest,
+  repairDocumentMimesTool,
   toolTextResult,
   uploadFile,
   uploadFileTool
@@ -245,6 +247,9 @@ class GteamMCPServer {
 
           case 'upload_file':
             return await this.uploadFile(args as any);
+
+          case 'repair_document_mimes':
+            return await this.repairDocumentMimes(args as any);
           
           case 'list_requirements':
             return await this.listRequirements(args as any);
@@ -528,6 +533,18 @@ class GteamMCPServer {
             ...teamParam
           },
           required: [...uploadFileTool.required]
+        }
+      },
+      {
+        name: repairDocumentMimesTool.name,
+        description: repairDocumentMimesTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...repairDocumentMimesTool.inputProperties,
+            ...teamParam
+          },
+          required: [...repairDocumentMimesTool.required]
         }
       },
       {
@@ -965,6 +982,11 @@ class GteamMCPServer {
   }) {
     const { api } = this.getApiClient(args.team);
     return toolTextResult(await uploadFile(api, args));
+  }
+
+  private async repairDocumentMimes(args: { projectId: string; team?: string }) {
+    const { api } = this.getApiClient(args.team);
+    return toolTextResult(await repairDocumentMimesRequest(api, args));
   }
 
   private async listRequirements(args: { projectId: string; team?: string }) {
