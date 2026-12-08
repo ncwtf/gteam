@@ -12,8 +12,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/gteam-mcp"],
+    "createUpdaterArtifacts": false,
+    "externalBin": [
+      "binaries/gteam-mcp"
+    ],
     "resources": [
       "binaries/gteam-mcp-x86_64-unknown-linux-gnu"
     ],
