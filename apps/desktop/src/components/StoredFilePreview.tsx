@@ -5,6 +5,8 @@ import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFil
 import { openPreviewWindow } from '../lib/previewWindow';
 import { sanitizeHtml } from '../lib/sanitizeHtml';
 import { canExtractInApp } from '../lib/archiveExtract';
+import { linkContextFromLibraryDoc } from '../lib/markdownLinkResolve';
+import { basenamePath } from '../lib/simpleMarkdown';
 import { canOpenPreviewWindow, isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
 import SimpleMarkdown from './SimpleMarkdown';
@@ -150,7 +152,9 @@ export function StoredFilePreview({
         mimeType: document.mimeType,
         size: typeof document.size === 'number' ? document.size : null,
         itemType: 'library',
-        text: kind === 'text' || kind === 'markdown' || kind === 'html' ? text : undefined
+        text: kind === 'text' || kind === 'markdown' || kind === 'html' ? text : undefined,
+        relativePath: basenamePath(document.fileName || document.title || '预览'),
+        linkContext: linkContextFromLibraryDoc(document)
       };
       const list = siblings && siblings.some((item) => item.id === document.id)
         ? siblings

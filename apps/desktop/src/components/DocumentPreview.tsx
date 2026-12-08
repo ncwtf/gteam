@@ -17,8 +17,12 @@ import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
 import {
+  linkContextFromLibraryDoc,
+  matchByMarkdownLink,
+  shouldResolveOutsideCurrentFolder
+} from '../lib/markdownLinkResolve';
+import {
   basenamePath,
-  findByResolvedPath,
   resolveMarkdownLinkPath
 } from '../lib/simpleMarkdown';
 import SimpleMarkdown from './SimpleMarkdown';
@@ -53,7 +57,7 @@ interface DocumentPreviewProps {
   /** 预览内点击其它 .md 链接时，切到同目录文件 */
   onOpenSiblingFile?: (file: FileItem) => void;
   /**
-   * 同目录列表匹配不到、且链接含目录段时调用（如 ../a.md、subdir/b.md）。
+   * 同目录列表匹配不到时调用（含 ../、子目录；多级 ../ 规范化后也可能无斜杠）。
    * 返回 true 表示已处理。
    */
   onResolveMarkdownPath?: (
@@ -108,12 +112,10 @@ function matchFolderMarkdownFile(
   linkPath: string,
   currentFilePath: string
 ): FileItem | null {
-  const resolved = resolveMarkdownLinkPath(currentFilePath, linkPath);
   const candidates = files
     .filter((item) => item.itemType !== 'folder')
     .map((item) => ({ item, path: fileRelativePath(item) }));
-  const hit = findByResolvedPath(candidates, resolved);
-  return hit?.item || null;
+  return matchByMarkdownLink(candidates, currentFilePath, linkPath);
 }
 
 async function openTextPreviewWindow(
@@ -123,7 +125,8 @@ async function openTextPreviewWindow(
   text: string,
   connection: TeamConnection,
   siblings: PreviewSibling[] = [],
-  initialHash?: string | null
+  initialHash?: string | null,
+  extra?: Pick<PreviewSibling, 'relativePath' | 'linkContext' | 'fileName' | 'itemType'>
 ) {
   const current: PreviewSibling = {
     id,
@@ -131,8 +134,10 @@ async function openTextPreviewWindow(
     kind,
     connectionId: connection.id,
     text,
-    fileName: title,
-    itemType: 'text'
+    fileName: extra?.fileName || title,
+    itemType: extra?.itemType || 'text',
+    relativePath: extra?.relativePath || basenamePath(extra?.fileName || title),
+    linkContext: extra?.linkContext
   };
   const list = siblings.some((item) => item.id === id)
     ? siblings
@@ -218,6 +223,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     const body = fileTextBody(data);
     // 已有内联正文（草稿/完成版/图书馆文本）直接开文本窗，并带上锚点
     if (body) {
+      const dataParent = next.data || {};
       void openTextPreviewWindow(
         next.id,
         next.name,
@@ -225,7 +231,13 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
         body,
         connection,
         previewSiblings,
-        hash
+        hash,
+        {
+          fileName: data.fileName || next.name,
+          itemType: next.itemType,
+          relativePath: fileRelativePath(next),
+          linkContext: linkContextFromLibraryDoc(dataParent)
+        }
       );
       return;
     }
@@ -245,7 +257,11 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
     };
 
     if (sibling?.documentId) {
-      openByDocumentId(sibling);
+      openByDocumentId({
+        ...sibling,
+        relativePath: sibling.relativePath || fileRelativePath(next),
+        linkContext: sibling.linkContext || linkContextFromLibraryDoc(data)
+      });
       return;
     }
 
@@ -265,15 +281,18 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
         fileName: data.fileName || next.name,
         mimeType: data.mimeType ?? null,
         size: typeof data.size === 'number' ? data.size : null,
-        itemType: 'library'
+        itemType: 'library',
+        relativePath: fileRelativePath(next),
+        linkContext: linkContextFromLibraryDoc(data)
       });
     }
   };
   const handleDocLink = (target: { path: string; hash: string | null }, opts?: { newWindow?: boolean }) => {
     const next = matchFolderMarkdownFile(folderFiles, target.path, currentFilePath);
     if (!next) {
-      const resolved = resolveMarkdownLinkPath(currentFilePath, target.path);
-      if (resolved.includes('/') && onResolveMarkdownPath) {
+      // 多级 ../ 规范化后可能不再含 /，仍需交给位置上溯（勿只靠 basename 同目录）
+      if (onResolveMarkdownPath && shouldResolveOutsideCurrentFolder(currentFilePath, target.path)) {
+        const resolved = resolveMarkdownLinkPath(basenamePath(currentFilePath), target.path);
         void onResolveMarkdownPath(resolved, target.hash, opts);
       }
       return;

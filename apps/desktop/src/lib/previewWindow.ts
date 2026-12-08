@@ -10,8 +10,20 @@ export type PreviewPayload = {
   fileName?: string | null;
   size?: number | null;
   itemType?: string;
+  /** 相对路径（可含目录段），供 MD 文档间链接精确匹配；勿只用 basename */
+  relativePath?: string | null;
   /** 打开时滚到的标题锚点（不含 #） */
   initialHash?: string | null;
+  /** 独立预览窗跨目录解析用的起点（文档所在 library 位置） */
+  linkContext?: {
+    projectId: string;
+    location:
+      | { type: 'project'; projectId: string }
+      | { type: 'global'; projectId: string }
+      | { type: 'requirement'; projectId: string; requirementId: string }
+      | { type: 'stage'; projectId: string; requirementId: string; stageName: string }
+      | { type: 'folder'; projectId: string; folderId: string };
+  } | null;
   siblings?: Array<{
     id: string;
     title: string;
@@ -23,6 +35,8 @@ export type PreviewPayload = {
     fileName?: string | null;
     size?: number | null;
     itemType?: string;
+    relativePath?: string | null;
+    linkContext?: PreviewPayload['linkContext'];
   }>;
 };
 

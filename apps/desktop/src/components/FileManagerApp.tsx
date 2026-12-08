@@ -67,6 +67,13 @@ import { ensureLibraryFolder, folderToParent } from '../lib/libraryFolders';
 import { canOpenPreviewWindow, isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import { openPreviewWindow } from '../lib/previewWindow';
 import { payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
+import {
+  docRelativePathInFolder,
+  libraryParentFromLocation,
+  linkContextFromLibraryDoc,
+  resolveLinkLocation,
+  type PreviewLinkLocation
+} from '../lib/markdownLinkResolve';
 import { basenamePath } from '../lib/simpleMarkdown';
 import ErrorBanner from './ErrorBanner';
 import ContextMenu from './ContextMenu';
@@ -129,20 +136,6 @@ type PendingMarkdownOpen = {
   hash: string | null;
 };
 
-function parseResolvedMdPath(resolved: string): { ups: number; dirs: string[]; fileName: string } | null {
-  const parts = String(resolved || '').replace(/\\/g, '/').split('/').filter((part) => part && part !== '.');
-  if (!parts.length) return null;
-  let ups = 0;
-  while (parts[0] === '..') {
-    ups += 1;
-    parts.shift();
-    if (!parts.length) return null;
-  }
-  const fileName = parts.pop();
-  if (!fileName) return null;
-  return { ups, dirs: parts, fileName };
-}
-
 function markdownFileNameOf(doc: Document): string {
   return basenamePath(String(doc.kind === 'file' ? (doc.fileName || doc.title || '') : (doc.title || doc.fileName || '')));
 }
@@ -193,81 +186,6 @@ function samePlace(a: Location | null, b: Location | null): boolean {
 }
 
 type ProjectLocation = Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>;
-
-function parentLocationOf(
-  location: ProjectLocation,
-  folders: ProjectFolder[],
-  requirements: Requirement[]
-): ProjectLocation | null {
-  if (location.type !== 'folder') return null;
-  const folder = location.folder;
-  if (folder.parentType === 'folder' && folder.parentId) {
-    const parent = folders.find((item) => item.id === folder.parentId);
-    if (!parent) return null;
-    return {
-      type: 'folder',
-      projectId: location.projectId,
-      projectName: location.projectName,
-      folder: parent
-    };
-  }
-  if (folder.parentType === 'global') {
-    return { type: 'global', projectId: location.projectId, projectName: location.projectName };
-  }
-  if (folder.parentType === 'project') {
-    return { type: 'project', projectId: location.projectId, projectName: location.projectName };
-  }
-  if (folder.parentType === 'requirement' && folder.parentId) {
-    const requirement = requirements.find((item) => item.id === folder.parentId);
-    if (!requirement) return null;
-    return {
-      type: 'requirement',
-      projectId: location.projectId,
-      projectName: location.projectName,
-      requirement
-    };
-  }
-  if (folder.parentType === 'stage' && folder.parentId) {
-    const requirement = requirements.find((item) => item.id === folder.parentId);
-    if (!requirement || !folder.stage) return null;
-    return {
-      type: 'stage',
-      projectId: location.projectId,
-      projectName: location.projectName,
-      requirement,
-      stageName: folder.stage
-    };
-  }
-  return null;
-}
-
-function childFolderLocationOf(
-  location: ProjectLocation,
-  folderName: string,
-  folders: ProjectFolder[]
-): ProjectLocation | null {
-  const parent = libraryParentOf(location);
-  if (!parent) return null;
-  const child = folders.find((folder) => {
-    if (folder.projectId !== location.projectId || folder.name !== folderName) return false;
-    if (parent.type === 'project') return folder.parentType === 'project' && !folder.parentId;
-    if (parent.type === 'global') return folder.parentType === 'global' && !folder.parentId;
-    if (parent.type === 'requirement') {
-      return folder.parentType === 'requirement' && folder.parentId === parent.requirementId && !folder.stage;
-    }
-    if (parent.type === 'stage') {
-      return folder.parentType === 'stage' && folder.parentId === parent.requirementId && folder.stage === parent.stage;
-    }
-    return folder.parentType === 'folder' && folder.parentId === parent.folderId;
-  });
-  if (!child) return null;
-  return {
-    type: 'folder',
-    projectId: location.projectId,
-    projectName: location.projectName,
-    folder: child
-  };
-}
 
 function canCreateTextDocument(location: Location | null): boolean {
   return !!location && (
@@ -1388,14 +1306,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
     if (libraryParentOf(location)) {
       libraryDocs.filter((doc) => documentInLocation(doc, location)).forEach((doc) => {
+        const fileName = doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title;
+        const folderId = location.type === 'folder' ? location.folder.id : (doc.parentType === 'folder' ? doc.parentId : null);
         files.push({
           id: `library-${doc.id}`,
-          name: doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title,
+          name: fileName,
           kind: isTaskListDocument(doc) ? TEST_FEEDBACK_LABEL : doc.kind === 'file' ? '文件' : '文档',
           modified: formatTime(doc.updatedAt),
           author: libraryAuthor(doc),
           data: doc,
-          itemType: 'library'
+          itemType: 'library',
+          relativePath: docRelativePathInFolder(folderId, fileName, allFolders)
         });
       });
     }
@@ -1423,7 +1344,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         connectionId: connection.id,
         text: body,
         fileName: title,
-        itemType: 'library'
+        itemType: 'library',
+        relativePath: basenamePath(title),
+        linkContext: linkContextFromLibraryDoc(doc)
       };
       await openPreviewWindow(sibling.id, {
         ...payloadFromSibling(sibling, [sibling]),
@@ -1449,7 +1372,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       fileName: doc.fileName,
       mimeType: doc.mimeType,
       size: typeof doc.size === 'number' ? doc.size : null,
-      itemType: 'library'
+      itemType: 'library',
+      relativePath: basenamePath(doc.fileName || doc.title || '预览'),
+      linkContext: linkContextFromLibraryDoc(doc)
     };
     await openPreviewWindow(sibling.id, {
       ...payloadFromSibling(sibling, [sibling]),
@@ -1457,27 +1382,73 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   };
 
+  const toLinkLocation = (location: ProjectLocation): PreviewLinkLocation | null => {
+    if (location.type === 'project') return { type: 'project', projectId: location.projectId };
+    if (location.type === 'global') return { type: 'global', projectId: location.projectId };
+    if (location.type === 'requirement') {
+      return { type: 'requirement', projectId: location.projectId, requirementId: location.requirement.id };
+    }
+    if (location.type === 'stage') {
+      return {
+        type: 'stage',
+        projectId: location.projectId,
+        requirementId: location.requirement.id,
+        stageName: location.stageName
+      };
+    }
+    if (location.type === 'folder') {
+      return { type: 'folder', projectId: location.projectId, folderId: location.folder.id };
+    }
+    return null;
+  };
+
+  const fromLinkLocation = (
+    anchor: PreviewLinkLocation,
+    folders: ProjectFolder[],
+    requirements: Requirement[]
+  ): ProjectLocation | null => {
+    const project = projects.find((item) => item.id === anchor.projectId);
+    const projectName = project?.name || (currentLocation && 'projectName' in currentLocation ? currentLocation.projectName : '');
+    if (anchor.type === 'project') return { type: 'project', projectId: anchor.projectId, projectName };
+    if (anchor.type === 'global') return { type: 'global', projectId: anchor.projectId, projectName };
+    if (anchor.type === 'requirement') {
+      const requirement = requirements.find((item) => item.id === anchor.requirementId)
+        || projectRequirements[anchor.projectId]?.find((item) => item.id === anchor.requirementId);
+      if (!requirement) return null;
+      return { type: 'requirement', projectId: anchor.projectId, projectName, requirement };
+    }
+    if (anchor.type === 'stage') {
+      const requirement = requirements.find((item) => item.id === anchor.requirementId)
+        || projectRequirements[anchor.projectId]?.find((item) => item.id === anchor.requirementId);
+      if (!requirement) return null;
+      return {
+        type: 'stage',
+        projectId: anchor.projectId,
+        projectName,
+        requirement,
+        stageName: anchor.stageName
+      };
+    }
+    const folder = folders.find((item) => item.id === anchor.folderId);
+    if (!folder) return null;
+    return { type: 'folder', projectId: anchor.projectId, projectName, folder };
+  };
+
   const resolveTargetLocation = (
-    resolvedPath: string
+    resolvedPath: string,
+    folders: ProjectFolder[] = allFolders
   ): { location: ProjectLocation; fileName: string } | null => {
     if (!currentLocation || currentLocation.type === 'messages' || currentLocation.type === 'issues' || currentLocation.type === 'settings') {
       return null;
     }
-    const parsed = parseResolvedMdPath(resolvedPath);
-    if (!parsed) return null;
+    const start = toLinkLocation(currentLocation);
+    if (!start) return null;
+    const hit = resolveLinkLocation(start, resolvedPath, folders);
+    if (!hit) return null;
     const requirements = projectRequirements[currentLocation.projectId] || [];
-    let loc: ProjectLocation = currentLocation;
-    for (let i = 0; i < parsed.ups; i += 1) {
-      const parent = parentLocationOf(loc, allFolders, requirements);
-      if (!parent) return null;
-      loc = parent;
-    }
-    for (const dir of parsed.dirs) {
-      const child = childFolderLocationOf(loc, dir, allFolders);
-      if (!child) return null;
-      loc = child;
-    }
-    return { location: loc, fileName: parsed.fileName };
+    const location = fromLinkLocation(hit.location, folders, requirements);
+    if (!location) return null;
+    return { location, fileName: hit.fileName };
   };
 
   const handleResolveMarkdownPath = async (
@@ -1485,7 +1456,26 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     hash: string | null,
     opts?: { newWindow?: boolean }
   ) => {
-    const target = resolveTargetLocation(resolvedPath);
+    let foldersForResolve = allFolders;
+    let target = resolveTargetLocation(resolvedPath, foldersForResolve);
+    // 多级 ../ 不依赖半截树：上溯失败时拉全量文件夹再解析一次
+    if (!target && currentLocation && 'projectId' in currentLocation) {
+      const projectId = currentLocation.projectId;
+      try {
+        const api = createApiClient(connection);
+        const folderRes = await api.get(`/api/projects/${projectId}/folders`);
+        if (folderRes.data?.success !== false) {
+          foldersForResolve = folderRes.data?.data || [];
+          setAllFolders((prev) => [
+            ...prev.filter((folder) => folder.projectId !== projectId),
+            ...foldersForResolve
+          ]);
+          target = resolveTargetLocation(resolvedPath, foldersForResolve);
+        }
+      } catch {
+        /* 保持原错误 */
+      }
+    }
     if (!target) {
       setError(`找不到文档：${resolvedPath}`);
       return false;
@@ -1495,7 +1485,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
     if (opts?.newWindow) {
       try {
-        const parent = libraryParentOf(location);
+        const parent = libraryParentOf(location) || libraryParentFromLocation(toLinkLocation(location)!);
         if (!parent) {
           setError(`找不到文档：${resolvedPath}`);
           return false;

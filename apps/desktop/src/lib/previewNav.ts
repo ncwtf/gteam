@@ -1,4 +1,6 @@
 import type { PreviewPayload } from './previewWindow';
+import { linkContextFromLibraryDoc } from './markdownLinkResolve';
+import { basenamePath } from './simpleMarkdown';
 import { canOpenPreviewWindow, storedPreviewKind } from './storedPreview';
 
 export const MIN_ZOOM = 0.25;
@@ -42,6 +44,7 @@ type FolderPreviewItem = {
   id?: string;
   itemType?: string;
   name?: string;
+  relativePath?: string;
   data?: {
     id?: string;
     title?: string;
@@ -49,6 +52,10 @@ type FolderPreviewItem = {
     mimeType?: string | null;
     size?: number | null;
     content?: string;
+    projectId?: string;
+    parentType?: string | null;
+    parentId?: string | null;
+    stage?: string | null;
     version?: { body?: string } | null;
     draft?: { body?: string } | null;
   };
@@ -59,6 +66,11 @@ function folderItemText(data: NonNullable<FolderPreviewItem['data']>): string | 
   if (typeof data.version?.body === 'string') return data.version.body;
   if (typeof data.draft?.body === 'string') return data.draft.body;
   return null;
+}
+
+function siblingRelativePath(item: FolderPreviewItem, data: NonNullable<FolderPreviewItem['data']>): string {
+  if (item.relativePath) return item.relativePath.replace(/\\/g, '/');
+  return basenamePath(String(data.fileName || data.title || item.name || ''));
 }
 
 export function previewSiblingsFromFolderItems(
@@ -78,6 +90,7 @@ export function previewSiblingsFromFolderItems(
         title: data.title
       });
       if (!canOpenPreviewWindow(kind)) continue;
+      const relativePath = siblingRelativePath(item, data);
       siblings.push({
         id: documentId,
         title: data.fileName || data.title || item.name || '预览',
@@ -87,7 +100,9 @@ export function previewSiblingsFromFolderItems(
         fileName: data.fileName,
         mimeType: data.mimeType,
         size: typeof data.size === 'number' ? data.size : null,
-        itemType: 'library'
+        itemType: 'library',
+        relativePath,
+        linkContext: linkContextFromLibraryDoc(data)
       });
       continue;
     }
@@ -99,6 +114,7 @@ export function previewSiblingsFromFolderItems(
       if (body == null) continue;
       const id = data.id || item.id;
       if (!id) continue;
+      const relativePath = siblingRelativePath(item, data);
       siblings.push({
         id,
         title,
@@ -106,7 +122,8 @@ export function previewSiblingsFromFolderItems(
         connectionId,
         text: body,
         fileName: data.fileName || title,
-        itemType: item.itemType
+        itemType: item.itemType,
+        relativePath
       });
     }
   }
