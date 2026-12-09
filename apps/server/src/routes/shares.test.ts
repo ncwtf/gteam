@@ -336,7 +336,14 @@ describe('通用分享 /api/shares', () => {
       { file_name: 'payload.xml', mime_type: 'application/xml' },
       { file_name: 'payload.xml', mime_type: 'text/xml' },
       { file_name: 'payload', mime_type: 'application/xml' },
-      { file_name: 'payload', mime_type: 'text/xml' }
+      { file_name: 'payload', mime_type: 'text/xml' },
+      // text/xsl：Chrome 会当 HTML 解析并执行脚本
+      { file_name: 'payload.xsl', mime_type: 'text/xsl' },
+      { file_name: 'payload', mime_type: 'text/xsl' },
+      { file_name: 'payload.txt', mime_type: 'text/xsl' },
+      // 扩展名 .xsl，MIME 不是 text/xsl
+      { file_name: 'payload.xsl', mime_type: 'application/octet-stream' },
+      { file_name: 'payload.xsl', mime_type: 'text/plain' }
     ]) {
       img.file_name = legacy.file_name;
       img.title = legacy.file_name;

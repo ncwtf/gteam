@@ -1219,6 +1219,38 @@ describe('文件上传和下载', () => {
       }
     });
 
+    it('以 text/xsl 落库（含文件名/标题不以 xsl 结尾）或以 .xsl 扩展名落库的文件，内容响应 attachment + sandbox', async () => {
+      const XSL = Buffer.from(
+        '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>',
+        'utf8'
+      );
+      for (const sample of [
+        { name: 'payload.xsl', type: 'text/xsl' },
+        // 仅 MIME 为 text/xsl，文件名/标题不以 xsl 结尾
+        { name: 'payload', type: 'text/xsl' },
+        { name: 'payload.txt', type: 'text/xsl' },
+        // 扩展名 .xsl，但 MIME 不是 text/xsl
+        { name: 'payload.xsl', type: 'application/octet-stream' },
+        { name: 'payload.xsl', type: 'text/plain' }
+      ]) {
+        const uploaded = await upload(
+          { projectId: PROJECT, partition: 'collaborative', mimeType: sample.type, filename: sample.name },
+          { name: sample.name, type: sample.type, bytes: XSL },
+          token
+        );
+        expect(uploaded.status).toBe(200);
+        // octet-stream 的 .xsl 不被校正成别的类型
+        expect(uploaded.body.data.mimeType).toBe(sample.type);
+        for (const query of ['', '?disposition=inline']) {
+          const response = await getContent(uploaded.body.data.id, query);
+          expectNotInlineExecutable(response);
+          // 不改 Content-Type
+          expect(response.headers['content-type']).toBe(sample.type);
+          expect(response.body.equals(XSL)).toBe(true);
+        }
+      }
+    });
+
     it('普通 .xml 数据文件和 xml MIME 不影响 md：octet-stream 的 .md 仍校正，md 内容响应仍 inline', async () => {
       const uploaded = await upload(
         { projectId: PROJECT, partition: 'collaborative' },

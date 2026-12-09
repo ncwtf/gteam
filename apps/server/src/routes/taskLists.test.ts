@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
 import { query } from '../db';
 import { setupRoutes } from './index';
 import { broadcastEvent } from '../websocket';
@@ -58,6 +61,9 @@ type DocRow = {
   title: string;
   content: string;
   kind: string | null;
+  file_name?: string;
+  mime_type?: string;
+  storage_path?: string;
   parent_type: string | null;
   author_id: string | null;
   owner_id: string;
@@ -731,4 +737,78 @@ describe('文档任务清单分享 /api/task-lists/:documentId/shares', () => {
     expect(renewed.body.data.url).toBeUndefined();
   });
 
+});
+
+describe('任务清单分享图片出口 /api/task-lists/shares/:token/documents/:documentId/content', () => {
+  const IMG = '88888888-8888-4888-8888-888888888888';
+  const previousDataDir = process.env.GTEAM_DATA_DIR;
+  let dataRoot = '';
+
+  beforeAll(() => {
+    dataRoot = mkdtempSync(path.join(tmpdir(), 'gteam-tasklist-share-'));
+    process.env.GTEAM_DATA_DIR = dataRoot;
+    mkdirSync(path.join(dataRoot, 'uploads'), { recursive: true });
+    writeFileSync(
+      path.join(dataRoot, 'uploads', 'payload'),
+      '<html><body><script>alert(1)</script></body></html>',
+      'utf8'
+    );
+  });
+
+  afterAll(() => {
+    if (previousDataDir === undefined) delete process.env.GTEAM_DATA_DIR;
+    else process.env.GTEAM_DATA_DIR = previousDataDir;
+    if (dataRoot) rmSync(dataRoot, { recursive: true, force: true });
+  });
+
+  const headersOf = async (url: string) => {
+    const res = await fetch(new URL(url, baseUrl));
+    await res.arrayBuffer();
+    return { status: res.status, headers: res.headers };
+  };
+
+  it('text/xsl 落库（含不以 xsl 结尾的文件名）和 .xsl 扩展名的引用文件，响应 attachment + sandbox；png 仍 inline', async () => {
+    const shared = documents.get(DOC_A)!;
+    shared.content = `![img](/api/documents/${IMG}/content)\n`;
+    documents.set(IMG, {
+      ...shared,
+      id: IMG,
+      title: 'shot.png',
+      content: '',
+      kind: 'file',
+      file_name: 'shot.png',
+      mime_type: 'image/png',
+      storage_path: 'uploads/payload'
+    });
+
+    const created = await call('POST', `/api/task-lists/${DOC_A}/shares`, {
+      auth: tokenA,
+      body: { expiresInSeconds: 3600 }
+    });
+    expect(created.status).toBe(200);
+    const shareToken = created.body.data.token;
+    const url = `/api/task-lists/shares/${shareToken}/documents/${IMG}/content`;
+
+    const png = await headersOf(url);
+    expect(png.status).toBe(200);
+    expect(png.headers.get('content-disposition')).toMatch(/^inline;/);
+    expect(png.headers.get('content-security-policy')).toBeNull();
+
+    const image = documents.get(IMG)!;
+    for (const legacy of [
+      { file_name: 'payload.xsl', mime_type: 'text/xsl' },
+      { file_name: 'payload', mime_type: 'text/xsl' },
+      { file_name: 'payload.txt', mime_type: 'text/xsl' },
+      { file_name: 'payload.xsl', mime_type: 'application/octet-stream' }
+    ]) {
+      image.file_name = legacy.file_name;
+      image.title = legacy.file_name;
+      image.mime_type = legacy.mime_type;
+      const res = await headersOf(url);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(res.headers.get('content-security-policy')).toBe('sandbox');
+      expect(res.headers.get('content-type')).toBe(legacy.mime_type);
+    }
+  });
 });
