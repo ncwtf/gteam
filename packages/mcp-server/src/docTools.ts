@@ -94,7 +94,15 @@ async function findFolderById(api: AxiosInstance, projectId: string, folderId: s
   return folders.find((item: { id?: string }) => item?.id === folderId) ?? null;
 }
 
-/** 按调用方 JWT 搜索：版本文档走项目组检索，图书馆文档走分区权限列表。query 可空，空则列出可见材料。 */
+async function listMatchingFolders(api: AxiosInstance, projectId: string, query: string) {
+  const response = await api.get(`/api/projects/${projectId}/folders`);
+  const folders = Array.isArray(response.data?.data) ? response.data.data : [];
+  if (!query) return folders;
+  const needle = query.toLowerCase();
+  return folders.filter((item: { name?: unknown }) => String(item?.name ?? '').toLowerCase().includes(needle));
+}
+
+/** 按调用方 JWT 搜索：版本文档走项目组检索，图书馆文档走分区权限列表（含文件正文）。query 可空，空则列出可见材料。文件夹名匹配结果放在 folders 字段。 */
 export async function searchDocs(api: AxiosInstance, args: SearchDocsArgs) {
   if (!args.projectId) throw new Error('缺少项目组 ID');
 
@@ -108,11 +116,15 @@ export async function searchDocs(api: AxiosInstance, args: SearchDocsArgs) {
   if (partition) libraryParams.set('partition', partition);
 
   if (partition) {
-    const library = await api.get(`/api/documents?${libraryParams}`);
+    const [library, folders] = await Promise.all([
+      api.get(`/api/documents?${libraryParams}`),
+      listMatchingFolders(api, args.projectId, query)
+    ]);
     return {
       source: 'library' as const,
       query: query || null,
-      documents: library.data?.data ?? []
+      documents: library.data?.data ?? [],
+      folders
     };
   }
 
@@ -120,15 +132,17 @@ export async function searchDocs(api: AxiosInstance, args: SearchDocsArgs) {
     ? `/api/projects/${args.projectId}/docs?${new URLSearchParams({ scope: 'all', q: query })}`
     : `/api/projects/${args.projectId}/docs?scope=all`;
 
-  const [versioned, library] = await Promise.all([
+  const [versioned, library, folders] = await Promise.all([
     api.get(versionedUrl),
-    api.get(`/api/documents?${libraryParams}`)
+    api.get(`/api/documents?${libraryParams}`),
+    listMatchingFolders(api, args.projectId, query)
   ]);
   return {
     source: 'all' as const,
     query: query || null,
     versioned: versioned.data?.data ?? [],
-    library: library.data?.data ?? []
+    library: library.data?.data ?? [],
+    folders
   };
 }
 
@@ -290,10 +304,13 @@ export async function writeDoc(api: AxiosInstance, args: WriteDocArgs) {
 export const searchDocsTool = {
   name: 'search_docs',
   description:
-    '按当前账号在团队/项目组中的权限搜索或列出文档。默认同时覆盖版本文档和图书馆文档（含全局/项目组可见材料）；指定 partition 时只查图书馆对应分区。query 可省略或为空，此时列出可见材料而不做关键词过滤。非成员会被服务端拒绝。',
+    '按当前账号在团队/项目组中的权限搜索或列出文档。默认同时覆盖版本文档和图书馆文档（含全局/项目组可见材料，以及图书馆文件正文/文件名）；指定 partition 时只查图书馆对应分区。同时返回 name 匹配的 folders。query 可省略或为空，此时列出可见材料与文件夹而不做关键词过滤。非成员会被服务端拒绝。',
   inputProperties: {
     projectId: { type: 'string', description: '项目组 ID' },
-    query: { type: 'string', description: '搜索关键词；省略或空字符串时列出可见文档（不仅限标题）' },
+    query: {
+      type: 'string',
+      description: '搜索关键词（标题/正文/图书馆文件名与文件正文、文件夹名）；省略或空字符串时列出可见文档与文件夹'
+    },
     partition: {
       type: 'string',
       enum: ['personal', 'shared', 'collaborative'],

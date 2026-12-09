@@ -18,6 +18,8 @@ import {
   parentPayload,
   uploadFile,
   uploadFileTool,
+  repairDocumentMimes,
+  repairDocumentMimesTool,
   uploadMode
 } from './fileTools.ts';
 
@@ -338,3 +340,21 @@ test('upload_file 对 .md 自动带 text/markdown', async () => {
   );
   assert.equal(calls.length, 1);
 });
+
+test('repair_document_mimes 调用 POST /api/documents/repair-mimes', async () => {
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const api = {
+    post: async (url: string, body?: unknown) => {
+      calls.push({ method: 'POST', url, body });
+      return { data: { success: true, data: { repaired: 1, documents: [{ id: 'd1', mimeType: 'text/markdown' }] } } };
+    }
+  } as any;
+  const result = await repairDocumentMimes(api, { projectId: 'project-1' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/documents/repair-mimes');
+  assert.deepEqual(calls[0].body, { projectId: 'project-1' });
+  assert.equal(result.data.repaired, 1);
+  assert.equal(repairDocumentMimesTool.name, 'repair_document_mimes');
+  assert.match(repairDocumentMimesTool.description, /text\/markdown|octet-stream/);
+});
+

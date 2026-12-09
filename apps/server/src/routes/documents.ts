@@ -13,13 +13,19 @@ import { resolveFolderParent } from '../folders';
 import { archiveSourceError, extractZipDocument } from '../extractArchive';
 import {
   UPLOAD_CHUNK_BYTES,
+  SEARCH_FILE_BYTE_LIMIT,
   contentDisposition,
   filenameFromPart,
+  guessMimeForLibraryFile,
+  isActiveContentLibraryFile,
+  isTextuallySearchableLibraryFile,
   normalizeMime,
   normalizeUploadFilename,
   openStoredRange,
   resolveByteRange,
+  resolveUploadMime,
   statStoredFile,
+  storedFileContainsQuery,
   removeStoredFiles,
   saveUpload,
   uploadByteLimit,
@@ -81,7 +87,7 @@ router.get('/:id/content', authenticateOrShareContent, async (req, res) => {
       if (!(await authorizeDocument(userId, row, 'read', res))) return;
     }
 
-    const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
+    let disposition: 'inline' | 'attachment' = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private');
     res.setHeader('Accept-Ranges', 'bytes');
@@ -90,6 +96,11 @@ router.get('/:id/content', authenticateOrShareContent, async (req, res) => {
       const stored = row.storage_path ? await statStoredFile(row.storage_path) : null;
       if (!stored) return res.status(404).json({ success: false, error: '文件内容不存在' });
       const filename = row.file_name || 'file';
+      if (isActiveContentLibraryFile(row)) {
+        // svg/html：即使 ?disposition=inline 也强制 attachment + sandbox，防止在 API 域当页面执行脚本。
+        disposition = 'attachment';
+        res.setHeader('Content-Security-Policy', 'sandbox');
+      }
       res.setHeader('Content-Type', normalizeMime(row.mime_type));
       res.setHeader('Content-Disposition', contentDisposition(filename, disposition));
       return sendByteBody(req, res, stored.size, (start, end) => {
@@ -139,6 +150,56 @@ router.post('/upload-sessions/:id/complete', (req, res) => {
 });
 router.delete('/upload-sessions/:id', (req, res) => {
   void deleteUploadSessionRoute(req, res);
+});
+
+/** 校正项目组内已入库、MIME 仍为 application/octet-stream 的文件（如 .md → text/markdown）。成员可调用。 */
+router.post('/repair-mimes', async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const projectId = field(req.body, 'projectId', 'project_id');
+    if (!projectId || !isUuid(String(projectId))) {
+      return res.status(400).json({ success: false, error: projectId ? '项目组 ID 无效' : '缺少必要字段' });
+    }
+    const access = await loadProjectAccess(userId, String(projectId));
+    if (!access.ok) return sendAccessError(res, access);
+
+    const listed = await query(
+      `SELECT * FROM documents
+       WHERE project_id = $1
+         AND author_id IS NULL
+         AND kind = 'file'`,
+      [access.access.projectId]
+    );
+
+    const repaired: ReturnType<typeof mapDocument>[] = [];
+    for (const row of listed.rows) {
+      const nextMime = guessMimeForLibraryFile(row);
+      if (!nextMime || nextMime === normalizeMime(row.mime_type)) continue;
+      const updated = await query(
+        `UPDATE documents
+         SET mime_type = $1, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2 AND author_id IS NULL
+         RETURNING *`,
+        [nextMime, row.id]
+      );
+      if (updated.rows[0]) {
+        const document = mapDocument(updated.rows[0]);
+        repaired.push(document);
+        await emitDocumentEvent(access.access.projectId, WSEventType.DocumentUpdated, document, userId);
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        repaired: repaired.length,
+        documents: repaired
+      }
+    });
+  } catch (error) {
+    console.error('校正文档 MIME 错误:', error);
+    res.status(500).json({ success: false, error: '校正文档 MIME 失败' });
+  }
 });
 
 function parentKeysPresent(body: any): boolean {
@@ -238,15 +299,40 @@ router.get('/', async (req, res) => {
       queryText += ` AND d.parent_id IS NOT DISTINCT FROM $${params.length - 1}`;
       queryText += ` AND d.parent_stage IS NOT DISTINCT FROM $${params.length}`;
     }
-    if (q) {
-      params.push(`%${q}%`);
-      queryText += ` AND (d.title ILIKE $${params.length} OR COALESCE(d.content, '') ILIKE $${params.length})`;
-    }
-
     queryText += ' ORDER BY d.updated_at DESC';
 
     const result = await query(queryText, params);
-    res.json({ success: true, data: result.rows.map(mapDocument) });
+    let rows = result.rows;
+
+    if (q) {
+      const needle = q.toLowerCase();
+      const matched: typeof rows = [];
+      const matchedIds = new Set<string>();
+
+      for (const row of rows) {
+        const title = String(row.title ?? '').toLowerCase();
+        const content = String(row.content ?? '').toLowerCase();
+        const fileName = String(row.file_name ?? '').toLowerCase();
+        if (title.includes(needle) || content.includes(needle) || fileName.includes(needle)) {
+          matched.push(row);
+          matchedIds.add(String(row.id));
+        }
+      }
+
+      // 图书馆 kind=file 的正文在 storage，不在 content 列；对文本类小文件再读盘匹配。
+      for (const row of rows) {
+        if (matchedIds.has(String(row.id))) continue;
+        if (!isTextuallySearchableLibraryFile(row)) continue;
+        if (await storedFileContainsQuery(row.storage_path, needle, SEARCH_FILE_BYTE_LIMIT)) {
+          matched.push(row);
+          matchedIds.add(String(row.id));
+        }
+      }
+
+      rows = matched;
+    }
+
+    res.json({ success: true, data: rows.map(mapDocument) });
   } catch (error) {
     console.error('获取文档列表错误:', error);
     res.status(500).json({ success: false, error: '获取文档列表失败' });
@@ -384,12 +470,13 @@ async function handleUpload(req: any, res: any) {
     if (!access.ok) return sendAccessError(res, access);
 
     const explicitMime = field(req.body, 'mimeType', 'mime_type', 'mime');
-    const mime = normalizeMime(explicitMime || file.mimetype);
     const explicitName = field(req.body, 'filename', 'fileName', 'file_name');
     const original = typeof explicitName === 'string' && explicitName.trim()
       ? explicitName
       : filenameFromPart(file.originalname);
-    const fileName = normalizeUploadFilename(original, mime);
+    const provisionalMime = normalizeMime(explicitMime || file.mimetype);
+    const fileName = normalizeUploadFilename(original, provisionalMime);
+    const mime = resolveUploadMime(explicitMime || file.mimetype, fileName);
     const titleRaw = field(req.body, 'title');
     const titleSource = typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw : fileName;
     const normalized = normalizeDocumentTitle(titleSource);
@@ -756,8 +843,10 @@ async function createUploadSessionRoute(req: any, res: any) {
     const size = parseTotalSize(field(req.body, 'size'));
     if (!size.ok) return res.status(size.status).json({ success: false, error: size.error });
 
-    const mime = normalizeMime(field(req.body, 'mimeType', 'mime_type', 'mime'));
-    const fileName = normalizeUploadFilename(field(req.body, 'fileName', 'filename', 'file_name'), mime);
+    const rawMime = field(req.body, 'mimeType', 'mime_type', 'mime');
+    const provisionalMime = normalizeMime(rawMime);
+    const fileName = normalizeUploadFilename(field(req.body, 'fileName', 'filename', 'file_name'), provisionalMime);
+    const mime = resolveUploadMime(rawMime, fileName);
     const titleRaw = field(req.body, 'title');
     const titleSource = typeof titleRaw === 'string' && titleRaw.trim() ? titleRaw : fileName;
     const normalized = normalizeDocumentTitle(titleSource);

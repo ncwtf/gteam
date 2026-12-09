@@ -429,3 +429,24 @@ function stringifyMetadata(metadata: unknown): string {
 function hasText(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
+
+export type RepairDocumentMimesArgs = {
+  projectId: string;
+};
+
+export const repairDocumentMimesTool = {
+  name: 'repair_document_mimes',
+  description:
+    '校正项目组图书馆中已入库、MIME 仍为 application/octet-stream 的文件：按扩展名把 .md/.markdown 等改成正确类型（如 text/markdown）。调用 POST /api/documents/repair-mimes。成员可执行；不改文件字节。',
+  inputProperties: {
+    projectId: { type: 'string', description: '项目组 ID' }
+  },
+  required: ['projectId'] as string[]
+};
+
+export async function repairDocumentMimes(api: AxiosInstance, args: RepairDocumentMimesArgs) {
+  if (!hasText(args.projectId)) throw new Error('缺少必要字段');
+  const response = await api.post('/api/documents/repair-mimes', { projectId: args.projectId });
+  return response.data;
+}
+

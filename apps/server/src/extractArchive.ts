@@ -4,7 +4,7 @@ import { query } from './db';
 import { documentTitleTaken, normalizeDocumentTitle } from './documents';
 import {
   isZipArchive,
-  mimeFromFilename,
+  resolveUploadMime,
   normalizeUploadFilename,
   readStoredFile,
   removeStoredFiles,
@@ -215,7 +215,8 @@ export async function extractZipDocument(options: {
         continue;
       }
       const fileNameRaw = entry.segments[entry.segments.length - 1];
-      const mime = mimeFromFilename(fileNameRaw);
+      // 与上传一致：解压出的 svg 不落成 image/svg+xml（octet-stream 保留为通用二进制）。
+      const mime = resolveUploadMime('application/octet-stream', fileNameRaw);
       const fileName = normalizeUploadFilename(fileNameRaw, mime);
       const title = normalizeDocumentTitle(fileName);
       if (!title.ok) {

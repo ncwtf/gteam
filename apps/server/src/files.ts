@@ -110,6 +110,7 @@ const EXT_MIME = Object.fromEntries(Object.entries(MIME_EXT).map(([mime, ext]) =
 EXT_MIME.jpg = 'image/jpeg';
 EXT_MIME.svg = 'image/svg+xml';
 EXT_MIME.md = 'text/markdown';
+EXT_MIME.markdown = 'text/markdown';
 EXT_MIME.csv = 'text/csv';
 EXT_MIME.json = 'application/json';
 EXT_MIME.txt = 'text/plain';
@@ -127,6 +128,116 @@ export function mimeFromFilename(name: string): string {
   const ext = base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
   return EXT_MIME[ext] || 'application/octet-stream';
 }
+
+/** 图书馆文件正文搜索体积上限（2 MiB）。超过的不读盘搜。 */
+export const SEARCH_FILE_BYTE_LIMIT = 2 * 1024 * 1024;
+
+const SEARCHABLE_TEXT_EXT =
+  /\.(md|markdown|txt|json|csv|xml|yml|yaml|ts|tsx|js|jsx|py|go|rs|java|c|h|cpp|cs|html|css|scss|sql|sh|toml|ini|log)$/i;
+
+export function isGenericBinaryMime(mime: unknown): boolean {
+  const normalized = normalizeMime(mime);
+  return normalized === 'application/octet-stream';
+}
+
+function filenameExtension(name: unknown): string {
+  const base = typeof name === 'string' ? name.replace(/^.*[\\/]/, '') : '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return '';
+  return base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+}
+
+/**
+ * 浏览器会当页面打开、可执行脚本的类型（svg / html / htm / xhtml）。
+ * SVG 以 application/xml / text/xml 提供时，浏览器同样会当 SVG 文档渲染并执行脚本。
+ * text/xsl（及 .xsl）在 Chrome 里会被当 HTML 解析，里面的 script 会执行。
+ */
+const ACTIVE_CONTENT_EXTENSIONS = new Set(['svg', 'html', 'htm', 'xhtml', 'xht', 'xml', 'xsl']);
+const ACTIVE_CONTENT_MIMES = new Set([
+  'image/svg+xml',
+  'image/svg',
+  'text/html',
+  'application/xhtml+xml',
+  'application/xml',
+  'text/xml',
+  'text/xsl'
+]);
+
+/**
+ * 纠正 octet-stream 时得到的推断类型若是 svg/html，就不要落库：
+ * 这类类型会让浏览器把内容当页面内联执行。保持 octet-stream。
+ */
+function isActiveContentMime(mime: string): boolean {
+  return ACTIVE_CONTENT_MIMES.has(normalizeMime(mime));
+}
+
+/**
+ * 图书馆文件是否属于 svg/html/htm/xhtml/xml/xsl：按已存 MIME 或 file_name/title 扩展名判断。
+ * 内容响应据此强制 attachment + CSP sandbox。
+ */
+export function isActiveContentLibraryFile(row: {
+  file_name?: unknown;
+  fileName?: unknown;
+  title?: unknown;
+  mime_type?: unknown;
+  mimeType?: unknown;
+}): boolean {
+  if (isActiveContentMime(normalizeMime(row.mime_type ?? row.mimeType))) return true;
+  for (const candidate of [row.file_name ?? row.fileName, row.title]) {
+    if (ACTIVE_CONTENT_EXTENSIONS.has(filenameExtension(candidate))) return true;
+  }
+  return false;
+}
+
+/**
+ * 上传落库 MIME：客户端若只给 application/octet-stream，按文件名扩展名纠正。
+ * 已有具体 MIME（含 image/*）则保留。推断为 svg/html 时不纠正（见 isActiveContentLibraryFile）。
+ */
+export function resolveUploadMime(raw: unknown, fileName: string): string {
+  const normalized = normalizeMime(raw);
+  if (!isGenericBinaryMime(normalized)) return normalized;
+  const guessed = mimeFromFilename(fileName);
+  if (isGenericBinaryMime(guessed) || isActiveContentMime(guessed)) return normalized;
+  return guessed;
+}
+
+/** 旧库校正：仅当当前 MIME 是 octet-stream 时，按 file_name/title 扩展名推断。 */
+export function guessMimeForLibraryFile(row: {
+  file_name?: unknown;
+  fileName?: unknown;
+  title?: unknown;
+  mime_type?: unknown;
+  mimeType?: unknown;
+}): string | null {
+  if (!isGenericBinaryMime(row.mime_type ?? row.mimeType)) return null;
+  for (const candidate of [row.file_name ?? row.fileName, row.title]) {
+    const guessed = mimeFromFilename(String(candidate ?? ''));
+    // svg/html 不校正，避免旧库文件变成可内联执行的类型。
+    if (!isGenericBinaryMime(guessed) && !isActiveContentMime(guessed)) return guessed;
+  }
+  return null;
+}
+
+export function isTextuallySearchableLibraryFile(row: {
+  kind?: unknown;
+  mime_type?: unknown;
+  mimeType?: unknown;
+  file_name?: unknown;
+  fileName?: unknown;
+  title?: unknown;
+  file_size?: unknown;
+  fileSize?: unknown;
+}): boolean {
+  if ((row.kind ?? 'text') !== 'file') return false;
+  const size = Number(row.file_size ?? row.fileSize ?? 0);
+  if (!Number.isFinite(size) || size < 0 || size > SEARCH_FILE_BYTE_LIMIT) return false;
+  const mime = normalizeMime(row.mime_type ?? row.mimeType);
+  if (mime.startsWith('text/')) return true;
+  if (mime === 'application/json' || mime === 'application/xml' || mime === 'application/javascript') return true;
+  const name = String(row.file_name ?? row.fileName ?? row.title ?? '');
+  return SEARCHABLE_TEXT_EXT.test(name);
+}
+
 
 export function isZipArchive(fileName: unknown, mimeType: unknown): boolean {
   const mime = normalizeMime(mimeType);
@@ -258,6 +369,20 @@ export async function readStoredFile(relative: string): Promise<Buffer | null> {
     if (error?.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+export async function storedFileContainsQuery(
+  storagePath: string | null | undefined,
+  needle: string,
+  maxBytes = SEARCH_FILE_BYTE_LIMIT
+): Promise<boolean> {
+  const q = String(needle ?? '').trim().toLowerCase();
+  if (!storagePath || !q) return false;
+  const info = await statStoredFile(storagePath);
+  if (!info || info.size > maxBytes) return false;
+  const bytes = await readStoredFile(storagePath);
+  if (!bytes) return false;
+  return bytes.toString('utf8').toLowerCase().includes(q);
 }
 
 export async function statStoredFile(relative: string): Promise<{ size: number; absolute: string } | null> {

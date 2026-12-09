@@ -301,6 +301,66 @@ describe('通用分享 /api/shares', () => {
     expect(viaQuery.status).toBe(200);
   });
 
+  it('分享内容响应：svg/html 文件强制 attachment + CSP sandbox，png 仍 inline', async () => {
+    const created = await call('POST', '/api/shares', {
+      auth: token,
+      body: { targetType: 'document', targetId: DOC, permission: 'read', expiresInSeconds: 3600 }
+    });
+    expect(created.status).toBe(200);
+    const shareToken = created.body.data.token;
+    const img = documents.get(IMG)!;
+
+    const headersOf = async (url: string) => {
+      const app = express();
+      app.use(express.json());
+      setupRoutes(app);
+      const server = http.createServer(app);
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      const addr = server.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${addr.port}${url}`);
+      await res.arrayBuffer();
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      return { status: res.status, headers: res.headers };
+    };
+
+    const png = await headersOf(`/api/shares/${shareToken}/documents/${IMG}/content`);
+    expect(png.status).toBe(200);
+    expect(png.headers.get('content-disposition')).toMatch(/^inline;/);
+    expect(png.headers.get('content-security-policy')).toBeNull();
+
+    for (const legacy of [
+      { file_name: 'evil.svg', mime_type: 'image/svg+xml' },
+      { file_name: 'evil.svg', mime_type: 'application/octet-stream' },
+      { file_name: 'evil.html', mime_type: 'text/html' },
+      // SVG 以 xml MIME 落库，文件名/标题都不以 svg 结尾
+      { file_name: 'payload.xml', mime_type: 'application/xml' },
+      { file_name: 'payload.xml', mime_type: 'text/xml' },
+      { file_name: 'payload', mime_type: 'application/xml' },
+      { file_name: 'payload', mime_type: 'text/xml' },
+      // text/xsl：Chrome 会当 HTML 解析并执行脚本
+      { file_name: 'payload.xsl', mime_type: 'text/xsl' },
+      { file_name: 'payload', mime_type: 'text/xsl' },
+      { file_name: 'payload.txt', mime_type: 'text/xsl' },
+      // 扩展名 .xsl，MIME 不是 text/xsl
+      { file_name: 'payload.xsl', mime_type: 'application/octet-stream' },
+      { file_name: 'payload.xsl', mime_type: 'text/plain' }
+    ]) {
+      img.file_name = legacy.file_name;
+      img.title = legacy.file_name;
+      img.mime_type = legacy.mime_type;
+      for (const url of [
+        `/api/shares/${shareToken}/documents/${IMG}/content`,
+        `/api/documents/${IMG}/content?shareToken=${encodeURIComponent(shareToken)}&disposition=inline`
+      ]) {
+        const res = await headersOf(url);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-disposition')).toMatch(/^attachment;/);
+        expect(res.headers.get('content-security-policy')).toBe('sandbox');
+        expect(res.headers.get('content-type')).toBe(legacy.mime_type);
+      }
+    }
+  });
+
   it('write 分享可以更新正文 metadata', async () => {
     const created = await call('POST', '/api/shares', {
       auth: token,

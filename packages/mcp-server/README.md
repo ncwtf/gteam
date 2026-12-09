@@ -75,7 +75,7 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`get_project_context`** - 获取项目完整上下文
   - 参数: `projectId`, `team?`
   
-- **`search_docs`** - 按当前账号权限搜索或列出文档（版本文档 + 图书馆；可按 partition 限定；`query` 可空）
+- **`search_docs`** - 按当前账号权限搜索或列出文档（版本文档 + 图书馆标题/正文/文件名与文件正文；可按 partition 限定；`query` 可空；同时返回 name 匹配的 `folders`）
   - 参数: `projectId`, `query?`, `partition?`, `team?`
   
 - **`read_doc`** - 读取文档（先版本后图书馆；图书馆空 content 时尽量拉 `/content`；仍无正文返回 warning/hint，不静默只回元数据；文件夹 ID 会明确报错）
@@ -103,6 +103,10 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`upload_file`** - 把本地文件上传到项目组指定目录；**MIME 归属本工具**：未传 `mimeType` 时 `.md`/`.markdown` → `text/markdown`（避免 `application/octet-stream`）
   - 参数: `projectId`, `filePath`, `parentType?`, `parentId?`, `stage?`, `title?`, `fileName?`, `mimeType?`, `partition?`, `metadata?`, `team?`
   - 不超过 100MB 走现有 `POST /api/documents/upload`；大于 100MB 且不超过 1GB 走现有分片上传会话（5MB 一片，最后一片可以更短）
+
+- **`repair_document_mimes`** - 校正图书馆已入库、仍为 `application/octet-stream` 的文件 MIME（按扩展名，如 `.md` → `text/markdown`）
+  - 参数: `projectId`, `team?`
+  - 调用 `POST /api/documents/repair-mimes`
 
 ### 需求管理
 
