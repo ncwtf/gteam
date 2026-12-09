@@ -140,15 +140,58 @@ export function isGenericBinaryMime(mime: unknown): boolean {
   return normalized === 'application/octet-stream';
 }
 
+function filenameExtension(name: unknown): string {
+  const base = typeof name === 'string' ? name.replace(/^.*[\\/]/, '') : '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return '';
+  return base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+}
+
+/** 浏览器会当页面打开、可执行脚本的类型（svg / html / htm / xhtml）。 */
+const ACTIVE_CONTENT_EXTENSIONS = new Set(['svg', 'html', 'htm', 'xhtml']);
+const ACTIVE_CONTENT_MIMES = new Set([
+  'image/svg+xml',
+  'image/svg',
+  'text/html',
+  'application/xhtml+xml'
+]);
+
+/**
+ * 纠正 octet-stream 时得到的推断类型若是 svg/html，就不要落库：
+ * 这类类型会让浏览器把内容当页面内联执行。保持 octet-stream。
+ */
+function isActiveContentMime(mime: string): boolean {
+  return ACTIVE_CONTENT_MIMES.has(normalizeMime(mime));
+}
+
+/**
+ * 图书馆文件是否属于 svg/html/htm/xhtml：按已存 MIME 或 file_name/title 扩展名判断。
+ * 内容响应据此强制 attachment + CSP sandbox。
+ */
+export function isActiveContentLibraryFile(row: {
+  file_name?: unknown;
+  fileName?: unknown;
+  title?: unknown;
+  mime_type?: unknown;
+  mimeType?: unknown;
+}): boolean {
+  if (isActiveContentMime(normalizeMime(row.mime_type ?? row.mimeType))) return true;
+  for (const candidate of [row.file_name ?? row.fileName, row.title]) {
+    if (ACTIVE_CONTENT_EXTENSIONS.has(filenameExtension(candidate))) return true;
+  }
+  return false;
+}
+
 /**
  * 上传落库 MIME：客户端若只给 application/octet-stream，按文件名扩展名纠正。
- * 已有具体 MIME（含 image/*）则保留。
+ * 已有具体 MIME（含 image/*）则保留。推断为 svg/html 时不纠正（见 isActiveContentLibraryFile）。
  */
 export function resolveUploadMime(raw: unknown, fileName: string): string {
   const normalized = normalizeMime(raw);
   if (!isGenericBinaryMime(normalized)) return normalized;
   const guessed = mimeFromFilename(fileName);
-  return isGenericBinaryMime(guessed) ? normalized : guessed;
+  if (isGenericBinaryMime(guessed) || isActiveContentMime(guessed)) return normalized;
+  return guessed;
 }
 
 /** 旧库校正：仅当当前 MIME 是 octet-stream 时，按 file_name/title 扩展名推断。 */
@@ -162,7 +205,8 @@ export function guessMimeForLibraryFile(row: {
   if (!isGenericBinaryMime(row.mime_type ?? row.mimeType)) return null;
   for (const candidate of [row.file_name ?? row.fileName, row.title]) {
     const guessed = mimeFromFilename(String(candidate ?? ''));
-    if (!isGenericBinaryMime(guessed)) return guessed;
+    // svg/html 不校正，避免旧库文件变成可内联执行的类型。
+    if (!isGenericBinaryMime(guessed) && !isActiveContentMime(guessed)) return guessed;
   }
   return null;
 }

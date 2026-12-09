@@ -1080,6 +1080,135 @@ describe('文件上传和下载', () => {
     expect(db.documents.find((doc) => doc.id === uploaded.body.data.id)?.mime_type).toBe('text/markdown');
   });
 
+  describe('svg/html 不能在浏览器里当页面内联执行', () => {
+    const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8');
+    const HTML = Buffer.from('<html><body><script>alert(1)</script></body></html>', 'utf8');
+    const ACTIVE_MIMES = ['image/svg+xml', 'text/html', 'application/xhtml+xml'];
+
+    function expectNotInlineExecutable(response: { status: number; headers: http.IncomingHttpHeaders }) {
+      expect(response.status).toBe(200);
+      expect(String(response.headers['content-disposition'])).toMatch(/^attachment;/);
+      expect(response.headers['content-security-policy']).toBe('sandbox');
+    }
+
+    async function getContent(id: string, query = '') {
+      return rawCall('GET', `/api/documents/${id}/content${query}`, undefined, {
+        Authorization: `Bearer ${token}`
+      });
+    }
+
+    for (const sample of [
+      { name: '图标.svg', bytes: SVG },
+      { name: '页面.html', bytes: HTML },
+      { name: '页面.htm', bytes: HTML },
+      { name: '页面.xhtml', bytes: HTML }
+    ]) {
+      it(`上传客户端 octet-stream 的 ${sample.name} 仍存 octet-stream，内容响应强制 attachment + sandbox`, async () => {
+        const uploaded = await upload(
+          { projectId: PROJECT, partition: 'collaborative' },
+          { name: sample.name, type: 'application/octet-stream', bytes: sample.bytes },
+          token
+        );
+        expect(uploaded.status).toBe(200);
+        expect(uploaded.body.data.mimeType).toBe('application/octet-stream');
+        expect(ACTIVE_MIMES).not.toContain(db.documents.find((doc) => doc.id === uploaded.body.data.id)?.mime_type);
+
+        expectNotInlineExecutable(await getContent(uploaded.body.data.id));
+        expectNotInlineExecutable(await getContent(uploaded.body.data.id, '?disposition=inline'));
+      });
+    }
+
+    it('显式传 image/svg+xml / text/html（如 MCP）落库仍是该类型，但内容响应强制 attachment + sandbox', async () => {
+      for (const sample of [
+        { name: '显式.svg', type: 'image/svg+xml', bytes: SVG },
+        { name: '显式.html', type: 'text/html', bytes: HTML }
+      ]) {
+        const uploaded = await upload(
+          { projectId: PROJECT, partition: 'collaborative', mimeType: sample.type },
+          { name: sample.name, type: sample.type, bytes: sample.bytes },
+          token
+        );
+        expect(uploaded.status).toBe(200);
+        expect(uploaded.body.data.mimeType).toBe(sample.type);
+        const response = await getContent(uploaded.body.data.id, '?disposition=inline');
+        expectNotInlineExecutable(response);
+        // 不改 Content-Type，桌面端 blob 预览仍能识别类型
+        expect(response.headers['content-type']).toBe(sample.type);
+        expect(response.body.equals(sample.bytes)).toBe(true);
+      }
+    });
+
+    it('repair-mimes 不把旧 octet-stream 的 svg/html 校正成可内联类型，md 仍校正', async () => {
+      const ids: Record<string, string> = {};
+      for (const name of ['旧图标.bin', '旧页面.bin', '旧说明.bin']) {
+        const uploaded = await upload(
+          { projectId: PROJECT, partition: 'collaborative', mimeType: 'application/octet-stream', filename: name },
+          { name, type: 'application/octet-stream', bytes: Buffer.from('x', 'utf8') },
+          token
+        );
+        expect(uploaded.status).toBe(200);
+        ids[name] = uploaded.body.data.id;
+      }
+      const setLegacy = (id: string, fileName: string) => {
+        const row = db.documents.find((doc) => doc.id === id)!;
+        row.file_name = fileName;
+        row.title = fileName;
+        row.mime_type = 'application/octet-stream';
+      };
+      setLegacy(ids['旧图标.bin'], '旧图标.svg');
+      setLegacy(ids['旧页面.bin'], '旧页面.html');
+      setLegacy(ids['旧说明.bin'], '旧说明.md');
+
+      const repaired = await call('POST', '/api/documents/repair-mimes', { projectId: PROJECT }, token);
+      expect(repaired.status).toBe(200);
+      const mimeOf = (id: string) => db.documents.find((doc) => doc.id === id)?.mime_type;
+      expect(mimeOf(ids['旧图标.bin'])).toBe('application/octet-stream');
+      expect(mimeOf(ids['旧页面.bin'])).toBe('application/octet-stream');
+      expect(mimeOf(ids['旧说明.bin'])).toBe('text/markdown');
+      expect(repaired.body.data.documents.map((doc: { id: string }) => doc.id)).not.toContain(ids['旧图标.bin']);
+      expect(repaired.body.data.documents.map((doc: { id: string }) => doc.id)).not.toContain(ids['旧页面.bin']);
+
+      expectNotInlineExecutable(await getContent(ids['旧图标.bin'], '?disposition=inline'));
+      expectNotInlineExecutable(await getContent(ids['旧页面.bin'], '?disposition=inline'));
+
+      const md = await getContent(ids['旧说明.bin']);
+      expect(md.status).toBe(200);
+      expect(md.headers['content-type']).toBe('text/markdown');
+      expect(String(md.headers['content-disposition'])).toMatch(/^inline;/);
+      expect(md.headers['content-security-policy']).toBeUndefined();
+    });
+
+    it('分片上传会话：octet-stream 的 .svg 完成后仍是 octet-stream，内容响应 attachment + sandbox', async () => {
+      const session = await createSession({
+        projectId: PROJECT,
+        fileName: '分片.svg',
+        mimeType: 'application/octet-stream',
+        size: SVG.length
+      }, token);
+      expect(session.status).toBe(200);
+      const chunk = await putChunk(session.body.data.sessionId, 0, SVG, token);
+      expect(chunk.status).toBe(200);
+      const done = await call('POST', `/api/documents/upload-sessions/${session.body.data.sessionId}/complete`, undefined, token);
+      expect(done.status).toBe(200);
+      expect(done.body.data.mimeType).toBe('application/octet-stream');
+      expectNotInlineExecutable(await getContent(done.body.data.id, '?disposition=inline'));
+    });
+
+    it('上传的 .md 仍校正为 text/markdown，内容响应仍可 inline', async () => {
+      const uploaded = await upload(
+        { projectId: PROJECT, partition: 'collaborative' },
+        { name: '说明文档.md', type: 'application/octet-stream', bytes: Buffer.from('# md\n', 'utf8') },
+        token
+      );
+      expect(uploaded.status).toBe(200);
+      expect(uploaded.body.data.mimeType).toBe('text/markdown');
+      const response = await getContent(uploaded.body.data.id);
+      expect(response.status).toBe(200);
+      expect(String(response.headers['content-disposition'])).toMatch(/^inline;/);
+      expect(response.headers['content-security-policy']).toBeUndefined();
+    });
+  });
+
   it('成员可以把文件上传到嵌套文件夹，并用正确的类型下载', async () => {
     const root = await createFolder('附件');
     const child = await createFolder('图片', { parentType: 'folder', parentId: root.body.data.id });

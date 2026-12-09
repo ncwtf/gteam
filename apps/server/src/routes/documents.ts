@@ -17,6 +17,7 @@ import {
   contentDisposition,
   filenameFromPart,
   guessMimeForLibraryFile,
+  isActiveContentLibraryFile,
   isTextuallySearchableLibraryFile,
   normalizeMime,
   normalizeUploadFilename,
@@ -86,7 +87,7 @@ router.get('/:id/content', authenticateOrShareContent, async (req, res) => {
       if (!(await authorizeDocument(userId, row, 'read', res))) return;
     }
 
-    const disposition = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
+    let disposition: 'inline' | 'attachment' = asString(req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private');
     res.setHeader('Accept-Ranges', 'bytes');
@@ -95,6 +96,11 @@ router.get('/:id/content', authenticateOrShareContent, async (req, res) => {
       const stored = row.storage_path ? await statStoredFile(row.storage_path) : null;
       if (!stored) return res.status(404).json({ success: false, error: '文件内容不存在' });
       const filename = row.file_name || 'file';
+      if (isActiveContentLibraryFile(row)) {
+        // svg/html：即使 ?disposition=inline 也强制 attachment + sandbox，防止在 API 域当页面执行脚本。
+        disposition = 'attachment';
+        res.setHeader('Content-Security-Policy', 'sandbox');
+      }
       res.setHeader('Content-Type', normalizeMime(row.mime_type));
       res.setHeader('Content-Disposition', contentDisposition(filename, disposition));
       return sendByteBody(req, res, stored.size, (start, end) => {
