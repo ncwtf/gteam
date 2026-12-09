@@ -331,7 +331,12 @@ describe('通用分享 /api/shares', () => {
     for (const legacy of [
       { file_name: 'evil.svg', mime_type: 'image/svg+xml' },
       { file_name: 'evil.svg', mime_type: 'application/octet-stream' },
-      { file_name: 'evil.html', mime_type: 'text/html' }
+      { file_name: 'evil.html', mime_type: 'text/html' },
+      // SVG 以 xml MIME 落库，文件名/标题都不以 svg 结尾
+      { file_name: 'payload.xml', mime_type: 'application/xml' },
+      { file_name: 'payload.xml', mime_type: 'text/xml' },
+      { file_name: 'payload', mime_type: 'application/xml' },
+      { file_name: 'payload', mime_type: 'text/xml' }
     ]) {
       img.file_name = legacy.file_name;
       img.title = legacy.file_name;

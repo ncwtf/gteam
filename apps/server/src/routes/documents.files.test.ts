@@ -1194,6 +1194,52 @@ describe('文件上传和下载', () => {
       expectNotInlineExecutable(await getContent(done.body.data.id, '?disposition=inline'));
     });
 
+    it('以 application/xml / text/xml 落库的 SVG（文件名/标题不以 svg 结尾）内容响应 attachment + sandbox', async () => {
+      for (const sample of [
+        { name: 'payload.xml', type: 'application/xml' },
+        { name: 'payload.xml', type: 'text/xml' },
+        { name: 'payload', type: 'application/xml' },
+        { name: 'payload', type: 'text/xml' },
+        { name: 'payload.xht', type: 'application/octet-stream' }
+      ]) {
+        const uploaded = await upload(
+          { projectId: PROJECT, partition: 'collaborative', mimeType: sample.type, filename: sample.name },
+          { name: sample.name, type: sample.type, bytes: SVG },
+          token
+        );
+        expect(uploaded.status).toBe(200);
+        expect(uploaded.body.data.mimeType).toBe(sample.type);
+        for (const query of ['', '?disposition=inline']) {
+          const response = await getContent(uploaded.body.data.id, query);
+          expectNotInlineExecutable(response);
+          // 不改 Content-Type
+          expect(response.headers['content-type']).toBe(sample.type);
+          expect(response.body.equals(SVG)).toBe(true);
+        }
+      }
+    });
+
+    it('普通 .xml 数据文件和 xml MIME 不影响 md：octet-stream 的 .md 仍校正，md 内容响应仍 inline', async () => {
+      const uploaded = await upload(
+        { projectId: PROJECT, partition: 'collaborative' },
+        { name: '回归说明.md', type: 'application/octet-stream', bytes: Buffer.from('# md\n', 'utf8') },
+        token
+      );
+      expect(uploaded.body.data.mimeType).toBe('text/markdown');
+      const md = await getContent(uploaded.body.data.id);
+      expect(String(md.headers['content-disposition'])).toMatch(/^inline;/);
+      expect(md.headers['content-security-policy']).toBeUndefined();
+
+      const txt = await upload(
+        { projectId: PROJECT, partition: 'collaborative' },
+        { name: '普通.txt', type: 'text/plain', bytes: Buffer.from('hi\n', 'utf8') },
+        token
+      );
+      const plain = await getContent(txt.body.data.id);
+      expect(String(plain.headers['content-disposition'])).toMatch(/^inline;/);
+      expect(plain.headers['content-security-policy']).toBeUndefined();
+    });
+
     it('上传的 .md 仍校正为 text/markdown，内容响应仍可 inline', async () => {
       const uploaded = await upload(
         { projectId: PROJECT, partition: 'collaborative' },

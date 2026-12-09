@@ -147,13 +147,18 @@ function filenameExtension(name: unknown): string {
   return base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
 }
 
-/** 浏览器会当页面打开、可执行脚本的类型（svg / html / htm / xhtml）。 */
-const ACTIVE_CONTENT_EXTENSIONS = new Set(['svg', 'html', 'htm', 'xhtml']);
+/**
+ * 浏览器会当页面打开、可执行脚本的类型（svg / html / htm / xhtml）。
+ * SVG 以 application/xml / text/xml 提供时，浏览器同样会当 SVG 文档渲染并执行脚本。
+ */
+const ACTIVE_CONTENT_EXTENSIONS = new Set(['svg', 'html', 'htm', 'xhtml', 'xht', 'xml']);
 const ACTIVE_CONTENT_MIMES = new Set([
   'image/svg+xml',
   'image/svg',
   'text/html',
-  'application/xhtml+xml'
+  'application/xhtml+xml',
+  'application/xml',
+  'text/xml'
 ]);
 
 /**
@@ -165,7 +170,7 @@ function isActiveContentMime(mime: string): boolean {
 }
 
 /**
- * 图书馆文件是否属于 svg/html/htm/xhtml：按已存 MIME 或 file_name/title 扩展名判断。
+ * 图书馆文件是否属于 svg/html/htm/xhtml/xml：按已存 MIME 或 file_name/title 扩展名判断。
  * 内容响应据此强制 attachment + CSP sandbox。
  */
 export function isActiveContentLibraryFile(row: {
