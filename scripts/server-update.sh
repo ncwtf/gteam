@@ -226,9 +226,9 @@ NEW_IMAGE=""
 NEW_REV=""
 if [[ -n "$REF" ]]; then
   log "1/5 拉取代码：git fetch $REMOTE $REF"
-  run git -C "$SOURCE_DIR" fetch --tags "$REMOTE" "$REF" || die "git fetch 失败"
+  run git -C "$SOURCE_DIR" fetch "$REMOTE" "$REF" || die "git fetch 失败"
   if [[ $DRY_RUN -eq 1 ]]; then
-    NEW_REV="<fetch 后的 commit>"
+    NEW_REV="<FETCH_HEAD>"
   else
     NEW_REV="$(git -C "$SOURCE_DIR" rev-parse FETCH_HEAD)"
     if [[ -n "$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=no)" ]]; then
@@ -236,8 +236,7 @@ if [[ -n "$REF" ]]; then
     fi
     git -C "$SOURCE_DIR" checkout -q --detach "$NEW_REV"
   fi
-  SHORT="${NEW_REV:0:12}"
-  NEW_IMAGE="$IMAGE_REPO:${SHORT}"
+  if [[ $DRY_RUN -eq 1 ]]; then NEW_IMAGE="$IMAGE_REPO:<commit前12位>"; else NEW_IMAGE="$IMAGE_REPO:${NEW_REV:0:12}"; fi
   log "    构建镜像 $NEW_IMAGE（commit $NEW_REV）"
   run docker build -f "$SOURCE_DIR/apps/server/Dockerfile" -t "$NEW_IMAGE" \
     --label "org.opencontainers.image.revision=$NEW_REV" "$SOURCE_DIR" || die "镜像构建失败（运行中的服务未改动）"
@@ -295,7 +294,8 @@ YAML
 }
 
 recreate() {
-  run dc up -d --no-deps --no-build --force-recreate "$SERVICE"
+  if [[ $DRY_RUN -eq 1 ]]; then printf '  [dry-run] docker compose -p %s ... up -d --no-deps --no-build --force-recreate %s\n' "$PROJECT" "$SERVICE"; return 0; fi
+  dc up -d --no-deps --no-build --force-recreate "$SERVICE"
 }
 
 health_check() {
@@ -319,6 +319,7 @@ recreate || UP_OK=0
 
 # ---------- 5. 健康检查 / 自动回滚 ----------
 RESULT="成功"
+[[ $DRY_RUN -eq 1 ]] && RESULT="演练（--dry-run，未做任何修改）"
 EXIT_CODE=0
 if [[ $UP_OK -eq 1 ]] && { log "5/5 健康检查 $HEALTH_URL（最多 ${HEALTH_TIMEOUT}s）"; health_check; }; then
   log "    健康检查通过"
