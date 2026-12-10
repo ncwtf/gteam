@@ -83,13 +83,48 @@ fn is_within(path: &Path, base: &Path) -> bool {
 /// 运行时授权的安全检查：只授权用户选的代码/同步目录，不能把家目录、它的上级、凭据目录或系统目录整个放开。
 /// `is_dir` 为 false 时（只授权一个文件）不做「家目录及上级」检查，允许把文件直接存到家目录。
 /// 路径和（存在时）它的真实路径都要过一遍，避免用符号链接绕开。
+/// 解析出路径的「真实位置」：存在的部分用 canonicalize（跟随符号链接），
+/// 不存在的部分（文件名、缺的多级目录）接在「最近的已存在祖先」的真实路径后面。
+/// 悬空符号链接（链接存在、目标不存在）会读出目标继续解析，不能当成「不存在」放过去。
+pub(crate) fn resolve_real(path: &Path) -> PathBuf {
+    resolve_real_depth(path, 0)
+}
+
+fn resolve_real_depth(path: &Path, depth: u32) -> PathBuf {
+    if depth > 40 {
+        return path.to_path_buf();
+    }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return lexical_normalize(&real);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(path) {
+                let base = path
+                    .parent()
+                    .map(|p| resolve_real_depth(p, depth + 1))
+                    .unwrap_or_default();
+                return resolve_real_depth(&lexical_normalize(&base.join(target)), depth + 1);
+            }
+        }
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            resolve_real_depth(parent, depth + 1).join(name)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// 运行时授权的安全检查：只授权用户选的代码/同步目录，不能把家目录、它的上级、凭据目录或系统目录整个放开。
+/// `is_dir` 为 false 时（只授权一个文件）不做「家目录及上级」检查，允许把文件直接存到家目录。
+/// 路径本身和它的真实位置都要过一遍；路径不存在时用「最近的已存在祖先」的真实路径，避免用
+/// 「符号链接/不存在的文件名」绕开（例如 link-to-.ssh/nonexistent）。
 pub(crate) fn check_grantable(path: &Path, home: Option<&Path>, is_dir: bool) -> Result<(), String> {
     let mut candidates = vec![path.to_path_buf()];
-    if let Ok(real) = std::fs::canonicalize(path) {
-        let real = lexical_normalize(&real);
-        if real != lexical_normalize(path) {
-            candidates.push(real);
-        }
+    let real = resolve_real(path);
+    if real != lexical_normalize(path) {
+        candidates.push(real);
     }
     let home_real = home.and_then(|h| std::fs::canonicalize(h).ok());
     for candidate in &candidates {
@@ -123,6 +158,30 @@ pub(crate) fn check_grantable(path: &Path, home: Option<&Path>, is_dir: bool) ->
     Ok(())
 }
 
+/// 授权一个文件时是否连它的父目录一起放开（父目录只授权目录本身，不递归）。
+/// 父目录必须和授权目录一样通过全部检查（符号链接、凭据目录、系统目录）。
+/// 唯一的例外：文件直接放在用户主目录（或它的上级）下，这时只授权这一个文件，不放开整个主目录，
+/// 否则等于能写 ~/.bashrc 之类。
+pub(crate) fn file_parent_grant(parent: &Path, home: Option<&Path>) -> Result<bool, String> {
+    match check_grantable(parent, home, true) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let real_parent = resolve_real(parent);
+            let home_real = home.map(resolve_real);
+            let is_home_or_ancestor = home
+                .into_iter()
+                .chain(home_real.as_deref())
+                .any(|h| is_within(h, &real_parent) || is_within(h, parent));
+            // 家目录/其上级本身：仍然要过「凭据目录 / 系统目录」检查，只放过「家目录及上级」这一条。
+            if is_home_or_ancestor && check_grantable(parent, home, false).is_ok() {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// 主窗口才能打开已运行时授权过的绝对路径；拒绝盘符根和 `/`。
 pub fn validate_open_user_fs_path(window_label: &str, path: &str) -> Result<PathBuf, String> {
     if window_label != "main" {
@@ -149,8 +208,8 @@ pub fn allow_user_fs_path(
     let kind = kind.as_deref().unwrap_or("dir");
     check_grantable(&parsed, home.as_deref(), kind != "file")?;
     match kind {
-        "file" => allow_file_and_parent(&app, &parsed),
-        "repo" => allow_repo_directory(&app, &parsed),
+        "file" => allow_file_and_parent(&app, &parsed, home.as_deref()),
+        "repo" => allow_repo_directory(&app, &parsed, home.as_deref()),
         _ => app
             .fs_scope()
             .allow_directory(&parsed, true)
@@ -217,24 +276,29 @@ pub(crate) fn repo_extra_paths(repo: &Path) -> (PathBuf, PathBuf) {
     (cursor, rules)
 }
 
-fn allow_repo_directory(app: &AppHandle, repo: &Path) -> Result<(), String> {
+fn allow_repo_directory(app: &AppHandle, repo: &Path, home: Option<&Path>) -> Result<(), String> {
     let scope = app.fs_scope();
-    scope.allow_directory(repo, true).map_err(|err| err.to_string())?;
     let (cursor, rules) = repo_extra_paths(repo);
+    // `.cursor`、`.cursor/rules` 可能是指向别处的符号链接，也要过一遍检查。
+    check_grantable(&cursor, home, true)?;
+    check_grantable(&rules, home, true)?;
+    scope.allow_directory(repo, true).map_err(|err| err.to_string())?;
     scope.allow_file(&cursor).map_err(|err| err.to_string())?;
     scope.allow_directory(&rules, true).map_err(|err| err.to_string())?;
     Ok(())
 }
 
-fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
+fn allow_file_and_parent(app: &AppHandle, path: &Path, home: Option<&Path>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             if is_fs_root(parent) {
                 return Err("不能授权盘符根或系统根目录".into());
             }
-            app.fs_scope()
-                .allow_directory(parent, false)
-                .map_err(|err| err.to_string())?;
+            if file_parent_grant(parent, home)? {
+                app.fs_scope()
+                    .allow_directory(parent, false)
+                    .map_err(|err| err.to_string())?;
+            }
         }
     }
     app.fs_scope()
@@ -245,7 +309,7 @@ fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        assert_existing_directory, check_grantable, is_fs_root, parse_user_path, repo_extra_paths,
+        assert_existing_directory, check_grantable, file_parent_grant, is_fs_root, resolve_real, parse_user_path, repo_extra_paths,
         validate_open_user_fs_path,
     };
     use std::path::{Path, PathBuf};
@@ -288,6 +352,83 @@ mod tests {
             assert!(check_grantable(&base.join("innocent"), Some(&home), true).is_err());
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[cfg(unix)]
+    fn symlink_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("gteam-grant-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("work").join("lnk")).unwrap();
+        (base, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grant_rejects_symlink_to_ssh_with_missing_file() {
+        let (base, home) = symlink_fixture("miss");
+        let lnk = home.join("work").join("lnk");
+        // 马斯克的复现：符号链接 + 不存在的文件名
+        assert!(check_grantable(&lnk.join("nonexistent-file"), Some(&home), false).is_err());
+        assert!(check_grantable(&lnk.join("nonexistent-file"), Some(&home), true).is_err());
+        // 缺多级
+        assert!(check_grantable(&lnk.join("a").join("b").join("c.txt"), Some(&home), false).is_err());
+        assert!(check_grantable(&lnk.join("a").join("b"), Some(&home), true).is_err());
+        // 代码仓库授权的 .cursor / .cursor/rules 也一样
+        assert!(check_grantable(&lnk.join("proj").join(".cursor").join("rules"), Some(&home), true).is_err());
+        // 正常的不存在路径仍然可以
+        assert!(check_grantable(&home.join("work").join("new").join("out.txt"), Some(&home), false).is_ok());
+        assert!(check_grantable(&home.join("work").join("new"), Some(&home), true).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grant_rejects_dangling_symlink_into_ssh() {
+        let (base, home) = symlink_fixture("dangle");
+        let dangling = home.join("work").join("dangling");
+        std::os::unix::fs::symlink(home.join(".ssh").join("newkey"), &dangling).unwrap();
+        assert!(!home.join(".ssh").join("newkey").exists());
+        assert!(check_grantable(&dangling, Some(&home), false).is_err(), "悬空链接指向 .ssh 下");
+        // 相对目标的悬空链接
+        let rel = home.join("work").join("rel");
+        std::os::unix::fs::symlink("lnk/other", &rel).unwrap();
+        assert!(check_grantable(&rel, Some(&home), false).is_err(), "相对目标的悬空链接");
+        // 链的链
+        let chain = home.join("work").join("chain");
+        std::os::unix::fs::symlink(&dangling, &chain).unwrap();
+        assert!(check_grantable(&chain, Some(&home), false).is_err(), "链接指向悬空链接");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_real_uses_nearest_existing_ancestor() {
+        let (base, home) = symlink_fixture("real");
+        let real = resolve_real(&home.join("work").join("lnk").join("x").join("y.txt"));
+        let ssh_real = std::fs::canonicalize(home.join(".ssh")).unwrap();
+        assert_eq!(real, ssh_real.join("x").join("y.txt"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_grant_parent_must_pass_same_checks() {
+        let (base, home) = symlink_fixture("parent");
+        let lnk = home.join("work").join("lnk");
+        // 父目录是指向 .ssh 的链接 → 拒绝
+        assert!(file_parent_grant(&lnk, Some(&home)).is_err());
+        assert!(file_parent_grant(&lnk.join("sub"), Some(&home)).is_err());
+        // 父目录是 .ssh 本身 / 系统目录 → 拒绝
+        assert!(file_parent_grant(&home.join(".ssh"), Some(&home)).is_err());
+        assert!(file_parent_grant(Path::new("/etc"), Some(&home)).is_err());
+        // 普通父目录 → 放开父目录
+        assert_eq!(file_parent_grant(&home.join("work"), Some(&home)), Ok(true));
+        // 文件直接放在家目录：只授权文件，不放开家目录
+        assert_eq!(file_parent_grant(&home, Some(&home)), Ok(false));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
