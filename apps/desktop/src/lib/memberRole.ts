@@ -126,7 +126,7 @@ export async function updateTeamWorkRole(
   roleId: string,
   name: string,
   sortOrder?: number
-): Promise<TeamWorkRole> {
+): Promise<TeamWorkRole & { membersUpdated?: number }> {
   const base = connection.serverUrl.replace(/\/$/, '');
   const teamId = connection.teamId;
   if (!teamId) throw new Error('缺少团队 ID');
@@ -144,7 +144,8 @@ export async function updateTeamWorkRole(
     teamId: String(row.teamId || teamId),
     name: String(row.name || name),
     sortOrder: Number(row.sortOrder ?? 0),
-    createdAt: row.createdAt ?? null
+    createdAt: row.createdAt ?? null,
+    membersUpdated: typeof row.membersUpdated === 'number' ? row.membersUpdated : undefined
   };
 }
 

@@ -131,6 +131,12 @@ router.put('/:teamId/work-roles/:roleId', async (req, res) => {
     const sortRaw = field(req.body, 'sortOrder', 'sort_order');
     const sortOrder = typeof sortRaw === 'number' && Number.isInteger(sortRaw) ? sortRaw : undefined;
 
+    const previous = await query(
+      'SELECT name FROM team_work_roles WHERE id = $1 AND team_id = $2',
+      [roleId, teamId]
+    );
+    const oldName = previous.rows[0]?.name != null ? String(previous.rows[0].name) : null;
+
     const updated = await query(
       sortOrder === undefined
         ? `UPDATE team_work_roles SET name = $1 WHERE id = $2 AND team_id = $3
@@ -142,7 +148,30 @@ router.put('/:teamId/work-roles/:roleId', async (req, res) => {
     if (updated.rows.length === 0) {
       return res.status(404).json({ success: false, error: '角色不存在' });
     }
-    return res.json({ success: true, data: mapRole(updated.rows[0]) });
+    // 改名同步：已选了旧角色名的成员、按旧角色订阅、未完成的阶段待办，一并改成新名字。
+    // 已有的角色文件夹不自动改名（文件夹里可能有文档、本地同步路径），需要的话在文件管理里手动改。
+    let membersUpdated = 0;
+    if (oldName && oldName !== name) {
+      const members = await query(
+        'UPDATE team_members SET role = $1 WHERE team_id = $2 AND role = $3 RETURNING user_id',
+        [name, teamId, oldName]
+      );
+      membersUpdated = members.rows.length;
+      await query(
+        `UPDATE subscriptions SET target_role = $1
+         WHERE target_role = $2 AND project_id IN (SELECT id FROM projects WHERE team_id = $3)`,
+        [name, oldName, teamId]
+      );
+      await query(
+        `UPDATE stage_todos SET role = $1, updated_at = CURRENT_TIMESTAMP
+         WHERE role = $2 AND status = 'open'
+           AND requirement_id IN (
+             SELECT r.id FROM requirements r JOIN projects p ON p.id = r.project_id WHERE p.team_id = $3
+           )`,
+        [name, oldName, teamId]
+      );
+    }
+    return res.json({ success: true, data: { ...mapRole(updated.rows[0]), renamedFrom: oldName !== name ? oldName : null, membersUpdated } });
   } catch (error: any) {
     if (String(error?.code) === '23505') {
       return res.status(409).json({ success: false, error: '同名角色已存在' });

@@ -195,9 +195,12 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
     if (fsError) throw new Error(fsError);
     const updated = await updateTeamWorkRole(connection, target.id, name);
     if (role === oldName) setRole(updated.name);
+    // 服务端已把选了旧角色的成员一并改名，本人的已保存角色也跟着变
+    if (savedRole === oldName) setSavedRole(updated.name);
     setEditingName(null);
     setEditingValue('');
-    return `已把「${oldName}」改名为「${updated.name}」。`;
+    const synced = typeof updated.membersUpdated === 'number' ? `，已同步 ${updated.membersUpdated} 位成员` : '';
+    return `已把「${oldName}」改名为「${updated.name}」${synced}。已有的同名角色文件夹不会自动改名。`;
   });
 
   const removeRole = (name: string) => {

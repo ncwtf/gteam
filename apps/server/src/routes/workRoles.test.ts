@@ -16,6 +16,8 @@ const SECRET = 'dev-secret-change-in-production';
 const token = jwt.sign({ userId: USER, email: 'a@example.com' }, SECRET);
 
 const roles: any[] = [];
+const members: any[] = [];
+const syncCalls: Array<{ text: string; params: any[] }> = [];
 
 async function call(method: string, path: string, body?: unknown) {
   const app = express();
@@ -39,12 +41,22 @@ async function call(method: string, path: string, body?: unknown) {
 
 beforeEach(() => {
   roles.length = 0;
+  syncCalls.length = 0;
+  members.length = 0;
+  members.push({ user_id: 'm1', role: '测试' }, { user_id: 'm2', role: '前端' });
   mockQuery.mockReset();
   mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
     const text = sql.replace(/\s+/g, ' ').trim();
     if (text.includes('revoked_tokens')) return { rows: [] } as any;
     if (text.includes('FROM teams t') && text.includes('JOIN team_members')) {
       return { rows: [{ team_id: TEAM, is_admin: true, role: '产品' }] } as any;
+    }
+    if (text.startsWith('SELECT name FROM team_work_roles WHERE id')) {
+      return { rows: roles.filter((r) => r.id === String(params?.[0]) && r.team_id === String(params?.[1])).map((r) => ({ name: r.name })) } as any;
+    }
+    if (text.startsWith('UPDATE team_members SET role') || text.startsWith('UPDATE subscriptions SET target_role') || text.startsWith('UPDATE stage_todos SET role')) {
+      syncCalls.push({ text, params: params ?? [] });
+      return { rows: text.startsWith('UPDATE team_members') ? members.filter((m) => m.role === params?.[2]).map((m) => { m.role = String(params?.[0]); return { user_id: m.user_id }; }) : [] } as any;
     }
     if (text.includes('FROM team_work_roles') && text.includes('WHERE team_id')) {
       return { rows: roles.filter((r) => r.team_id === String(params?.[0])) } as any;
@@ -119,14 +131,28 @@ describe('团队工作角色 CRUD', () => {
     expect(deleted.body.data.id).toBe(roleId);
   });
 
-  it('角色名不能是 Windows 保留名或含非法字符', async () => {
+  it('改名时同步已选旧角色的成员、订阅和未完成待办；新名字不能是 Windows 保留名', async () => {
     const created = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: '测试' });
     const roleId = created.body.data.id;
+    const renamed = await call('PUT', `/api/teams/${TEAM}/work-roles/${roleId}`, { name: '测试工程师' });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.data.renamedFrom).toBe('测试');
+    expect(renamed.body.data.membersUpdated).toBe(1);
+    expect(members.find((m) => m.user_id === 'm1')?.role).toBe('测试工程师');
+    expect(members.find((m) => m.user_id === 'm2')?.role).toBe('前端');
+    expect(syncCalls.map((c) => c.text.split(' ')[1])).toEqual(['team_members', 'subscriptions', 'stage_todos']);
+    expect(syncCalls.every((c) => c.params.includes(TEAM))).toBe(true);
+
     for (const bad of ['CON', 'nul', 'Com1', 'LPT9.txt', 'a:b', '角色.']) {
       const r = await call('PUT', `/api/teams/${TEAM}/work-roles/${roleId}`, { name: bad });
       expect(r.status).toBe(400);
       const c = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: bad });
       expect(c.status).toBe(400);
     }
+    // 只改排序不改名：不触发同步
+    syncCalls.length = 0;
+    const same = await call('PUT', `/api/teams/${TEAM}/work-roles/${roleId}`, { name: '测试工程师', sortOrder: 3 });
+    expect(same.status).toBe(200);
+    expect(syncCalls).toHaveLength(0);
   });
 });
