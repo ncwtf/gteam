@@ -36,7 +36,7 @@
 sudo scripts/server-update.sh --project gteam --ref main --dry-run
 
 # 从源码某个分支/commit 构建并更新（服务器能访问 git 远端时）
-sudo scripts/server-update.sh --project gteam --source /opt/gteam-src --ref v0.3.1
+sudo scripts/server-update.sh --project gteam --source /opt/gteam-src --ref v0.3.2
 
 # 服务器访问不了 GitHub：在别处生成 git bundle 拷过来
 git bundle create gteam.bundle <分支>            # 在能访问 GitHub 的机器上
