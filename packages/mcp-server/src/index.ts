@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { defaultParentForRole } from './roleFolder.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -928,6 +929,12 @@ class GteamMCPServer {
 
   private async writeDoc(args: any) {
     const { api } = this.getApiClient(args.team);
+    // 新建图书馆文档且没指定位置：默认放进与自己角色同名的目录
+    if (args?.partition && !args?.documentId) {
+      const { parent, placement } = await defaultParentForRole(api, args);
+      const result = await writeDocRequest(api, { ...args, ...parent });
+      return this.textResult(placement ? { ...result, placement } : result);
+    }
     return this.textResult(await writeDocRequest(api, args));
   }
 
@@ -940,7 +947,9 @@ class GteamMCPServer {
     team?: string;
   }) {
     const { api } = this.getApiClient(args.team);
-    return toolTextResult(await createFolder(api, args));
+    const { parent, placement } = await defaultParentForRole(api, args as any, { folderName: args.name });
+    const result = await createFolder(api, { ...args, ...parent });
+    return toolTextResult(placement ? { ...result, placement } : result);
   }
 
   private async listFolders(args: {
@@ -981,7 +990,9 @@ class GteamMCPServer {
     team?: string;
   }) {
     const { api } = this.getApiClient(args.team);
-    return toolTextResult(await uploadFile(api, args));
+    const { parent, placement } = await defaultParentForRole(api, args as any);
+    const result = await uploadFile(api, { ...args, ...parent });
+    return toolTextResult(placement ? { ...(result as any), placement } : result);
   }
 
   private async repairDocumentMimes(args: { projectId: string; team?: string }) {
