@@ -26,6 +26,9 @@ import {
   installAndRelaunch,
 } from '../lib/updater';
 import { rememberToken, forgetToken } from '../lib/session';
+import axios from 'axios';
+import { checkServerConnection, insecureHttpHint } from '../lib/connectionCheck';
+import { refreshTeamInfo, reloadProjects } from '../lib/teamData';
 import { chooseLocalDirectory, openLocalFolder } from '../lib/localSyncUi';
 import {
   changeGlobalSyncRoot,
@@ -364,7 +367,13 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                         borderRadius: '4px'
                       }}
                     />
-                  ) : (
+                  ) : null}
+                  {editingTeam && insecureHttpHint(editServerUrl.trim(), typeof navigator !== 'undefined' ? navigator.userAgent : '') ? (
+                    <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                      {insecureHttpHint(editServerUrl.trim(), typeof navigator !== 'undefined' ? navigator.userAgent : '')}
+                    </div>
+                  ) : null}
+                  {editingTeam ? null : (
                     <div style={{ fontSize: '14px' }}>{activeConnection.serverUrl}</div>
                   )}
                 </div>
@@ -432,15 +441,37 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                           
                           updateConnection(activeConnection.id, { serverUrl: finalUrl });
                           setEditingTeam(false);
-                          setTeamMessage('服务器地址已更新，重新连接中...');
+                          setTeamMessage('服务器地址已更新，正在检查连接...');
                           setTeamMessageOk(true);
-                          
-                          // Reconnect WebSocket with new URL
-                          setTimeout(() => {
-                            const { disconnectWebSocket, connectWebSocket } = useStore.getState();
-                            disconnectWebSocket(activeConnection.id);
-                            setTimeout(() => connectWebSocket(activeConnection.id), 500);
-                          }, 100);
+
+                          const { disconnectWebSocket, connectWebSocket, setRealtimeError, setAuthFailed, probeServerHealth } = useStore.getState();
+                          disconnectWebSocket(activeConnection.id);
+                          setRealtimeError(activeConnection.id, null);
+                          let os: string | null = null;
+                          try { os = platform(); } catch { os = null; }
+                          const result = await checkServerConnection(
+                            (url, config) => axios.get(url, config),
+                            finalUrl,
+                            activeConnection.token,
+                            os
+                          );
+                          setTeamMessage(result.ok ? `${result.message}，实时连接已重连。` : result.message);
+                          setTeamMessageOk(result.ok);
+                          if (result.ok) {
+                            setAuthFailed(activeConnection.id, false);
+                            const updated = useStore.getState().connections.find((item) => item.id === activeConnection.id);
+                            connectWebSocket(activeConnection.id);
+                            void probeServerHealth(activeConnection.id);
+                            if (updated) {
+                              void reloadProjects(updated);
+                              void refreshTeamInfo(updated);
+                            }
+                          } else if (result.kind === 'auth') {
+                            // 显示顶部「重新登录」表单
+                            setAuthFailed(activeConnection.id, true);
+                          } else {
+                            void probeServerHealth(activeConnection.id);
+                          }
                         }}
                       >
                         保存
@@ -465,6 +496,17 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                         }}
                       >
                         编辑服务器地址
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        title="令牌失效、认证失败或换了账号时，重新输入密码登录"
+                        onClick={() => {
+                          useStore.getState().setAuthFailed(activeConnection.id, true);
+                          setTeamMessage('请在页面顶部的「重新登录」表单里输入密码。');
+                          setTeamMessageOk(true);
+                        }}
+                      >
+                        重新登录
                       </button>
                       <button
                         className="btn btn-secondary"

@@ -22,7 +22,9 @@ function App() {
     getActiveConnection,
     connectWebSocket,
     disconnectAllWebSockets,
-    tokenRestore
+    tokenRestore,
+    authFailed,
+    setAuthFailed
   } = useStore();
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
@@ -155,14 +157,24 @@ function App() {
     return null;
   }
 
-  const needsReconnect = !!(activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing');
+  const needsReconnect = !!(activeConnection && (
+    (!activeConnection.token && tokenRestore[activeConnection.id] === 'missing') ||
+    (activeConnection.token && authFailed[activeConnection.id])
+  ));
+  const realtimeError = activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null;
   
   return (
     <div className="container">
       <UpdateBanner />
       <div className="file-manager-main">
         <ErrorBanner message={sessionNotice} onRetry={() => setSessionNotice(null)} retryLabel="知道了" />
-        <ErrorBanner message={activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null} />
+        <ErrorBanner
+          message={needsReconnect ? null : realtimeError}
+          onRetry={activeConnection && realtimeError && /认证|登录|令牌/.test(realtimeError)
+            ? () => setAuthFailed(activeConnection.id, true)
+            : undefined}
+          retryLabel="重新登录"
+        />
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}

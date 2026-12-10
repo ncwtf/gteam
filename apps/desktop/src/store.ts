@@ -78,6 +78,9 @@ interface AppState {
   ensureTeamData: (connectionId: string) => void;
   setProjectsError: (connectionId: string, error: string) => void;
   setRealtimeError: (connectionId: string, error: string | null) => void;
+  /** 令牌被服务端拒绝（HTTP 401 / 实时连接 auth_error）：需要重新登录 */
+  authFailed: Record<string, boolean>;
+  setAuthFailed: (connectionId: string, failed: boolean) => void;
 }
 
 // 默认团队数据
@@ -108,6 +111,14 @@ export const useStore = create<AppState>()(
       teamData: {},
       sessionNotice: null,
       tokenRestore: {},
+      authFailed: {},
+
+      setAuthFailed: (connectionId, failed) => {
+        set((state) => {
+          if (Boolean(state.authFailed[connectionId]) === failed) return state;
+          return { authFailed: { ...state.authFailed, [connectionId]: failed } };
+        });
+      },
 
       setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
@@ -354,7 +365,8 @@ export const useStore = create<AppState>()(
               authFailed = true;
               const message = data.error || '实时连接认证失败';
               console.error(`WebSocket 认证失败: ${connection.teamName}`, message);
-              get().setRealtimeError(connectionId, message);
+              get().setRealtimeError(connectionId, `${message}：登录状态已失效，请重新登录`);
+              get().setAuthFailed(connectionId, true);
               websocket.close();
               return;
             }
@@ -574,12 +586,33 @@ export const useStore = create<AppState>()(
 );
 
 // API 辅助函数 - 现在需要指定 connection
+/** 401 且是令牌问题（未提供/无效/已作废）才算登录失效；其他 401/403 不处理。 */
+export function isAuthRejection(status: number | undefined, message: unknown): boolean {
+  if (status !== 401) return false;
+  const text = typeof message === 'string' ? message : '';
+  return !text || /令牌|token|认证/i.test(text);
+}
+
 export function createApiClient(connection: TeamConnection): AxiosInstance {
-  return axios.create({
+  const client = axios.create({
     baseURL: connection.serverUrl,
     headers: {
       Authorization: `Bearer ${connection.token}`,
       'Content-Type': 'application/json'
     }
   });
+  client.interceptors?.response?.use(
+    (response) => response,
+    (error) => {
+      const status = error?.response?.status as number | undefined;
+      if (connection.token && isAuthRejection(status, error?.response?.data?.error)) {
+        const state = useStore.getState();
+        const current = state.connections.find((item) => item.id === connection.id);
+        // 只在令牌没被换掉时标记（避免旧请求把刚重新登录的连接又标成失效）
+        if (current && current.token === connection.token) state.setAuthFailed(connection.id, true);
+      }
+      return Promise.reject(error);
+    }
+  );
+  return client;
 }
