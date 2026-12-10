@@ -36,6 +36,8 @@ fn main() {
                 // 主窗口必记；预览窗共用一份状态（位置/大小），避免每个文件各存一份。
                 // 不含 VISIBLE：主窗口点关闭只是隐藏到托盘，下次启动不应还原成不可见。
                 .with_filter(|label| label == "main" || label.starts_with("preview-"))
+                // 主窗口不在创建时自动还原：setup 里先校验保存的状态（最小化/细条/屏外则用默认尺寸居中）
+                .skip_initial_state("main")
                 .map_label(|label| {
                     if label.starts_with("preview-") {
                         "preview"
@@ -86,7 +88,12 @@ fn main() {
         })
         .setup(|app| {
             // window-state 插件已在窗口创建时还原了上次的位置尺寸；最小化/细条/屏外则兜底成默认尺寸居中
-            window_guard::sanitize_main_window(app.handle());
+            window_guard::restore_main_window(
+                app.handle(),
+                tauri_plugin_window_state::StateFlags::SIZE
+                    | tauri_plugin_window_state::StateFlags::POSITION
+                    | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+            );
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]
             setup_tray(app)?;

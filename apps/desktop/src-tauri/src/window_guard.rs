@@ -56,16 +56,25 @@ pub fn needs_reset(window: Rect, monitors: &[Rect], minimized: bool, scale: f64)
     visible < needed
 }
 
-/// 在 setup 里调用：主窗口状态异常则恢复到默认尺寸并居中。返回是否做了重置。
-pub fn sanitize_main_window<R: Runtime>(app: &AppHandle<R>) -> bool {
-    let Some(window) = app.get_webview_window("main") else {
-        return false;
+/// 读 window-state 插件存的主窗口状态（插件对 main 设了 skip_initial_state，由这里决定要不要还原）。
+fn read_saved_main_state<R: Runtime>(app: &AppHandle<R>) -> Option<(Rect, bool)> {
+    let dir = app.path().app_config_dir().ok()?;
+    let text = std::fs::read_to_string(dir.join(tauri_plugin_window_state::DEFAULT_FILENAME)).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let main = json.get("main")?;
+    let num = |key: &str| main.get(key).and_then(|v| v.as_i64());
+    let rect = Rect {
+        x: num("x")? as i32,
+        y: num("y")? as i32,
+        w: num("width")?.max(0) as u32,
+        h: num("height")?.max(0) as u32,
     };
-    let minimized = window.is_minimized().unwrap_or(false);
-    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
-        return false;
-    };
-    let monitors: Vec<Rect> = window
+    let maximized = main.get("maximized").and_then(|v| v.as_bool()).unwrap_or(false);
+    Some((rect, maximized))
+}
+
+fn monitor_rects<R: Runtime>(window: &tauri::WebviewWindow<R>) -> Vec<Rect> {
+    window
         .available_monitors()
         .unwrap_or_default()
         .iter()
@@ -75,28 +84,60 @@ pub fn sanitize_main_window<R: Runtime>(app: &AppHandle<R>) -> bool {
             w: m.size().width,
             h: m.size().height,
         })
-        .collect();
+        .collect()
+}
+
+/// 默认尺寸（按主屏缩放）并在主屏居中；窗口还没映射时 outer_size 可能是 0，不能用 center()。
+fn apply_default_geometry<R: Runtime>(window: &tauri::WebviewWindow<R>) {
+    let monitor = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.available_monitors().ok().and_then(|list| list.into_iter().next()));
+    let _ = window.unmaximize();
+    let _ = window.unminimize();
+    match monitor {
+        Some(m) => {
+            let scale = if m.scale_factor() > 0.0 { m.scale_factor() } else { 1.0 };
+            let max_w = (m.size().width as f64 * 0.95) as u32;
+            let max_h = (m.size().height as f64 * 0.95) as u32;
+            let w = ((DEFAULT_WIDTH * scale) as u32).min(max_w).max(MIN_SANE_WIDTH.min(max_w));
+            let h = ((DEFAULT_HEIGHT * scale) as u32).min(max_h).max(MIN_SANE_HEIGHT.min(max_h));
+            let x = m.position().x + (m.size().width as i32 - w as i32) / 2;
+            let y = m.position().y + (m.size().height as i32 - h as i32) / 2;
+            let _ = window.set_size(PhysicalSize::new(w, h));
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+        None => {
+            let _ = window.set_size(tauri::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+            let _ = window.center();
+        }
+    }
+}
+
+/// 在 setup 里调用：上次保存的主窗口状态正常就交给 window-state 插件还原；
+/// 最小化 / 细条 / 屏外则不还原，改用默认尺寸居中。返回是否做了重置。
+pub fn restore_main_window<R: Runtime>(app: &AppHandle<R>, flags: tauri_plugin_window_state::StateFlags) -> bool {
+    use tauri_plugin_window_state::WindowExt;
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    let Some((saved, _maximized)) = read_saved_main_state(app) else {
+        // 首次启动没有保存状态：用 tauri.conf 的默认尺寸
+        let _ = window.restore_state(flags);
+        return false;
+    };
+    let monitors = monitor_rects(&window);
     let scale = window.scale_factor().unwrap_or(1.0);
-    let rect = Rect { x: pos.x, y: pos.y, w: size.width, h: size.height };
-    if !needs_reset(rect, &monitors, minimized, scale) {
+    if !needs_reset(saved, &monitors, false, scale) {
+        let _ = window.restore_state(flags);
         return false;
     }
     eprintln!(
-        "[window_guard] 主窗口保存状态异常（{}x{} @ {},{} 最小化={}），恢复默认尺寸并居中",
-        size.width, size.height, pos.x, pos.y, minimized
+        "[window_guard] 上次保存的主窗口状态异常（{}x{} @ {},{}），不还原，改用默认尺寸居中",
+        saved.w, saved.h, saved.x, saved.y
     );
-    let _ = window.unmaximize();
-    let _ = window.unminimize();
-    let _ = window.set_size(tauri::LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
-    if window.center().is_err() {
-        let _ = window.set_position(PhysicalPosition::new(100, 100));
-    }
-    // 某些 WM 下 set_size 后还要再保底一次
-    if let Ok(after) = window.outer_size() {
-        if after.width < MIN_SANE_WIDTH || after.height < MIN_SANE_HEIGHT {
-            let _ = window.set_size(PhysicalSize::new(DEFAULT_WIDTH as u32, DEFAULT_HEIGHT as u32));
-        }
-    }
+    apply_default_geometry(&window);
     true
 }
 
