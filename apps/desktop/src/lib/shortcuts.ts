@@ -34,7 +34,7 @@ export const SHORTCUTS: ShortcutDef[] = [
   { action: 'view-issues', key: '3', mod: true, label: '切到「问题」', allowInInput: true },
   { action: 'view-settings', key: ',', mod: true, label: '打开「设置」', allowInInput: true },
   { action: 'focus-search', key: 'k', mod: true, label: '聚焦顶部搜索框', allowInInput: true },
-  { action: 'role-onboarding', key: 'm', mod: true, shift: true, label: '打开「角色教程」（选角色 / 配置 MCP / 复制提示词）', allowInInput: true },
+  { action: 'role-onboarding', key: 'm', mod: true, shift: true, label: '打开「角色教程」（选角色 / 配置 MCP / 生成项目规则文件）', allowInInput: true },
   { action: 'share-manager', key: 'l', mod: true, shift: true, label: '打开/关闭「我的分享」', allowInInput: true },
   { action: 'shortcut-help', key: '/', mod: true, label: '查看快捷键说明（设置 → 快捷键）', allowInInput: true },
   { action: 'select-all', key: 'a', mod: true, label: '文件列表获得焦点时全选', infoOnly: true },

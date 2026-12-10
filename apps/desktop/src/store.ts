@@ -30,6 +30,8 @@ interface TeamData {
   notifications: WSEvent[];
   /** 最近一次资料库/文档变更，供文件管理器刷新树与列表（不进未读角标） */
   lastContentEvent: WSEvent | null;
+  /** 最近一次 AI 进度回填 / 待回填变化，供「待回填」标记刷新 */
+  lastProgressEvent: WSEvent | null;
   ws: WebSocket | null;
   projectsLoaded: boolean;
   projectsError: string | null;
@@ -92,6 +94,7 @@ const createDefaultTeamData = (): TeamData => ({
   issues: [],
   notifications: [],
   lastContentEvent: null,
+  lastProgressEvent: null,
   ws: null,
   projectsLoaded: false,
   projectsError: null,
@@ -401,6 +404,19 @@ export const useStore = create<AppState>()(
               if (name && current && current.teamName !== name) {
                 get().updateConnection(connectionId, { teamName: name });
               }
+              return;
+            }
+
+            if (wsEvent.type === WSEventType.ProgressUpdated) {
+              set((current) => ({
+                teamData: {
+                  ...current.teamData,
+                  [connectionId]: {
+                    ...teamBucket(current, connectionId),
+                    lastProgressEvent: wsEvent
+                  }
+                }
+              }));
               return;
             }
 

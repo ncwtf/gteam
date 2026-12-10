@@ -13,7 +13,8 @@ import {
   updateTeamWorkRole,
   type TeamWorkRole
 } from '../lib/memberRole';
-import { buildRoleInitialPrompt } from '../lib/rolePrompts';
+import { buildAgentsMdBlock, buildCursorRule, buildRuleFilesPrompt, CURSOR_RULE_PATH } from '../lib/ruleFiles';
+import { chooseRepoDirectory, writeRuleFiles } from '../lib/ruleFilesWrite';
 import { configureIde, ideConfigSnippet, inspectIdes, statusLabel, type IdeId } from '../lib/ideConfig';
 import { ONBOARDING_IDE_OPTIONS, loadOnboardingIde, saveOnboardingIde, type OnboardingIdeChoice } from '../lib/onboardingIde';
 import { useStore } from '../store';
@@ -26,7 +27,7 @@ type RoleOnboardingModalProps = {
 };
 
 /**
- * 角色与使用教程：选角色 / 配置 MCP 到 IDE / 复制提示词 三块放在同一页，互不依赖、没有先后顺序。
+ * 角色与使用教程：选角色 / 配置 MCP 到 IDE / 生成项目规则文件 三块放在同一页，互不依赖、没有先后顺序。
  * 首次加入团队自动弹出；顶部「角色教程」按钮和快捷键随时打开。
  */
 function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboardingModalProps) {
@@ -44,6 +45,7 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
   const [ide, setIde] = useState<OnboardingIdeChoice>(() => loadOnboardingIde());
   const [ideStatus, setIdeStatus] = useState<Record<string, string>>({});
   const [snippet, setSnippet] = useState('');
+  const [ruleTab, setRuleTab] = useState<'prompt' | 'agents' | 'cursor'>('prompt');
 
   const reloadRoles = async () => {
     const list = await fetchTeamWorkRoles(connection);
@@ -78,7 +80,7 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
         const names = list.map((item) => item.name);
         const initial = mine && names.includes(mine) ? mine : list[0]?.name || WORK_ROLES[0];
         setRole(initial);
-        setPrompt(buildRoleInitialPrompt(initial, { teamName: connection.teamName }));
+        setPrompt(buildRuleFilesPrompt(initial, { teamName: connection.teamName }));
       } catch (error) {
         if (!cancelled) setRoleNotice(getApiErrorMessage(error, '加载角色失败'));
       }
@@ -91,7 +93,7 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
 
   useEffect(() => {
     if (!open || !role) return;
-    setPrompt(buildRoleInitialPrompt(role, { teamName: connection.teamName }));
+    setPrompt(buildRuleFilesPrompt(role, { teamName: connection.teamName }));
   }, [role]);
 
   useEffect(() => {
@@ -152,12 +154,25 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
     }
   };
 
-  const copyPrompt = async () => {
+  const copyText = async (text: string, done: string) => {
     try {
-      await navigator.clipboard.writeText(prompt);
-      setPromptNotice('提示词已复制，粘贴到 IDE 的 AI 对话里即可初始化。');
+      await navigator.clipboard.writeText(text);
+      setPromptNotice(done);
     } catch {
-      setPromptNotice('复制失败，请手动全选复制。');
+      setPromptNotice('复制失败，请在下面文本框里手动全选复制。');
+    }
+  };
+  const copyPrompt = () => copyText(prompt, '已复制：粘贴到 IDE 的 AI 对话里，它会在代码仓库根目录建好 AGENTS.md 和 .cursor/rules/gteam.mdc。');
+  const ruleOptions = { teamName: connection.teamName };
+  const ruleText = ruleTab === 'agents' ? buildAgentsMdBlock(role, ruleOptions) : ruleTab === 'cursor' ? buildCursorRule(role, ruleOptions) : prompt;
+  const writeToRepo = async () => {
+    try {
+      const dir = await chooseRepoDirectory();
+      if (!dir) return;
+      const notes = await writeRuleFiles(dir, role, ruleOptions);
+      setPromptNotice(`${dir}：${notes.join('；')}。`);
+    } catch (error) {
+      setPromptNotice(`写入失败：${error instanceof Error ? error.message : String(error)}（可改用「复制给 AI」让 AI 自己建文件）`);
     }
   };
 
@@ -305,11 +320,23 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
           </section>
 
           <section className="role-onboarding-card" aria-labelledby="role-onboarding-prompt">
-            <h3 id="role-onboarding-prompt">复制提示词</h3>
-            <p className="role-onboarding-desc">按上面选中的角色「{role || '—'}」生成，粘贴到 IDE 的 AI 对话里初始化 MCP。</p>
-            <textarea aria-label="角色初始提示词" value={prompt} readOnly rows={8} />
+            <h3 id="role-onboarding-prompt">生成项目规则文件</h3>
+            <p className="role-onboarding-desc">
+              按角色「{role || '—'}」生成 AGENTS.md 和 {CURSOR_RULE_PATH}，内含收尾清单：开工先读上下文、领了任务做完必须用 report_progress 回填。
+              规则文件放进代码仓库，之后每次对话都生效（不用每次粘贴提示词）。
+            </p>
+            <div className="role-onboarding-row" role="tablist" aria-label="规则文件预览">
+              <button type="button" className={`btn btn-secondary${ruleTab === 'prompt' ? ' active' : ''}`} aria-selected={ruleTab === 'prompt'} onClick={() => setRuleTab('prompt')}>给 AI 的提示词</button>
+              <button type="button" className={`btn btn-secondary${ruleTab === 'agents' ? ' active' : ''}`} aria-selected={ruleTab === 'agents'} onClick={() => setRuleTab('agents')}>AGENTS.md</button>
+              <button type="button" className={`btn btn-secondary${ruleTab === 'cursor' ? ' active' : ''}`} aria-selected={ruleTab === 'cursor'} onClick={() => setRuleTab('cursor')}>{CURSOR_RULE_PATH}</button>
+            </div>
+            <textarea aria-label="项目规则文件内容" value={ruleText} readOnly rows={8} />
             <div className="role-onboarding-row">
-              <button type="button" className="btn" onClick={() => void copyPrompt()}>复制提示词</button>
+              <button type="button" className="btn" onClick={() => void writeToRepo()}>写入代码仓库…</button>
+              <button type="button" className="btn btn-secondary" onClick={() => void copyPrompt()}>复制给 AI（让它建文件）</button>
+              {ruleTab !== 'prompt' && (
+                <button type="button" className="btn btn-secondary" onClick={() => void copyText(ruleText, `已复制 ${ruleTab === 'agents' ? 'AGENTS.md 段落' : CURSOR_RULE_PATH}。`)}>复制当前文件</button>
+              )}
             </div>
             {promptNotice && <div className="task-list-notice" role="status">{promptNotice}</div>}
           </section>

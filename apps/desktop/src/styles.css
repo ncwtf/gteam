@@ -2719,3 +2719,18 @@ body {
   .toolbar-search { width: 90px; }
   .toolbar-search:focus { width: 160px; }
 }
+
+/* AI 读过/领过还没回填进度 */
+.backfill-badge {
+  flex-shrink: 0;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 18px;
+  color: #8a4b00;
+  background: #fff1d6;
+  border: 1px solid #f3c77a;
+  white-space: nowrap;
+  cursor: help;
+}

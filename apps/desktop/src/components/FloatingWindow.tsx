@@ -42,7 +42,8 @@ function FloatingWindow() {
       [WSEventType.UserJoined]: '👋 成员加入',
       [WSEventType.UserLeft]: '👋 成员离开',
       [WSEventType.DocumentPublished]: '📄 文档已发布',
-      [WSEventType.NotificationCreated]: '🔔 新提醒'
+      [WSEventType.NotificationCreated]: '🔔 新提醒',
+      [WSEventType.ProgressUpdated]: '📝 AI 进度回填'
     };
     return labels[type] || type;
   };

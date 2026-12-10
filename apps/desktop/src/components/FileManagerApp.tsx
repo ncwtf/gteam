@@ -43,6 +43,7 @@ import {
   type ProjectSyncRequest
 } from '../lib/localSyncRuntime';
 import { reloadProjects } from '../lib/teamData';
+import { fetchPendingBackfill, groupPendingByItem, pendingBackfillTitle, type PendingBackfill } from '../lib/backfill';
 import {
   LibraryParent,
   cancelUploadSession,
@@ -803,6 +804,35 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     void softRefreshProjectContent(contentEvent.projectId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contentEventKey, connection.id]);
+
+  // 「待回填」：AI 读过/领过但还没 report_progress 的条目（当前项目组）
+  const [pendingBackfill, setPendingBackfill] = useState<{ projectId: string; byItem: Record<string, PendingBackfill[]>; remindAfterMinutes: number } | null>(null);
+  const progressEvent = bucket?.lastProgressEvent || null;
+  const progressEventKey = progressEvent ? `${String(progressEvent.timestamp)}:${progressEvent.projectId || ''}` : '';
+  const backfillProjectId = currentLocation && 'projectId' in currentLocation ? (currentLocation as { projectId?: string }).projectId || '' : '';
+  useEffect(() => {
+    if (!backfillProjectId) {
+      setPendingBackfill(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchPendingBackfill(connection, backfillProjectId).then((result) => {
+      if (cancelled) return;
+      setPendingBackfill(result ? { projectId: backfillProjectId, byItem: groupPendingByItem(result.items), remindAfterMinutes: result.remindAfterMinutes } : null);
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backfillProjectId, progressEventKey, contentEventKey, connection.id, connection.token]);
+  const backfillBadge = (file: FileItem) => {
+    const itemId = file.data && typeof file.data === 'object' ? String((file.data as { id?: unknown }).id ?? '') : '';
+    const entries = itemId && pendingBackfill ? pendingBackfill.byItem[itemId] : undefined;
+    if (!entries || entries.length === 0) return null;
+    return (
+      <span className="backfill-badge" title={pendingBackfillTitle(entries, pendingBackfill!.remindAfterMinutes)}>
+        待回填
+      </span>
+    );
+  };
 
   const expandNode = (node: TreeNode) => {
     if (node.expanded) return;
@@ -3182,7 +3212,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       [WSEventType.UserJoined]: '成员加入',
       [WSEventType.UserLeft]: '成员离开',
       [WSEventType.DocumentPublished]: '文档已发布',
-      [WSEventType.NotificationCreated]: '新提醒'
+      [WSEventType.NotificationCreated]: '新提醒',
+      [WSEventType.ProgressUpdated]: 'AI 进度回填'
     };
     return labels[type] || type;
   }
@@ -3308,7 +3339,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             type="button"
             className="toolbar-button"
             onClick={() => setRoleOnboardingOpen(true)}
-            title="选择角色、配置 MCP、复制提示词（Ctrl/⌘+Shift+M）"
+            title="选择角色、配置 MCP、生成项目规则文件（Ctrl/⌘+Shift+M）"
           >
             角色教程
           </button>
@@ -3644,6 +3675,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   >
                     <span className="file-grid-icon"><FileTypeIcon kind={getFileIconKind(file)} /></span>
                     {nameNode}
+                    {backfillBadge(file)}
                     {syncMark}
                   </div>
                 );
@@ -3662,6 +3694,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                   <div className="file-manager-file-col-name">
                     <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
                     {nameNode}
+                    {backfillBadge(file)}
                     {syncMark}
                   </div>
                   <div className="file-manager-file-col-kind">{file.kind}</div>

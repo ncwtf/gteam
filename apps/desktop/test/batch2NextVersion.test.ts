@@ -28,7 +28,7 @@ test('新角色排在最后', () => {
 test('角色教程三块同页、没有先后顺序；可选 IDE；管理员可维护完整角色列表', () => {
   const src = read('../src/components/RoleOnboardingModal.tsx');
   assert.doesNotMatch(src, /下一步|上一步|role-onboarding-rail/);
-  for (const title of ['选角色', '配置 MCP 到 IDE', '复制提示词']) assert.match(src, new RegExp(title));
+  for (const title of ['选角色', '配置 MCP 到 IDE', '生成项目规则文件']) assert.match(src, new RegExp(title));
   assert.match(src, /ONBOARDING_IDE_OPTIONS\.map/);
   assert.doesNotMatch(src, /configureIde\('cursor'/);
   assert.match(src, /materializeTeamWorkRoles/);
