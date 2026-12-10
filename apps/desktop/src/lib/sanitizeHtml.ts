@@ -156,32 +156,108 @@ export function sanitizeHtml(input: string): string {
 }
 
 const PREVIEW_CSP =
-  "default-src 'none'; style-src 'unsafe-inline' https: data:; img-src https: http: data: blob:; font-src https: data:; media-src https: data:";
+  "default-src 'none'; style-src 'unsafe-inline' https: data:; img-src https: data:; font-src https: data:; media-src https: data:; base-uri 'none'; form-action 'none'";
+
+const PREVIEW_DROP_TAGS = new Set(['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'noscript', 'template', 'base', 'portal']);
+const PREVIEW_URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'background', 'data', 'srcset', 'ping', 'cite', 'longdesc', 'usemap', 'manifest']);
+
+/** 浏览器解析 URL 时会忽略开头和中间的空白/控制字符，所以先去掉再判断协议。 */
+function previewUrlScheme(value: string): string {
+  const compact = value.replace(/[\u0000-\u0020\u007f-\u009f\u00a0]+/g, '').toLowerCase();
+  const match = /^([a-z][a-z0-9+.-]*):/.exec(compact);
+  return match ? match[1] : '';
+}
+
+function isDangerousPreviewUrl(value: string): boolean {
+  const scheme = previewUrlScheme(value);
+  if (scheme === 'javascript' || scheme === 'vbscript') return true;
+  if (scheme === 'data') {
+    const compact = value.replace(/[\u0000-\u0020\u007f-\u009f\u00a0]+/g, '').toLowerCase();
+    return !/^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/.test(compact);
+  }
+  return false;
+}
+
+function walkPreviewElements(root: Element, visit: (el: Element) => void) {
+  const children = Array.from(root.children);
+  for (const child of children) {
+    walkPreviewElements(child, visit);
+    visit(child);
+  }
+}
 
 /**
- * 整页 HTML 预览（AI 生成的页面、原型、报告）：保留 <style>、style 属性、SVG、布局标签，
- * 只去掉会执行或跳走的东西（脚本、事件、javascript: 地址、嵌套框架、表单、base、meta 跳转），
- * 再在最前面加一条 CSP（禁脚本、禁连接，只放行样式/图片/字体）。
+ * 整页 HTML 预览（AI 生成的页面、原型、报告）：用浏览器的 DOMParser 解析成 DOM 再清理、再序列化，
+ * 不再用正则拼字符串，所以注释里的 <head>、`<svg/onload=…>`、`java\nscript:` 这类写法绕不过去。
+ * 保留 <style>、style 属性、SVG、布局标签；去掉脚本、事件属性、危险协议地址、嵌套框架、base、meta 跳转/CSP；
+ * 最后把我们的 CSP <meta> 插到 <head> 的第一个子节点（禁脚本、禁连接，图片只放行 https 和 data:image）。
  * 必须配合 sandbox="" 的 iframe 使用：脚本、表单、弹窗、顶层跳转仍由 sandbox 再拦一层。
  */
 export function htmlPreviewDocument(input: string): string {
   if (!input) return '';
-  let html = input.replace(/\0/g, '');
-  const dropBlock = (tag: string) => {
-    html = html.replace(new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi'), '');
-    html = html.replace(new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi'), '');
-  };
-  for (const tag of ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'noscript', 'template']) dropBlock(tag);
-  // 单标签：base、meta 跳转/CSP、表单控件外壳保留但去掉 action
-  html = html.replace(/<base\b[^>]*>/gi, '');
-  html = html.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*(refresh|content-security-policy|set-cookie)[^>]*>/gi, '');
-  html = html.replace(/<link\b(?![^>]*rel\s*=\s*["']?stylesheet)[^>]*>/gi, '');
-  // 事件属性、javascript:/vbscript: 地址、formaction
-  html = html.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  html = html.replace(/\s+(formaction|action)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  html = html.replace(/(href|src|xlink:href)\s*=\s*(["']?)\s*(javascript|vbscript|data:text\/html)[^"'\s>]*\2/gi, '$1="#"');
-  const meta = `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8">`;
-  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, (head) => `${head}${meta}`);
-  if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${meta}</head>`);
-  return `<!doctype html><html><head>${meta}</head><body>${html}</body></html>`;
+  const source = input.replace(/\0/g, '');
+  const doc = new DOMParser().parseFromString(source, 'text/html');
+
+  const elements: Element[] = [];
+  walkPreviewElements(doc.documentElement, (el) => elements.push(el));
+  for (const el of elements) {
+    const tag = el.tagName.toLowerCase();
+    if (PREVIEW_DROP_TAGS.has(tag)) {
+      el.remove();
+      continue;
+    }
+    if (tag === 'meta') {
+      const equiv = (el.getAttribute('http-equiv') || '').trim().toLowerCase();
+      if (equiv === 'refresh' || equiv === 'content-security-policy' || equiv === 'set-cookie') el.remove();
+      continue;
+    }
+    if (tag === 'link') {
+      const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      if (!rel.includes('stylesheet')) el.remove();
+      continue;
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on')) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'srcdoc') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'action' || name === 'formaction') {
+        // 表单提交地址一律去掉（CSP form-action 'none' 再拦一层）
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (PREVIEW_URL_ATTRS.has(name)) {
+        if (name === 'srcset') {
+          const kept = attr.value
+            .split(',')
+            .map((part) => part.trim())
+            .filter((part) => part && !isDangerousPreviewUrl(part.split(/\s+/)[0]));
+          if (kept.length) el.setAttribute(attr.name, kept.join(', '));
+          else el.removeAttribute(attr.name);
+        } else if (isDangerousPreviewUrl(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  }
+
+  // <foreignObject> 里可以塞 HTML，直接删掉
+  for (const fo of Array.from(doc.querySelectorAll('foreignObject, foreignobject'))) fo.remove();
+
+  const head = doc.head ?? doc.documentElement;
+  const csp = doc.createElement('meta');
+  csp.setAttribute('http-equiv', 'Content-Security-Policy');
+  csp.setAttribute('content', PREVIEW_CSP);
+  head.insertBefore(csp, head.firstChild);
+  if (!head.querySelector('meta[charset]')) {
+    const charset = doc.createElement('meta');
+    charset.setAttribute('charset', 'utf-8');
+    head.insertBefore(charset, csp.nextSibling);
+  }
+  return `<!DOCTYPE html>${doc.documentElement.outerHTML}`;
 }

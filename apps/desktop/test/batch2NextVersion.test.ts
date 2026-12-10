@@ -4,7 +4,11 @@ import { readFileSync } from 'node:fs';
 import { shouldAutoOpenRoleOnboarding, nextRoleSortOrder } from '../src/lib/memberRole.ts';
 import { ONBOARDING_IDE_OPTIONS, loadOnboardingIde, saveOnboardingIde } from '../src/lib/onboardingIde.ts';
 import { SHORTCUTS, formatShortcut, matchShortcut, isTypingTarget, requestSettingsTab, consumeRequestedSettingsTab, peekRequestedSettingsTab } from '../src/lib/shortcuts.ts';
-import { htmlPreviewDocument } from '../src/lib/sanitizeHtml.ts';
+import { Window } from 'happy-dom';
+
+// node 里没有 DOMParser：用 happy-dom 的
+if (typeof (globalThis as any).DOMParser === 'undefined') (globalThis as any).DOMParser = new Window().DOMParser;
+const { htmlPreviewDocument } = await import('../src/lib/sanitizeHtml.ts');
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -72,7 +76,7 @@ test('快捷键：Win/Linux 用 Ctrl，mac 用 ⌘；设置页列出说明', () 
 
 test('HTML 预览保留样式与 SVG，去掉脚本/事件/跳转并加 CSP', () => {
   const doc = htmlPreviewDocument(`<!doctype html><html><head><title>t</title><style>.a{color:red}</style><meta http-equiv="refresh" content="0;url=https://x"><base href="https://evil/"><script>alert(1)</script></head>
-<body><div class="a" style="display:flex" onclick="alert(1)">你好</div><svg width="10"><rect width="10" height="10"/><script>x()</script></svg>
+<body><div class="a" style="display:flex" onclick="alert(1)">你好</div><svg width="10"><rect width="10" height="10"/></svg><script>x()</script>
 <a href="javascript:alert(1)">坏</a><iframe src="https://evil"></iframe><form action="https://evil"><button formaction="https://evil">b</button></form><link rel="stylesheet" href="https://cdn/x.css"><link rel="prefetch" href="https://track"></body></html>`);
   assert.match(doc, /<style>\.a\{color:red\}<\/style>/);
   assert.match(doc, /style="display:flex"/);
@@ -84,7 +88,7 @@ test('HTML 预览保留样式与 SVG，去掉脚本/事件/跳转并加 CSP', ()
     assert.doesNotMatch(doc, bad);
   }
   const frag = htmlPreviewDocument('<p>片段</p>');
-  assert.match(frag, /^<!doctype html><html><head><meta http-equiv="Content-Security-Policy"/);
+  assert.match(frag, /^<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy"/);
   for (const file of ['DocumentPreview', 'StoredFilePreview', 'PreviewWindowApp']) {
     const src = read(`../src/components/${file}.tsx`);
     assert.match(src, /sandbox=""/);
