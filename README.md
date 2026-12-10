@@ -147,6 +147,14 @@ pnpm tauri build
 
 产物在 `apps/desktop/src-tauri/target/release/bundle/`。
 
+发布配置里开了自动更新包（`createUpdaterArtifacts`），打包时需要更新签名私钥（环境变量 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，只在 CI 里配置）。本机只想出安装包自测、没有这把私钥时：
+
+```bash
+pnpm tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+本机自测包不能用来发布，也不会被自动更新识别。
+
 合并到 `main` 会跑检查与 Linux 构建，**不会**自动发版。发版请在 GitHub Actions 对 `main` 手动跑 **CI**（或 `gh workflow run ci.yml --ref main`），按仓库约定生成安装包与 `latest.json`。贡献说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
 ## 测试

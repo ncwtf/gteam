@@ -12,13 +12,16 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "externalBin": [
       "binaries/gteam-mcp"
     ],
     "resources": [
       "binaries/gteam-mcp-x86_64-unknown-linux-gnu"
     ],
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "windows": {
       "nsis": {
         "installerHooks": "./windows/nsis-hooks.nsh"
