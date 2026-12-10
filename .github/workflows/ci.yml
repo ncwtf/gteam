@@ -355,6 +355,6 @@ jobs:
             gh release create "$tag" "${files[@]}" \
               -R "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
-              --title "gteam ${tag}" \
+              --title "GTeam ${tag}" \
               --notes-file release-notes.txt
           fi
