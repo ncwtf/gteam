@@ -1858,15 +1858,16 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap; /* 预览栏较窄时按钮换行，不把标题挤成一字一行 */
+  gap: 8px 16px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-secondary);
 }
 
 .task-list-title {
-  min-width: 0;
-  flex: 1;
+  min-width: 220px;
+  flex: 1 1 220px;
 }
 
 .task-list-title h2 {
@@ -2015,9 +2016,57 @@ body {
   cursor: pointer;
 }
 
-.task-list-item.checked span {
+.task-list-item.checked .task-list-item-main span {
   color: var(--text-secondary);
   text-decoration: line-through;
+}
+
+.task-list-item {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  cursor: default;
+}
+
+.task-list-item.nested {
+  border-left: 2px solid var(--border, #ddd);
+  padding-left: 8px;
+}
+
+.task-list-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 260px;
+  cursor: pointer;
+}
+
+.task-list-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.task-list-item-urgency,
+.task-list-item-tag-input {
+  font-size: 12px;
+}
+
+.task-list-item-tag-input {
+  width: 64px;
+}
+
+.simple-markdown ul ul,
+.simple-markdown ol ol,
+.simple-markdown ul ol,
+.simple-markdown ol ul {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  padding-left: 22px;
+}
+
+.simple-markdown ul.md-task-list {
+  list-style: none;
 }
 
 .file-manager-preview .task-list-view {
@@ -2092,6 +2141,23 @@ body {
 
 .tree-section-label {
   padding: 8px 12px 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.tree-section-toggle {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-top: 1px solid var(--border, #ddd);
+  margin-top: 8px;
+  cursor: pointer;
+}
+
+.tree-section-hint {
+  padding: 2px 12px 8px 24px;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -2423,7 +2489,7 @@ body {
   height: auto;
 }
 
-.simple-markdown .md-task.checked {
+.simple-markdown .md-task.checked > .md-task-text {
   color: var(--text-secondary);
   text-decoration: line-through;
 }
@@ -2514,6 +2580,36 @@ body {
   align-items: baseline;
   gap: 4px 8px;
 }
+.share-links-page-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.share-links-page-permission {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.share-links-page-filter {
+  font-size: 12px;
+  width: 140px;
+}
+
+.share-links-page.embedded {
+  margin-top: 8px;
+  border-top: 1px solid var(--border, #ddd);
+}
+
+.share-link-dialog-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 4px 0;
+}
+
 .share-links-page-item-name {
   font-weight: 600;
   overflow-wrap: anywhere;
@@ -2535,4 +2631,68 @@ body {
   height: 18px;
   background-color: var(--border-color);
   margin: 0 2px;
+}
+
+/* 角色教程：三块同页、无先后顺序（2026-12-10 批次二） */
+.role-onboarding-modal { max-width: 1080px; }
+.role-onboarding-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.role-onboarding-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  padding-top: 16px;
+  align-items: start;
+}
+.role-onboarding-card {
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.role-onboarding-card h3 { margin: 0; font-size: 14px; }
+.role-onboarding-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 12px;
+  resize: vertical;
+}
+.role-onboarding-admin-title { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.role-onboarding-ide-list { display: flex; flex-direction: column; gap: 4px; }
+.role-onboarding-ide {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  grid-template-areas: "radio name status" ". hint hint";
+  column-gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle, var(--border-color));
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.role-onboarding-ide.active { border-color: var(--accent-color, #0a66d8); background: var(--bg-primary); }
+.role-onboarding-ide input { grid-area: radio; margin: 0; }
+.role-onboarding-ide-name { grid-area: name; font-weight: 600; }
+.role-onboarding-ide-status { grid-area: status; justify-self: end; font-size: 11px; color: var(--text-secondary); }
+.role-onboarding-ide-hint { grid-area: hint; font-size: 11px; color: var(--text-secondary); word-break: break-all; }
+
+.shortcuts-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.shortcuts-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-color); vertical-align: top; }
+.shortcuts-table td:first-child { width: 160px; white-space: nowrap; }
+.shortcuts-table kbd {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-color);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
 }

@@ -75,8 +75,9 @@ export function toolTextResult(data: unknown) {
 export const createFolderTool = {
   name: 'create_folder',
   description:
-    '在项目组中创建文件夹。parentType=global 进全局文档树；parentType=project（或省略）与项目组根并列；parentType=folder 时用 parentId 挂到已有文件夹。调用 POST /api/projects/:projectId/folders',
+    '在项目组中创建文件夹。parentType=global 进全局文档树；parentType=project（或省略）与项目组根并列；parentType=folder 时用 parentId 挂到已有文件夹。调用 POST /api/projects/:projectId/folders；未指定 parentType/parentId/stage 时默认放进项目组根目录下与你工作角色同名的文件夹（不存在会自动创建，角色为空或「其他/管理员」时不套用；传 useRoleFolder=false 或显式 parentType=project 可放回根目录）',
   inputProperties: {
+    useRoleFolder: { type: 'boolean', description: '默认 true：未指定位置时放进与自己工作角色同名的目录；false 则放项目组根目录' },
     projectId: { type: 'string', description: '项目组 ID' },
     name: { type: 'string', description: '文件夹名称' },
     parentType: {
@@ -94,8 +95,9 @@ export const createFolderTool = {
 export const uploadFileTool = {
   name: 'upload_file',
   description:
-    '把本地文件上传到项目组指定目录（图书馆文件）。未显式传 mimeType 时按扩展名推断：.md/.markdown → text/markdown，避免落成 application/octet-stream。不超过 100MB 走 POST /api/documents/upload；大于 100MB 且不超过 1GB 走分片上传会话（5MB 一片，最后一片可以更短）。通过 parentType / parentId 放到指定文件夹。写 Markdown 正文文本文档请用 write_doc；MIME 归属在本工具。',
+    '把本地文件上传到项目组指定目录（图书馆文件）。未显式传 mimeType 时按扩展名推断：.md/.markdown → text/markdown，避免落成 application/octet-stream。不超过 100MB 走 POST /api/documents/upload；大于 100MB 且不超过 1GB 走分片上传会话（5MB 一片，最后一片可以更短）。通过 parentType / parentId 放到指定文件夹。写 Markdown 正文文本文档请用 write_doc；MIME 归属在本工具。；未指定 parentType/parentId/stage 时默认放进项目组根目录下与你工作角色同名的文件夹（不存在会自动创建，角色为空或「其他/管理员」时不套用；传 useRoleFolder=false 或显式 parentType=project 可放回根目录）',
   inputProperties: {
+    useRoleFolder: { type: 'boolean', description: '默认 true：未指定位置时放进与自己工作角色同名的目录；false 则放项目组根目录' },
     projectId: { type: 'string', description: '项目组 ID' },
     filePath: { type: 'string', description: '本机文件路径' },
     parentType: {

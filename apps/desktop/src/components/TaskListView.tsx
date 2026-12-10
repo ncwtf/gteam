@@ -1,29 +1,30 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import type { Document, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
+import ShareLinksManager from './ShareLinksManager';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate } from '../lib/normalize';
 import { fetchDocumentBytes, type LibraryParent, uploadLibraryFile } from '../lib/libraryFiles';
 import {
   createTaskListShare,
   isTaskListApiMissing,
-  listTaskListShares,
   renewTaskListShare,
   renewTaskListShareById,
   saveTaskListDocument,
-  saveTaskListMetadata,
   TASK_LIST_API_MISSING_MESSAGE,
-  type TaskListShare,
-  type TaskListShareListItem
+  type TaskListShare
 } from '../lib/taskListApi';
 import {
   parseTaskList,
   removeTaskListSection,
+  setTaskMetaAtLine,
   setTaskStatusAtLine,
   sortParsedTaskGroups,
+  taskSectionRange,
   sortTaskListByHeading,
   toggleTaskAtLine,
   TEST_FEEDBACK_ITEM_STATUSES,
+  type TaskItemUrgency,
   type TaskListSection,
   type TestFeedbackItemStatus
 } from '../lib/taskListMarkdown';
@@ -34,11 +35,7 @@ import {
   documentImageMarkdown,
   parseMarkdownImageLine,
   TEST_FEEDBACK_LABEL,
-  TEST_FEEDBACK_URGENCIES,
-  testFeedbackMetadataPatch,
-  testFeedbackTags,
-  testFeedbackUrgency,
-  type TestFeedbackUrgency
+  TEST_FEEDBACK_URGENCIES
 } from '../lib/testFeedback';
 
 interface TaskListViewProps {
@@ -55,19 +52,13 @@ const SHARE_TTL_OPTIONS = [
   { label: '7 天', seconds: 60 * 60 * 24 * 7 }
 ];
 
+/**
+ * 打开时只在界面上按分组排序，不自动写回服务端：
+ * 以前一打开就因排序差异触发保存，文档「修改时间」会变成打开的时间。
+ */
 function openedTaskListMarkdown(doc: Document): { markdown: string; dirty: boolean } {
   const raw = documentContent(doc) || DEFAULT_TEST_FEEDBACK_MARKDOWN;
-  const markdown = sortTaskListByHeading(raw);
-  return { markdown, dirty: markdown !== raw };
-}
-
-function sectionRange(section: TaskListSection, sections: TaskListSection[], lineCount: number): { from: number; to: number } {
-  const starts = sections
-    .filter((item) => item.heading != null)
-    .map((item) => item.startLine)
-    .sort((a, b) => a - b);
-  const next = starts.find((start) => start > section.startLine);
-  return { from: section.startLine, to: next ?? lineCount };
+  return { markdown: raw, dirty: false };
 }
 
 function insertAtCursor(textarea: HTMLTextAreaElement, current: string, insert: string): string {
@@ -123,24 +114,20 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
   const [pendingDelete, setPendingDelete] = useState<TaskListSection | null>(null);
   const [expiresInSeconds, setExpiresInSeconds] = useState(SHARE_TTL_OPTIONS[1].seconds);
   const [share, setShare] = useState<TaskListShare | null>(null);
-  const [shareList, setShareList] = useState<TaskListShareListItem[]>([]);
+  const [shareListVersion, setShareListVersion] = useState(0);
   const [showShareManager, setShowShareManager] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [urgency, setUrgency] = useState<TestFeedbackUrgency | ''>(() => testFeedbackUrgency(document.metadata));
-  const [tags, setTags] = useState<string[]>(() => testFeedbackTags(document.metadata));
-  const [tagDraft, setTagDraft] = useState('');
+  const [tagDrafts, setTagDrafts] = useState<Record<number, string>>({});
   const saveTimer = useRef<number | null>(null);
   const markdownRef = useRef(markdown);
   const dirtyRef = useRef(openedTaskListMarkdown(document).dirty);
   const onSavedRef = useRef(onSaved);
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
-  const metadataRef = useRef(document.metadata);
   markdownRef.current = markdown;
   onSavedRef.current = onSaved;
-  metadataRef.current = document.metadata;
 
   const updateMarkdown = (next: string) => {
     dirtyRef.current = true;
@@ -149,12 +136,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
   };
 
   const refreshShareList = async () => {
-    try {
-      const list = await listTaskListShares(createApiClient(connection));
-      setShareList(list.filter((item) => item.targetId === document.id || item.kind === 'document'));
-    } catch {
-      // 列表接口未就绪时静默
-    }
+    setShareListVersion((v) => v + 1);
   };
 
   useEffect(() => {
@@ -164,9 +146,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     setPendingDelete(null);
     setShare(null);
     setNotice(null);
-    setUrgency(testFeedbackUrgency(document.metadata));
-    setTags(testFeedbackTags(document.metadata));
-    setTagDraft('');
+    setTagDrafts({});
     void refreshShareList();
   }, [document.id]);
 
@@ -188,20 +168,6 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
   }, [markdown, connection.id, connection.token, document.id]);
-
-  const persistMetadata = async (nextUrgency: TestFeedbackUrgency | '', nextTags: string[]) => {
-    const api = createApiClient(connection);
-    try {
-      const saved = await saveTaskListMetadata(
-        api,
-        document.id,
-        testFeedbackMetadataPatch(metadataRef.current, { urgency: nextUrgency, tags: nextTags })
-      );
-      onSavedRef.current?.(saved);
-    } catch (error) {
-      setNotice(getApiErrorMessage(error, '保存测试反馈失败'));
-    }
-  };
 
   const parsed = useMemo(() => parseTaskList(markdown), [markdown]);
   const sections = useMemo(() => sortParsedTaskGroups(parsed), [parsed]);
@@ -303,32 +269,27 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     }
   };
 
-  const addTag = () => {
-    const next = tagDraft.trim();
-    if (!next || tags.includes(next)) {
-      setTagDraft('');
-      return;
-    }
-    const nextTags = [...tags, next];
-    setTags(nextTags);
-    setTagDraft('');
-    void persistMetadata(urgency, nextTags);
+  const addItemTag = (line: number, current: string[]) => {
+    const draft = (tagDrafts[line] || '').trim();
+    setTagDrafts((prev) => ({ ...prev, [line]: '' }));
+    if (!draft) return;
+    const added = draft.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
+    const nextTags = Array.from(new Set([...current, ...added]));
+    if (nextTags.length === current.length) return;
+    updateMarkdown(setTaskMetaAtLine(markdownRef.current, line, { tags: nextTags }));
   };
 
-  const removeTag = (tag: string) => {
-    const nextTags = tags.filter((item) => item !== tag);
-    setTags(nextTags);
-    void persistMetadata(urgency, nextTags);
+  const removeItemTag = (line: number, current: string[], tag: string) => {
+    updateMarkdown(setTaskMetaAtLine(markdownRef.current, line, { tags: current.filter((item) => item !== tag) }));
   };
 
-  const docShares = shareList.filter((item) => item.targetId === document.id);
 
   return (
     <div className="task-list-view">
       <div className="task-list-toolbar">
         <div className="task-list-title">
           <h2>{document.title || TEST_FEEDBACK_LABEL}</h2>
-          <p>默认看渲染列表；需要时再点「编辑源码」。可用标题分组，状态在每条待办上。</p>
+          <p>默认看渲染列表；需要时再点「编辑源码」。可用标题分组；状态、紧急程度、标签都挂在每条待办上，互不影响。</p>
         </div>
         <div className="task-list-actions">
           <button type="button" className="btn btn-secondary" onClick={() => setShowSource((v) => !v)}>
@@ -372,44 +333,6 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
           </button>
         </div>
       </div>
-      <div className="task-list-fields">
-        <label>
-          紧急程度
-          <select
-            value={urgency}
-            onChange={(event) => {
-              const next = event.target.value as TestFeedbackUrgency | '';
-              setUrgency(next);
-              void persistMetadata(next, tags);
-            }}
-            aria-label="紧急程度"
-          >
-            {TEST_FEEDBACK_URGENCIES.map((option) => (
-              <option key={option.value || 'none'} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-        </label>
-        <div className="task-list-tags">
-          {tags.map((tag) => (
-            <button key={tag} type="button" className="task-list-tag" onClick={() => removeTag(tag)} title="移除标签">
-              {tag} ×
-            </button>
-          ))}
-          <input
-            value={tagDraft}
-            onChange={(event) => setTagDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                addTag();
-              }
-            }}
-            onBlur={addTag}
-            placeholder="添加标签"
-            aria-label="自定义标签"
-          />
-        </div>
-      </div>
       {share && (
         <div className="task-list-share-url">
           <code>{share.url}</code>
@@ -417,28 +340,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
         </div>
       )}
       {showShareManager && (
-        <div className="task-list-share-manager" aria-label="已分享">
-          <strong>本份反馈的分享记录</strong>
-          <p>完整链接仅创建时可见；此处可按记录续期，不回显令牌。</p>
-          {docShares.length === 0 ? (
-            <p>暂无</p>
-          ) : (
-            <ul>
-              {docShares.map((item) => (
-                <li key={item.id}>
-                  <span>
-                    id {item.id}
-                    {' · '}{item.permission === 'write' ? '读写' : '只读'}
-                    {' · '}有效至 {formatDate(item.expiresAt)}{item.expired ? '（已过期）' : ''}
-                    {' · '}查看 {item.viewCount ?? 0} 次
-                    {' · '}最后查看 {item.lastViewedAt ? formatDate(item.lastViewedAt) : '—'}
-                  </span>
-                  <button type="button" className="btn btn-secondary" onClick={() => void handleRenewShare(item.id)} disabled={sharing}>续期</button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+        <ShareLinksManager key={shareListVersion} connection={connection} targetId={document.id} embedded />
       )}
       {notice && <div className="task-list-notice" role="status">{notice}</div>}
       {uploading && <div className="task-list-notice" role="status">正在上传图片…</div>}
@@ -464,7 +366,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
         )}
         <div className="task-list-preview" aria-label="测试反馈预览">
           {sections.map((section, sectionIndex) => {
-            const range = sectionRange(section, parsed, lineCount);
+            const range = taskSectionRange(section, parsed, lineCount);
             const lines = markdown.split(/\r?\n/);
             const bodyStart = section.heading ? range.from + 1 : range.from;
             return (
@@ -486,32 +388,74 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
                   const task = section.items.find((item) => item.line === lineNumber);
                   if (task) {
                     return (
-                      <label
+                      <div
                         key={lineNumber}
-                        className={`task-list-item${task.checked ? ' checked' : ''}`}
-                        style={{ paddingLeft: `${task.indentLevel * 16}px` }}
+                        className={`task-list-item${task.checked ? ' checked' : ''}${task.indentLevel > 0 ? ' nested' : ''}`}
+                        style={{ marginLeft: `${task.indentLevel * 20}px` }}
+                        data-indent={task.indentLevel}
                       >
-                        <input
-                          type="checkbox"
-                          checked={task.checked}
-                          onChange={() => updateMarkdown(toggleTaskAtLine(markdown, task.line))}
-                        />
-                        <span>{task.displayText}</span>
-                        <select
-                          className="task-list-item-status"
-                          value={task.status}
-                          aria-label={`待办状态：${task.displayText}`}
-                          onClick={(event) => event.preventDefault()}
-                          onChange={(event) => {
-                            event.preventDefault();
-                            updateMarkdown(setTaskStatusAtLine(markdown, task.line, event.target.value as TestFeedbackItemStatus));
-                          }}
-                        >
-                          {TEST_FEEDBACK_ITEM_STATUSES.map((option) => (
-                            <option key={option.value} value={option.value}>{option.label}</option>
+                        <label className="task-list-item-main">
+                          <input
+                            type="checkbox"
+                            checked={task.checked}
+                            onChange={() => updateMarkdown(toggleTaskAtLine(markdown, task.line))}
+                          />
+                          <span>{task.displayText}</span>
+                        </label>
+                        <div className="task-list-item-meta">
+                          <select
+                            className="task-list-item-status"
+                            value={task.status}
+                            aria-label={`待办状态：${task.displayText}`}
+                            onChange={(event) => {
+                              updateMarkdown(setTaskStatusAtLine(markdown, task.line, event.target.value as TestFeedbackItemStatus));
+                            }}
+                          >
+                            {TEST_FEEDBACK_ITEM_STATUSES.map((option) => (
+                              <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                          </select>
+                          <select
+                            className="task-list-item-urgency"
+                            value={task.urgency}
+                            aria-label={`紧急程度：${task.displayText}`}
+                            onChange={(event) => {
+                              updateMarkdown(setTaskMetaAtLine(markdown, task.line, { urgency: event.target.value as TaskItemUrgency | '' }));
+                            }}
+                          >
+                            {TEST_FEEDBACK_URGENCIES.map((option) => (
+                              <option key={option.value || 'none'} value={option.value}>
+                                {option.value ? `紧急：${option.label}` : '紧急：无'}
+                              </option>
+                            ))}
+                          </select>
+                          {task.tags.map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className="task-list-tag"
+                              onClick={() => removeItemTag(task.line, task.tags, tag)}
+                              title="移除标签"
+                            >
+                              {tag} ×
+                            </button>
                           ))}
-                        </select>
-                      </label>
+                          <input
+                            className="task-list-item-tag-input"
+                            value={tagDrafts[task.line] || ''}
+                            onChange={(event) => setTagDrafts((prev) => ({ ...prev, [task.line]: event.target.value }))}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                addItemTag(task.line, task.tags);
+                              }
+                            }}
+                            onBlur={() => addItemTag(task.line, task.tags)}
+                            placeholder="+标签"
+                            aria-label={`自定义标签：${task.displayText}`}
+                          />
+                        </div>
+                      </div>
                     );
                   }
                   const image = parseMarkdownImageLine(line);

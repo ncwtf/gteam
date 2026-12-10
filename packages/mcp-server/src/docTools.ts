@@ -335,8 +335,9 @@ export const readDocTool = {
 export const writeDocTool = {
   name: 'write_doc',
   description:
-    '按权限创建或更新 Markdown 文本文档（kind=text，正文走 content/body，不设上传 MIME）。提供 partition 时写入图书馆文档（可用 parentType/parentId 指定文件夹或 global/project；更新需 documentId，shared/personal 非所有者会被拒绝）；不提供 partition 时创建或追加版本草稿。若要把本地 .md 文件作为图书馆文件上传并带 MIME，请用 upload_file（.md → text/markdown），不要指望 write_doc 设置 mimeType。',
+    '按权限创建或更新 Markdown 文本文档（kind=text，正文走 content/body，不设上传 MIME）。提供 partition 时写入图书馆文档（可用 parentType/parentId 指定文件夹或 global/project；更新需 documentId，shared/personal 非所有者会被拒绝）；不提供 partition 时创建或追加版本草稿。若要把本地 .md 文件作为图书馆文件上传并带 MIME，请用 upload_file（.md → text/markdown），不要指望 write_doc 设置 mimeType。；未指定 parentType/parentId/stage 时默认放进项目组根目录下与你工作角色同名的文件夹（不存在会自动创建，角色为空或「其他/管理员」时不套用；传 useRoleFolder=false 或显式 parentType=project 可放回根目录）',
   inputProperties: {
+    useRoleFolder: { type: 'boolean', description: '默认 true：未指定位置时放进与自己工作角色同名的目录；false 则放项目组根目录' },
     projectId: { type: 'string', description: '项目组 ID' },
     title: { type: 'string', description: '文档标题' },
     content: { type: 'string', description: 'Markdown 正文（写入 kind=text；不是 upload_file 的 mimeType）' },

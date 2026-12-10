@@ -181,14 +181,15 @@ beforeEach(() => {
         target_id: String(params?.[1]),
         permission: String(params?.[2]),
         token_hash: String(params?.[3]),
-        expires_at: new Date(String(params?.[4])),
-        created_by: String(params?.[5]),
+        expires_at: new Date(String(params?.[5])),
+        created_by: String(params?.[6]),
         view_count: 0,
         last_viewed_at: null
       };
-      // 证明 INSERT 参数里没有把明文 token 落库：hash 之后应是 expires、created_by
+      // 证明 INSERT 参数里没有把明文 token 落库：hash 之后只有 6 位前缀，再是 expires、created_by
       expect(params?.[3]).toBe(row.token_hash);
-      expect(String(params?.[3])).not.toEqual(String(params?.[4]));
+      expect(String(params?.[4])).toHaveLength(6);
+      expect(String(params?.[3])).not.toEqual(String(params?.[5]));
       shares.push(row);
       return { rows: [row] } as any;
     }

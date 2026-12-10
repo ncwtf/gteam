@@ -3,6 +3,7 @@ import axios from 'axios';
 import { normalizeServerUrl, parseInviteTarget, TeamConnection } from '@gteam/shared';
 import { useStore } from '../store';
 import { getConnectionError } from '../lib/apiError';
+import { appendHttpHint } from '../lib/connectionCheck';
 import { rememberToken } from '../lib/session';
 
 interface AddTeamModalProps {
@@ -60,7 +61,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         setError(response.data.error || '创建失败');
       }
     } catch (err: unknown) {
-      setError(getConnectionError(err, '无法连接服务器，请检查地址和端口'));
+      setError(appendHttpHint(getConnectionError(err, '无法连接服务器，请检查地址和端口'), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -106,7 +107,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         isAdmin: Boolean(team.isAdmin)
       });
     } catch (err: unknown) {
-      setError(getConnectionError(err));
+      setError(appendHttpHint(getConnectionError(err), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -156,7 +157,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         isAdmin: Boolean(isAdmin)
       });
     } catch (err: unknown) {
-      setError(getConnectionError(err));
+      setError(appendHttpHint(getConnectionError(err), serverUrl, err));
     } finally {
       setLoading(false);
     }

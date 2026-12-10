@@ -12,6 +12,7 @@ import {
   VersionedDocument,
   normalizeRequirementStages
 } from '@gteam/shared';
+import { formatBeijingDateTime, formatBeijingRelative } from './beijingTime';
 
 function parseMetadata(value: unknown): Document['metadata'] {
   if (typeof value === 'string') {
@@ -25,11 +26,17 @@ function parseMetadata(value: unknown): Document['metadata'] {
   return { projectId: '', ownerId: '' };
 }
 
+/** 日期时间（上海时间、24 小时制，不跟随系统时区）。 */
 export function formatDate(value: unknown): string {
-  if (!value) return '—';
-  const date = value instanceof Date ? value : new Date(String(value));
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleString('zh-CN');
+  return formatBeijingDateTime(value, '—');
+}
+
+/**
+ * 文件列表「修改时间」：按上海日历日判断今天/昨天（以前按「距今不足 24 小时」算今天，
+ * 昨天下午改的文件会显示成「今天 16:50」）。时间一律按上海时间、24 小时制显示。
+ */
+export function formatModifiedTime(value: Date | string | null | undefined, now: Date = new Date()): string {
+  return formatBeijingRelative(value, now, '-');
 }
 
 export function previewText(value: unknown, max = 200): string {

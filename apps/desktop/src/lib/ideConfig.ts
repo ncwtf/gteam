@@ -374,19 +374,26 @@ export async function removeIde(id: IdeId): Promise<{ success: boolean; message:
   }
 }
 
+/** 生成可手动粘贴的 MCP 配置片段（不含令牌）。 */
+export async function ideConfigSnippet(
+  id: IdeId,
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+): Promise<string> {
+  const launch = await resolveMcpLaunch();
+  const credHelper = await resolveCredHelper();
+  const entry = entryFor(connections, activeConnectionId, launch, credHelper);
+  return id === 'codex'
+    ? upsertCodexConfig('', entry)
+    : JSON.stringify({ mcpServers: { gteam: entry } }, null, 2);
+}
+
 export async function copyIdeConfig(
   id: IdeId,
   connections: TeamConnection[],
   activeConnectionId: string | null,
 ): Promise<void> {
-  const launch = await resolveMcpLaunch();
-  const credHelper = await resolveCredHelper();
-  const entry = entryFor(connections, activeConnectionId, launch, credHelper);
-  const snippet =
-    id === 'codex'
-      ? upsertCodexConfig('', entry)
-      : JSON.stringify({ mcpServers: { gteam: entry } }, null, 2);
-  await navigator.clipboard.writeText(snippet);
+  await navigator.clipboard.writeText(await ideConfigSnippet(id, connections, activeConnectionId));
 }
 
 export function statusLabel(status: IdeConfigStatus): string {

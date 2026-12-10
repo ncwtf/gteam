@@ -5,7 +5,7 @@ import FileManagerApp from './components/FileManagerApp';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
-import { reloadProjects } from './lib/teamData';
+import { refreshTeamInfo, reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { requestTrayNotificationPermission } from './lib/trayNotifications';
@@ -22,7 +22,9 @@ function App() {
     getActiveConnection,
     connectWebSocket,
     disconnectAllWebSockets,
-    tokenRestore
+    tokenRestore,
+    authFailed,
+    setAuthFailed
   } = useStore();
   const [showAddTeam, setShowAddTeam] = useState(false);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
@@ -127,6 +129,13 @@ function App() {
     });
   }, [connectionKey, projectEventKey]);
 
+  useEffect(() => {
+    // 团队名以服务端为准：启动/重连时刷新一次（以前只在加入团队时缓存，服务端改名后一直显示旧名）
+    connections.forEach((connection) => {
+      if (connection.token) void refreshTeamInfo(connection);
+    });
+  }, [connectionKey]);
+
   if (!hydrated) {
     return <div className="loading">正在恢复登录状态...</div>;
   }
@@ -148,14 +157,24 @@ function App() {
     return null;
   }
 
-  const needsReconnect = !!(activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] === 'missing');
+  const needsReconnect = !!(activeConnection && (
+    (!activeConnection.token && tokenRestore[activeConnection.id] === 'missing') ||
+    (activeConnection.token && authFailed[activeConnection.id])
+  ));
+  const realtimeError = activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null;
   
   return (
     <div className="container">
       <UpdateBanner />
       <div className="file-manager-main">
         <ErrorBanner message={sessionNotice} onRetry={() => setSessionNotice(null)} retryLabel="知道了" />
-        <ErrorBanner message={activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null} />
+        <ErrorBanner
+          message={needsReconnect ? null : realtimeError}
+          onRetry={activeConnection && realtimeError && /认证|登录|令牌/.test(realtimeError)
+            ? () => setAuthFailed(activeConnection.id, true)
+            : undefined}
+          retryLabel="重新登录"
+        />
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}

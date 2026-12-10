@@ -108,3 +108,10 @@ test('任务列表仍可用', () => {
   assert.match(html, /☐/);
   assert.match(html, /☑/);
 });
+
+test('嵌套子任务按缩进渲染成父任务下面的子列表', () => {
+  const html = renderSimpleMarkdown('- [x] 父任务\n  * [ ] 子任务一\n  * [ ] 子任务二\n- [ ] 下一条');
+  assert.match(html, /父任务<\/span><ul class="md-task-list"><li class="md-task"><span class="md-task-box">☐<\/span> <span class="md-task-text">子任务一/);
+  assert.equal((html.match(/<ul class="md-task-list">/g) || []).length, 2);
+  assert.match(html, /下一条<\/span><\/li><\/ul>$/);
+});

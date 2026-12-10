@@ -25,7 +25,11 @@ import {
   getCurrentVersion,
   installAndRelaunch,
 } from '../lib/updater';
-import { rememberToken, forgetToken } from '../lib/session';
+import { rememberToken, forgetLocalToken } from '../lib/session';
+import axios from 'axios';
+import { checkServerConnection, insecureHttpHint } from '../lib/connectionCheck';
+import { serverStatusView, shouldClearStaleTeamMessage } from '../lib/serverStatus';
+import { refreshTeamInfo, reloadProjects } from '../lib/teamData';
 import { chooseLocalDirectory, openLocalFolder } from '../lib/localSyncUi';
 import {
   changeGlobalSyncRoot,
@@ -37,6 +41,7 @@ import {
 import { ROLE_PROMPT_ROLES, fetchRoleInitialPrompt } from '../lib/rolePrompts';
 import { WORK_ROLES, fetchMyWorkRole, setMyWorkRole } from '../lib/memberRole';
 import FeedbackModal from './FeedbackModal';
+import { SHORTCUTS, SHORTCUT_EVENT, consumeRequestedSettingsTab, peekRequestedSettingsTab, formatShortcut, shortcutPlatform } from '../lib/shortcuts';
 import TeamMembersPanel from './TeamMembersPanel';
 import AgentActivityPanel from './AgentActivityPanel';
 import { fetchConnectedAgents, type TeamMemberInfo } from '../lib/teamMembers';
@@ -45,13 +50,26 @@ import { loadMcpAgentChoices, saveMcpAgentChoice, type McpAgentChoice } from '..
 function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: LocalSyncState) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
-  const [activeTab, setActiveTab] = useState<'team' | 'members' | 'agents' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
+  type SettingsTab = 'team' | 'members' | 'agents' | 'ide' | 'git' | 'sync' | 'prompts' | 'shortcuts' | 'about';
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => (peekRequestedSettingsTab() === 'shortcuts' ? 'shortcuts' : 'team'));
+  useEffect(() => {
+    if (consumeRequestedSettingsTab() === 'shortcuts') setActiveTab('shortcuts');
+    const onShortcut = (event: Event) => {
+      if ((event as CustomEvent).detail === 'shortcut-help') {
+        consumeRequestedSettingsTab();
+        setActiveTab('shortcuts');
+      }
+    };
+    window.addEventListener(SHORTCUT_EVENT, onShortcut);
+    return () => window.removeEventListener(SHORTCUT_EVENT, onShortcut);
+  }, []);
   const [syncState, setSyncState] = useState<LocalSyncState>({
     version: 2,
     globalRoot: null,
     enabledProjectIds: [],
     legacyRoots: {}
   });
+  const shortcutOs = shortcutPlatform((() => { try { return platform(); } catch { return null; } })());
   const [syncMessage, setSyncMessage] = useState('');
   const [syncMessageOk, setSyncMessageOk] = useState(true);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
@@ -84,6 +102,13 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
   const [editServerUrl, setEditServerUrl] = useState('');
   const [teamMessage, setTeamMessage] = useState('');
   const [teamMessageOk, setTeamMessageOk] = useState(true);
+  const activeAuthFailed = useStore((state) => Boolean(activeConnectionId && state.authFailed[activeConnectionId]));
+  const prevAuthFailedRef = useRef(activeAuthFailed);
+  useEffect(() => {
+    // 重新登录成功后，清掉「服务器可达，但登录已失效…」这类残留提示
+    if (shouldClearStaleTeamMessage(prevAuthFailedRef.current, activeAuthFailed, teamMessageOk)) setTeamMessage('');
+    prevAuthFailedRef.current = activeAuthFailed;
+  }, [activeAuthFailed, teamMessageOk]);
 
   useEffect(() => {
     getCurrentVersion().then((version) => {
@@ -305,6 +330,7 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
         {tabBtn('git', 'Git 监控')}
         {tabBtn('sync', '本地同步')}
         {tabBtn('prompts', '角色提示词')}
+        {tabBtn('shortcuts', '快捷键')}
         {tabBtn('about', '关于')}
       </aside>
 
@@ -364,7 +390,13 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                         borderRadius: '4px'
                       }}
                     />
-                  ) : (
+                  ) : null}
+                  {editingTeam && insecureHttpHint(editServerUrl.trim(), typeof navigator !== 'undefined' ? navigator.userAgent : '') ? (
+                    <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px' }}>
+                      {insecureHttpHint(editServerUrl.trim(), typeof navigator !== 'undefined' ? navigator.userAgent : '')}
+                    </div>
+                  ) : null}
+                  {editingTeam ? null : (
                     <div style={{ fontSize: '14px' }}>{activeConnection.serverUrl}</div>
                   )}
                 </div>
@@ -378,18 +410,23 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                 <div style={{ marginBottom: '12px' }}>
                   <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>服务器状态</div>
                   <div style={{ fontSize: '14px' }}>
-                    {teamData[activeConnection.id]?.serverOnline === true ? (
-                      <span style={{ color: '#0a0' }}>● 在线</span>
-                    ) : teamData[activeConnection.id]?.serverOnline === false ? (
-                      <span style={{ color: '#c00' }}>● 离线</span>
-                    ) : (
-                      <span style={{ color: '#888' }}>○ 检测中...</span>
-                    )}
-                    {teamData[activeConnection.id]?.ws && (
-                      <span style={{ marginLeft: 8, fontSize: '12px', color: 'var(--text-secondary)' }}>
-                        (WebSocket 已连接)
-                      </span>
-                    )}
+                    {(() => {
+                      const view = serverStatusView({
+                        authFailed: activeAuthFailed,
+                        serverOnline: teamData[activeConnection.id]?.serverOnline,
+                        ws: Boolean(teamData[activeConnection.id]?.ws)
+                      });
+                      return (
+                        <>
+                          <span style={{ color: view.color }}>{view.label}</span>
+                          {view.showWs && (
+                            <span style={{ marginLeft: 8, fontSize: '12px', color: 'var(--text-secondary)' }}>
+                              (WebSocket 已连接)
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>
@@ -423,8 +460,8 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                               setTeamMessageOk(false);
                             }
                             
-                            // Clean up old token (don't block on failure)
-                            const forgetNotice = await forgetToken(oldUrl);
+                            // 只清本机旧地址条目；不能在服务端作废——令牌已迁到新地址继续使用（同一台服务器换地址时会被自己作废）
+                            const forgetNotice = await forgetLocalToken(oldUrl);
                             if (forgetNotice) {
                               console.warn('清理旧 token 时出现提示:', forgetNotice);
                             }
@@ -432,15 +469,37 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                           
                           updateConnection(activeConnection.id, { serverUrl: finalUrl });
                           setEditingTeam(false);
-                          setTeamMessage('服务器地址已更新，重新连接中...');
+                          setTeamMessage('服务器地址已更新，正在检查连接...');
                           setTeamMessageOk(true);
-                          
-                          // Reconnect WebSocket with new URL
-                          setTimeout(() => {
-                            const { disconnectWebSocket, connectWebSocket } = useStore.getState();
-                            disconnectWebSocket(activeConnection.id);
-                            setTimeout(() => connectWebSocket(activeConnection.id), 500);
-                          }, 100);
+
+                          const { disconnectWebSocket, connectWebSocket, setRealtimeError, setAuthFailed, probeServerHealth } = useStore.getState();
+                          disconnectWebSocket(activeConnection.id);
+                          setRealtimeError(activeConnection.id, null);
+                          let os: string | null = null;
+                          try { os = platform(); } catch { os = null; }
+                          const result = await checkServerConnection(
+                            (url, config) => axios.get(url, config),
+                            finalUrl,
+                            activeConnection.token,
+                            os
+                          );
+                          setTeamMessage(result.ok ? `${result.message}，实时连接已重连。` : result.message);
+                          setTeamMessageOk(result.ok);
+                          if (result.ok) {
+                            setAuthFailed(activeConnection.id, false);
+                            const updated = useStore.getState().connections.find((item) => item.id === activeConnection.id);
+                            connectWebSocket(activeConnection.id);
+                            void probeServerHealth(activeConnection.id);
+                            if (updated) {
+                              void reloadProjects(updated);
+                              void refreshTeamInfo(updated);
+                            }
+                          } else if (result.kind === 'auth') {
+                            // 显示顶部「重新登录」表单
+                            setAuthFailed(activeConnection.id, true);
+                          } else {
+                            void probeServerHealth(activeConnection.id);
+                          }
                         }}
                       >
                         保存
@@ -465,6 +524,17 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                         }}
                       >
                         编辑服务器地址
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        title="令牌失效、认证失败或换了账号时，重新输入密码登录"
+                        onClick={() => {
+                          useStore.getState().setAuthFailed(activeConnection.id, true);
+                          setTeamMessage('请在页面顶部的「重新登录」表单里输入密码。');
+                          setTeamMessageOk(true);
+                        }}
+                      >
+                        重新登录
                       </button>
                       <button
                         className="btn btn-secondary"
@@ -897,6 +967,27 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                 </button>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'shortcuts' && (
+        <div className="card shortcuts-card">
+          <div className="card-title">快捷键</div>
+          <div className="card-content">
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+              {shortcutOs === 'mac' ? 'macOS 用 ⌘；' : 'Windows / Linux 用 Ctrl；'}除「显示/隐藏主窗口」是全局快捷键外，其余在 gteam 窗口获得焦点时生效，在输入框里也能用。
+            </p>
+            <table className="shortcuts-table">
+              <tbody>
+                {SHORTCUTS.map((item) => (
+                  <tr key={item.action}>
+                    <td><kbd>{formatShortcut(item, shortcutOs)}</kbd></td>
+                    <td>{item.label}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

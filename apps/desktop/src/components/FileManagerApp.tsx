@@ -16,7 +16,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
+import { formatModifiedTime, messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
 import { authorLabel, membersByUserId } from '../lib/authorLabel';
 import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
@@ -80,7 +80,8 @@ import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
 import ShareLinkDialog from './ShareLinkDialog';
 import RoleOnboardingModal from './RoleOnboardingModal';
-import { fetchMyWorkRole } from '../lib/memberRole';
+import { fetchMyWorkRole, shouldAutoOpenRoleOnboarding } from '../lib/memberRole';
+import { SHORTCUT_EVENT, matchShortcut, shortcutPlatform, isTypingTarget, requestSettingsTab, type ShortcutAction } from '../lib/shortcuts';
 import ShareLinksManager from './ShareLinksManager';
 import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
@@ -102,6 +103,7 @@ import CreateProjectModal from './CreateProjectModal';
 import SyncConflictDialog from './SyncConflictDialog';
 import MigrateProjectModal from './MigrateProjectModal';
 import { projectsForSpace } from '../lib/projectMigration';
+import { classifyLocationError } from '../lib/locationErrors';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -218,21 +220,7 @@ interface TreeNode {
 }
 
 function formatTime(dateStr: Date | string | null): string {
-  if (!dateStr) return '-';
-  const date = typeof dateStr === 'string' ? new Date(dateStr) : dateStr;
-  const now = new Date();
-  const diff = now.getTime() - date.getTime();
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  
-  if (days === 0) {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    return `今天 ${hours}:${minutes.toString().padStart(2, '0')}`;
-  } else if (days < 7) {
-    return `${days} 天前`;
-  } else {
-    return date.toLocaleDateString('zh-CN');
-  }
+  return formatModifiedTime(dateStr);
 }
 
 function getDocumentPath(location: Location, fileName?: string): string {
@@ -299,13 +287,29 @@ function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Recor
 
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
+  const authFailed = useStore((state) => Boolean(state.authFailed[connection.id]));
   const bucket = teamData[connection.id];
   const projects = useMemo(
     () => projectsForSpace(bucket?.projects || [], connection.teamId),
     [bucket?.projects, connection.teamId]
   );
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
+  const [showArchivedProjects, setShowArchivedProjects] = useState(true);
+  // 服务器地址变了（可能是另一台服务器）：旧的选中位置与报错都作废
+  const serverUrlRef = useRef(connection.serverUrl);
+  useEffect(() => {
+    if (serverUrlRef.current === connection.serverUrl) return;
+    serverUrlRef.current = connection.serverUrl;
+    setCurrentLocation(null);
+    setError('');
+  }, [connection.serverUrl]);
+  // 显示重新登录表单时，不再保留之前的加载失败红条
+  useEffect(() => {
+    if (authFailed) setError('');
+  }, [authFailed]);
   const currentLocationRef = useRef<Location | null>(null);
   currentLocationRef.current = currentLocation;
   const treeNodesRef = useRef<TreeNode[]>([]);
@@ -397,17 +401,56 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   useEffect(() => {
     if (!connection?.id) return;
     const key = `gteam.role-onboarding:${connection.id}`;
+    let shown = false;
     try {
-      if (localStorage.getItem(key)) return;
+      shown = Boolean(localStorage.getItem(key));
     } catch { /* ignore */ }
+    if (shown) return;
+    // 邀请加入时服务端默认给「其他」、建团给「管理员」，都算还没选过角色
     void fetchMyWorkRole(connection).then((role) => {
-      if (!role) {
+      if (shouldAutoOpenRoleOnboarding(false, role)) {
         setRoleOnboardingOpen(true);
-        try { localStorage.setItem(key, '1'); } catch { /* ignore */ }
       }
+      try { localStorage.setItem(key, '1'); } catch { /* ignore */ }
     });
   }, [connection.id, connection.token]);
   const [shareManagerOpen, setShareManagerOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // 应用内快捷键（说明见 设置 → 快捷键）
+  useEffect(() => {
+    const platform = shortcutPlatform();
+    const run = (action: ShortcutAction) => {
+      switch (action) {
+        case 'view-files':
+          setTopView('files'); setShareManagerOpen(false); break;
+        case 'view-messages':
+          setTopView('messages'); setShareManagerOpen(false); setLastViewedMessagesTime(Date.now()); break;
+        case 'view-issues':
+          setTopView('issues'); setShareManagerOpen(false); break;
+        case 'view-settings':
+          setTopView('settings'); setShareManagerOpen(false); break;
+        case 'shortcut-help':
+          requestSettingsTab('shortcuts');
+          setTopView('settings'); setShareManagerOpen(false);
+          window.dispatchEvent(new CustomEvent(SHORTCUT_EVENT, { detail: action }));
+          break;
+        case 'focus-search':
+          searchInputRef.current?.focus(); searchInputRef.current?.select(); break;
+        case 'role-onboarding':
+          setRoleOnboardingOpen(true); break;
+        case 'share-manager':
+          setShareManagerOpen((open) => !open); break;
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = matchShortcut(event, platform, isTypingTarget(event.target));
+      if (!action) return;
+      event.preventDefault();
+      run(action);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const [shareDialog, setShareDialog] = useState<{ targetType: 'document' | 'folder'; targetId: string; name: string } | null>(null);
   const [reposDialog, setReposDialog] = useState<{ projectId: string; projectName: string } | null>(null);
 
@@ -843,7 +886,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         await loadProjectLocation(location);
       }
     } catch (err) {
-      setError(getApiErrorMessage(err, '加载失败'));
+      const decision = classifyLocationError(err, {
+        authFailed: Boolean(useStore.getState().authFailed[connection.id]),
+        projectId: 'projectId' in location ? (location as { projectId?: string }).projectId : null,
+        knownProjectIds: projectsRef.current.map((item) => item.id)
+      });
+      if (decision === 'reset-location') {
+        // 换服务器后残留的旧项目组：清掉选中位置，不弹「项目组不存在」
+        if (samePlace(currentLocationRef.current, location)) setCurrentLocation(null);
+      } else if (decision === 'show') {
+        setError(getApiErrorMessage(err, '加载失败'));
+      }
     } finally {
       setLoading(false);
     }
@@ -3125,6 +3178,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       [WSEventType.IssueUpdated]: '问题更新',
       [WSEventType.IssueReplied]: '问题回复',
       [WSEventType.IssueDeleted]: '问题删除',
+      [WSEventType.TeamUpdated]: '团队信息更新',
       [WSEventType.UserJoined]: '成员加入',
       [WSEventType.UserLeft]: '成员离开',
       [WSEventType.DocumentPublished]: '文档已发布',
@@ -3254,7 +3308,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             type="button"
             className="toolbar-button"
             onClick={() => setRoleOnboardingOpen(true)}
-            title="选择角色、配置 MCP、复制提示词"
+            title="选择角色、配置 MCP、复制提示词（Ctrl/⌘+Shift+M）"
           >
             角色教程
           </button>
@@ -3263,7 +3317,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             className={`toolbar-button ${shareManagerOpen ? 'active' : ''}`}
             onClick={() => setShareManagerOpen((open) => !open)}
             aria-pressed={shareManagerOpen}
-            title="查看并续期已生成的分享链接"
+            title="查看全部已生成的分享链接：续期、改只读/读写、重新生成链接"
           >
             我的分享
           </button>
@@ -3308,7 +3362,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           <input
             type="text"
             className="toolbar-search"
-            placeholder="搜索..."
+            ref={searchInputRef}
+            placeholder="搜索...（Ctrl/⌘+K）"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -3338,6 +3393,34 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
               >
                 <span>项目组</span>
+                <span style={{ display: 'flex', gap: '4px' }}>
+                {(() => {
+                  const selectedProjectId = currentLocation && 'projectId' in currentLocation ? (currentLocation as { projectId?: string }).projectId : undefined;
+                  const selectedProject = selectedProjectId ? projects.find((item) => item.id === selectedProjectId) : undefined;
+                  const selectedArchived = isProjectArchived(selectedProject);
+                  return (
+                    <button
+                      type="button"
+                      className="btn-secondary tree-archive-btn"
+                      style={{ fontSize: '12px', padding: '4px 8px' }}
+                      title={selectedProject
+                        ? `${selectedArchived ? '取消归档' : '归档'}项目组「${selectedProject.name}」（也可在项目组上右键）`
+                        : '先在下面选中一个项目组，再点这里归档；也可以在项目组上右键 →「归档」'}
+                      onClick={() => {
+                        if (!selectedProject) {
+                          setError('先在左侧选中一个项目组，再点「归档」；也可以在项目组上右键 →「归档」。归档后的项目组在列表底部「已归档」里，按归档日期（年月日前缀）排序。');
+                          return;
+                        }
+                        const verb = selectedArchived ? '取消归档' : '归档';
+                        if (!window.confirm(`${verb}项目组「${selectedProject.name}」？`)) return;
+                        setShowArchivedProjects(true);
+                        void handleArchiveProject(selectedProject.id, !selectedArchived);
+                      }}
+                    >
+                      {selectedArchived ? '取消归档' : '归档'}
+                    </button>
+                  );
+                })()}
                 <button
                   onClick={() => setShowCreateProject(true)}
                   className="btn-secondary"
@@ -3346,6 +3429,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 >
                   +
                 </button>
+                </span>
               </div>
               <div className="tree-content">
                 {treeNodes.length === 0 ? (
@@ -3373,12 +3457,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     return (
                       <>
                         {activeNodes.map((node) => renderTreeNode(node))}
-                        {archivedNodes.length > 0 && (
-                          <>
-                            <div className="tree-section-label">已归档</div>
-                            {archivedNodes.map((node) => renderTreeNode(node))}
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          className="tree-section-label tree-section-toggle"
+                          aria-expanded={showArchivedProjects}
+                          onClick={() => setShowArchivedProjects((value) => !value)}
+                          title="归档后的项目组按归档日期排序，名称前加年月日"
+                        >
+                          {showArchivedProjects ? '▾' : '▸'} 已归档（{archivedNodes.length}）
+                        </button>
+                        {showArchivedProjects && (archivedNodes.length > 0
+                          ? archivedNodes.map((node) => renderTreeNode(node))
+                          : (
+                            <div className="tree-section-hint">
+                              暂无。选中项目组后点上方「归档」，或在项目组上右键 →「归档」。
+                            </div>
+                          ))}
                       </>
                     );
                   })()

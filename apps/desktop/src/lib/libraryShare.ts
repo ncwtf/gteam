@@ -97,6 +97,8 @@ export type LibraryShareListItem = {
   expired?: boolean;
   viewCount: number;
   lastViewedAt: string | null;
+  /** 令牌前 6 位 + …，用来和手里的旧链接对上号；旧记录为 null */
+  tokenHint?: string | null;
 };
 
 export async function listLibraryShares(api: AxiosInstance): Promise<LibraryShareListItem[]> {
@@ -115,7 +117,49 @@ export async function listLibraryShares(api: AxiosInstance): Promise<LibraryShar
       viewCount: Number(row.viewCount ?? row.view_count ?? 0),
       lastViewedAt: row.lastViewedAt || row.last_viewed_at
         ? String(row.lastViewedAt || row.last_viewed_at)
-        : null
+        : null,
+      tokenHint: row.tokenHint ? String(row.tokenHint) : null
     }))
     .filter((row: LibraryShareListItem) => row.id);
+}
+
+/** 按记录 id 修改权限（只读/读写）和/或有效期，链接地址不变。 */
+export async function updateLibraryShareById(
+  api: { patch: (url: string, body: unknown) => Promise<{ data: any }> },
+  shareId: string,
+  patch: { permission?: SharePermission; expiresInSeconds?: number }
+): Promise<{ id: string; expiresAt: string; permission: SharePermission }> {
+  const response = await api.patch(`/api/shares/id/${encodeURIComponent(shareId)}`, patch);
+  const data = response.data?.data ?? response.data;
+  if (!data?.id || !data?.expiresAt) throw new Error('服务端没有返回完整的分享信息');
+  return {
+    id: String(data.id),
+    expiresAt: String(data.expiresAt),
+    permission: data.permission === 'write' ? 'write' : 'read'
+  };
+}
+
+/** 旧链接找不回时换发新链接（同一条记录、权限不变），旧链接立即失效。 */
+export async function rotateLibraryShareById(
+  api: { post: (url: string, body: unknown) => Promise<{ data: any }> },
+  shareId: string,
+  expiresInSeconds?: number
+): Promise<LibraryShare> {
+  const response = await api.post(
+    `/api/shares/id/${encodeURIComponent(shareId)}/rotate`,
+    expiresInSeconds ? { expiresInSeconds } : {}
+  );
+  const data = response.data?.data ?? response.data;
+  if (!data?.token || !data?.url || !data?.expiresAt) throw new Error('服务端没有返回完整的分享信息');
+  return {
+    id: String(data.id),
+    token: String(data.token),
+    url: String(data.url),
+    expiresAt: String(data.expiresAt),
+    permission: data.permission === 'write' ? 'write' : 'read'
+  };
+}
+
+export function sharePermissionLabel(permission: string): string {
+  return permission === 'write' ? '读写（外部可改内容）' : '只读（外部只能看）';
 }

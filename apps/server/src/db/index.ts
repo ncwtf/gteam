@@ -1,7 +1,23 @@
-import { Pool } from 'pg';
+import { Pool, defaults, types } from 'pg';
+
+// 表里的时间列是 TIMESTAMP（不带时区）。统一按 UTC 解释：
+// - 会话时区固定 UTC，CURRENT_TIMESTAMP 写进去的是 UTC 墙钟；
+// - 代码里用 toISOString() 写入的也是 UTC 墙钟；
+// - 读出来按 UTC 解析，而不是按 Node 进程本地时区。
+// 以前服务端进程不在 UTC 时区（如直接在宿主机 TZ=Asia/Shanghai 跑 node）时，
+// 分享刚生成就「已过期」、修改时间/有效期差 8 小时。容器里 TZ=UTC 的部署行为不变。
+export function parseUtcTimestamp(value: string | null): Date | null {
+  if (value == null) return null;
+  return new Date(`${value.replace(' ', 'T')}Z`);
+}
+types.setTypeParser(1114, parseUtcTimestamp as any);
+// 代码里直接传 Date 作参数（邀请/令牌过期时间等）时，node-pg 默认按进程本地时区转字符串，
+// 写进不带时区的列会差 8 小时；改为按 UTC 序列化，与上面的读法一致。
+(defaults as any).parseInputDatesAsUTC = true;
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgresql://gteam:gteam@localhost:5432/gteam'
+  connectionString: process.env.DATABASE_URL || 'postgresql://gteam:gteam@localhost:5432/gteam',
+  options: '-c timezone=UTC'
 });
 
 export const query = async (text: string, params?: any[]) => {
@@ -180,7 +196,6 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_requirements_project_id ON requirements(project_id);
       CREATE INDEX IF NOT EXISTS idx_requirements_branch ON requirements(git_branch);
       CREATE INDEX IF NOT EXISTS idx_git_progress_requirement_id ON git_progress(requirement_id);
-      CREATE INDEX IF NOT EXISTS idx_git_progress_project_id ON git_progress(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_project_id ON issues(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_created_by ON issues(created_by);
       CREATE INDEX IF NOT EXISTS idx_invites_code ON invites(code);
@@ -191,6 +206,8 @@ export const initDatabase = async () => {
     await client.query(`
       ALTER TABLE git_progress ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE CASCADE;
       ALTER TABLE git_progress ALTER COLUMN requirement_id DROP NOT NULL;
+      -- 列要先加再建索引：全新库里 git_progress 一开始没有 project_id（原来顺序反了，空库初始化会失败）
+      CREATE INDEX IF NOT EXISTS idx_git_progress_project_id ON git_progress(project_id);
     `);
 
     // 项目组下的 Git 项目：只登记名称和地址。不复用本机监控列表，也不把源码放进服务器。
@@ -493,6 +510,7 @@ export const initDatabase = async () => {
 
     await client.query(`
       ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS token_prefix VARCHAR(12);
       ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;
       ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;

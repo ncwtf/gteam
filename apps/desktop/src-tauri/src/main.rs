@@ -10,7 +10,7 @@ mod mcp_sidecar_stop;
 mod wsl_mcp;
 mod local_fs_scope;
 mod process_win;
-mod edge_dock;
+mod window_guard;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -35,6 +35,8 @@ fn main() {
                 // 主窗口必记；预览窗共用一份状态（位置/大小），避免每个文件各存一份。
                 // 不含 VISIBLE：主窗口点关闭只是隐藏到托盘，下次启动不应还原成不可见。
                 .with_filter(|label| label == "main" || label.starts_with("preview-"))
+                // 主窗口不在创建时自动还原：setup 里先校验保存的状态（最小化/细条/屏外则用默认尺寸居中）
+                .skip_initial_state("main")
                 .map_label(|label| {
                     if label.starts_with("preview-") {
                         "preview"
@@ -84,6 +86,13 @@ fn main() {
             }
         })
         .setup(|app| {
+            // window-state 插件已在窗口创建时还原了上次的位置尺寸；最小化/细条/屏外则兜底成默认尺寸居中
+            window_guard::restore_main_window(
+                app.handle(),
+                tauri_plugin_window_state::StateFlags::SIZE
+                    | tauri_plugin_window_state::StateFlags::POSITION
+                    | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+            );
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]
             setup_tray(app)?;
@@ -91,22 +100,18 @@ fn main() {
             #[cfg(desktop)]
             {
                 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-                let dock = std::sync::Arc::new(edge_dock::EdgeDock::new());
-                app.manage(dock.clone());
                 app.handle().plugin(
                     tauri_plugin_global_shortcut::Builder::new()
                         .with_handler(|app, _shortcut, event| {
                             if event.state == ShortcutState::Pressed {
-                                edge_dock::toggle_main_visibility(app);
+                                toggle_main_visibility(app);
                             }
                         })
                         .build(),
                 )?;
                 // 主路径：全局快捷键显示/隐藏主窗口（Win/Mac/Linux）
                 let _ = app.global_shortcut().register("CommandOrControl+Shift+G");
-                // 仅 Windows：贴边收起 + 边缘热区
-                #[cfg(windows)]
-                edge_dock::start_edge_dock_watcher(app.handle().clone(), dock);
+                // 贴边收起已按 Hunter 要求移除（与 Windows 窗口化/贴靠布局冲突）；不再监听鼠标或改动窗口几何。
             }
 
             Ok(())
@@ -176,7 +181,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 }
             );
             if activate {
-                edge_dock::toggle_main_visibility(tray.app_handle());
+                toggle_main_visibility(tray.app_handle());
             }
         })
         .build(app)?;
@@ -192,5 +197,22 @@ fn reveal_main(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// 托盘左键 / 全局快捷键：显示或隐藏主窗口（只 show/hide，不改位置尺寸、不碰最大化状态）。
+#[cfg(desktop)]
+fn toggle_main_visibility<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        match window.is_visible() {
+            Ok(true) => {
+                let _ = window.hide();
+            }
+            _ => {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
     }
 }

@@ -20,7 +20,7 @@ import { libraryListPath } from '../lib/libraryFiles';
 import { listProjectFolders } from '../lib/libraryFolders';
 import { normalizeDocument } from '../lib/normalize';
 import { basenamePath, resolveMarkdownLinkPath } from '../lib/simpleMarkdown';
-import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { htmlPreviewDocument } from '../lib/sanitizeHtml';
 import { restoreConnection } from '../lib/session';
 import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
@@ -145,7 +145,7 @@ function TextPreview({
         )}
       </div>
       {kind === 'html' && showRendered && (
-        <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={sanitizeHtml(text)} />
+        <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={htmlPreviewDocument(text)} />
       )}
       {kind === 'markdown' && showRendered && (
         <div className="preview-markdown">

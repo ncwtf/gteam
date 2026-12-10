@@ -363,6 +363,9 @@ export enum WSEventType {
   IssueReplied = 'issue:replied',
   IssueDeleted = 'issue:deleted',
   
+  // 团队事件（改名等）
+  TeamUpdated = 'team:updated',
+
   // 系统事件
   UserJoined = 'user:joined',
   UserLeft = 'user:left',

@@ -176,7 +176,7 @@ function listItemHtml(kind: ListKind, line: string): string | null {
     if (!task) return null;
     const checked = task[3].toLowerCase() === 'x';
     const text = inlineFormat(task[4].replace(STATUS_ANNOTATION, '').trimEnd());
-    return `<li class="md-task${checked ? ' checked' : ''}"><span class="md-task-box">${checked ? '☑' : '☐'}</span> ${text}</li>`;
+    return `<li class="md-task${checked ? ' checked' : ''}"><span class="md-task-box">${checked ? '☑' : '☐'}</span> <span class="md-task-text">${text}</span></li>`;
   }
   if (kind === 'ol') {
     const m = line.match(OL_LINE);
@@ -197,11 +197,71 @@ function detectListKind(line: string): ListKind | null {
   return null;
 }
 
-function renderList(lines: string[], kind: ListKind): string {
-  const tag = kind === 'ol' ? 'ol' : 'ul';
-  const cls = kind === 'task' ? ' class="md-task-list"' : '';
-  const items = lines.map((line) => listItemHtml(kind, line)).filter(Boolean);
-  return `<${tag}${cls}>${items.join('')}</${tag}>`;
+type ListEntry = { indent: number; kind: ListKind; line: string };
+
+function listIndentWidth(line: string): number {
+  const lead = line.match(/^\s*/)?.[0] || '';
+  return lead.replace(/\t/g, '    ').length;
+}
+
+/**
+ * 按缩进把连续的列表行渲染成嵌套列表：缩进更深的行挂到上一条 <li> 下面，
+ * 所以 `  * [ ] 子任务` 会显示成父任务下面的子任务。
+ */
+function renderListLevel(entries: ListEntry[], index: number): { html: string; next: number } {
+  const base = entries[index].indent;
+  const out: string[] = [];
+  let currentKind: ListKind | null = null;
+  let items: string[] = [];
+  const flush = () => {
+    if (currentKind && items.length > 0) {
+      const tag = currentKind === 'ol' ? 'ol' : 'ul';
+      const cls = currentKind === 'task' ? ' class="md-task-list"' : '';
+      out.push(`<${tag}${cls}>${items.join('')}</${tag}>`);
+    }
+    items = [];
+  };
+  let i = index;
+  while (i < entries.length && entries[i].indent >= base) {
+    const entry = entries[i];
+    if (entry.indent > base) {
+      const child = renderListLevel(entries, i);
+      if (items.length > 0) {
+        items[items.length - 1] = items[items.length - 1].replace(/<\/li>$/, `${child.html}</li>`);
+      } else {
+        flush();
+        out.push(child.html);
+      }
+      i = child.next;
+      continue;
+    }
+    if (entry.kind !== currentKind) {
+      flush();
+      currentKind = entry.kind;
+    }
+    const html = listItemHtml(entry.kind, entry.line);
+    if (html) items.push(html);
+    i += 1;
+  }
+  flush();
+  return { html: out.join(''), next: i };
+}
+
+function renderList(lines: string[]): string {
+  const entries: ListEntry[] = [];
+  for (const line of lines) {
+    const kind = detectListKind(line);
+    if (kind) entries.push({ indent: listIndentWidth(line), kind, line });
+  }
+  if (entries.length === 0) return '';
+  let html = '';
+  let i = 0;
+  while (i < entries.length) {
+    const level = renderListLevel(entries, i);
+    html += level.html;
+    i = level.next > i ? level.next : i + 1;
+  }
+  return html;
 }
 
 /**
@@ -277,11 +337,11 @@ export function renderSimpleMarkdown(source: string): string {
     const listKind = detectListKind(line);
     if (listKind) {
       const block: string[] = [];
-      while (i < lines.length && detectListKind(lines[i]) === listKind) {
+      while (i < lines.length && detectListKind(lines[i])) {
         block.push(lines[i]);
         i += 1;
       }
-      out.push(renderList(block, listKind));
+      out.push(renderList(block));
       continue;
     }
 
