@@ -230,18 +230,10 @@ fi
 dc config -q >/dev/null || die "compose 配置校验失败"
 dc ps --status running --services 2>/dev/null | grep -qx "$DB_SERVICE" || die "数据库服务 $DB_SERVICE 未在运行，无法备份"
 
-# 核验全部通过后才开始写文件：先建备份目录并拿锁，回滚标签名也在这里定
+# 核验全部通过后定回滚标签名；备份目录和锁在用户确认之后才建
 [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$DEPLOY_DIR/backups"
 ROLLBACK_TAG="$IMAGE_REPO:rollback-$TS"
-if [[ $DRY_RUN -eq 0 ]]; then
-  mkdir -p "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-fi
 LOCK_FILE="$BACKUP_DIR/.server-update.lock"
-if [[ $DRY_RUN -eq 0 ]] && command -v flock >/dev/null; then
-  exec 9>"$LOCK_FILE"
-  flock -n 9 || die "另一个更新正在进行（$LOCK_FILE）"
-fi
 
 cat <<PLAN
 ========== gteam 服务端更新计划 ==========
@@ -263,6 +255,17 @@ PLAN
 if [[ $DRY_RUN -eq 0 && $ASSUME_YES -eq 0 ]]; then
   read -r -p "确认执行？输入 yes 继续：" answer
   [[ "$answer" == "yes" ]] || die "已取消"
+fi
+
+# 用户确认之后才写文件：建备份目录并拿锁（取消或演练都不会留下目录和锁文件）。
+# 锁用 flock，进程退出即释放；锁文件本身留着是正常的，下次更新复用。
+if [[ $DRY_RUN -eq 0 ]]; then
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+  if command -v flock >/dev/null; then
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "另一个更新正在进行（$LOCK_FILE）"
+  fi
 fi
 
 

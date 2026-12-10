@@ -21,7 +21,7 @@
   - `/health` 返回 gteam 格式 `{"status":"ok","timestamp":...}`。
   两者都不满足就中止，不打回滚标签、不建备份目录、不写锁文件和覆盖文件。
 - `--ref` 模式下，`--source` 不能是部署目录、在部署目录里，或包含部署目录（脚本会在源码目录 `git checkout --detach`）。
-- 锁文件改放在备份目录里（`backups/.server-update.lock`）。
+- 锁文件改放在备份目录里（`backups/.server-update.lock`）。备份目录和锁文件在你输入 yes（或带 `-y`）之后才创建；演练或回答「不」都不会留下它们。锁用 flock，进程退出即释放，锁文件本身留在目录里是正常的，下次更新复用。
 
 ## 绝不会做的事
 

@@ -82,4 +82,12 @@ out="$(FAKE_IMAGE=registry.local/custom:1 bash "$ROOT/scripts/server-update.sh" 
 grep -q "/health 通过" <<<"$out" || fail "应显示 health 核验通过：$out"
 echo "  ok: 镜像名不同但 /health 是 gteam 格式 → 放行"
 
+# 交互模式下回答「不」：不应建 backups 目录、不应留锁文件、不调用修改性命令
+expect_refused "交互确认时取消" --project demo --image gteam-server:new < <(echo no)
+[[ ! -e "$DEPLOY/backups" ]] || fail "取消后仍留下了 backups 目录"
+# 演练同样不建 backups
+bash "$ROOT/scripts/server-update.sh" --project demo --image gteam-server:new --dry-run >/dev/null 2>&1 || fail "演练失败"
+[[ ! -e "$DEPLOY/backups" ]] || fail "演练留下了 backups 目录"
+echo "  ok: 取消 / 演练都不留 backups 目录和锁文件"
+
 echo "server-update.test.sh: OK"
