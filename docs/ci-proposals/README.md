@@ -6,8 +6,10 @@
 
 ```bash
 git apply docs/ci-proposals/0001-updater-latest-json.patch
+git apply docs/ci-proposals/0002-node-22.patch   # 可选，先 0001 再 0002 也能依次应用
 ```
 
 | 补丁 | 作用 |
 | --- | --- |
 | `0001-updater-latest-json.patch` | macOS 打包后核对 ad-hoc 签名和更新包；Release 里先生成并验签 `latest.json` 再发布（不再「先发布、后补 latest.json」） |
+| `0002-node-22.patch` | CI 的 Node 从 18 升到 22（与服务端 Dockerfile 的 node:22 一致），`.nvmrc` 同步。桌面端测试已能在 Node 18 上通过（测试加了 crypto/CustomEvent 的 polyfill），所以这个升级不阻塞发版，只是对齐版本 |
