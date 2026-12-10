@@ -14,7 +14,8 @@ import {
   recordProgress,
   recordWatch,
   resolveItem,
-  emitProgressUpdated
+  emitProgressUpdated,
+  progressMarker
 } from '../progress';
 
 const router = Router();
@@ -143,7 +144,7 @@ router.get('/', async (req, res) => {
     if (clientKey && rows.rows[0]?.log_document_id) {
       const log = await query(`SELECT position($2 in content) > 0 AS found FROM documents WHERE id = $1`, [
         rows.rows[0].log_document_id,
-        `<!--gteam-progress:${rows.rows[0].id}-->`
+        progressMarker(rows.rows[0].id)
       ]);
       logContains = Boolean(log.rows[0]?.found);
     }
@@ -151,7 +152,7 @@ router.get('/', async (req, res) => {
     if (clientKey && rows.rows[0]?.inline_written) {
       const doc = await query(`SELECT position($2 in content) > 0 AS found FROM documents WHERE id = $1`, [
         item.itemId,
-        `<!--gteam-progress:${rows.rows[0].id}-->`
+        progressMarker(rows.rows[0].id)
       ]);
       inlineContains = Boolean(doc.rows[0]?.found);
     }

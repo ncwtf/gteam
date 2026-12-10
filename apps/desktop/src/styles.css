@@ -2734,3 +2734,36 @@ body {
   white-space: nowrap;
   cursor: help;
 }
+
+/* 任务清单里不带复选框的子项（如 AI 回填行）：当备注显示 */
+.task-list-note {
+  position: relative;
+  padding-left: 14px;
+  color: #475569;
+  font-size: 12px;
+}
+.task-list-note::before {
+  content: '•';
+  position: absolute;
+  left: 2px;
+  color: #94a3b8;
+}
+
+/* 角色教程「生成项目规则文件」的预览切换 */
+.role-rule-tabs {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.role-rule-tabs .btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.role-rule-tabs .btn.active {
+  border-color: #2563eb;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+.role-rule-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}

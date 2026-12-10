@@ -17,7 +17,12 @@ import { mapDocument } from './serialize';
 
 export const PROGRESS_LOG_TITLE = 'AI 进度回填';
 const PROGRESS_LOG_HEADER =
-  '# AI 进度回填\n\n由 AI 通过 MCP 的 report_progress 自动追加，只增不改；每行末尾的注释是回填编号，用于读回校验。\n\n';
+  '# AI 进度回填\n\n由 AI 通过 MCP 的 report_progress 自动追加，只增不改；每行末尾的「回填号」用于读回校验。\n\n';
+
+/** 写进文档的回填号（可见文字，不用 HTML 注释：预览会把注释原样显示出来） */
+export function progressMarker(progressId: string): string {
+  return `回填号 #${String(progressId).replace(/-/g, '').slice(0, 10)}`;
+}
 
 interface Queryable {
   query: (text: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -318,7 +323,7 @@ export async function recordProgress(input: RecordProgressInput) {
       } else {
         const locked = await client.query('SELECT * FROM documents WHERE id = $1 FOR UPDATE', [input.item.itemId]);
         const current = locked.rows[0];
-        const child = `[AI 回填 ${when} ${who}] ${label}${input.note ? `：${input.note}` : ''} <!--gteam-progress:${progressRow.id}-->`;
+        const child = `AI 回填 ${when} ${who}【${label}】${input.note ? input.note : ''} · ${progressMarker(progressRow.id)}`;
         const result = current ? insertChildLine(String(current.content ?? ''), Number(input.line) + 1, input.lineText ?? undefined, child) : { ok: false as const, error: '文档不存在' };
         if (result.ok) {
           const updated = await client.query(
@@ -345,7 +350,7 @@ export async function recordProgress(input: RecordProgressInput) {
     if (input.status !== 'reference') {
       const log = await ensureProgressLog(client, input.item.projectId, input.userId);
       const inlineNote = hasLine && input.item.itemType === 'document' && !inline.written ? '（条目里没写进去：' + (inline.reason || '未找到该行') + '）' : '';
-      const entry = `- ${when} ${who}【${label}】${where}${lineInfo}${noteText}${inlineNote} <!--gteam-progress:${progressRow.id}-->\n`;
+      const entry = `- ${when} ${who}【${label}】${where}${lineInfo}${noteText}${inlineNote} · ${progressMarker(progressRow.id)}\n`;
       const appended = await client.query(
         `UPDATE documents
          SET content = CASE WHEN content = '' OR right(content, 1) = E'\\n' THEN content ELSE content || E'\\n' END || $2,

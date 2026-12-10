@@ -123,6 +123,14 @@ function indentLevelOf(indent: string): number {
   return Math.floor(expanded.length / 2);
 }
 
+/** 不带复选框的列表行（例如 AI 回填写进来的子项）：去掉列表符号、保留缩进层级，预览里当备注显示。 */
+export function parseNoteLine(line: string): { indentLevel: number; text: string } | null {
+  if (TASK_LINE.test(line)) return null;
+  const match = line.match(/^(\s*)[-*+]\s+(.+)$/);
+  if (!match) return null;
+  return { indentLevel: indentLevelOf(match[1]), text: match[2].trim() };
+}
+
 export function parseTaskList(markdown: string): TaskListSection[] {
   const sections: TaskListSection[] = [{ heading: null, headingLevel: 0, startLine: 0, items: [] }];
   const lines = markdown.split(/\r?\n/);

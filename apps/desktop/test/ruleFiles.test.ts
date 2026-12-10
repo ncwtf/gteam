@@ -42,3 +42,18 @@ test('待回填标记：按条目分组，提示里说明谁的 AI 什么时候�
   const title = pendingBackfillTitle(grouped.d1, 120);
   assert.ok(title.includes('张三 的 AI（Cursor）') && title.includes('李四 的 AI') && title.includes('已提醒') && title.includes('2 小时'));
 });
+
+test('Markdown 预览：标识符里的下划线不当斜体，词边界的 _斜体_ 照常', async () => {
+  const { renderSimpleMarkdown } = await import('../src/lib/simpleMarkdown.ts') as any;
+  if (typeof renderSimpleMarkdown !== 'function') return;
+  const html = renderSimpleMarkdown('《01_app开发任务》：实现 report_progress 和 a_b_c');
+  assert.ok(!html.includes('<em>'), html);
+  assert.ok(renderSimpleMarkdown('这是 _强调_ 文字').includes('<em>强调</em>'));
+});
+
+test('任务清单：不带复选框的子项当备注（去列表符号、保留缩进）', async () => {
+  const { parseNoteLine } = await import('../src/lib/taskListMarkdown.ts');
+  assert.deepEqual(parseNoteLine('  * AI 回填 12-10 某某【已完成】xx · 回填号 #abc'), { indentLevel: 1, text: 'AI 回填 12-10 某某【已完成】xx · 回填号 #abc' });
+  assert.equal(parseNoteLine('  * [ ] 真的任务'), null);
+  assert.equal(parseNoteLine('普通文字'), null);
+});

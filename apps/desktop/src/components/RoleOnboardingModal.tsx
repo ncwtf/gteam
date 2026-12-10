@@ -325,13 +325,13 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
               按角色「{role || '—'}」生成 AGENTS.md 和 {CURSOR_RULE_PATH}，内含收尾清单：开工先读上下文、领了任务做完必须用 report_progress 回填。
               规则文件放进代码仓库，之后每次对话都生效（不用每次粘贴提示词）。
             </p>
-            <div className="role-onboarding-row" role="tablist" aria-label="规则文件预览">
+            <div className="role-onboarding-row role-rule-tabs" role="tablist" aria-label="规则文件预览">
               <button type="button" className={`btn btn-secondary${ruleTab === 'prompt' ? ' active' : ''}`} aria-selected={ruleTab === 'prompt'} onClick={() => setRuleTab('prompt')}>给 AI 的提示词</button>
               <button type="button" className={`btn btn-secondary${ruleTab === 'agents' ? ' active' : ''}`} aria-selected={ruleTab === 'agents'} onClick={() => setRuleTab('agents')}>AGENTS.md</button>
-              <button type="button" className={`btn btn-secondary${ruleTab === 'cursor' ? ' active' : ''}`} aria-selected={ruleTab === 'cursor'} onClick={() => setRuleTab('cursor')}>{CURSOR_RULE_PATH}</button>
+              <button type="button" className={`btn btn-secondary${ruleTab === 'cursor' ? ' active' : ''}`} aria-selected={ruleTab === 'cursor'} title={CURSOR_RULE_PATH} onClick={() => setRuleTab('cursor')}>Cursor 规则</button>
             </div>
             <textarea aria-label="项目规则文件内容" value={ruleText} readOnly rows={8} />
-            <div className="role-onboarding-row">
+            <div className="role-onboarding-row role-rule-actions">
               <button type="button" className="btn" onClick={() => void writeToRepo()}>写入代码仓库…</button>
               <button type="button" className="btn btn-secondary" onClick={() => void copyPrompt()}>复制给 AI（让它建文件）</button>
               {ruleTab !== 'prompt' && (

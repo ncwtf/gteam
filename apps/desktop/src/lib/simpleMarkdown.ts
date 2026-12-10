@@ -138,7 +138,8 @@ function inlineFormat(text: string): string {
   html = html.replace(/~~(.+?)~~/g, '<s>$1</s>');
   // 先占位粗体，再处理单星/单下划线斜体，避免误伤 **
   html = html.replace(/(^|[^*])\*(?!\*)([^*\n]+?)\*(?!\*)([^*]|$)/g, '$1<em>$2</em>$3');
-  html = html.replace(/(^|[^_])_(?!_)([^_\n]+?)_(?!_)([^_]|$)/g, '$1<em>$2</em>$3');
+  // 单下划线斜体只认词边界（CommonMark）：report_progress、01_app 这类标识符里的下划线不当斜体
+  html = html.replace(/(^|[^\w_])_(?!_)([^_\n]+?)_(?![\w_])/g, '$1<em>$2</em>');
   return html;
 }
 

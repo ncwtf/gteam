@@ -21,6 +21,7 @@ import {
   setTaskStatusAtLine,
   sortParsedTaskGroups,
   taskSectionRange,
+  parseNoteLine,
   sortTaskListByHeading,
   toggleTaskAtLine,
   TEST_FEEDBACK_ITEM_STATUSES,
@@ -470,6 +471,18 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
                     );
                   }
                   if (!line.trim()) return null;
+                  const note = parseNoteLine(line);
+                  if (note) {
+                    return (
+                      <p
+                        key={lineNumber}
+                        className="task-list-text task-list-note"
+                        style={{ marginLeft: `${note.indentLevel * 20}px` }}
+                      >
+                        {note.text}
+                      </p>
+                    );
+                  }
                   return <p key={lineNumber} className="task-list-text">{line}</p>;
                 })}
               </section>

@@ -47,8 +47,9 @@ function hhmm(iso: string): string {
 
 export function pendingBackfillTitle(entries: PendingBackfill[], remindAfterMinutes: number): string {
   const who = entries
-    .map((entry) => `${entry.readerName || '成员'}${entry.agentName ? ` 的 AI（${entry.agentName}）` : ' 的 AI'}于 ${hhmm(entry.firstReadAt)} 读取/领取${entry.remindedAt ? '，已提醒' : ''}`)
+    .map((entry) => `${entry.readerName || '成员'}${entry.agentName ? ` 的 AI（${entry.agentName}）` : ' 的 AI'}于 ${hhmm(entry.firstReadAt)} 读取/领取${entry.remindedAt ? '（已提醒负责人）' : ''}`)
     .join('；');
   const span = remindAfterMinutes % 60 === 0 ? `${remindAfterMinutes / 60} 小时` : `${remindAfterMinutes} 分钟`;
-  return `待回填：${who}，还没回填进度（report_progress）。超过 ${span} 会提醒负责人。`;
+  const tail = entries.every((entry) => entry.remindedAt) ? '' : `超过 ${span}没回填会提醒负责人。`;
+  return `待回填：${who}，还没回填进度（report_progress）。${tail}`;
 }
