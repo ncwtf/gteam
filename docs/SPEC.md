@@ -303,3 +303,10 @@ MCP 使用该项目组所在服务器的 JWT，直接调 REST。令牌失效时�
 - 托管 Git 或浏览源码树。
 - 企微、飞书。
 - 另一套需求规格语言。
+
+### 分享链接管理（2026-12-10 补）
+
+- `GET /api/shares` 列表多返回 `tokenHint`（令牌前 6 位 + …，库里新增 `item_shares.token_prefix`；旧记录为 null），便于和手里的旧链接对上号。库里仍不存明文令牌。
+- `PATCH /api/shares/id/:shareId`：按记录 id 修改 `permission`（read/write）和/或 `expiresInSeconds`，链接地址不变。
+- `POST /api/shares/id/:shareId/rotate`：旧链接找不回时，为同一条记录换发新令牌（权限不变，可带 `expiresInSeconds`；原来已过期则默认 24 小时），返回新的完整 `url`，旧链接立即失效。
+- 桌面端：顶部「我的分享」、分享弹框下方、测试反馈「已分享」都列出对应分享，可续期、改只读/读写、重新生成链接。

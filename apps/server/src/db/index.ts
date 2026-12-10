@@ -493,6 +493,7 @@ export const initDatabase = async () => {
 
     await client.query(`
       ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS token_prefix VARCHAR(12);
       ALTER TABLE item_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;
       ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS view_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE document_task_list_shares ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMP;

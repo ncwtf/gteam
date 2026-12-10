@@ -1,19 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import type { Document, TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
+import ShareLinksManager from './ShareLinksManager';
 import { getApiErrorMessage } from '../lib/apiError';
 import { formatDate } from '../lib/normalize';
 import { fetchDocumentBytes, type LibraryParent, uploadLibraryFile } from '../lib/libraryFiles';
 import {
   createTaskListShare,
   isTaskListApiMissing,
-  listTaskListShares,
   renewTaskListShare,
   renewTaskListShareById,
   saveTaskListDocument,
   TASK_LIST_API_MISSING_MESSAGE,
-  type TaskListShare,
-  type TaskListShareListItem
+  type TaskListShare
 } from '../lib/taskListApi';
 import {
   parseTaskList,
@@ -115,7 +114,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
   const [pendingDelete, setPendingDelete] = useState<TaskListSection | null>(null);
   const [expiresInSeconds, setExpiresInSeconds] = useState(SHARE_TTL_OPTIONS[1].seconds);
   const [share, setShare] = useState<TaskListShare | null>(null);
-  const [shareList, setShareList] = useState<TaskListShareListItem[]>([]);
+  const [shareListVersion, setShareListVersion] = useState(0);
   const [showShareManager, setShowShareManager] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -137,12 +136,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
   };
 
   const refreshShareList = async () => {
-    try {
-      const list = await listTaskListShares(createApiClient(connection));
-      setShareList(list.filter((item) => item.targetId === document.id || item.kind === 'document'));
-    } catch {
-      // 列表接口未就绪时静默
-    }
+    setShareListVersion((v) => v + 1);
   };
 
   useEffect(() => {
@@ -289,7 +283,6 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     updateMarkdown(setTaskMetaAtLine(markdownRef.current, line, { tags: current.filter((item) => item !== tag) }));
   };
 
-  const docShares = shareList.filter((item) => item.targetId === document.id);
 
   return (
     <div className="task-list-view">
@@ -347,28 +340,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
         </div>
       )}
       {showShareManager && (
-        <div className="task-list-share-manager" aria-label="已分享">
-          <strong>本份反馈的分享记录</strong>
-          <p>完整链接仅创建时可见；此处可按记录续期，不回显令牌。</p>
-          {docShares.length === 0 ? (
-            <p>暂无</p>
-          ) : (
-            <ul>
-              {docShares.map((item) => (
-                <li key={item.id}>
-                  <span>
-                    id {item.id}
-                    {' · '}{item.permission === 'write' ? '读写' : '只读'}
-                    {' · '}有效至 {formatDate(item.expiresAt)}{item.expired ? '（已过期）' : ''}
-                    {' · '}查看 {item.viewCount ?? 0} 次
-                    {' · '}最后查看 {item.lastViewedAt ? formatDate(item.lastViewedAt) : '—'}
-                  </span>
-                  <button type="button" className="btn btn-secondary" onClick={() => void handleRenewShare(item.id)} disabled={sharing}>续期</button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+        <ShareLinksManager key={shareListVersion} connection={connection} targetId={document.id} embedded />
       )}
       {notice && <div className="task-list-notice" role="status">{notice}</div>}
       {uploading && <div className="task-list-notice" role="status">正在上传图片…</div>}

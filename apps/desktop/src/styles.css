@@ -2579,6 +2579,36 @@ body {
   align-items: baseline;
   gap: 4px 8px;
 }
+.share-links-page-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.share-links-page-permission {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.share-links-page-filter {
+  font-size: 12px;
+  width: 140px;
+}
+
+.share-links-page.embedded {
+  margin-top: 8px;
+  border-top: 1px solid var(--border, #ddd);
+}
+
+.share-link-dialog-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 4px 0;
+}
+
 .share-links-page-item-name {
   font-weight: 600;
   overflow-wrap: anywhere;

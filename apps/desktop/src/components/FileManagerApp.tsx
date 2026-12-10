@@ -3250,7 +3250,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             className={`toolbar-button ${shareManagerOpen ? 'active' : ''}`}
             onClick={() => setShareManagerOpen((open) => !open)}
             aria-pressed={shareManagerOpen}
-            title="查看并续期已生成的分享链接"
+            title="查看全部已生成的分享链接：续期、改只读/读写、重新生成链接"
           >
             我的分享
           </button>

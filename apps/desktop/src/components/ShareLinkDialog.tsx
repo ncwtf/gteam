@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
+import ShareLinksManager from './ShareLinksManager';
 import { getApiErrorMessage } from '../lib/apiError';
 import {
   SHARE_API_MISSING_MESSAGE,
@@ -26,6 +27,7 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
   const [share, setShare] = useState<LibraryShare | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [listVersion, setListVersion] = useState(0);
 
   const handleCreate = async () => {
     setBusy(true);
@@ -33,6 +35,7 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
     try {
       const created = await createLibraryShare(createApiClient(connection), targetType, targetId, permission, expiresInSeconds);
       setShare(created);
+      setListVersion((v) => v + 1);
     } catch (error) {
       setShare(null);
       setNotice(isShareApiMissing(error) ? SHARE_API_MISSING_MESSAGE : getApiErrorMessage(error, '生成分享链接失败'));
@@ -112,7 +115,11 @@ function ShareLinkDialog({ connection, targetType, targetId, name, onClose }: Sh
           <span>{share.permission === 'write' ? '读写' : '只读'}，有效至 {share.expiresAt}</span>
         </div>
       )}
+      <p className="share-link-dialog-hint">
+        只读：外部只能查看/下载；读写：外部还能改正文、上传文件。生成后也能在下方或顶部「我的分享」里改权限、续期。
+      </p>
       {notice && <div className="task-list-notice" role="status">{notice}</div>}
+      <ShareLinksManager key={listVersion} connection={connection} targetId={targetId} embedded />
     </div>
   );
 }

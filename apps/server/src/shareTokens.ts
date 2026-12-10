@@ -24,6 +24,11 @@ export function mintShareToken(): { token: string; tokenHash: string } {
   return { token, tokenHash: hashToken(token) };
 }
 
+/** 列表里用来认链接的令牌前缀（6 位，不足以还原令牌）。 */
+export function tokenPrefix(token: string): string {
+  return String(token || '').slice(0, 6);
+}
+
 export function parseExpiresInSeconds(
   value: unknown
 ): { ok: true; seconds: number } | { ok: false; error: string } {
