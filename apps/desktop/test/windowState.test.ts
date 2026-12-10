@@ -26,3 +26,15 @@ test('桌面端接入 tauri-plugin-window-state，主窗口与预览窗记住位
   assert.match(defaultCap, /"window-state:default"/);
   assert.match(previewCap, /"window-state:default"/);
 });
+
+test('启动时兜底异常窗口状态：最小化/细条/屏外恢复默认尺寸居中；贴边不处理最小化/最大化', () => {
+  const main = readFileSync(path.join(here, '../src-tauri/src/main.rs'), 'utf8');
+  assert.match(main, /window_guard::sanitize_main_window\(app\.handle\(\)\)/);
+  assert.match(main, /edge_dock::restore_docked_main\(app\)/);
+  const guard = readFileSync(path.join(here, '../src-tauri/src/window_guard.rs'), 'utf8');
+  assert.match(guard, /-30000/);
+  assert.match(guard, /window\.center\(\)/);
+  const dock = readFileSync(path.join(here, '../src-tauri/src/edge_dock.rs'), 'utf8');
+  assert.match(dock, /is_minimized\(\)/);
+  assert.match(dock, /is_maximized\(\)/);
+});

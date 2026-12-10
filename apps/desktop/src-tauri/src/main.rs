@@ -11,6 +11,7 @@ mod wsl_mcp;
 mod local_fs_scope;
 mod process_win;
 mod edge_dock;
+mod window_guard;
 
 use tauri::Emitter;
 use tauri::Manager;
@@ -84,6 +85,8 @@ fn main() {
             }
         })
         .setup(|app| {
+            // window-state 插件已在窗口创建时还原了上次的位置尺寸；最小化/细条/屏外则兜底成默认尺寸居中
+            window_guard::sanitize_main_window(app.handle());
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]
             setup_tray(app)?;
@@ -118,6 +121,8 @@ fn main() {
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
+                // 贴边收起时窗口只剩细条，先还原再让 window-state 保存
+                edge_dock::restore_docked_main(app);
                 mcp_runtime::stop_mcp_sidecars(app);
             }
         });
@@ -188,6 +193,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
 #[cfg(desktop)]
 fn reveal_main(app: &tauri::AppHandle) {
+    edge_dock::restore_docked_main(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();

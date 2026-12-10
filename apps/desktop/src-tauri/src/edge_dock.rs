@@ -34,6 +34,26 @@ impl EdgeDock {
     }
 }
 
+/// 退出前若主窗口正贴边收起（细条 + 隐藏），先还原原来的位置尺寸，避免 window-state 存下细条。
+pub fn restore_docked_main<R: Runtime>(app: &AppHandle<R>) {
+    let Some(dock) = app.try_state::<Arc<EdgeDock>>() else {
+        return;
+    };
+    let Ok(mut state) = dock.inner.lock() else {
+        return;
+    };
+    if !state.hidden {
+        return;
+    }
+    if let (Some(window), Some((x, y)), Some((w, h))) =
+        (app.get_webview_window("main"), state.restore_pos, state.restore_size)
+    {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+    }
+    state.hidden = false;
+}
+
 pub fn toggle_main_visibility<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         match window.is_visible() {
@@ -41,6 +61,7 @@ pub fn toggle_main_visibility<R: Runtime>(app: &AppHandle<R>) {
                 let _ = window.hide();
             }
             _ => {
+                restore_docked_main(app);
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -97,6 +118,19 @@ pub fn start_edge_dock_watcher<R: Runtime>(app: AppHandle<R>, dock: Arc<EdgeDock
 
             // 可见窗口贴边：靠近边缘则收起只留一条缝
             if !window.is_visible().unwrap_or(false) {
+                continue;
+            }
+            // 最小化（Windows 坐标 -32000）、最大化（外框 -8）、全屏都不算贴边。
+            // 以前最小化窗口会被当成贴左边收成 4px 细条，再被 window-state 存下来，下次启动就是一个小条。
+            if window.is_minimized().unwrap_or(false)
+                || window.is_maximized().unwrap_or(false)
+                || window.is_fullscreen().unwrap_or(false)
+                || pos.x <= -30000
+                || pos.y <= -30000
+                || pos.x + (size.width as i32) < left
+                || pos.x > right
+            {
+                state.side = DockSide::None;
                 continue;
             }
 
