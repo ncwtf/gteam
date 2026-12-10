@@ -3,7 +3,7 @@ import { MIN_ZOOM, MAX_ZOOM, stepZoom, payloadFromSibling, type PreviewSibling }
 import { Document, TeamConnection } from '@gteam/shared';
 import { fetchDocumentBytes, saveBlob, transferPercent } from '../lib/libraryFiles';
 import { openPreviewWindow } from '../lib/previewWindow';
-import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { htmlPreviewDocument } from '../lib/sanitizeHtml';
 import { canExtractInApp } from '../lib/archiveExtract';
 import { linkContextFromLibraryDoc } from '../lib/markdownLinkResolve';
 import { basenamePath } from '../lib/simpleMarkdown';
@@ -210,7 +210,7 @@ export function StoredFilePreview({
           title={document.title}
           sandbox=""
           referrerPolicy="no-referrer"
-          srcDoc={sanitizeHtml(text)}
+          srcDoc={htmlPreviewDocument(text)}
         />
       )}
       {kind === 'markdown' && !loading && showRendered && (

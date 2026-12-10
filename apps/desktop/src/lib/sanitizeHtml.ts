@@ -154,3 +154,34 @@ export function sanitizeHtml(input: string): string {
   }
   return out;
 }
+
+const PREVIEW_CSP =
+  "default-src 'none'; style-src 'unsafe-inline' https: data:; img-src https: http: data: blob:; font-src https: data:; media-src https: data:";
+
+/**
+ * 整页 HTML 预览（AI 生成的页面、原型、报告）：保留 <style>、style 属性、SVG、布局标签，
+ * 只去掉会执行或跳走的东西（脚本、事件、javascript: 地址、嵌套框架、表单、base、meta 跳转），
+ * 再在最前面加一条 CSP（禁脚本、禁连接，只放行样式/图片/字体）。
+ * 必须配合 sandbox="" 的 iframe 使用：脚本、表单、弹窗、顶层跳转仍由 sandbox 再拦一层。
+ */
+export function htmlPreviewDocument(input: string): string {
+  if (!input) return '';
+  let html = input.replace(/\0/g, '');
+  const dropBlock = (tag: string) => {
+    html = html.replace(new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}\\s*>`, 'gi'), '');
+    html = html.replace(new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi'), '');
+  };
+  for (const tag of ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'noscript', 'template']) dropBlock(tag);
+  // 单标签：base、meta 跳转/CSP、表单控件外壳保留但去掉 action
+  html = html.replace(/<base\b[^>]*>/gi, '');
+  html = html.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*(refresh|content-security-policy|set-cookie)[^>]*>/gi, '');
+  html = html.replace(/<link\b(?![^>]*rel\s*=\s*["']?stylesheet)[^>]*>/gi, '');
+  // 事件属性、javascript:/vbscript: 地址、formaction
+  html = html.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  html = html.replace(/\s+(formaction|action)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  html = html.replace(/(href|src|xlink:href)\s*=\s*(["']?)\s*(javascript|vbscript|data:text\/html)[^"'\s>]*\2/gi, '$1="#"');
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_CSP}"><meta charset="utf-8">`;
+  if (/<head\b[^>]*>/i.test(html)) return html.replace(/<head\b[^>]*>/i, (head) => `${head}${meta}`);
+  if (/<html\b[^>]*>/i.test(html)) return html.replace(/<html\b[^>]*>/i, (tag) => `${tag}<head>${meta}</head>`);
+  return `<!doctype html><html><head>${meta}</head><body>${html}</body></html>`;
+}

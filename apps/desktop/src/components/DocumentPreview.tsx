@@ -12,7 +12,7 @@ import { getApiErrorMessage } from '../lib/apiError';
 import { messageAuthorLabel } from '../lib/normalize';
 import { payloadFromSibling, previewSiblingsFromFolderItems, type PreviewSibling } from '../lib/previewNav';
 import { openPreviewWindow } from '../lib/previewWindow';
-import { sanitizeHtml } from '../lib/sanitizeHtml';
+import { htmlPreviewDocument } from '../lib/sanitizeHtml';
 import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
@@ -195,7 +195,7 @@ function RenderedOrSource({
         )}
       </div>
       {format === 'html' && !showSource ? (
-        <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={sanitizeHtml(content)} />
+        <iframe className="preview-html" title={title} sandbox="" referrerPolicy="no-referrer" srcDoc={htmlPreviewDocument(content)} />
       ) : format === 'markdown' && !showSource ? (
         <div className="preview-markdown">
           <SimpleMarkdown
