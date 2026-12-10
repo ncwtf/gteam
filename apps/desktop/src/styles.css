@@ -2696,3 +2696,26 @@ body {
   border-radius: 4px;
   background: var(--bg-secondary);
 }
+
+/* 顶部工具栏在窄窗口（≈900px）不再折行：按钮文字不换行、不被压扁，搜索框先缩；
+   1100px 以下收紧按钮内边距和团队下拉宽度，820px 以下搜索框缩成可点开的小框。 */
+.file-manager-toolbar { flex-wrap: nowrap; min-width: 0; }
+.toolbar-left, .toolbar-center { flex-wrap: nowrap; min-width: 0; }
+.toolbar-left { flex-shrink: 1; }
+.toolbar-button { white-space: nowrap; flex-shrink: 0; }
+.team-switcher { flex-shrink: 1; min-width: 96px; max-width: 220px; text-overflow: ellipsis; }
+.toolbar-right { flex-shrink: 1; min-width: 0; }
+.toolbar-search { width: 200px; min-width: 90px; flex-shrink: 1; }
+@media (max-width: 1100px) {
+  .file-manager-toolbar { gap: 8px; padding: 8px 10px; }
+  .toolbar-left { gap: 6px; }
+  .toolbar-button { padding: 6px 10px; }
+  .team-switcher { min-width: 96px; max-width: 150px; padding: 4px 6px; }
+  .toolbar-search { width: 150px; }
+}
+@media (max-width: 820px) {
+  .toolbar-button { padding: 6px 7px; }
+  .toolbar-team-divider { display: none; }
+  .toolbar-search { width: 90px; }
+  .toolbar-search:focus { width: 160px; }
+}
