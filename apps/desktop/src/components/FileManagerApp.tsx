@@ -3112,6 +3112,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       [WSEventType.IssueUpdated]: '问题更新',
       [WSEventType.IssueReplied]: '问题回复',
       [WSEventType.IssueDeleted]: '问题删除',
+      [WSEventType.TeamUpdated]: '团队信息更新',
       [WSEventType.UserJoined]: '成员加入',
       [WSEventType.UserLeft]: '成员离开',
       [WSEventType.DocumentPublished]: '文档已发布',

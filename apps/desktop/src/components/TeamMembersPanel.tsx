@@ -14,6 +14,7 @@ import {
 import { WORK_ROLES } from '../lib/memberRole';
 import { getApiErrorMessage } from '../lib/apiError';
 import ErrorBanner from './ErrorBanner';
+import { refreshTeamInfo, renameTeam } from '../lib/teamData';
 
 function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const teamData = useStore((state) => state.teamData);
@@ -27,6 +28,33 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const [agentName, setAgentName] = useState('');
   const [agentRole, setAgentRole] = useState<string>(MemberRole.Other);
   const [registering, setRegistering] = useState(false);
+  const [teamNameDraft, setTeamNameDraft] = useState(connection.teamName || '');
+  const [teamNameNotice, setTeamNameNotice] = useState('');
+  const [renaming, setRenaming] = useState(false);
+
+  useEffect(() => {
+    setTeamNameDraft(connection.teamName || '');
+  }, [connection.id, connection.teamName]);
+
+  useEffect(() => {
+    void refreshTeamInfo(connection);
+  }, [connection.id, connection.token]);
+
+  const saveTeamName = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const next = teamNameDraft.trim();
+    if (!next || next === connection.teamName) return;
+    setRenaming(true);
+    setTeamNameNotice('');
+    try {
+      const saved = await renameTeam(connection, next);
+      setTeamNameNotice(`团队名称已改为「${saved}」，其他成员的客户端会自动刷新。`);
+    } catch (err) {
+      setTeamNameNotice(getApiErrorMessage(err, '修改团队名称失败'));
+    } finally {
+      setRenaming(false);
+    }
+  };
 
   useEffect(() => {
     if (!projectId && projects[0]?.id) setProjectId(projects[0].id);
@@ -102,6 +130,31 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
 
   return (
     <div>
+      <form className="card team-name-card" style={{ marginBottom: 16 }} onSubmit={(event) => void saveTeamName(event)}>
+        <div className="card-title">团队名称</div>
+        {connection.isAdmin ? (
+          <>
+            <div className="form-group">
+              <input
+                value={teamNameDraft}
+                onChange={(event) => setTeamNameDraft(event.target.value)}
+                maxLength={100}
+                aria-label="团队名称"
+              />
+            </div>
+            <button
+              type="submit"
+              className="btn btn-sm"
+              disabled={renaming || !teamNameDraft.trim() || teamNameDraft.trim() === connection.teamName}
+            >
+              {renaming ? '保存中...' : '保存团队名称'}
+            </button>
+          </>
+        ) : (
+          <div className="card-content">{connection.teamName}（仅团队管理员可修改）</div>
+        )}
+        {teamNameNotice && <div className="card-content" role="status" style={{ marginTop: 8 }}>{teamNameNotice}</div>}
+      </form>
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-title">正式成员（含已连接的 AI）</div>
         <div className="card-content" style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>

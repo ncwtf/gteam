@@ -364,6 +364,15 @@ export const useStore = create<AppState>()(
             wsEvent.serverUrl = connection.serverUrl;
             wsEvent.teamName = connection.teamName;
             
+            if (wsEvent.type === WSEventType.TeamUpdated) {
+              const name = typeof wsEvent.payload?.name === 'string' ? wsEvent.payload.name.trim() : '';
+              const current = get().connections.find((item) => item.id === connectionId);
+              if (name && current && current.teamName !== name) {
+                get().updateConnection(connectionId, { teamName: name });
+              }
+              return;
+            }
+
             const isContentEvent =
               wsEvent.type === WSEventType.DocumentCreated ||
               wsEvent.type === WSEventType.DocumentUpdated ||

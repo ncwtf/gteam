@@ -3,10 +3,11 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomBytes, randomUUID } from 'crypto';
 import { query, getClient } from '../db';
-import { MemberRole } from '@gteam/shared';
+import { MemberRole, WSEventType } from '@gteam/shared';
 import { mapInvite, mapTeam, mapUser } from '../serialize';
 import { asString, field, isUuid } from '../http';
 import { isTokenRevoked, revokeToken } from '../tokenRevocation';
+import { broadcastEvent } from '../websocket';
 
 const router = Router();
 
@@ -429,18 +430,10 @@ router.post('/join-invite', async (req, res) => {
 router.get('/team-info', authenticateToken, async (req, res) => {
   try {
     const userId = (req as any).user.userId;
-
-    // 自托管服务器通常一个用户只属于一个团队；有多个时取最早加入的那个
-    const teamResult = await query(
-      `SELECT t.id, t.organization_id, t.name, t.description, t.created_at, t.updated_at,
-              tm.is_admin, tm.role
-       FROM teams t
-       JOIN team_members tm ON t.id = tm.team_id
-       WHERE tm.user_id = $1
-       ORDER BY tm.joined_at ASC
-       LIMIT 1`,
-      [userId]
-    );
+    // 同服多团队时客户端可带 ?teamId= 指定；不带则取最早加入的那个（自托管通常只有一个）
+    const rawTeamId = typeof req.query.teamId === 'string' ? req.query.teamId.trim() : '';
+    const teamId = rawTeamId && isUuid(rawTeamId) ? rawTeamId : undefined;
+    const teamResult = await findMembership(userId, teamId);
 
     if (teamResult.rows.length === 0) {
       return res.status(404).json({ success: false, error: '未找到团队' });
@@ -453,7 +446,48 @@ router.get('/team-info', authenticateToken, async (req, res) => {
   }
 });
 
+export function normalizeTeamName(raw: unknown): { ok: true; name: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') return { ok: false, error: '团队名称不能为空' };
+  const name = raw.replace(/\s+/g, ' ').trim();
+  if (!name) return { ok: false, error: '团队名称不能为空' };
+  if (name.length > 100) return { ok: false, error: '团队名称不能超过 100 个字符' };
+  if (/[\u0000-\u001f]/.test(name)) return { ok: false, error: '团队名称不能包含控制字符' };
+  return { ok: true, name };
+}
 
+// 团队管理员修改团队名称；成员客户端收到 team:updated 或下次拉 team-info 时刷新显示
+router.put('/team', authenticateToken, async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const rawTeamId = field(req.body, 'teamId', 'team_id');
+    const teamId = typeof rawTeamId === 'string' && isUuid(rawTeamId) ? rawTeamId : undefined;
+    const normalized = normalizeTeamName(field(req.body, 'name'));
+    if (!normalized.ok) return res.status(400).json({ success: false, error: normalized.error });
+
+    const membership = await findMembership(userId, teamId);
+    const row = membership.rows[0];
+    if (!row) return res.status(404).json({ success: false, error: '未找到团队' });
+    if (!row.is_admin) return res.status(403).json({ success: false, error: '只有团队管理员可以修改团队名称' });
+
+    const updated = await query(
+      `UPDATE teams SET name = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2
+       RETURNING id, organization_id, name, description, created_at, updated_at`,
+      [normalized.name, row.id]
+    );
+    const team = mapTeam({ ...updated.rows[0], is_admin: row.is_admin, role: row.role });
+    broadcastEvent({
+      type: WSEventType.TeamUpdated,
+      teamId: String(row.id),
+      userId,
+      payload: { id: team.id, name: team.name },
+      timestamp: new Date()
+    } as any);
+    return res.json({ success: true, data: team });
+  } catch (error) {
+    console.error('修改团队名称失败:', error);
+    return res.status(500).json({ success: false, error: '修改团队名称失败' });
+  }
+});
 
 async function findMembership(userId: string, teamId?: string) {
   if (teamId) {
