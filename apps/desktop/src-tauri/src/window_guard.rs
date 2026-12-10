@@ -163,7 +163,8 @@ mod tests {
     }
 
     #[test]
-    fn edge_docked_strip_is_reset() {
+    fn legacy_edge_docked_strip_is_reset() {
+        // 0.3.0 贴边收起留下的细条状态（功能已移除，但旧的 .window-state.json 里可能还存着）
         let win = Rect { x: 0, y: 200, w: 4, h: 800 };
         assert!(needs_reset(win, &[SCREEN], false, 1.0));
         let tiny = Rect { x: 300, y: 300, w: 20, h: 106 };
