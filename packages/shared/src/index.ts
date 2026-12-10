@@ -6,3 +6,4 @@ export { normalizeServerUrl, parseInviteTarget } from './invite.js';
 export type { ParsedInvite } from './invite.js';
 export { normalizeGitUrl, gitUrlsEquivalent, gitUrlMatchesAny } from './gitUrl.js';
 export { windowsNameError } from './fsNames.js';
+export * from './progress.js';

@@ -8,6 +8,7 @@ import { abandonStaleDrafts } from './drafts';
 import { setupRoutes } from './routes';
 import { sweepExpiredUploadSessions } from './uploadSessions';
 import { setupWebSocket } from './websocket';
+import { sweepBackfillReminders } from './progress';
 
 dotenv.config();
 
@@ -51,6 +52,12 @@ async function start() {
     };
     sweepUploads();
     setInterval(sweepUploads, 15 * 60 * 1000).unref();
+    // AI 读过/领过条目却没回填：默认 120 分钟后提醒一次（GTEAM_BACKFILL_REMIND_MINUTES 可改），每 5 分钟扫一次
+    const sweepBackfill = () => {
+      sweepBackfillReminders().catch((error) => console.error('待回填提醒失败:', error));
+    };
+    const sweepSeconds = Number(process.env.GTEAM_BACKFILL_SWEEP_SECONDS);
+    setInterval(sweepBackfill, (Number.isFinite(sweepSeconds) && sweepSeconds >= 5 ? sweepSeconds : 300) * 1000).unref();
 
     // Setup WebSocket
     setupWebSocket(wss);

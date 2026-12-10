@@ -312,7 +312,10 @@ router.get('/shares/:token', async (req, res) => {
         data: {
           markdown,
           expiresAt: toIsoZ(share.expiresAt),
-          api: taskListShareApi(token)
+          api: taskListShareApi(token),
+          // 团队成员的 AI 用它调 report_progress（需要自己的登录令牌，分享链接本身不授予回填权限）
+          documentId: row.id,
+          title: row.title
         }
       });
     }

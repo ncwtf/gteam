@@ -530,6 +530,47 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_team_work_roles_team ON team_work_roles(team_id, sort_order);
     `);
 
+    // AI 进度回填：每次 report_progress 一条（client_key 幂等，重试不会重复写）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS item_progress (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        item_type VARCHAR(20) NOT NULL CHECK (item_type IN ('document', 'requirement')),
+        item_id UUID NOT NULL,
+        line INTEGER,
+        line_text TEXT,
+        author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        agent_name VARCHAR(100),
+        status VARCHAR(20) NOT NULL CHECK (status IN ('claimed', 'in_progress', 'done', 'blocked', 'reference')),
+        note TEXT NOT NULL DEFAULT '',
+        client_key VARCHAR(100) NOT NULL,
+        log_document_id UUID REFERENCES documents(id) ON DELETE SET NULL,
+        inline_written BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (author_id, client_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_progress_item ON item_progress(item_type, item_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_item_progress_project ON item_progress(project_id, created_at);
+    `);
+
+    // AI（MCP）读过/领过的条目：回填前显示「待回填」，超时提醒一次
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS backfill_watches (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        item_type VARCHAR(20) NOT NULL CHECK (item_type IN ('document', 'requirement')),
+        item_id UUID NOT NULL,
+        reader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        agent_name VARCHAR(100),
+        first_read_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_read_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        backfilled_at TIMESTAMP,
+        reminded_at TIMESTAMP,
+        UNIQUE (item_type, item_id, reader_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_backfill_watches_pending ON backfill_watches(project_id) WHERE backfilled_at IS NULL;
+    `);
+
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
   } catch (error) {

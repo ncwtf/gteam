@@ -371,7 +371,10 @@ export enum WSEventType {
   UserLeft = 'user:left',
 
   DocumentPublished = 'document.published',
-  NotificationCreated = 'notification.created'
+  NotificationCreated = 'notification.created',
+
+  // AI 进度回填 / 待回填状态变化（report_progress、读取登记、提醒）
+  ProgressUpdated = 'progress:updated'
 }
 
 export interface WSEvent<T = any> {
