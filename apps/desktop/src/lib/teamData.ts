@@ -1,18 +1,26 @@
 import { TeamConnection } from '@gteam/shared';
 import { getApiErrorMessage } from './apiError';
 import { createApiClient, useStore } from '../store';
+import { isStaleProjectsResponse } from './projectSource';
+export { projectReloadKey, isStaleProjectsResponse, projectSourceChanged } from './projectSource';
 
 export async function reloadProjects(connection: TeamConnection): Promise<void> {
   if (!connection.token) return;
+  const latest = () => useStore.getState().connections.find((item) => item.id === connection.id);
+  // 用 store 里最新的连接发请求（调用方可能拿着改地址前的旧对象）
+  const target = latest() || connection;
+  if (!target.token) return;
   try {
-    const api = createApiClient(connection);
+    const api = createApiClient(target);
     const response = await api.get('/api/projects');
+    if (isStaleProjectsResponse(target, latest())) return;
     if (response.data?.success === false) {
       useStore.getState().setProjectsError(connection.id, response.data.error || '加载项目组失败');
       return;
     }
     useStore.getState().setProjects(connection.id, response.data?.data || []);
   } catch (error) {
+    if (isStaleProjectsResponse(target, latest())) return;
     useStore.getState().setProjectsError(connection.id, getApiErrorMessage(error, '加载项目组失败'));
   }
 }

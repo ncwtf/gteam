@@ -12,6 +12,7 @@ import {
 } from '@gteam/shared';
 import { captureLegacyTokens, safeLocalStorage } from './lib/legacySession';
 import { toWebSocketUrl } from './lib/serverUrl';
+import { projectSourceChanged } from './lib/projectSource';
 import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement, notificationSystemTitle } from './lib/normalize';
 import { showTrayNotification } from './lib/trayNotifications';
 import { forgetToken } from './lib/session';
@@ -209,11 +210,29 @@ export const useStore = create<AppState>()(
       },
 
       updateConnection: (connectionId, updates) => {
-        set((state) => ({
-          connections: state.connections.map((c) =>
+        set((state) => {
+          const before = state.connections.find((c) => c.id === connectionId);
+          const connections = state.connections.map((c) =>
             c.id === connectionId ? { ...c, ...updates } : c
-          )
-        }));
+          );
+          // 换了服务器地址或空间：旧缓存的项目组属于另一台服务器/空间，先清掉并标记「加载中」，
+          // 避免先显示旧列表或被新 teamId 过滤成「还没有项目组」，等重新拉取（App 按 connectionKey 触发）。
+          if (before && projectSourceChanged(before, updates)) {
+            return {
+              connections,
+              teamData: {
+                ...state.teamData,
+                [connectionId]: {
+                  ...teamBucket(state, connectionId),
+                  projects: [],
+                  projectsLoaded: false,
+                  projectsError: null
+                }
+              }
+            };
+          }
+          return { connections };
+        });
       },
 
       setProjects: (connectionId, projects) => {

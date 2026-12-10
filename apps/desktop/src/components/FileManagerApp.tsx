@@ -3432,7 +3432,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 </span>
               </div>
               <div className="tree-content">
-                {treeNodes.length === 0 ? (
+                {treeNodes.length === 0 && bucket && !bucket.projectsLoaded && connection.token ? (
+                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
+                    正在加载项目组…
+                  </div>
+                ) : treeNodes.length === 0 && (needsReconnect || bucket?.projectsError) ? (
+                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
+                    {needsReconnect ? '重新登录后显示项目组' : `项目组加载失败：${bucket?.projectsError}`}
+                  </div>
+                ) : treeNodes.length === 0 ? (
                   <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
                     <div style={{ fontSize: '13px', marginBottom: '12px' }}>还没有项目组</div>
                     <button

@@ -5,7 +5,7 @@ import FileManagerApp from './components/FileManagerApp';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
-import { refreshTeamInfo, reloadProjects } from './lib/teamData';
+import { projectReloadKey, refreshTeamInfo, reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
 import { useGitProgressSync } from './lib/gitSync';
 import { requestTrayNotificationPermission } from './lib/trayNotifications';
@@ -53,6 +53,8 @@ function App() {
 
   const activeConnection = getActiveConnection();
   const connectionKey = connections.map((connection) => `${connection.id}:${connection.token ? '1' : '0'}`).join('|');
+  // 地址、空间、令牌任一变化都要重新拉项目组（以前只看「有没有令牌」，改地址重新登录后列表一直是旧服务器的缓存或空）
+  const projectSourceKey = connections.map((connection) => projectReloadKey(connection)).join('|');
   const projectEventKey = connections.map((connection) => {
     const event = teamData[connection.id]?.notifications?.find((item) =>
       item.type === WSEventType.ProjectCreated ||
@@ -127,7 +129,7 @@ function App() {
     connections.forEach((connection) => {
       if (connection.token) void reloadProjects(connection);
     });
-  }, [connectionKey, projectEventKey]);
+  }, [projectSourceKey, projectEventKey]);
 
   useEffect(() => {
     // 团队名以服务端为准：启动/重连时刷新一次（以前只在加入团队时缓存，服务端改名后一直显示旧名）
