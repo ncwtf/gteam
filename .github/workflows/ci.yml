@@ -232,6 +232,22 @@ jobs:
           cd apps/desktop
           pnpm tauri build --target ${{ matrix.target }}
       
+      # macOS 包由 Tauri 在打包时 ad-hoc 签名（tauri.conf.json bundle.macOS.signingIdentity = "-"），
+      # 更新包 .app.tar.gz 和它的 .sig 都在签名之后生成。这里确认签名真的在、而且进了压缩包，
+      # 没有就让构建失败，避免发出没签名的包。不要在产物上再本地重签：压缩包变了 .sig 就失效。
+      - name: Verify macOS ad-hoc signature and updater bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          app="$bundle/macos/gteam.app"
+          test -d "$app/Contents/_CodeSignature" || { echo "gteam.app 没有 Contents/_CodeSignature，未签名" >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          tarball="$bundle/macos/gteam.app.tar.gz"
+          test -f "$tarball" && test -f "$tarball.sig" || { echo "缺少 gteam.app.tar.gz 或它的 .sig（createUpdaterArtifacts 没生效？）" >&2; exit 1; }
+          tar -tzf "$tarball" | grep -q 'Contents/_CodeSignature/CodeResources' || { echo "更新包里没有签名信息" >&2; exit 1; }
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -317,6 +333,22 @@ jobs:
             exit 1
           fi
 
+          # latest.json 必须在发布之前生成并验过签名：客户端读的是「最新 Release」里的 latest.json，
+          # 先发布、后补 latest.json，中间失败就会留下一个没有 latest.json 的最新版（所有客户端都「无法检查更新」）。
+          node .github/scripts/release-updater.mjs latest \
+            --manifest updater-platforms.json \
+            --version "${tag#v}" \
+            --notes-file release-notes.txt \
+            --tag "$tag" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out latest.json
+          node .github/scripts/verify-updater.mjs \
+            --latest latest.json \
+            --assets release-assets \
+            --config apps/desktop/src-tauri/tauri.conf.json \
+            --version "${tag#v}"
+          files+=(latest.json)
+
           if gh release view "$tag" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" -R "${GITHUB_REPOSITORY}" --clobber
           else
@@ -326,13 +358,3 @@ jobs:
               --title "gteam ${tag}" \
               --notes-file release-notes.txt
           fi
-
-          gh release view "$tag" -R "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' > release-notes.txt
-          node .github/scripts/release-updater.mjs latest \
-            --manifest updater-platforms.json \
-            --version "${tag#v}" \
-            --notes-file release-notes.txt \
-            --tag "$tag" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --out latest.json
-          gh release upload "$tag" latest.json -R "${GITHUB_REPOSITORY}" --clobber
