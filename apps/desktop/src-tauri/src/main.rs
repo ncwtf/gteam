@@ -15,6 +15,10 @@ mod window_guard;
 use tauri::Emitter;
 use tauri::Manager;
 
+const MAIN_STATE_FLAGS: tauri_plugin_window_state::StateFlags = tauri_plugin_window_state::StateFlags::SIZE
+    .union(tauri_plugin_window_state::StateFlags::POSITION)
+    .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -47,6 +51,7 @@ fn main() {
                 .build(),
         )
         .manage(git_watcher::GitWatcher::new())
+        .manage(window_guard::HiddenMainSnapshot::default())
         .invoke_handler(tauri::generate_handler![
             git_watcher::list_git_monitors,
             git_watcher::inspect_git_source,
@@ -81,18 +86,14 @@ fn main() {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 // 关窗口只隐藏，托盘常驻；不要在这里停 sidecar。托盘「退出」仍会停。
+                // 隐藏前先存一次窗口状态并记快照，避免之后从托盘退出时把「最大化」存丢。
                 api.prevent_close();
-                let _ = window.hide();
+                window_guard::hide_main(window.app_handle(), MAIN_STATE_FLAGS);
             }
         })
         .setup(|app| {
             // window-state 插件已在窗口创建时还原了上次的位置尺寸；最小化/细条/屏外则兜底成默认尺寸居中
-            window_guard::restore_main_window(
-                app.handle(),
-                tauri_plugin_window_state::StateFlags::SIZE
-                    | tauri_plugin_window_state::StateFlags::POSITION
-                    | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-            );
+            window_guard::restore_main_window(app.handle(), MAIN_STATE_FLAGS);
             git_watcher::restore(app.handle())?;
             #[cfg(desktop)]
             setup_tray(app)?;
@@ -125,6 +126,10 @@ fn main() {
             ) {
                 mcp_runtime::stop_mcp_sidecars(app);
             }
+            if matches!(event, tauri::RunEvent::Exit) {
+                // window-state 插件已先存过盘；主窗口隐藏时把 main 改回隐藏前的快照（保住最大化）
+                window_guard::fix_saved_state_on_exit(app);
+            }
         });
 }
 
@@ -153,11 +158,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => reveal_main(app),
-            "hide" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
+            "hide" => window_guard::hide_main(app, MAIN_STATE_FLAGS),
             "check-update" => {
                 reveal_main(app);
                 let _ = app.emit("gteam-check-update", ());
@@ -197,6 +198,7 @@ fn reveal_main(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        window_guard::forget_hidden_snapshot(app);
     }
 }
 
@@ -205,13 +207,12 @@ fn reveal_main(app: &tauri::AppHandle) {
 fn toggle_main_visibility<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         match window.is_visible() {
-            Ok(true) => {
-                let _ = window.hide();
-            }
+            Ok(true) => window_guard::hide_main(app, MAIN_STATE_FLAGS),
             _ => {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+                window_guard::forget_hidden_snapshot(app);
             }
         }
     }

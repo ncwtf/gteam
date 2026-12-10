@@ -141,6 +141,81 @@ pub fn restore_main_window<R: Runtime>(app: &AppHandle<R>, flags: tauri_plugin_w
     true
 }
 
+/// 主窗口隐藏到托盘时的状态快照。
+///
+/// 问题：最大化后点关闭（隐藏到托盘）再从托盘「退出」，window-state 插件在退出时对**隐藏**的窗口取
+/// is_maximized()，部分平台（Linux GTK、Windows 隐藏窗口）会返回 false，于是存成「未最大化 + 最大化时的尺寸」，
+/// 下次启动就不是最大化了。做法：隐藏前先让插件按可见状态存一次，并记下 main 这一项；
+/// 退出时插件存完之后（插件的 RunEvent 先于应用回调），如果主窗口仍是隐藏的，就把 main 这一项改回隐藏前的快照。
+#[derive(Default)]
+pub struct HiddenMainSnapshot(pub std::sync::Mutex<Option<serde_json::Value>>);
+
+fn state_file<R: Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join(tauri_plugin_window_state::DEFAULT_FILENAME))
+}
+
+/// 隐藏主窗口：先按当前（可见）状态存盘并记快照，再隐藏。
+pub fn hide_main<R: Runtime>(app: &AppHandle<R>, flags: tauri_plugin_window_state::StateFlags) {
+    use tauri_plugin_window_state::AppHandleExt;
+    let Some(window) = app.get_webview_window("main") else { return };
+    if window.is_visible().unwrap_or(false) {
+        let _ = app.save_window_state(flags);
+        let snapshot = state_file(app)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|json| json.get("main").cloned());
+        if let Some(store) = app.try_state::<HiddenMainSnapshot>() {
+            *store.0.lock().unwrap() = snapshot;
+        }
+    }
+    let _ = window.hide();
+}
+
+/// 主窗口重新显示后快照作废（之后的状态以窗口实际为准）。
+pub fn forget_hidden_snapshot<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(store) = app.try_state::<HiddenMainSnapshot>() {
+        *store.0.lock().unwrap() = None;
+    }
+}
+
+/// 退出时（插件已存盘之后）调用：主窗口仍隐藏且有快照，就把 main 这一项写回快照。
+pub fn fix_saved_state_on_exit<R: Runtime>(app: &AppHandle<R>) {
+    let visible = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    if visible {
+        return;
+    }
+    let Some(snapshot) = app
+        .try_state::<HiddenMainSnapshot>()
+        .and_then(|store| store.0.lock().unwrap().clone())
+    else {
+        return;
+    };
+    let Some(path) = state_file(app) else { return };
+    let mut json = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(merged) = merge_hidden_snapshot(&json, &snapshot) {
+        json = merged;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&json) {
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+}
+
+/// 纯函数：把隐藏前的 main 快照放回保存的状态里（其它窗口的项不动）。
+pub fn merge_hidden_snapshot(saved: &serde_json::Value, snapshot: &serde_json::Value) -> Option<serde_json::Value> {
+    if !snapshot.is_object() {
+        return None;
+    }
+    let mut out = if saved.is_object() { saved.clone() } else { serde_json::json!({}) };
+    out.as_object_mut()?.insert("main".to_string(), snapshot.clone());
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +260,20 @@ mod tests {
         // Windows 最大化时外框是 -8,-8
         let win = Rect { x: -8, y: -8, w: 1936, h: 1056 };
         assert!(!needs_reset(win, &[SCREEN], false, 1.0));
+    }
+
+    #[test]
+    fn hidden_maximized_snapshot_replaces_exit_state() {
+        // 退出时插件对隐藏窗口存成了未最大化 + 全屏尺寸；快照是隐藏前的最大化状态
+        let saved = serde_json::json!({
+            "main": {"width": 1920, "height": 1050, "x": 0, "y": 0, "maximized": false},
+            "preview": {"width": 800, "height": 600, "x": 10, "y": 10, "maximized": false}
+        });
+        let snap = serde_json::json!({"width": 1200, "height": 800, "x": 100, "y": 80, "maximized": true});
+        let merged = merge_hidden_snapshot(&saved, &snap).unwrap();
+        assert_eq!(merged["main"]["maximized"], serde_json::json!(true));
+        assert_eq!(merged["main"]["width"], serde_json::json!(1200));
+        assert_eq!(merged["preview"]["width"], serde_json::json!(800));
+        assert!(merge_hidden_snapshot(&saved, &serde_json::json!(null)).is_none());
     }
 }
