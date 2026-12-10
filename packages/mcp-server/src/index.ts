@@ -5,6 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  InitializeRequestSchema,
   ListToolsRequestSchema,
   Tool
 } from '@modelcontextprotocol/sdk/types.js';
@@ -56,8 +57,18 @@ import {
   getSharedTaskList as getSharedTaskListRequest,
   getSharedTaskListTool,
   setSharedTaskItem as setSharedTaskItemRequest,
-  setSharedTaskItemTool
+  setSharedTaskItemTool,
+  extractShareOrigin
 } from './taskListTools.js';
+import {
+  SERVER_INSTRUCTIONS,
+  buildBackfillHint,
+  reportProgress,
+  reportProgressTool,
+  watchItem,
+  withBackfillRule,
+  type ReportProgressArgs
+} from './progressTools.js';
 
 /**
  * gteam (God Team) MCP Server - 多团队支持版本
@@ -119,6 +130,18 @@ class GteamMCPServer {
     this.setupHandlers();
   }
 
+  /**
+   * SDK 0.5.0 的 initialize 响应还没有 instructions 字段：替换它注册的 initialize 处理器，
+   * 在原响应上加 instructions（新协议字段，旧客户端会忽略）。
+   */
+  private installInstructions() {
+    const server = this.server as unknown as { _oninitialize: (request: unknown) => Promise<Record<string, unknown>> };
+    this.server.setRequestHandler(InitializeRequestSchema, async (request) => ({
+      ...(await server._oninitialize.call(this.server, request)),
+      instructions: SERVER_INSTRUCTIONS
+    }) as any);
+  }
+
   /** 为已配置的 AI 成员签发/复用令牌，并上报当前工具心跳。失败不影响工具本身。 */
   private async pulseAgentActivity(toolName: string, args?: Record<string, unknown>) {
     try {
@@ -177,9 +200,10 @@ class GteamMCPServer {
   }
 
   private setupHandlers() {
+    this.installInstructions();
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
-        tools: this.getTools()
+        tools: this.getTools().map((tool) => ({ ...tool, description: withBackfillRule(tool.description ?? '') }))
       };
     });
 
@@ -275,6 +299,9 @@ class GteamMCPServer {
 
           case 'set_shared_task_item':
             return await this.setSharedTaskItem(args as any);
+
+          case 'report_progress':
+            return await this.reportProgressTool(args as any);
 
           case 'register_project_repo':
             return await this.registerProjectRepoTool(args as any);
@@ -693,6 +720,17 @@ class GteamMCPServer {
           },
           required: [...setSharedTaskItemTool.required]
         }
+      },
+      {
+        name: reportProgressTool.name,
+        description: reportProgressTool.description,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            ...reportProgressTool.inputProperties
+          },
+          required: [...reportProgressTool.required]
+        }
       }
     ];
   }
@@ -778,8 +816,32 @@ class GteamMCPServer {
   }
 
   private async readDoc(args: { documentId: string; version?: number; team?: string; projectId?: string }) {
-    const { api } = this.getApiClient(args.team);
-    return this.textResult(await readDocRequest(api, args));
+    const { api, teamConfig } = this.getApiClient(args.team);
+    const result = await readDocRequest(api, args);
+    const document = (result as { document?: Record<string, unknown> }).document ?? {};
+    const watched = await watchItem(api, args.documentId, 'document', teamConfig.agentName);
+    return this.withHint(this.textResult(result), {
+      itemType: 'document',
+      itemId: args.documentId,
+      title: typeof document.title === 'string' ? document.title : undefined,
+      team: args.team,
+      markdown: typeof document.content === 'string' ? document.content : typeof document.body === 'string' ? document.body : undefined
+    }, watched);
+  }
+
+  /** 读条目的结果末尾追加回填提示（第二段文本） */
+  private withHint(
+    result: { content: Array<{ type: string; text: string }> },
+    hint: Parameters<typeof buildBackfillHint>[0],
+    watched: boolean
+  ) {
+    const text = buildBackfillHint(hint) + (watched ? '\n（已登记：回填前桌面端会显示「待回填」。）' : '');
+    return { ...result, content: [...result.content, { type: 'text', text }] };
+  }
+
+  private async reportProgressTool(args: ReportProgressArgs) {
+    const { api, teamConfig } = this.getApiClient(args.team);
+    return this.textResult(await reportProgress(api, args, { agentName: teamConfig.agentName }));
   }
 
   private async listGlobalDocs(args: { projectId: string; team?: string }) {
@@ -798,7 +860,19 @@ class GteamMCPServer {
   private async listMyTodos(args: { projectId: string; team?: string }) {
     const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/projects/${args.projectId}/todos`);
-    return this.textResult(response.data.data);
+    const result = this.textResult(response.data.data);
+    const todos: Array<Record<string, unknown>> = Array.isArray(response.data.data) ? response.data.data : [];
+    const examples = todos
+      .map((todo) => String(todo.requirementId ?? todo.requirement_id ?? ''))
+      .filter((id, index, all) => id && all.indexOf(id) === index)
+      .slice(0, 5)
+      .map((id) => `- report_progress ${JSON.stringify({ itemId: id, itemType: 'requirement', status: 'in_progress', note: '<准备做什么>', ...(args.team ? { team: args.team } : {}) })}`);
+    const text = [
+      '---',
+      '【回填提示】领了其中哪一项，就对它所属的需求调用 report_progress（开工 in_progress，收尾 done + note）。',
+      ...examples
+    ].join('\n');
+    return { ...result, content: [...result.content, { type: 'text', text }] };
   }
 
   private async getMyRole(args: { teamId?: string; team?: string }) {
@@ -1014,16 +1088,23 @@ class GteamMCPServer {
   }
 
   private async getRequirement(args: { requirementId: string; team?: string }) {
-    const { api } = this.getApiClient(args.team);
+    const { api, teamConfig } = this.getApiClient(args.team);
     const response = await api.get(`/api/requirements/${args.requirementId}`);
-    return {
+    const data = response.data.data ?? {};
+    const watched = await watchItem(api, args.requirementId, 'requirement', teamConfig.agentName);
+    return this.withHint({
       content: [
         {
           type: 'text',
-          text: JSON.stringify(response.data.data, null, 2)
+          text: JSON.stringify(data, null, 2)
         }
       ]
-    };
+    }, {
+      itemType: 'requirement',
+      itemId: args.requirementId,
+      title: typeof data.title === 'string' ? data.title : undefined,
+      team: args.team
+    }, watched);
   }
 
   private async postIssue(args: any) {
@@ -1103,7 +1184,26 @@ class GteamMCPServer {
       fallbackBaseUrl = undefined;
     }
     const data = await getSharedTaskListRequest(args, fallbackBaseUrl);
-    return toolTextResult(data);
+    const result = toolTextResult(data);
+    const documentId = typeof data?.documentId === 'string' ? data.documentId : null;
+    if (!documentId) return result;
+    // 分享链接指向本机已配置的团队服务器时，才能用成员令牌登记/回填
+    const shareOrigin =
+      extractShareOrigin(String(args.url ?? '')) ?? extractShareOrigin(String(args.token ?? '')) ?? safeOrigin(fallbackBaseUrl ?? '');
+    const team = shareOrigin ? this.config.teams.find((t) => safeOrigin(t.serverUrl) === shareOrigin) : undefined;
+    let watched = false;
+    if (team) {
+      const api = this.apiClients.get(team.serverUrl);
+      if (api) watched = await watchItem(api, documentId, 'document', team.agentName);
+    }
+    return this.withHint(result, {
+      itemType: 'document',
+      itemId: documentId,
+      title: typeof data?.title === 'string' ? data.title : undefined,
+      team: team ? (team.teamName || team.serverUrl) : undefined,
+      markdown: typeof data?.markdown === 'string' ? data.markdown : undefined,
+      shareOnly: !team || !watched
+    }, watched);
   }
 
   private async setSharedTaskItem(args: {
@@ -1129,6 +1229,14 @@ class GteamMCPServer {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
     console.error('gteam (God Team) MCP Server (多团队) 运行中...');
+  }
+}
+
+function safeOrigin(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
   }
 }
 
