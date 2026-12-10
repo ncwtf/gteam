@@ -1,6 +1,6 @@
 {
   "name": "@gteam/desktop",
-  "version": "0.2.9",
+  "version": "0.3.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
