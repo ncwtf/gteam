@@ -246,6 +246,37 @@ export function htmlPreviewDocument(input: string): string {
     }
   }
 
+  // SVG 动画可以在运行时改写属性（<set attributeName="href" to="javascript:…">、<animate values="…">），
+  // 目标是 href/src/事件属性的动画整个删掉；其余动画里 values/to/from/by 出现危险地址的也删掉该属性。
+  for (const anim of Array.from(doc.querySelectorAll('animate, set, animateMotion, animatemotion, animateTransform, animatetransform, animateColor, animatecolor, discard'))) {
+    const target = (anim.getAttribute('attributeName') || anim.getAttribute('attributename') || '').trim().toLowerCase();
+    const motion = anim.tagName.toLowerCase() === 'animatemotion';
+    if ((!target && !motion) || PREVIEW_URL_ATTRS.has(target) || target === 'href' || target.endsWith(':href') || target.startsWith('on') || target === 'style') {
+      anim.remove();
+      continue;
+    }
+    for (const name of ['values', 'to', 'from', 'by']) {
+      const value = anim.getAttribute(name);
+      if (value != null && value.split(';').some((part) => isDangerousPreviewUrl(part) || previewUrlScheme(part) !== '')) {
+        anim.removeAttribute(name);
+      }
+    }
+  }
+
+  // 预览里点链接不应把预览框跳到外部页面：只保留页内锚点（#…），其余链接的地址挪到 title 里给人看，不可点击跳转。
+  for (const link of Array.from(doc.querySelectorAll('a, area'))) {
+    for (const attrName of ['href', 'xlink:href']) {
+      const value = link.getAttribute(attrName);
+      if (value == null) continue;
+      if (value.trim().startsWith('#')) continue;
+      link.removeAttribute(attrName);
+      if (value.trim() && !link.getAttribute('title')) link.setAttribute('title', `链接（预览中不跳转）：${value.trim()}`);
+      link.setAttribute('data-gteam-link-disabled', '');
+    }
+    link.removeAttribute('target');
+    link.removeAttribute('ping');
+  }
+
   // <foreignObject> 里可以塞 HTML，直接删掉
   for (const fo of Array.from(doc.querySelectorAll('foreignObject, foreignobject'))) fo.remove();
 

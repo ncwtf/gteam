@@ -67,3 +67,28 @@ test('保留样式、SVG 图形和 https 图片', () => {
   assert.match(doc, /src="https:\/\/cdn\/x.png"/);
   assert.match(doc, /src="data:image\/png;base64,AAAA"/);
 });
+
+test('SVG 动画：改写 href / 事件属性的 <set>/<animate> 被删掉，values/to/from 里的危险地址被去掉', () => {
+  const doc = htmlPreviewDocument(
+    '<svg><a><set attributeName="href" to="javascript:alert(1)"/><text>x</text></a>' +
+    '<a xlink:href="#"><animate attributeName="xlink:href" values="javascript:alert(2);#" dur="1s"/></a>' +
+    '<rect><set attributeName="onclick" to="alert(3)"/></rect>' +
+    '<rect><animate attributeName="x" from="javascript:alert(4)" to="10" dur="1s"/></rect>' +
+    '<circle><animate attributeName="r" values="1;5;1" dur="2s" repeatCount="indefinite"/></circle></svg>'
+  );
+  assert.doesNotMatch(doc, /javascript:/i);
+  assert.doesNotMatch(doc, /attributeName="(href|xlink:href|onclick)"/i);
+  assert.doesNotMatch(doc, /alert\(3\)/);
+  // 普通动画保留
+  assert.match(doc, /<animate attributeName="r" values="1;5;1"/i);
+  assert.match(doc, /<animate attributeName="x"[^>]*to="10"/i);
+});
+
+test('链接：外部 / 相对链接在预览里不可点击跳转，地址挪到 title；页内锚点保留', () => {
+  const doc = htmlPreviewDocument('<p><a href="http://example.com/x" target="_top">外</a><a href="https://e.com">s</a><a href="other.html">相对</a><a href="#sec">锚点</a><map><area href="http://e.com/a"></map><svg><a xlink:href="http://e.com/svg"><text>t</text></a></svg></p>');
+  assert.doesNotMatch(doc, /href="(http|https|other)/i);
+  assert.doesNotMatch(doc, /target=/i);
+  assert.match(doc, /href="#sec"/);
+  assert.match(doc, /title="链接（预览中不跳转）：http:\/\/example.com\/x"/);
+  assert.equal((doc.match(/data-gteam-link-disabled/g) || []).length, 5);
+});
