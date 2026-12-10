@@ -267,8 +267,7 @@ else
   else
     mkdir -p "$BACKUP_DIR"
     chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-    umask 077
-    dc exec -T "$DB_SERVICE" sh -c 'pg_dump -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -Fc' > "$BACKUP_FILE.part" \
+    ( umask 077; dc exec -T "$DB_SERVICE" sh -c 'pg_dump -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -Fc' > "$BACKUP_FILE.part" ) \
       || { rm -f "$BACKUP_FILE.part"; die "数据库备份失败，已中止（运行中的服务未改动）"; }
     [[ "$(head -c 5 "$BACKUP_FILE.part")" == "PGDMP" ]] || { rm -f "$BACKUP_FILE.part"; die "备份文件格式不对，已中止"; }
     TOC_LINES="$(dc exec -T "$DB_SERVICE" pg_restore -l < "$BACKUP_FILE.part" | grep -vc '^;' || true)"
