@@ -514,7 +514,8 @@ async function interpret(sql: string, params: any[] = []) {
   if (text.startsWith('DELETE FROM document_task_list_shares') || text.includes('DELETE FROM document_task_list_shares')) {
     return { rows: [], rowCount: 0 } as any;
   }
-throw new Error(`未模拟的 SQL: ${text}`);
+  if (text.includes('project_progress_logs')) return { rows: [] };
+  throw new Error(`未模拟的 SQL: ${text}`);
 }
 
 async function call(method: string, path: string, body?: unknown, auth?: string) {

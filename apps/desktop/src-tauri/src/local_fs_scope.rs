@@ -46,6 +46,83 @@ fn parse_user_path(path: &str) -> Result<PathBuf, String> {
     Ok(lexical_normalize(&parsed))
 }
 
+/// 用户主目录下不能整个授权出去的凭据/密钥目录（相对主目录，统一用 / 分隔）。
+const HOME_PROTECTED: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".password-store",
+    ".config/gcloud",
+    ".local/share/keyrings",
+    "Library/Keychains",
+    "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Protect",
+];
+
+/// 不能授权的系统目录（Unix）。Windows 另按环境变量里的 Windows / Program Files 判断。
+const SYSTEM_DIRS_UNIX: &[&str] = &[
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/sys", "/proc", "/dev",
+    "/System", "/Library", "/private/etc",
+];
+
+fn fold_case(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// `path` 是否等于 `base` 或在它下面（Windows / macOS 不区分大小写）。
+fn is_within(path: &Path, base: &Path) -> bool {
+    fold_case(path).starts_with(fold_case(base))
+}
+
+/// 运行时授权的安全检查：只授权用户选的代码/同步目录，不能把家目录、它的上级、凭据目录或系统目录整个放开。
+/// `is_dir` 为 false 时（只授权一个文件）不做「家目录及上级」检查，允许把文件直接存到家目录。
+/// 路径和（存在时）它的真实路径都要过一遍，避免用符号链接绕开。
+pub(crate) fn check_grantable(path: &Path, home: Option<&Path>, is_dir: bool) -> Result<(), String> {
+    let mut candidates = vec![path.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(path) {
+        let real = lexical_normalize(&real);
+        if real != lexical_normalize(path) {
+            candidates.push(real);
+        }
+    }
+    let home_real = home.and_then(|h| std::fs::canonicalize(h).ok());
+    for candidate in &candidates {
+        for home in home.into_iter().chain(home_real.as_deref()) {
+            if is_dir && is_within(home, candidate) {
+                return Err("不能授权用户主目录或它的上级目录，请选具体的项目目录".into());
+            }
+            for rel in HOME_PROTECTED {
+                let protected = home.join(rel);
+                if is_within(candidate, &protected) || (is_dir && is_within(&protected, candidate)) {
+                    return Err(format!("不能授权凭据/密钥目录「{rel}」及其上级目录"));
+                }
+            }
+        }
+        if cfg!(windows) {
+            for var in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+                if let Some(dir) = std::env::var_os(var) {
+                    if !dir.is_empty() && is_within(candidate, Path::new(&dir)) {
+                        return Err("不能授权系统目录".into());
+                    }
+                }
+            }
+        } else {
+            for dir in SYSTEM_DIRS_UNIX {
+                if is_within(candidate, Path::new(dir)) {
+                    return Err("不能授权系统目录".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 主窗口才能打开已运行时授权过的绝对路径；拒绝盘符根和 `/`。
 pub fn validate_open_user_fs_path(window_label: &str, path: &str) -> Result<PathBuf, String> {
     if window_label != "main" {
@@ -68,8 +145,12 @@ pub fn allow_user_fs_path(
         return Err("只能由主窗口授权路径".into());
     }
     let parsed = parse_user_path(&path)?;
-    match kind.as_deref().unwrap_or("dir") {
+    let home = tauri::Manager::path(&app).home_dir().ok();
+    let kind = kind.as_deref().unwrap_or("dir");
+    check_grantable(&parsed, home.as_deref(), kind != "file")?;
+    match kind {
         "file" => allow_file_and_parent(&app, &parsed),
+        "repo" => allow_repo_directory(&app, &parsed),
         _ => app
             .fs_scope()
             .allow_directory(&parsed, true)
@@ -125,6 +206,26 @@ pub fn open_user_fs_path(app: AppHandle, window: tauri::Window, path: String) ->
     open_directory_in_file_manager(&parsed)
 }
 
+/// 代码仓库目录：除了目录本身，还要显式放开 `.cursor/rules`。
+/// Linux / macOS 上 `目录/**` 不匹配以点开头的子目录（glob 的 require_literal_leading_dot），
+/// 不显式授权的话 AGENTS.md 能写、`.cursor/rules/gteam.mdc` 会报 forbidden path。Windows 没有这个限制，多授权无害。
+/// 只放开 `.cursor` 这个目录路径本身（用于 exists/mkdir，不含里面的其他文件）和递归的 `.cursor/rules`，
+/// 不放开别的点目录（.git、.vscode 等），也不放开 `.cursor/mcp.json` 之类。
+pub(crate) fn repo_extra_paths(repo: &Path) -> (PathBuf, PathBuf) {
+    let cursor = repo.join(".cursor");
+    let rules = cursor.join("rules");
+    (cursor, rules)
+}
+
+fn allow_repo_directory(app: &AppHandle, repo: &Path) -> Result<(), String> {
+    let scope = app.fs_scope();
+    scope.allow_directory(repo, true).map_err(|err| err.to_string())?;
+    let (cursor, rules) = repo_extra_paths(repo);
+    scope.allow_file(&cursor).map_err(|err| err.to_string())?;
+    scope.allow_directory(&rules, true).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -143,8 +244,58 @@ fn allow_file_and_parent(app: &AppHandle, path: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{assert_existing_directory, is_fs_root, parse_user_path, validate_open_user_fs_path};
-    use std::path::Path;
+    use super::{
+        assert_existing_directory, check_grantable, is_fs_root, parse_user_path, repo_extra_paths,
+        validate_open_user_fs_path,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn grant_rejects_home_ancestors_and_credentials() {
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\hunter") } else { PathBuf::from("/home/hunter") };
+        let ok = |p: PathBuf, dir: bool| check_grantable(&p, Some(&home), dir);
+        assert!(ok(home.clone(), true).is_err(), "家目录本身");
+        assert!(ok(home.parent().unwrap().to_path_buf(), true).is_err(), "家目录的上级");
+        assert!(ok(home.join(".ssh"), true).is_err());
+        assert!(ok(home.join(".ssh").join("keys"), true).is_err());
+        assert!(ok(home.join(".local"), true).is_err(), "包含 keyrings 的上级");
+        assert!(ok(home.join(".gnupg"), false).is_err(), "文件也不行");
+        assert!(ok(home.join("work").join("gteam"), true).is_ok());
+        assert!(ok(home.join("Documents"), true).is_ok());
+        assert!(ok(home.join("notes.md"), false).is_ok(), "文件可以直接存到家目录");
+        assert!(ok(home.join(".cursor"), true).is_ok(), ".cursor 不在保护名单里");
+    }
+
+    #[test]
+    fn grant_rejects_system_dirs() {
+        if cfg!(unix) {
+            for p in ["/etc", "/etc/ssh", "/usr/lib", "/bin", "/proc/1", "/System/Library"] {
+                assert!(check_grantable(Path::new(p), None, true).is_err(), "{p}");
+            }
+            assert!(check_grantable(Path::new("/tmp/gteam-sync"), None, true).is_ok());
+            assert!(check_grantable(Path::new("/srv/repos/gteam"), None, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn grant_follows_symlinks() {
+        if cfg!(unix) {
+            let base = std::env::temp_dir().join(format!("gteam-grant-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let home = base.join("home");
+            std::fs::create_dir_all(home.join(".ssh")).unwrap();
+            std::os::unix::fs::symlink(home.join(".ssh"), base.join("innocent")).unwrap();
+            assert!(check_grantable(&base.join("innocent"), Some(&home), true).is_err());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn repo_grant_adds_cursor_rules_only() {
+        let (cursor, rules) = repo_extra_paths(Path::new("/work/app"));
+        assert_eq!(cursor, PathBuf::from("/work/app/.cursor"));
+        assert_eq!(rules, PathBuf::from("/work/app/.cursor/rules"));
+    }
 
     #[test]
     fn rejects_empty_and_relative() {

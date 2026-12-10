@@ -11,9 +11,29 @@ export interface RuleFileOptions {
   projectName?: string;
 }
 
+/**
+ * 角色名、团队名、项目组名会原样写进「所有成员的 AI 都会照做」的规则文件，
+ * 所以必须是单行纯文本：不能带换行（否则能多塞几行指令）、HTML 注释记号（否则能提前结束或伪造 gteam 标记段）、
+ * 反引号、Markdown 分隔线（否则能伪造 frontmatter 边界）。这里统一转义，不是拒绝。
+ */
+export function ruleLabel(raw: unknown, max = 60): string {
+  const text = String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ')
+    .replace(/</g, '＜')
+    .replace(/>/g, '＞')
+    .replace(/`/g, "'")
+    .replace(/-{3,}/g, '—')
+    .replace(/gteam:(rules|cursor-rule)/gi, 'gteam-$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 export function buildWrapUpChecklist(role: string, options: RuleFileOptions = {}): string {
-  const roleName = (role || '其他').trim() || '其他';
-  const scope = [options.teamName ? `团队「${options.teamName}」` : '', options.projectName ? `项目组「${options.projectName}」` : '']
+  const roleName = ruleLabel(role || '其他') || '其他';
+  const team = ruleLabel(options.teamName);
+  const project = ruleLabel(options.projectName);
+  const scope = [team ? `团队「${team}」` : '', project ? `项目组「${project}」` : '']
     .filter(Boolean)
     .join('、');
   return [
@@ -40,7 +60,7 @@ export function buildAgentsMdBlock(role: string, options: RuleFileOptions = {}):
     '',
     '### 角色约定',
     '',
-    `- 你是「${(role || '其他').trim() || '其他'}」角色的协作助手，产出保持该角色职责；不确定先问，不编造团队里不存在的目录或文档。`,
+    `- 你是「${ruleLabel(role || '其他') || '其他'}」角色的协作助手，产出保持该角色职责；不确定先问，不编造团队里不存在的目录或文档。`,
     '- 团队侧的文档、目录、上传都用 gteam MCP 工具完成，放到项目组约定的目录（先 `list_folders` 看结构），不要只在本地新建。',
     '- 改团队文档前先读相关文档，做最小必要改动。',
     AGENTS_BLOCK_END

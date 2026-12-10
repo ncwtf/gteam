@@ -2,6 +2,7 @@
 // MCP 读过但没回填的条目显示「待回填」，超时提醒一次。
 import {
   BACKFILL_REOPEN_GRACE_MINUTES,
+  normalizeProgressNote,
   DEFAULT_BACKFILL_REMIND_MINUTES,
   PROGRESS_STATUS_LABELS,
   ProgressItemType,
@@ -192,16 +193,19 @@ export function insertChildLine(content: string, line: number, expectedText: str
   return { ok: true, content: lines.join(eol), insertedLine: end + 1, matchedLine: idx + 1 };
 }
 
-async function ensureProgressLog(db: Queryable, projectId: string, userId: string): Promise<any> {
+/** 同一项目组的所有回填共用这把锁，而且必须在碰任何文档行之前拿：顺序固定为 项目锁 → 条目行 → 日志行，不会互相等死。 */
+async function lockProjectProgress(db: Queryable, projectId: string) {
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`gteam-progress-log:${projectId}`]);
-  const existing = await db.query(
-    `SELECT * FROM documents
-     WHERE project_id = $1 AND author_id IS NULL AND kind = 'text'
-       AND metadata->>'progressLog' = 'true'
-     ORDER BY created_at ASC LIMIT 1`,
+}
+
+/** 只认登记表里的那份日志；没有就由服务端建一份并登记。用户文档的 metadata 一律不看。 */
+async function ensureProgressLog(db: Queryable, projectId: string, userId: string): Promise<any> {
+  await lockProjectProgress(db, projectId);
+  const registered = await db.query(
+    `SELECT d.* FROM project_progress_logs l JOIN documents d ON d.id = l.document_id WHERE l.project_id = $1`,
     [projectId]
   );
-  if (existing.rows[0]) return { row: existing.rows[0], created: false };
+  if (registered.rows[0]) return { row: registered.rows[0], created: false };
   const titles = [PROGRESS_LOG_TITLE, `${PROGRESS_LOG_TITLE}（自动）`, `${PROGRESS_LOG_TITLE}（自动 ${Date.now().toString(36)}）`];
   for (const title of titles) {
     const taken = await db.query(
@@ -211,10 +215,11 @@ async function ensureProgressLog(db: Queryable, projectId: string, userId: strin
     if (taken.rows.length) continue;
     const inserted = await db.query(
       `INSERT INTO documents (project_id, title, content, partition, owner_id, metadata, kind, parent_type, parent_id, parent_stage)
-       VALUES ($1, $2, $3, 'collaborative', $4, $5, 'text', 'project', NULL, NULL)
+       VALUES ($1, $2, $3, 'collaborative', $4, '{}'::jsonb, 'text', 'project', NULL, NULL)
        RETURNING *`,
-      [projectId, title, PROGRESS_LOG_HEADER, userId, JSON.stringify({ progressLog: true })]
+      [projectId, title, PROGRESS_LOG_HEADER, userId]
     );
+    await db.query('INSERT INTO project_progress_logs (project_id, document_id) VALUES ($1, $2)', [projectId, inserted.rows[0].id]);
     return { row: inserted.rows[0], created: true };
   }
   throw new Error('无法创建 AI 进度回填文档');
@@ -260,17 +265,66 @@ function shortText(text: string, max: number): string {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
 }
 
+/** 同一个 clientKey 已经回填过另一个条目：不能把别的条目的结果当成这次的 */
+export class ProgressKeyConflictError extends Error {
+  constructor(public readonly otherTitle: string | null, public readonly otherItemType: string) {
+    super(
+      `这个 clientKey 已经用于回填另一个${otherItemType === 'requirement' ? '需求' : '条目'}${otherTitle ? `《${otherTitle}》` : ''}，不能用来回填别的条目；请换一个新的 clientKey 再回填`
+    );
+    this.name = 'ProgressKeyConflictError';
+  }
+}
+
+function singleLine(text: unknown, max: number): string {
+  return normalizeProgressNote(text, max);
+}
+
+async function describePriorItem(db: Queryable, prior: any): Promise<string | null> {
+  try {
+    const table = prior.item_type === 'requirement' ? 'requirements' : 'documents';
+    const r = await db.query(`SELECT title FROM ${table} WHERE id = $1`, [prior.item_id]);
+    return r.rows[0]?.title ? singleLine(r.rows[0].title, 80) : null;
+  } catch {
+    return null;
+  }
+}
+
+const RETRYABLE_PG_CODES = new Set(['40P01', '40001']);
+
+/** 死锁（40P01）/序列化失败（40001）时整笔事务重来，最多 4 次，带抖动退避。幂等键保证重试不会重复写。 */
 export async function recordProgress(input: RecordProgressInput) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      return await recordProgressOnce(input);
+    } catch (error: any) {
+      lastError = error;
+      if (!RETRYABLE_PG_CODES.has(String(error?.code))) throw error;
+      console.warn(`回填遇到 ${error.code}，第 ${attempt} 次重试`);
+      await new Promise((resolve) => setTimeout(resolve, 20 * attempt + Math.floor(Math.random() * 40)));
+    }
+  }
+  throw lastError;
+}
+
+async function recordProgressOnce(input: RecordProgressInput) {
   const client: PoolClient = await getClient();
   const events: Array<() => void> = [];
   try {
     await client.query('BEGIN');
+    // 先拿项目锁，再碰任何文档行（见 lockProjectProgress）
+    await lockProjectProgress(client, input.item.projectId);
     const prior = await client.query(
       `SELECT ip.*, u.name AS author_name FROM item_progress ip JOIN users u ON u.id = ip.author_id
        WHERE ip.author_id = $1 AND ip.client_key = $2`,
       [input.userId, input.clientKey]
     );
     if (prior.rows[0]) {
+      if (prior.rows[0].item_id !== input.item.itemId) {
+        const otherTitle = await describePriorItem(client, prior.rows[0]);
+        await client.query('ROLLBACK');
+        throw new ProgressKeyConflictError(otherTitle, prior.rows[0].item_type);
+      }
       await client.query('COMMIT');
       return { created: false, progress: mapProgress(prior.rows[0]), inline: { written: Boolean(prior.rows[0].inline_written) } };
     }
@@ -299,17 +353,22 @@ export async function recordProgress(input: RecordProgressInput) {
          WHERE ip.author_id = $1 AND ip.client_key = $2`,
         [input.userId, input.clientKey]
       );
+      if (again.rows[0] && again.rows[0].item_id !== input.item.itemId) {
+        throw new ProgressKeyConflictError(await describePriorItem({ query }, again.rows[0]), again.rows[0].item_type);
+      }
       return { created: false, progress: mapProgress(again.rows[0]), inline: { written: Boolean(again.rows[0]?.inline_written) } };
     }
     const progressRow = inserted.rows[0];
     const team = await client.query('SELECT team_id FROM projects WHERE id = $1', [input.item.projectId]);
     const teamId = String(team.rows[0]?.team_id || '');
     const user = await client.query('SELECT name FROM users WHERE id = $1', [input.userId]);
-    const authorName = String(user.rows[0]?.name || '成员');
-    const who = input.agentName ? `${authorName}·${input.agentName}` : authorName;
+    const authorName = singleLine(user.rows[0]?.name || '成员', 60) || '成员';
+    const agentLabel = input.agentName ? singleLine(input.agentName, 60) : '';
+    const who = agentLabel ? `${authorName}·${agentLabel}` : authorName;
     const when = formatProgressTime(new Date());
     const label = PROGRESS_STATUS_LABELS[input.status];
-    const where = input.item.itemType === 'requirement' ? `需求《${input.item.title}》` : `《${input.item.title}》`;
+    const safeTitle = singleLine(input.item.title, 120);
+    const where = input.item.itemType === 'requirement' ? `需求《${safeTitle}》` : `《${safeTitle}》`;
     const hasLine = input.line !== null && input.line !== undefined;
     const lineInfo = hasLine ? (input.lineText ? ` 那一行「${shortText(input.lineText, 40)}」` : ` 第 ${input.line} 行（从 0 数）`) : '';
     const noteText = input.note ? `：${input.note}` : '';

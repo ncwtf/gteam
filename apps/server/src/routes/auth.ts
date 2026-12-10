@@ -452,6 +452,8 @@ export function normalizeTeamName(raw: unknown): { ok: true; name: string } | { 
   if (!name) return { ok: false, error: '团队名称不能为空' };
   if (name.length > 100) return { ok: false, error: '团队名称不能超过 100 个字符' };
   if (/[\u0000-\u001f]/.test(name)) return { ok: false, error: '团队名称不能包含控制字符' };
+  // 团队名会写进规则文件（AGENTS.md / .cursor/rules）：HTML 注释记号能伪造或截断 gteam 标记段
+  if (/<!--|-->/.test(name)) return { ok: false, error: '团队名称不能包含 <!-- 或 -->' };
   return { ok: true, name };
 }
 

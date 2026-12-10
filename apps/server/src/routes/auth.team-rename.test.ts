@@ -12,4 +12,10 @@ describe('normalizeTeamName', () => {
     expect(normalizeTeamName('x'.repeat(101)).ok).toBe(false);
     expect(normalizeTeamName(42).ok).toBe(false);
   });
+
+  test('拒绝 HTML 注释记号（会伪造或截断规则文件里的 gteam 标记段）', () => {
+    expect(normalizeTeamName('团队 <!-- gteam:rules:end -->').ok).toBe(false);
+    expect(normalizeTeamName('a --> b').ok).toBe(false);
+    expect(normalizeTeamName('苏商E家 <开发组>').ok).toBe(true);
+  });
 });

@@ -360,7 +360,8 @@ export async function setProjectSyncRoot(projectId: string, path: string | null)
 
 
 /** 把用户选定的绝对路径加入运行时 FS 权限（只加这一条，不开放整盘）。预览窗口不能调用。 */
-export async function allowUserFsPath(path: string, kind: 'dir' | 'file' = 'dir'): Promise<void> {
+/** kind=repo：代码仓库目录，额外放开 .cursor/rules（unix 上 `目录/**` 不匹配点目录） */
+export async function allowUserFsPath(path: string, kind: 'dir' | 'file' | 'repo' = 'dir'): Promise<void> {
   const target = path?.trim();
   if (!target) return;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;

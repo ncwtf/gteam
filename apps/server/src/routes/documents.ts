@@ -1,3 +1,4 @@
+import { PROGRESS_LOG_PROTECTED_MESSAGE, isProgressLogDocument } from '../progressLog';
 import { randomUUID, timingSafeEqual } from 'crypto';
 import express, { Router } from 'express';
 import multer from 'multer';
@@ -607,6 +608,9 @@ router.put('/:id', async (req, res) => {
 
     const existing = await loadDocumentRow(documentId);
     if (!(await authorizeDocument(userId, existing, 'write', res))) return;
+    if ((parentKeysPresent(req.body) || field(req.body, 'partition') !== undefined) && await isProgressLogDocument(documentId)) {
+      return res.status(403).json({ success: false, error: PROGRESS_LOG_PROTECTED_MESSAGE });
+    }
 
     const title = field(req.body, 'title');
     const content = field(req.body, 'content');
@@ -706,6 +710,9 @@ router.delete('/:id', async (req, res) => {
 
     const existing = await loadDocumentRow(documentId);
     if (!(await authorizeDocument(userId, existing, 'delete', res))) return;
+    if (await isProgressLogDocument(documentId)) {
+      return res.status(403).json({ success: false, error: PROGRESS_LOG_PROTECTED_MESSAGE });
+    }
 
     const result = await query(
       'DELETE FROM documents WHERE id = $1 AND author_id IS NULL RETURNING project_id, storage_path',

@@ -553,6 +553,16 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_item_progress_project ON item_progress(project_id, created_at);
     `);
 
+    // 项目组「AI 进度回填」日志文档：只认服务端在这里登记的那一份。
+    // 用户自己建的文档不管带什么 metadata 都不算；文档被登记后数据库不允许直接删（随项目组删除除外）。
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS project_progress_logs (
+        project_id UUID PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        document_id UUID NOT NULL UNIQUE REFERENCES documents(id),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
     // AI（MCP）读过/领过的条目：回填前显示「待回填」，超时提醒一次
     await client.query(`
       CREATE TABLE IF NOT EXISTS backfill_watches (

@@ -14,7 +14,7 @@ export async function chooseRepoDirectory(): Promise<string | null> {
 }
 
 export async function writeRuleFiles(dir: string, role: string, options: RuleFileOptions = {}): Promise<string[]> {
-  await allowUserFsPath(dir, 'dir');
+  await allowUserFsPath(dir, 'repo');
   const { exists, readTextFile, writeTextFile, mkdir } = await import('@tauri-apps/plugin-fs');
   const notes: string[] = [];
   const agentsPath = join(dir, 'AGENTS.md');

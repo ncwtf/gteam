@@ -15,7 +15,8 @@ import {
   recordWatch,
   resolveItem,
   emitProgressUpdated,
-  progressMarker
+  progressMarker,
+  ProgressKeyConflictError,
 } from '../progress';
 
 const router = Router();
@@ -118,6 +119,9 @@ router.post('/', async (req, res) => {
     });
     res.json({ success: true, data: { ...result, itemTitle: item.title } });
   } catch (error) {
+    if (error instanceof ProgressKeyConflictError) {
+      return res.status(409).json({ success: false, error: error.message, code: 'client_key_conflict' });
+    }
     console.error('回填进度失败:', error);
     res.status(500).json({ success: false, error: '回填进度失败' });
   }
