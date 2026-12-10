@@ -13,13 +13,42 @@ export function isPlainHttpUrl(serverUrl: string): boolean {
   return /^http:\/\//i.test(String(serverUrl || '').trim());
 }
 
-/** macOS 上 http 地址被 ATS 拦截时的提示（只对 http 地址 + 网络错误给出）。 */
+/** http 地址的主机是否属于 ATS「本地网络」例外（IP、localhost、.local、无点主机名）。 */
+export function isLocalNetworkHost(serverUrl: string): boolean {
+  let host = '';
+  try {
+    host = new URL(String(serverUrl || '').trim()).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  host = host.replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host.endsWith('.local') || !host.includes('.') ) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true; // IPv4
+  return host.includes(':'); // IPv6
+}
+
+/** 把 http 地址换成 https 的建议写法（保留主机，端口去掉让用户按管理员给的 https 端口填）。 */
+export function suggestedHttpsUrl(serverUrl: string): string {
+  try {
+    const url = new URL(String(serverUrl || '').trim());
+    return `https://${url.hostname}`;
+  } catch {
+    return 'https://服务器域名';
+  }
+}
+
+/**
+ * http 地址的提示（只对 http 地址给出）。
+ * macOS 只放开了局域网（NSAllowsLocalNetworking），http 域名会被 ATS 拦截，必须改用 https。
+ */
 export function insecureHttpHint(serverUrl: string, platform: string | null | undefined): string {
   if (!isPlainHttpUrl(serverUrl)) return '';
   const mac = /mac|darwin|ios/i.test(String(platform || ''));
-  return mac
-    ? 'macOS 可能拦截 http 明文连接（App Transport Security）。请让管理员提供 https 地址后改用 https，例如 https://服务器:18443。'
-    : '当前是 http 明文地址；如服务端已提供 https，建议改用 https。';
+  if (mac && !isLocalNetworkHost(serverUrl)) {
+    return `macOS 不允许用 http 明文连接域名（App Transport Security），请改用 https 地址，例如 ${suggestedHttpsUrl(serverUrl)}:18443（端口以管理员提供的 https 端口为准）。`;
+  }
+  return '当前是 http 明文地址；如服务端已提供 https，建议改用 https。';
 }
 
 export async function checkServerConnection(

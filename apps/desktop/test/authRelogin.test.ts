@@ -31,8 +31,21 @@ test('改服务器地址时不在服务端作废令牌（同一台服务器换�
   assert.doesNotMatch(local, /revokeServerToken/);
 });
 
-test('macOS Info.plist 放开 ATS，允许自托管 http 服务端', () => {
+test('macOS Info.plist 只开 NSAllowsLocalNetworking；不能同时写 NSAllowsArbitraryLoads（10.12+ 会被忽略）', () => {
   const plist = readFileSync(new URL('../src-tauri/Info.plist', import.meta.url), 'utf8');
-  assert.match(plist, /NSAppTransportSecurity/);
-  assert.match(plist, /NSAllowsArbitraryLoads<\/key>\s*<true\/>/);
+  const keys = plist.replace(/<!--[\s\S]*?-->/g, '');
+  assert.match(keys, /<key>NSAppTransportSecurity<\/key>/);
+  assert.match(keys, /<key>NSAllowsLocalNetworking<\/key>\s*<true\/>/);
+  // 两个键同时存在时 ArbitraryLoads 不生效：只要有 LocalNetworking 就不允许出现 ArbitraryLoads 系列键
+  if (/NSAllowsLocalNetworking/.test(keys)) {
+    assert.doesNotMatch(keys, /<key>NSAllowsArbitraryLoads/);
+  }
 });
+
+test('重新登录/添加团队连接失败时，http 地址给出改用 https 的提示', () => {
+  for (const file of ['../src/components/ReconnectPrompt.tsx', '../src/components/AddTeamModal.tsx']) {
+    const text = readFileSync(new URL(file, import.meta.url), 'utf8');
+    assert.match(text, /appendHttpHint\(getConnectionError\(err/, file);
+  }
+});
+
