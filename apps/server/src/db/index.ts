@@ -1,7 +1,20 @@
-import { Pool } from 'pg';
+import { Pool, types } from 'pg';
+
+// 表里的时间列是 TIMESTAMP（不带时区）。统一按 UTC 解释：
+// - 会话时区固定 UTC，CURRENT_TIMESTAMP 写进去的是 UTC 墙钟；
+// - 代码里用 toISOString() 写入的也是 UTC 墙钟；
+// - 读出来按 UTC 解析，而不是按 Node 进程本地时区。
+// 以前服务端进程不在 UTC 时区（如直接在宿主机 TZ=Asia/Shanghai 跑 node）时，
+// 分享刚生成就「已过期」、修改时间/有效期差 8 小时。容器里 TZ=UTC 的部署行为不变。
+export function parseUtcTimestamp(value: string | null): Date | null {
+  if (value == null) return null;
+  return new Date(`${value.replace(' ', 'T')}Z`);
+}
+types.setTypeParser(1114, parseUtcTimestamp as any);
 
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgresql://gteam:gteam@localhost:5432/gteam'
+  connectionString: process.env.DATABASE_URL || 'postgresql://gteam:gteam@localhost:5432/gteam',
+  options: '-c timezone=UTC'
 });
 
 export const query = async (text: string, params?: any[]) => {
