@@ -81,6 +81,7 @@ import TaskListView from './TaskListView';
 import ShareLinkDialog from './ShareLinkDialog';
 import RoleOnboardingModal from './RoleOnboardingModal';
 import { fetchMyWorkRole, shouldAutoOpenRoleOnboarding } from '../lib/memberRole';
+import { SHORTCUT_EVENT, matchShortcut, shortcutPlatform, isTypingTarget, requestSettingsTab, type ShortcutAction } from '../lib/shortcuts';
 import ShareLinksManager from './ShareLinksManager';
 import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
@@ -398,6 +399,42 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     });
   }, [connection.id, connection.token]);
   const [shareManagerOpen, setShareManagerOpen] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // 应用内快捷键（说明见 设置 → 快捷键）
+  useEffect(() => {
+    const platform = shortcutPlatform();
+    const run = (action: ShortcutAction) => {
+      switch (action) {
+        case 'view-files':
+          setTopView('files'); setShareManagerOpen(false); break;
+        case 'view-messages':
+          setTopView('messages'); setShareManagerOpen(false); setLastViewedMessagesTime(Date.now()); break;
+        case 'view-issues':
+          setTopView('issues'); setShareManagerOpen(false); break;
+        case 'view-settings':
+          setTopView('settings'); setShareManagerOpen(false); break;
+        case 'shortcut-help':
+          requestSettingsTab('shortcuts');
+          setTopView('settings'); setShareManagerOpen(false);
+          window.dispatchEvent(new CustomEvent(SHORTCUT_EVENT, { detail: action }));
+          break;
+        case 'focus-search':
+          searchInputRef.current?.focus(); searchInputRef.current?.select(); break;
+        case 'role-onboarding':
+          setRoleOnboardingOpen(true); break;
+        case 'share-manager':
+          setShareManagerOpen((open) => !open); break;
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = matchShortcut(event, platform, isTypingTarget(event.target));
+      if (!action) return;
+      event.preventDefault();
+      run(action);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const [shareDialog, setShareDialog] = useState<{ targetType: 'document' | 'folder'; targetId: string; name: string } | null>(null);
   const [reposDialog, setReposDialog] = useState<{ projectId: string; projectName: string } | null>(null);
 
@@ -3245,7 +3282,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
             type="button"
             className="toolbar-button"
             onClick={() => setRoleOnboardingOpen(true)}
-            title="选择角色、配置 MCP、复制提示词"
+            title="选择角色、配置 MCP、复制提示词（Ctrl/⌘+Shift+M）"
           >
             角色教程
           </button>
@@ -3299,7 +3336,8 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           <input
             type="text"
             className="toolbar-search"
-            placeholder="搜索..."
+            ref={searchInputRef}
+            placeholder="搜索...（Ctrl/⌘+K）"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />

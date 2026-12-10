@@ -2683,3 +2683,16 @@ body {
 .role-onboarding-ide-name { grid-area: name; font-weight: 600; }
 .role-onboarding-ide-status { grid-area: status; justify-self: end; font-size: 11px; color: var(--text-secondary); }
 .role-onboarding-ide-hint { grid-area: hint; font-size: 11px; color: var(--text-secondary); word-break: break-all; }
+
+.shortcuts-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.shortcuts-table td { padding: 6px 8px; border-bottom: 1px solid var(--border-color); vertical-align: top; }
+.shortcuts-table td:first-child { width: 160px; white-space: nowrap; }
+.shortcuts-table kbd {
+  font-family: inherit;
+  font-size: 12px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-color);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+}

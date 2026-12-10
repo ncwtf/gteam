@@ -40,6 +40,7 @@ import {
 import { ROLE_PROMPT_ROLES, fetchRoleInitialPrompt } from '../lib/rolePrompts';
 import { WORK_ROLES, fetchMyWorkRole, setMyWorkRole } from '../lib/memberRole';
 import FeedbackModal from './FeedbackModal';
+import { SHORTCUTS, SHORTCUT_EVENT, consumeRequestedSettingsTab, peekRequestedSettingsTab, formatShortcut, shortcutPlatform } from '../lib/shortcuts';
 import TeamMembersPanel from './TeamMembersPanel';
 import AgentActivityPanel from './AgentActivityPanel';
 import { fetchConnectedAgents, type TeamMemberInfo } from '../lib/teamMembers';
@@ -48,13 +49,26 @@ import { loadMcpAgentChoices, saveMcpAgentChoice, type McpAgentChoice } from '..
 function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: LocalSyncState) => void } = {}) {
   const { connections, activeConnectionId, getActiveConnection, removeConnection, updateConnection, teamData } = useStore();
   const activeConnection = getActiveConnection();
-  const [activeTab, setActiveTab] = useState<'team' | 'members' | 'agents' | 'ide' | 'git' | 'sync' | 'prompts' | 'about'>('team');
+  type SettingsTab = 'team' | 'members' | 'agents' | 'ide' | 'git' | 'sync' | 'prompts' | 'shortcuts' | 'about';
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => (peekRequestedSettingsTab() === 'shortcuts' ? 'shortcuts' : 'team'));
+  useEffect(() => {
+    if (consumeRequestedSettingsTab() === 'shortcuts') setActiveTab('shortcuts');
+    const onShortcut = (event: Event) => {
+      if ((event as CustomEvent).detail === 'shortcut-help') {
+        consumeRequestedSettingsTab();
+        setActiveTab('shortcuts');
+      }
+    };
+    window.addEventListener(SHORTCUT_EVENT, onShortcut);
+    return () => window.removeEventListener(SHORTCUT_EVENT, onShortcut);
+  }, []);
   const [syncState, setSyncState] = useState<LocalSyncState>({
     version: 2,
     globalRoot: null,
     enabledProjectIds: [],
     legacyRoots: {}
   });
+  const shortcutOs = shortcutPlatform((() => { try { return platform(); } catch { return null; } })());
   const [syncMessage, setSyncMessage] = useState('');
   const [syncMessageOk, setSyncMessageOk] = useState(true);
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
@@ -308,6 +322,7 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
         {tabBtn('git', 'Git 监控')}
         {tabBtn('sync', '本地同步')}
         {tabBtn('prompts', '角色提示词')}
+        {tabBtn('shortcuts', '快捷键')}
         {tabBtn('about', '关于')}
       </aside>
 
@@ -939,6 +954,27 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                 </button>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'shortcuts' && (
+        <div className="card shortcuts-card">
+          <div className="card-title">快捷键</div>
+          <div className="card-content">
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+              {shortcutOs === 'mac' ? 'macOS 用 ⌘；' : 'Windows / Linux 用 Ctrl；'}除「显示/隐藏主窗口」是全局快捷键外，其余在 gteam 窗口获得焦点时生效，在输入框里也能用。
+            </p>
+            <table className="shortcuts-table">
+              <tbody>
+                {SHORTCUTS.map((item) => (
+                  <tr key={item.action}>
+                    <td><kbd>{formatShortcut(item, shortcutOs)}</kbd></td>
+                    <td>{item.label}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
