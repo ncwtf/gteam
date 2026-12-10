@@ -11,7 +11,6 @@ import {
   renewTaskListShare,
   renewTaskListShareById,
   saveTaskListDocument,
-  saveTaskListMetadata,
   TASK_LIST_API_MISSING_MESSAGE,
   type TaskListShare,
   type TaskListShareListItem
@@ -19,11 +18,14 @@ import {
 import {
   parseTaskList,
   removeTaskListSection,
+  setTaskMetaAtLine,
   setTaskStatusAtLine,
   sortParsedTaskGroups,
+  taskSectionRange,
   sortTaskListByHeading,
   toggleTaskAtLine,
   TEST_FEEDBACK_ITEM_STATUSES,
+  type TaskItemUrgency,
   type TaskListSection,
   type TestFeedbackItemStatus
 } from '../lib/taskListMarkdown';
@@ -34,11 +36,7 @@ import {
   documentImageMarkdown,
   parseMarkdownImageLine,
   TEST_FEEDBACK_LABEL,
-  TEST_FEEDBACK_URGENCIES,
-  testFeedbackMetadataPatch,
-  testFeedbackTags,
-  testFeedbackUrgency,
-  type TestFeedbackUrgency
+  TEST_FEEDBACK_URGENCIES
 } from '../lib/testFeedback';
 
 interface TaskListViewProps {
@@ -59,15 +57,6 @@ function openedTaskListMarkdown(doc: Document): { markdown: string; dirty: boole
   const raw = documentContent(doc) || DEFAULT_TEST_FEEDBACK_MARKDOWN;
   const markdown = sortTaskListByHeading(raw);
   return { markdown, dirty: markdown !== raw };
-}
-
-function sectionRange(section: TaskListSection, sections: TaskListSection[], lineCount: number): { from: number; to: number } {
-  const starts = sections
-    .filter((item) => item.heading != null)
-    .map((item) => item.startLine)
-    .sort((a, b) => a - b);
-  const next = starts.find((start) => start > section.startLine);
-  return { from: section.startLine, to: next ?? lineCount };
 }
 
 function insertAtCursor(textarea: HTMLTextAreaElement, current: string, insert: string): string {
@@ -129,18 +118,14 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
   const [notice, setNotice] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [urgency, setUrgency] = useState<TestFeedbackUrgency | ''>(() => testFeedbackUrgency(document.metadata));
-  const [tags, setTags] = useState<string[]>(() => testFeedbackTags(document.metadata));
-  const [tagDraft, setTagDraft] = useState('');
+  const [tagDrafts, setTagDrafts] = useState<Record<number, string>>({});
   const saveTimer = useRef<number | null>(null);
   const markdownRef = useRef(markdown);
   const dirtyRef = useRef(openedTaskListMarkdown(document).dirty);
   const onSavedRef = useRef(onSaved);
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
-  const metadataRef = useRef(document.metadata);
   markdownRef.current = markdown;
   onSavedRef.current = onSaved;
-  metadataRef.current = document.metadata;
 
   const updateMarkdown = (next: string) => {
     dirtyRef.current = true;
@@ -164,9 +149,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     setPendingDelete(null);
     setShare(null);
     setNotice(null);
-    setUrgency(testFeedbackUrgency(document.metadata));
-    setTags(testFeedbackTags(document.metadata));
-    setTagDraft('');
+    setTagDrafts({});
     void refreshShareList();
   }, [document.id]);
 
@@ -188,20 +171,6 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
     };
   }, [markdown, connection.id, connection.token, document.id]);
-
-  const persistMetadata = async (nextUrgency: TestFeedbackUrgency | '', nextTags: string[]) => {
-    const api = createApiClient(connection);
-    try {
-      const saved = await saveTaskListMetadata(
-        api,
-        document.id,
-        testFeedbackMetadataPatch(metadataRef.current, { urgency: nextUrgency, tags: nextTags })
-      );
-      onSavedRef.current?.(saved);
-    } catch (error) {
-      setNotice(getApiErrorMessage(error, '保存测试反馈失败'));
-    }
-  };
 
   const parsed = useMemo(() => parseTaskList(markdown), [markdown]);
   const sections = useMemo(() => sortParsedTaskGroups(parsed), [parsed]);
@@ -303,22 +272,18 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
     }
   };
 
-  const addTag = () => {
-    const next = tagDraft.trim();
-    if (!next || tags.includes(next)) {
-      setTagDraft('');
-      return;
-    }
-    const nextTags = [...tags, next];
-    setTags(nextTags);
-    setTagDraft('');
-    void persistMetadata(urgency, nextTags);
+  const addItemTag = (line: number, current: string[]) => {
+    const draft = (tagDrafts[line] || '').trim();
+    setTagDrafts((prev) => ({ ...prev, [line]: '' }));
+    if (!draft) return;
+    const added = draft.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
+    const nextTags = Array.from(new Set([...current, ...added]));
+    if (nextTags.length === current.length) return;
+    updateMarkdown(setTaskMetaAtLine(markdownRef.current, line, { tags: nextTags }));
   };
 
-  const removeTag = (tag: string) => {
-    const nextTags = tags.filter((item) => item !== tag);
-    setTags(nextTags);
-    void persistMetadata(urgency, nextTags);
+  const removeItemTag = (line: number, current: string[], tag: string) => {
+    updateMarkdown(setTaskMetaAtLine(markdownRef.current, line, { tags: current.filter((item) => item !== tag) }));
   };
 
   const docShares = shareList.filter((item) => item.targetId === document.id);
@@ -328,7 +293,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
       <div className="task-list-toolbar">
         <div className="task-list-title">
           <h2>{document.title || TEST_FEEDBACK_LABEL}</h2>
-          <p>默认看渲染列表；需要时再点「编辑源码」。可用标题分组，状态在每条待办上。</p>
+          <p>默认看渲染列表；需要时再点「编辑源码」。可用标题分组；状态、紧急程度、标签都挂在每条待办上，互不影响。</p>
         </div>
         <div className="task-list-actions">
           <button type="button" className="btn btn-secondary" onClick={() => setShowSource((v) => !v)}>
@@ -370,44 +335,6 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
           >
             已分享
           </button>
-        </div>
-      </div>
-      <div className="task-list-fields">
-        <label>
-          紧急程度
-          <select
-            value={urgency}
-            onChange={(event) => {
-              const next = event.target.value as TestFeedbackUrgency | '';
-              setUrgency(next);
-              void persistMetadata(next, tags);
-            }}
-            aria-label="紧急程度"
-          >
-            {TEST_FEEDBACK_URGENCIES.map((option) => (
-              <option key={option.value || 'none'} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-        </label>
-        <div className="task-list-tags">
-          {tags.map((tag) => (
-            <button key={tag} type="button" className="task-list-tag" onClick={() => removeTag(tag)} title="移除标签">
-              {tag} ×
-            </button>
-          ))}
-          <input
-            value={tagDraft}
-            onChange={(event) => setTagDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                addTag();
-              }
-            }}
-            onBlur={addTag}
-            placeholder="添加标签"
-            aria-label="自定义标签"
-          />
         </div>
       </div>
       {share && (
@@ -464,7 +391,7 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
         )}
         <div className="task-list-preview" aria-label="测试反馈预览">
           {sections.map((section, sectionIndex) => {
-            const range = sectionRange(section, parsed, lineCount);
+            const range = taskSectionRange(section, parsed, lineCount);
             const lines = markdown.split(/\r?\n/);
             const bodyStart = section.heading ? range.from + 1 : range.from;
             return (
@@ -486,32 +413,74 @@ function TaskListView({ connection, document, projectId, parent, onSaved }: Task
                   const task = section.items.find((item) => item.line === lineNumber);
                   if (task) {
                     return (
-                      <label
+                      <div
                         key={lineNumber}
-                        className={`task-list-item${task.checked ? ' checked' : ''}`}
-                        style={{ paddingLeft: `${task.indentLevel * 16}px` }}
+                        className={`task-list-item${task.checked ? ' checked' : ''}${task.indentLevel > 0 ? ' nested' : ''}`}
+                        style={{ marginLeft: `${task.indentLevel * 20}px` }}
+                        data-indent={task.indentLevel}
                       >
-                        <input
-                          type="checkbox"
-                          checked={task.checked}
-                          onChange={() => updateMarkdown(toggleTaskAtLine(markdown, task.line))}
-                        />
-                        <span>{task.displayText}</span>
-                        <select
-                          className="task-list-item-status"
-                          value={task.status}
-                          aria-label={`待办状态：${task.displayText}`}
-                          onClick={(event) => event.preventDefault()}
-                          onChange={(event) => {
-                            event.preventDefault();
-                            updateMarkdown(setTaskStatusAtLine(markdown, task.line, event.target.value as TestFeedbackItemStatus));
-                          }}
-                        >
-                          {TEST_FEEDBACK_ITEM_STATUSES.map((option) => (
-                            <option key={option.value} value={option.value}>{option.label}</option>
+                        <label className="task-list-item-main">
+                          <input
+                            type="checkbox"
+                            checked={task.checked}
+                            onChange={() => updateMarkdown(toggleTaskAtLine(markdown, task.line))}
+                          />
+                          <span>{task.displayText}</span>
+                        </label>
+                        <div className="task-list-item-meta">
+                          <select
+                            className="task-list-item-status"
+                            value={task.status}
+                            aria-label={`待办状态：${task.displayText}`}
+                            onChange={(event) => {
+                              updateMarkdown(setTaskStatusAtLine(markdown, task.line, event.target.value as TestFeedbackItemStatus));
+                            }}
+                          >
+                            {TEST_FEEDBACK_ITEM_STATUSES.map((option) => (
+                              <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                          </select>
+                          <select
+                            className="task-list-item-urgency"
+                            value={task.urgency}
+                            aria-label={`紧急程度：${task.displayText}`}
+                            onChange={(event) => {
+                              updateMarkdown(setTaskMetaAtLine(markdown, task.line, { urgency: event.target.value as TaskItemUrgency | '' }));
+                            }}
+                          >
+                            {TEST_FEEDBACK_URGENCIES.map((option) => (
+                              <option key={option.value || 'none'} value={option.value}>
+                                {option.value ? `紧急：${option.label}` : '紧急：无'}
+                              </option>
+                            ))}
+                          </select>
+                          {task.tags.map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className="task-list-tag"
+                              onClick={() => removeItemTag(task.line, task.tags, tag)}
+                              title="移除标签"
+                            >
+                              {tag} ×
+                            </button>
                           ))}
-                        </select>
-                      </label>
+                          <input
+                            className="task-list-item-tag-input"
+                            value={tagDrafts[task.line] || ''}
+                            onChange={(event) => setTagDrafts((prev) => ({ ...prev, [task.line]: event.target.value }))}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                addItemTag(task.line, task.tags);
+                              }
+                            }}
+                            onBlur={() => addItemTag(task.line, task.tags)}
+                            placeholder="+标签"
+                            aria-label={`自定义标签：${task.displayText}`}
+                          />
+                        </div>
+                      </div>
                     );
                   }
                   const image = parseMarkdownImageLine(line);

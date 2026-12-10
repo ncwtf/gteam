@@ -18,7 +18,13 @@ export type TaskListItem = {
   indent: string;
   /** 缩进空格数，用于嵌套预览 */
   indentLevel: number;
+  /** 本条待办自己的紧急程度（行内 <!--gteam-urgency:…-->），无则为空串 */
+  urgency: TaskItemUrgency | '';
+  /** 本条待办自己的标签（行内 <!--gteam-tags:a,b-->） */
+  tags: string[];
 };
+
+export type TaskItemUrgency = 'low' | 'medium' | 'high' | 'urgent';
 
 export type TaskListSection = {
   heading: string | null;
@@ -38,6 +44,63 @@ const TASK_LINE = /^(\s*)([-*])\s+\[([ xX])\]\s+(.*)$/;
 const HEADING_LINE = /^(#{1,6})\s+(.+?)\s*$/;
 const STATUS_ANNOTATION = /\s*<!--gteam-status:(pending|fixed|retest_passed|retest_failed)-->\s*$/;
 const STATUS_SET = new Set(['pending', 'fixed', 'retest_passed', 'retest_failed']);
+const URGENCY_ANNOTATION = /\s*<!--gteam-urgency:(low|medium|high|urgent)-->/;
+const TAGS_ANNOTATION = /\s*<!--gteam-tags:([^>]*?)-->/;
+const ANY_ITEM_ANNOTATION = /\s*<!--gteam-(?:status|urgency|tags):[^>]*?-->/g;
+
+export function parseItemUrgency(text: string): TaskItemUrgency | '' {
+  const match = text.match(URGENCY_ANNOTATION);
+  return match ? (match[1] as TaskItemUrgency) : '';
+}
+
+export function parseItemTags(text: string): string[] {
+  const match = text.match(TAGS_ANNOTATION);
+  if (!match) return [];
+  return match[1]
+    .split(',')
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+/** 去掉所有 gteam 行内注解（状态/紧急程度/标签），得到可见文案。 */
+export function stripItemAnnotations(text: string): string {
+  return text.replace(ANY_ITEM_ANNOTATION, '').trimEnd();
+}
+
+function sanitizeTag(tag: string): string {
+  return tag.replace(/-{2,}/g, ' ').replace(/[,<>]/g, ' ').trim();
+}
+
+/**
+ * 按行改写一条待办的紧急程度/标签；状态注解保持在行尾（服务端/MCP 按行尾解析状态）。
+ */
+export function applyItemMeta(
+  text: string,
+  patch: { urgency?: TaskItemUrgency | ''; tags?: string[] }
+): string {
+  const hadStatus = STATUS_ANNOTATION.test(text);
+  const status = parseItemStatus(text);
+  const urgency = patch.urgency !== undefined ? patch.urgency : parseItemUrgency(text);
+  const tags = (patch.tags !== undefined ? patch.tags : parseItemTags(text)).map(sanitizeTag).filter(Boolean);
+  let next = stripItemAnnotations(text);
+  if (urgency) next += ` <!--gteam-urgency:${urgency}-->`;
+  if (tags.length > 0) next += ` <!--gteam-tags:${Array.from(new Set(tags)).join(',')}-->`;
+  if (hadStatus) next += ` <!--gteam-status:${status}-->`;
+  return next;
+}
+
+export function setTaskMetaAtLine(
+  markdown: string,
+  line: number,
+  patch: { urgency?: TaskItemUrgency | ''; tags?: string[] }
+): string {
+  const lines = markdown.split(/\r?\n/);
+  if (line < 0 || line >= lines.length) return markdown;
+  const match = lines[line].match(TASK_LINE);
+  if (!match) return markdown;
+  lines[line] = `${match[1]}${match[2]} [${match[3]}] ${applyItemMeta(match[4], patch)}`;
+  return lines.join('\n');
+}
 
 export function parseItemStatus(text: string): TestFeedbackItemStatus {
   const match = text.match(STATUS_ANNOTATION);
@@ -81,8 +144,10 @@ export function parseTaskList(markdown: string): TaskListSection[] {
         line: index,
         checked: task[3].toLowerCase() === 'x',
         text: rawText,
-        displayText: stripItemStatus(rawText),
+        displayText: stripItemAnnotations(rawText),
         status: parseItemStatus(rawText),
+        urgency: parseItemUrgency(rawText),
+        tags: parseItemTags(rawText),
         marker: task[2] as '-' | '*',
         indent: task[1],
         indentLevel: indentLevelOf(task[1])
@@ -115,6 +180,26 @@ export function setTaskStatusAtLine(markdown: string, line: number, status: Test
   if (!match) return markdown;
   lines[line] = `${match[1]}${match[2]} [${match[3]}] ${applyItemStatus(match[4], status)}`;
   return lines.join('\n');
+}
+
+/**
+ * 预览里某个分组覆盖的行范围。无标题的前言只到第一个标题为止
+ * （修复：文档首行就是标题时，前言曾把整段原文再渲染一遍）。
+ */
+export function taskSectionRange(
+  section: Pick<TaskListSection, 'heading' | 'startLine'>,
+  sections: Pick<TaskListSection, 'heading' | 'startLine'>[],
+  lineCount: number
+): { from: number; to: number } {
+  const starts = sections
+    .filter((item) => item.heading != null)
+    .map((item) => item.startLine)
+    .sort((a, b) => a - b);
+  const next =
+    section.heading == null
+      ? starts.find((start) => start >= section.startLine)
+      : starts.find((start) => start > section.startLine);
+  return { from: section.startLine, to: next ?? lineCount };
 }
 
 export function compareTaskGroupName(a: string, b: string): number {

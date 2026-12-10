@@ -2015,9 +2015,57 @@ body {
   cursor: pointer;
 }
 
-.task-list-item.checked span {
+.task-list-item.checked .task-list-item-main span {
   color: var(--text-secondary);
   text-decoration: line-through;
+}
+
+.task-list-item {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  cursor: default;
+}
+
+.task-list-item.nested {
+  border-left: 2px solid var(--border, #ddd);
+  padding-left: 8px;
+}
+
+.task-list-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 260px;
+  cursor: pointer;
+}
+
+.task-list-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.task-list-item-urgency,
+.task-list-item-tag-input {
+  font-size: 12px;
+}
+
+.task-list-item-tag-input {
+  width: 64px;
+}
+
+.simple-markdown ul ul,
+.simple-markdown ol ol,
+.simple-markdown ul ol,
+.simple-markdown ol ul {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  padding-left: 22px;
+}
+
+.simple-markdown ul.md-task-list {
+  list-style: none;
 }
 
 .file-manager-preview .task-list-view {
@@ -2423,7 +2471,7 @@ body {
   height: auto;
 }
 
-.simple-markdown .md-task.checked {
+.simple-markdown .md-task.checked > .md-task-text {
   color: var(--text-secondary);
   text-decoration: line-through;
 }

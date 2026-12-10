@@ -119,7 +119,7 @@ test('任务清单按文档保存和分享，不走个人 \/me 接口', () => {
   const view = readFileSync(path.join(here, '../src/components/TaskListView.tsx'), 'utf8');
   const api = readFileSync(path.join(here, '../src/lib/taskListApi.ts'), 'utf8');
   assert.match(view, /saveTaskListDocument/);
-  assert.match(view, /saveTaskListMetadata/);
+  assert.match(view, /setTaskMetaAtLine/);
   assert.match(view, /handlePaste/);
   assert.match(view, /createTaskListShare\(api, document\.id/);
   assert.match(api, /\/api\/documents\/\$\{documentId\}/);
@@ -196,4 +196,35 @@ test('识别嵌套 * [ ] 子任务与按行状态注解', () => {
   assert.equal(items[1]?.displayText, '子任务');
   const next = setTaskStatusAtLine(markdown, items[0].line, 'retest_failed');
   assert.match(next, /<!--gteam-status:retest_failed-->/);
+});
+
+test('首行就是标题时，前言不再把整段原文渲染一遍', async () => {
+  const { taskSectionRange } = await import('../src/lib/taskListMarkdown.ts');
+  const markdown = '## 待办\n\n- [ ] a\n  * [ ] a1\n\n## next version\n- [ ] b\n';
+  const sections = parseTaskList(markdown);
+  const lineCount = markdown.split('\n').length;
+  const preamble = sections.find((s) => s.heading == null)!;
+  assert.deepEqual(taskSectionRange(preamble, sections, lineCount), { from: 0, to: 0 });
+  const todo = sections.find((s) => s.heading === '待办')!;
+  assert.deepEqual(taskSectionRange(todo, sections, lineCount), { from: 0, to: 5 });
+  const nested = todo.items.find((item) => item.displayText === 'a1')!;
+  assert.equal(nested.indentLevel, 1);
+});
+
+test('紧急程度和标签按每条待办存储，状态仍在行尾', async () => {
+  const { setTaskMetaAtLine } = await import('../src/lib/taskListMarkdown.ts');
+  let md = '- [ ] 甲 <!--gteam-status:fixed-->\n- [ ] 乙\n';
+  md = setTaskMetaAtLine(md, 0, { urgency: 'high', tags: ['UI', 'mac'] });
+  assert.equal(md.split('\n')[0], '- [ ] 甲 <!--gteam-urgency:high--> <!--gteam-tags:UI,mac--> <!--gteam-status:fixed-->');
+  const items = parseTaskList(md)[0].items;
+  assert.equal(items[0].urgency, 'high');
+  assert.deepEqual(items[0].tags, ['UI', 'mac']);
+  assert.equal(items[0].status, 'fixed');
+  assert.equal(items[0].displayText, '甲');
+  assert.equal(items[1].urgency, '');
+  assert.deepEqual(items[1].tags, []);
+  md = setTaskStatusAtLine(md, 0, 'retest_passed');
+  assert.equal(parseTaskList(md)[0].items[0].urgency, 'high');
+  md = setTaskMetaAtLine(md, 0, { urgency: '', tags: [] });
+  assert.equal(md.split('\n')[0], '- [ ] 甲 <!--gteam-status:retest_passed-->');
 });
