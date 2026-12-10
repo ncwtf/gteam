@@ -102,6 +102,7 @@ import CreateProjectModal from './CreateProjectModal';
 import SyncConflictDialog from './SyncConflictDialog';
 import MigrateProjectModal from './MigrateProjectModal';
 import { projectsForSpace } from '../lib/projectMigration';
+import { classifyLocationError } from '../lib/locationErrors';
 
 interface FileManagerAppProps {
   connection: TeamConnection;
@@ -285,14 +286,29 @@ function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Recor
 
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
+  const authFailed = useStore((state) => Boolean(state.authFailed[connection.id]));
   const bucket = teamData[connection.id];
   const projects = useMemo(
     () => projectsForSpace(bucket?.projects || [], connection.teamId),
     [bucket?.projects, connection.teamId]
   );
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
   const [showArchivedProjects, setShowArchivedProjects] = useState(true);
+  // 服务器地址变了（可能是另一台服务器）：旧的选中位置与报错都作废
+  const serverUrlRef = useRef(connection.serverUrl);
+  useEffect(() => {
+    if (serverUrlRef.current === connection.serverUrl) return;
+    serverUrlRef.current = connection.serverUrl;
+    setCurrentLocation(null);
+    setError('');
+  }, [connection.serverUrl]);
+  // 显示重新登录表单时，不再保留之前的加载失败红条
+  useEffect(() => {
+    if (authFailed) setError('');
+  }, [authFailed]);
   const currentLocationRef = useRef<Location | null>(null);
   currentLocationRef.current = currentLocation;
   const treeNodesRef = useRef<TreeNode[]>([]);
@@ -830,7 +846,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         await loadProjectLocation(location);
       }
     } catch (err) {
-      setError(getApiErrorMessage(err, '加载失败'));
+      const decision = classifyLocationError(err, {
+        authFailed: Boolean(useStore.getState().authFailed[connection.id]),
+        projectId: 'projectId' in location ? (location as { projectId?: string }).projectId : null,
+        knownProjectIds: projectsRef.current.map((item) => item.id)
+      });
+      if (decision === 'reset-location') {
+        // 换服务器后残留的旧项目组：清掉选中位置，不弹「项目组不存在」
+        if (samePlace(currentLocationRef.current, location)) setCurrentLocation(null);
+      } else if (decision === 'show') {
+        setError(getApiErrorMessage(err, '加载失败'));
+      }
     } finally {
       setLoading(false);
     }
