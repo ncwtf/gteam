@@ -67,12 +67,12 @@ const SYSTEM_DIRS_UNIX: &[&str] = &[
     "/System", "/Library", "/private/etc",
 ];
 
+/// 比较路径前统一转小写，所有平台都一样。
+/// Tauri 的 fs scope 用 glob 匹配，而 glob 的 MatchOptions 是 `Default`（case_sensitive = false），
+/// 也就是说在 Linux 上授权 `~/.SSH`、`~/.Ssh/x` 同样会放开真实的 `~/.ssh`。
+/// 所以拒绝名单（家目录及上级、凭据目录、系统目录）不能只在 Windows / macOS 上忽略大小写。
 fn fold_case(path: &Path) -> PathBuf {
-    if cfg!(any(windows, target_os = "macos")) {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
-        path.to_path_buf()
-    }
+    PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
 /// `path` 是否等于 `base` 或在它下面（Windows / macOS 不区分大小写）。
@@ -363,6 +363,64 @@ mod tests {
         std::fs::create_dir_all(home.join("work")).unwrap();
         std::os::unix::fs::symlink(home.join(".ssh"), home.join("work").join("lnk")).unwrap();
         (base, home)
+    }
+
+    #[test]
+    fn grant_rejects_case_variants_on_every_platform() {
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\hunter") } else { PathBuf::from("/home/hunter") };
+        let upper = PathBuf::from(home.to_string_lossy().to_uppercase());
+        let ok = |p: PathBuf, dir: bool| check_grantable(&p, Some(&home), dir);
+        // 凭据目录：~/.SSH、~/.Ssh/x、~/.AWS 等
+        for rel in [".SSH", ".Ssh", ".AWS", ".Aws/x", ".GnuPG", ".KUBE", ".Config/GCloud", ".Local/Share/KeyRings"] {
+            assert!(ok(home.join(rel), true).is_err(), "目录 {rel}");
+            assert!(ok(home.join(rel).join("x"), false).is_err(), "文件 {rel}/x");
+        }
+        assert!(ok(home.join(".Ssh").join("x"), false).is_err(), "~/.Ssh/x 文件授权");
+        // 上级：.Local 包含 keyrings；.CONFIG 包含 gcloud
+        assert!(ok(home.join(".LOCAL"), true).is_err());
+        assert!(ok(home.join(".Config"), true).is_err());
+        // 家目录本身及上级：全大写 / 大小写混用
+        assert!(ok(upper.clone(), true).is_err(), "全大写家目录");
+        assert!(ok(upper.parent().unwrap().to_path_buf(), true).is_err(), "全大写家目录的上级");
+        // 家目录用大写传进来、凭据目录用小写：同样拒绝
+        assert!(check_grantable(&home.join(".ssh"), Some(&upper), true).is_err());
+        assert!(check_grantable(&upper.join(".ssh"), Some(&home), false).is_err());
+        // 正常路径不受影响
+        assert!(ok(home.join("Work").join("App"), true).is_ok());
+        assert!(ok(home.join("Documents"), true).is_ok());
+        // 系统目录
+        if cfg!(unix) {
+            for p in ["/ETC", "/Etc/ssh", "/USR/lib", "/Usr", "/BIN", "/Proc/1", "/SYSTEM/library"] {
+                assert!(check_grantable(Path::new(p), None, true).is_err(), "{p}");
+            }
+            assert!(check_grantable(Path::new("/tmp/Gteam-Sync"), None, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn file_parent_grant_is_case_insensitive_too() {
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\hunter") } else { PathBuf::from("/home/hunter") };
+        let upper = PathBuf::from(home.to_string_lossy().to_uppercase());
+        assert!(file_parent_grant(&home.join(".SSH"), Some(&home)).is_err());
+        assert!(file_parent_grant(&upper.join(".Ssh"), Some(&home)).is_err());
+        // 全大写的家目录本身：和家目录一样，只授权文件、不放开目录
+        assert_eq!(file_parent_grant(&upper, Some(&home)), Ok(false));
+        assert_eq!(file_parent_grant(&home.join("Work"), Some(&home)), Ok(true));
+    }
+
+    #[test]
+    fn repo_extra_paths_cannot_escape_through_case_variant_dirs() {
+        // 代码仓库授权只多放开 .cursor（文件本身）和 .cursor/rules；它们本身也要过拒绝名单
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\hunter") } else { PathBuf::from("/home/hunter") };
+        let repo = home.join(".SSH").join("proj");
+        let (cursor, rules) = repo_extra_paths(&repo);
+        assert!(check_grantable(&repo, Some(&home), true).is_err());
+        assert!(check_grantable(&cursor, Some(&home), true).is_err());
+        assert!(check_grantable(&rules, Some(&home), true).is_err());
+        let ok_repo = home.join("Work").join("App");
+        let (c2, r2) = repo_extra_paths(&ok_repo);
+        assert!(check_grantable(&c2, Some(&home), true).is_ok());
+        assert!(check_grantable(&r2, Some(&home), true).is_ok());
     }
 
     #[cfg(unix)]
