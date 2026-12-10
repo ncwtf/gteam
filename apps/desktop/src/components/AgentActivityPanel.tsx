@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { TeamConnection } from '@gteam/shared';
+import { formatBeijingClock } from '../lib/beijingTime';
 import {
   activityStatusLabel,
   fetchAgentActivity,
@@ -55,7 +56,7 @@ function AgentActivityPanel({ connection }: { connection: TeamConnection }) {
           </button>
           {updatedAt && (
             <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
-              更新于 {new Date(updatedAt).toLocaleTimeString('zh-CN', { hour12: false })}
+              更新于 {formatBeijingClock(updatedAt)}
               {source ? ` · ${source}` : ''}
             </span>
           )}

@@ -12,6 +12,7 @@ import {
   VersionedDocument,
   normalizeRequirementStages
 } from '@gteam/shared';
+import { formatBeijingDateTime, formatBeijingRelative } from './beijingTime';
 
 function parseMetadata(value: unknown): Document['metadata'] {
   if (typeof value === 'string') {
@@ -25,34 +26,17 @@ function parseMetadata(value: unknown): Document['metadata'] {
   return { projectId: '', ownerId: '' };
 }
 
+/** 日期时间（上海时间、24 小时制，不跟随系统时区）。 */
 export function formatDate(value: unknown): string {
-  if (!value) return '—';
-  const date = value instanceof Date ? value : new Date(String(value));
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleString('zh-CN');
-}
-
-function sameLocalDay(a: Date, b: Date): boolean {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  return formatBeijingDateTime(value, '—');
 }
 
 /**
- * 文件列表「修改时间」：按本地日历日判断今天/昨天（以前按「距今不足 24 小时」算今天，
- * 昨天下午改的文件会显示成「今天 16:50」）。时间一律按本机时区显示。
+ * 文件列表「修改时间」：按上海日历日判断今天/昨天（以前按「距今不足 24 小时」算今天，
+ * 昨天下午改的文件会显示成「今天 16:50」）。时间一律按上海时间、24 小时制显示。
  */
 export function formatModifiedTime(value: Date | string | null | undefined, now: Date = new Date()): string {
-  if (!value) return '-';
-  const date = value instanceof Date ? value : new Date(String(value));
-  if (Number.isNaN(date.getTime())) return '-';
-  const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-  if (sameLocalDay(date, now)) return `今天 ${hhmm}`;
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  if (sameLocalDay(date, yesterday)) return `昨天 ${hhmm}`;
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfThatDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-  const days = Math.round((startOfToday - startOfThatDay) / 86400000);
-  if (days > 1 && days < 7) return `${days} 天前 ${hhmm}`;
-  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${hhmm}`;
+  return formatBeijingRelative(value, now, '-');
 }
 
 export function previewText(value: unknown, max = 200): string {
