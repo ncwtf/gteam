@@ -38,12 +38,12 @@ gteam 服务端更新脚本
 
 两种来源（二选一）：
   --ref <git 引用>        从源码构建：在 --source 目录 git fetch 后检出该引用（分支/tag/commit），docker build 出新镜像
-      --source <目录>     源码 checkout 目录（默认：本脚本所在仓库根目录）
+      --source <目录>     源码 checkout 目录（默认：本脚本所在仓库根目录；不能是部署目录或在其里面）
       --remote <远端>     git fetch 的远端，可以是 origin、URL 或 git bundle 文件路径（默认 origin）
   --image <镜像:tag>      直接使用已有镜像（本地已 docker load/build 好的；加 --pull 则先 docker pull）
 
 部署定位（不填时自动从正在运行的 server 容器的 compose 标签读取）：
-  --project <名称>        docker compose 项目名（-p）
+  --project <名称>        docker compose 项目名（-p），必填；脚本会核验目标是 gteam 服务端
   --dir <目录>            部署目录（compose 文件所在目录）
   -f, --compose-file <f>  compose 文件（可多次）
   --env-file <f>          compose 的 env 文件（原样沿用，不改、不打印内容）
@@ -101,6 +101,9 @@ if [[ -n "$REF" && -n "$IMAGE" ]]; then die "--ref 与 --image 只能二选一";
 if [[ -z "$REF" && -z "$IMAGE" ]]; then usage; die "请指定 --ref 或 --image"; fi
 [[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || die "--health-timeout 必须是秒数"
 
+# 必须显式指定项目：s5 等机器上同一 compose 服务名 server 可能属于别的项目（Harbor、测试项目等）
+[[ -n "$PROJECT" ]] || die "必须用 --project 显式指定要更新的 compose 项目名（例如 --project gteam），不会自动挑选容器"
+
 command -v docker >/dev/null || die "未找到 docker"
 docker compose version >/dev/null 2>&1 || die "需要 docker compose v2（docker compose 子命令）"
 command -v curl >/dev/null || die "未找到 curl"
@@ -109,19 +112,18 @@ command -v curl >/dev/null || die "未找到 curl"
 label_of() { docker inspect -f "{{ index .Config.Labels \"$2\" }}" "$1" 2>/dev/null || true; }
 
 find_running_container() {
-  local filter=(--filter "label=com.docker.compose.service=$SERVICE")
-  [[ -n "$PROJECT" ]] && filter+=(--filter "label=com.docker.compose.project=$PROJECT")
-  docker ps -a -q "${filter[@]}" | head -n 2
+  docker ps -q --filter "label=com.docker.compose.service=$SERVICE" --filter "label=com.docker.compose.project=$PROJECT" | head -n 2
 }
 
 CIDS="$(find_running_container)"
 if [[ "$(printf '%s\n' "$CIDS" | sed '/^$/d' | wc -l)" -gt 1 ]]; then
-  die "找到多个 $SERVICE 容器，请用 --project 指定项目"
+  die "项目 $PROJECT 里找到多个 $SERVICE 容器，已中止"
 fi
 CID="$(printf '%s' "$CIDS" | head -n1)"
-[[ -n "$CID" ]] || die "没找到正在运行的 $SERVICE 容器（项目：${PROJECT:-未指定}）。本脚本只用于更新已部署的服务，首次安装请用 scripts/install.sh"
+[[ -n "$CID" ]] || die "项目 $PROJECT 里没找到正在运行的 $SERVICE 容器（请确认 --project 拼写；停着的容器不更新）。本脚本只用于更新已部署的服务，首次安装请用 scripts/install.sh"
 
-[[ -n "$PROJECT" ]] || PROJECT="$(label_of "$CID" com.docker.compose.project)"
+LABELED_PROJECT="$(label_of "$CID" com.docker.compose.project)"
+[[ "$LABELED_PROJECT" == "$PROJECT" ]] || die "容器所属项目「$LABELED_PROJECT」与 --project「$PROJECT」不一致，已中止"
 [[ -n "$DEPLOY_DIR" ]] || DEPLOY_DIR="$(label_of "$CID" com.docker.compose.project.working_dir)"
 if [[ ${#COMPOSE_FILES[@]} -eq 0 ]]; then
   IFS=',' read -r -a COMPOSE_FILES <<< "$(label_of "$CID" com.docker.compose.project.config_files)"
@@ -178,21 +180,67 @@ run() {
 # ---------- 当前状态 ----------
 OLD_IMAGE_ID="$(docker inspect -f '{{.Image}}' "$CID")"
 OLD_IMAGE_REF="$(docker inspect -f '{{.Config.Image}}' "$CID")"
-ROLLBACK_TAG="$IMAGE_REPO:rollback-$TS"
 
 if [[ -z "$HEALTH_URL" ]]; then
   # 读容器的端口绑定配置（容器在重启/已停止时也能读到）
   HOST_PORT="$(docker inspect -f '{{ with index .HostConfig.PortBindings "3000/tcp" }}{{ (index . 0).HostPort }}{{ end }}' "$CID" 2>/dev/null || true)"
-  [[ -n "$HOST_PORT" ]] || die "无法从容器端口映射推断健康检查地址，请用 --health-url 指定"
-  HEALTH_URL="http://127.0.0.1:$HOST_PORT/health"
+  [[ -n "$HOST_PORT" ]] && HEALTH_URL="http://127.0.0.1:$HOST_PORT/health"
+fi
+
+# ---------- 核验：目标确实是 gteam 服务端（在任何写入之前：不写锁文件、备份、覆盖文件，不打标签） ----------
+real_path() { realpath -m -- "$1"; }
+
+image_repo_of() {
+  # "registry:5000/ns/gteam-server:tag" -> "gteam-server"；"sha256:..." -> 原样
+  local ref="$1" name
+  [[ "$ref" == sha256:* ]] && { echo "$ref"; return; }
+  name="${ref%@*}"
+  local last="${name##*/}"
+  [[ "$last" == *:* ]] && name="${name%:*}"
+  echo "${name##*/}"
+}
+
+OLD_IMAGE_REPO="$(image_repo_of "$OLD_IMAGE_REF")"
+HEALTH_BODY=""
+[[ -n "$HEALTH_URL" ]] && HEALTH_BODY="$(curl -sk --max-time 8 "$HEALTH_URL" 2>/dev/null || true)"
+IMAGE_OK=0; HEALTH_OK=0
+[[ "$OLD_IMAGE_REPO" == "gteam-server" ]] && IMAGE_OK=1
+if printf '%s' "$HEALTH_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' && printf '%s' "$HEALTH_BODY" | grep -Eq '"timestamp"[[:space:]]*:'; then HEALTH_OK=1; fi
+if [[ $IMAGE_OK -eq 0 && $HEALTH_OK -eq 0 ]]; then
+  die "目标核验失败：项目 $PROJECT 的 $SERVICE 容器不像 gteam 服务端（镜像 $OLD_IMAGE_REF 的仓库名不是 gteam-server，且 ${HEALTH_URL:-容器没有 3000 端口映射} 没返回 gteam 格式 {status:ok,timestamp}）。未做任何修改"
+fi
+# 核验通过后才要求有健康检查地址（后面更新完要靠它判断是否回滚）
+[[ -n "$HEALTH_URL" ]] || die "无法从容器端口映射推断健康检查地址，请用 --health-url 指定（未做任何修改）"
+IMAGE_CHECK="$( [[ $IMAGE_OK -eq 1 ]] && echo "通过（镜像仓库名 gteam-server）" || echo "未通过（镜像 $OLD_IMAGE_REF）")"
+HEALTH_CHECK_RESULT="$( [[ $HEALTH_OK -eq 1 ]] && echo "通过（$HEALTH_URL 返回 gteam 格式）" || echo "未通过（$HEALTH_URL 无 gteam 格式响应；服务可能没起来，按镜像判断）")"
+VERIFY_RESULT="镜像 $IMAGE_CHECK；/health $HEALTH_CHECK_RESULT"
+
+# 源码目录不能是部署目录或在其里面：脚本会在源码目录 git checkout --detach，不能动到部署目录
+if [[ -n "$REF" ]]; then
+  [[ -n "$SOURCE_DIR" ]] || SOURCE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+  git -C "$SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1 || die "--source 不是 git 仓库：$SOURCE_DIR"
+  SRC_REAL="$(real_path "$SOURCE_DIR")"
+  DEPLOY_REAL="$(real_path "$DEPLOY_DIR")"
+  if [[ "$SRC_REAL" == "$DEPLOY_REAL" || "$SRC_REAL" == "$DEPLOY_REAL"/* || "$DEPLOY_REAL" == "$SRC_REAL"/* ]]; then
+    die "--source（$SRC_REAL）与部署目录（$DEPLOY_REAL）相同或互相包含，拒绝在部署目录里 git checkout；请用单独的源码目录，或改用 --image"
+  fi
+  [[ -f "$SOURCE_DIR/apps/server/Dockerfile" ]] || die "源码目录里没有 apps/server/Dockerfile：$SOURCE_DIR"
 fi
 
 dc config -q >/dev/null || die "compose 配置校验失败"
 dc ps --status running --services 2>/dev/null | grep -qx "$DB_SERVICE" || die "数据库服务 $DB_SERVICE 未在运行，无法备份"
 
-if [[ -n "$REF" ]]; then
-  [[ -n "$SOURCE_DIR" ]] || SOURCE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-  git -C "$SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1 || die "--source 不是 git 仓库：$SOURCE_DIR"
+# 核验全部通过后才开始写文件：先建备份目录并拿锁，回滚标签名也在这里定
+[[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$DEPLOY_DIR/backups"
+ROLLBACK_TAG="$IMAGE_REPO:rollback-$TS"
+if [[ $DRY_RUN -eq 0 ]]; then
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+fi
+LOCK_FILE="$BACKUP_DIR/.server-update.lock"
+if [[ $DRY_RUN -eq 0 ]] && command -v flock >/dev/null; then
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || die "另一个更新正在进行（$LOCK_FILE）"
 fi
 
 cat <<PLAN
@@ -204,6 +252,7 @@ env 文件       : ${ENV_FILE:-（无）}（沿用，不修改）
 更新服务       : $SERVICE（--no-deps，其它容器不动）
 当前镜像       : $OLD_IMAGE_REF ($OLD_IMAGE_ID)
 回滚标签       : $ROLLBACK_TAG
+目标核验       : $VERIFY_RESULT
 新版本来源     : $( [[ -n "$REF" ]] && echo "源码 $SOURCE_DIR @ $REF（远端 $REMOTE）" || echo "镜像 $IMAGE" )
 数据库备份     : $( [[ $SKIP_BACKUP -eq 1 ]] && echo "跳过（--skip-backup）" || echo "$BACKUP_DIR/${PROJECT}-db-$TS.dump（pg_dump -Fc）" )
 健康检查       : $HEALTH_URL（超时 ${HEALTH_TIMEOUT}s，失败自动回滚）
@@ -216,12 +265,6 @@ if [[ $DRY_RUN -eq 0 && $ASSUME_YES -eq 0 ]]; then
   [[ "$answer" == "yes" ]] || die "已取消"
 fi
 
-# 防止并发执行
-LOCK_FILE="$DEPLOY_DIR/.server-update.lock"
-if [[ $DRY_RUN -eq 0 ]] && command -v flock >/dev/null; then
-  exec 9>"$LOCK_FILE"
-  flock -n 9 || die "另一个更新正在进行（$LOCK_FILE）"
-fi
 
 # ---------- 1. 准备新镜像 ----------
 NEW_IMAGE=""
@@ -267,8 +310,6 @@ else
   if [[ $DRY_RUN -eq 1 ]]; then
     printf '  [dry-run] docker compose exec -T %s sh -c '\''pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc'\'' > %s\n' "$DB_SERVICE" "$BACKUP_FILE"
   else
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "$BACKUP_DIR" 2>/dev/null || true
     ( umask 077; dc exec -T "$DB_SERVICE" sh -c 'pg_dump -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -Fc' > "$BACKUP_FILE.part" ) \
       || { rm -f "$BACKUP_FILE.part"; die "数据库备份失败，已中止（运行中的服务未改动）"; }
     [[ "$(head -c 5 "$BACKUP_FILE.part")" == "PGDMP" ]] || { rm -f "$BACKUP_FILE.part"; die "备份文件格式不对，已中止"; }

@@ -13,6 +13,16 @@
 
 退出码：`0` 成功；`2` 新版本失败但已自动回滚；`3` 回滚后仍不健康（需人工处理）；`1` 其它错误（此时运行中的服务未被改动）。
 
+## 目标核验（防止动到别的项目）
+
+- **必须显式写 `--project <项目名>`**，不写直接拒绝，不会自动挑一个叫 `server` 的容器。只在该项目里找**正在运行**的 `server` 容器，并核对容器的 compose 项目标签。
+- 在任何写入之前核验目标是 gteam 服务端，满足其一即可：
+  - 当前运行镜像的仓库名是 `gteam-server`（如 `gteam-server:d05c218-cors`）；
+  - `/health` 返回 gteam 格式 `{"status":"ok","timestamp":...}`。
+  两者都不满足就中止，不打回滚标签、不建备份目录、不写锁文件和覆盖文件。
+- `--ref` 模式下，`--source` 不能是部署目录、在部署目录里，或包含部署目录（脚本会在源码目录 `git checkout --detach`）。
+- 锁文件改放在备份目录里（`backups/.server-update.lock`）。
+
 ## 绝不会做的事
 
 - 不执行 `docker compose down`、`rm`、`-v/--volumes`、`--remove-orphans`（脚本内对所有 compose 调用做了硬性拦截）。
