@@ -1,6 +1,6 @@
 # gteam Licensing
 
-gteam (God Team) uses a dual-license model based on component functionality:
+GTeam uses a dual-license model based on component functionality:
 
 ## Apache-2.0 Components
 

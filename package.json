@@ -2,7 +2,7 @@
   "name": "gteam",
   "version": "0.1.0",
   "private": true,
-  "description": "gteam (God Team): AI-first team context hub - desktop app + MCP server + sync service",
+  "description": "GTeam: AI-first team context hub - desktop app + MCP server + sync service",
   "workspaces": [
     "apps/*",
     "packages/*"
@@ -13,7 +13,7 @@
     "dev:mcp": "pnpm --filter @gteam/mcp-server dev",
     "build": "pnpm -r build",
     "bundle:mcp": "node scripts/bundle-mcp-sidecar.mjs",
-    "test": "pnpm -r test && node --test scripts/bundle-mcp-sidecar.test.mjs .github/scripts/release-notes.test.mjs .github/scripts/release-updater.test.mjs && bash scripts/install.test.sh",
+    "test": "pnpm -r test && node --test scripts/bundle-mcp-sidecar.test.mjs scripts/brand-names.test.mjs .github/scripts/release-notes.test.mjs .github/scripts/release-updater.test.mjs && bash scripts/install.test.sh",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck"
   },

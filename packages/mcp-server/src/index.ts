@@ -71,7 +71,7 @@ import {
 } from './progressTools.js';
 
 /**
- * gteam (God Team) MCP Server - 多团队支持版本
+ * GTeam MCP Server - 多团队支持版本
  * 
  * 架构说明:
  * - 支持连接多个团队（每个团队独立服务器）
@@ -1228,7 +1228,7 @@ class GteamMCPServer {
   async run() {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
-    console.error('gteam (God Team) MCP Server (多团队) 运行中...');
+    console.error('GTeam MCP Server (多团队) 运行中...');
   }
 }
 

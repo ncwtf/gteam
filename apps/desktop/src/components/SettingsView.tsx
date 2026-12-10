@@ -997,7 +997,7 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
       {activeTab === 'about' && (
         <div>
           <div className="card">
-            <div className="card-title">关于 gteam (God Team)</div>
+            <div className="card-title">关于 GTeam</div>
             <div className="card-content">
               <p style={{ marginBottom: '12px' }}>
                 <strong>版本:</strong> {appVersion}
@@ -1034,7 +1034,7 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
               </p>
               {activeConnection && <InviteCard connection={activeConnection} />}
               <p style={{ color: 'var(--text-secondary)', lineHeight: 1.6, marginTop: '16px' }}>
-                gteam (God Team) 是一个去中心化的团队协作工具，采用 Discord 风格的多团队架构。每个团队自托管独立服务器，桌面客户端可同时连接多个团队，帮助团队成员和他们的 AI 助手之间无缝共享上下文信息。
+                GTeam 是一个去中心化的团队协作工具，采用 Discord 风格的多团队架构。每个团队自托管独立服务器，桌面客户端可同时连接多个团队，帮助团队成员和他们的 AI 助手之间无缝共享上下文信息。
               </p>
             </div>
           </div>

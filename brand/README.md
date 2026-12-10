@@ -1,6 +1,6 @@
 # gteam brand assets
 
-Logo and identity kit for **gteam** (God Team). The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a thin violet halo. The wordmark is lowercase **gteam** set in Poppins Bold.
+Logo and identity kit for **GTeam**. The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a thin violet halo. The wordmark is lowercase **gteam** set in Poppins Bold.
 
 These files are the source of truth for the desktop app, MCP tooling, the marketing site, and print.
 

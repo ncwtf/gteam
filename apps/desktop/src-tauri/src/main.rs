@@ -153,7 +153,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
     let tray = TrayIconBuilder::with_id("gteam")
         .icon(tray_icon)
-        .tooltip("gteam")
+        .tooltip("GTeam")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {

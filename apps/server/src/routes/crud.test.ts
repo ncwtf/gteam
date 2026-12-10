@@ -258,7 +258,7 @@ function installScenario(next: Scenario = {}) {
       return { rows: scenario.team ? [scenario.team] : [] } as any;
     }
     if (text.includes('SELECT name FROM teams')) {
-      return { rows: [{ name: 'God Team' }] } as any;
+      return { rows: [{ name: 'GTeam 测试团队' }] } as any;
     }
 
     if (text.includes('folders')) return { rows: [] } as any;
@@ -508,7 +508,7 @@ describe('团队信息与邀请', () => {
       team: {
         id: TEAM,
         organization_id: null,
-        name: 'God Team',
+        name: 'GTeam 测试团队',
         description: null,
         created_at: new Date('2024-01-01T00:00:00.000Z'),
         updated_at: new Date('2024-01-01T00:00:00.000Z'),
@@ -520,7 +520,7 @@ describe('团队信息与邀请', () => {
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({
       id: TEAM,
-      name: 'God Team',
+      name: 'GTeam 测试团队',
       isAdmin: true,
       role: '管理员'
     });
