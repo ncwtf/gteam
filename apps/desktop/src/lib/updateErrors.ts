@@ -142,7 +142,7 @@ const RULES: Rule[] = [
 function timeoutMessage(error: UpdateTimeoutError): string {
   return error.stage === 'check'
     ? `检查更新超时：${error.seconds} 秒内没有收到更新服务器的响应，请检查网络或代理后重试`
-    : `下载更新超时：${error.seconds} 秒没有任何下载进度，已停止，请检查网络后重试，或手动下载安装包`;
+    : `下载更新超时：${error.seconds} 秒没有任何下载进度，已放弃本次下载（不会安装，也不会替换当前版本），请检查网络后重试，或手动下载安装包`;
 }
 
 export function describeUpdateError(error: unknown, stage: UpdateStage = 'check'): UpdateErrorInfo {

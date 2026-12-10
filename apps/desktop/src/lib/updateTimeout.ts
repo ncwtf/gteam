@@ -5,7 +5,7 @@ export const CHECK_TIMEOUT_MS = 40_000;
 export const DOWNLOAD_STALL_MS = 60_000;
 export const DOWNLOAD_SLOW_HINT_MS = 60_000;
 
-type TimerApi = {
+export type TimerApi = {
   setTimeout: (fn: () => void, ms: number) => unknown;
   clearTimeout: (id: unknown) => void;
 };
