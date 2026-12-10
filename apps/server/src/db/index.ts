@@ -1,4 +1,4 @@
-import { Pool, types } from 'pg';
+import { Pool, defaults, types } from 'pg';
 
 // 表里的时间列是 TIMESTAMP（不带时区）。统一按 UTC 解释：
 // - 会话时区固定 UTC，CURRENT_TIMESTAMP 写进去的是 UTC 墙钟；
@@ -11,6 +11,9 @@ export function parseUtcTimestamp(value: string | null): Date | null {
   return new Date(`${value.replace(' ', 'T')}Z`);
 }
 types.setTypeParser(1114, parseUtcTimestamp as any);
+// 代码里直接传 Date 作参数（邀请/令牌过期时间等）时，node-pg 默认按进程本地时区转字符串，
+// 写进不带时区的列会差 8 小时；改为按 UTC 序列化，与上面的读法一致。
+(defaults as any).parseInputDatesAsUTC = true;
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL || 'postgresql://gteam:gteam@localhost:5432/gteam',
