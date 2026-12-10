@@ -20,6 +20,7 @@ import { summarizeWslTag } from '../lib/wslMcp';
 import { platform } from '@tauri-apps/plugin-os';
 import {
   checkForUpdate,
+  describeUpdateError,
   formatProgress,
   formatVersion,
   getCurrentVersion,
@@ -281,7 +282,7 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
       setUpdateMessage(`发现新版本 ${formatVersion(result.update.version)}`);
     } else {
       setAvailableUpdate(null);
-      setUpdateMessage('暂时无法检查更新');
+      setUpdateMessage(result.reason?.message ?? '暂时无法检查更新');
     }
     setCheckingUpdate(false);
   };
@@ -295,8 +296,9 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
         setUpdateMessage(formatProgress(progress));
       });
     } catch (error) {
-      console.warn('安装更新失败', error);
-      setUpdateMessage('更新失败');
+      const reason = describeUpdateError(error, 'install');
+      console.warn('安装更新失败', reason.kind, reason.detail);
+      setUpdateMessage(reason.message);
       setInstallingUpdate(false);
     }
   };

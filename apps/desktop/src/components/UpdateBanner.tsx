@@ -8,6 +8,7 @@ import {
 } from '@tauri-apps/plugin-notification';
 import {
   checkForUpdate,
+  describeUpdateError,
   formatProgress,
   formatVersion,
   installAndRelaunch,
@@ -29,7 +30,7 @@ async function notify(body: string) {
 function UpdateBanner() {
   const [update, setUpdate] = useState<Update | null>(null);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,7 +56,7 @@ function UpdateBanner() {
         setUpdate(result.update);
         await notify(`发现新版本 ${formatVersion(result.update.version)}`);
       } else {
-        await notify('暂时无法检查更新');
+        await notify(result.reason?.message ?? '暂时无法检查更新');
       }
     });
 
@@ -68,11 +69,12 @@ function UpdateBanner() {
   if (!update) return null;
 
   const onUpdate = () => {
-    setFailed(false);
+    setFailed(null);
     installAndRelaunch(update, setProgress).catch((error: unknown) => {
-      console.warn('安装更新失败', error);
+      const reason = describeUpdateError(error, 'install');
+      console.warn('安装更新失败', reason.kind, reason.detail);
       setProgress(null);
-      setFailed(true);
+      setFailed(reason.message);
     });
   };
 
@@ -81,7 +83,7 @@ function UpdateBanner() {
       <span>
         发现新版本 {formatVersion(update.version)}
         {progress ? ` · ${formatProgress(progress)}` : ''}
-        {failed ? ' · 更新失败' : ''}
+        {failed ? ` · ${failed}` : ''}
       </span>
       <button
         className="btn"

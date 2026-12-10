@@ -1,11 +1,15 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
+import { describeUpdateError, type UpdateErrorInfo } from './updateErrors';
 
 export type UpdateCheck =
   | { status: 'update'; update: Update }
   | { status: 'latest' }
-  | { status: 'unavailable' };
+  | { status: 'unavailable'; reason?: UpdateErrorInfo };
+
+export { describeUpdateError } from './updateErrors';
+export type { UpdateErrorInfo } from './updateErrors';
 
 export type UpdateProgress = {
   phase: 'downloading' | 'installing' | 'relaunching';
@@ -44,8 +48,9 @@ export async function checkForUpdate(): Promise<UpdateCheck> {
     const update = await check();
     return update ? { status: 'update', update } : { status: 'latest' };
   } catch (error) {
-    console.warn('检查更新失败', error);
-    return { status: 'unavailable' };
+    const reason = describeUpdateError(error, 'check');
+    console.warn('检查更新失败', reason.kind, reason.detail);
+    return { status: 'unavailable', reason };
   }
 }
 
