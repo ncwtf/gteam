@@ -31,6 +31,8 @@ async function call(method: string, path: string, body?: unknown) {
     body: body !== undefined ? JSON.stringify(body) : undefined
   });
   const data = await res.json();
+  // Node 18 的 fetch 会保持 keep-alive，server.close 要等空闲连接超时（约 5s）才回调，CI 上因此超时
+  server.closeAllConnections();
   await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   return { status: res.status, body: data as any };
 }

@@ -141,6 +141,8 @@ async function call(
   } catch {
     body = raw;
   }
+  // Node 18 的 fetch 会保持 keep-alive，server.close 要等空闲连接超时（约 5s）才回调，CI 上因此超时
+  server.closeAllConnections();
   await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   return { status: res.status, body, raw };
 }
@@ -320,6 +322,8 @@ describe('通用分享 /api/shares', () => {
       const addr = server.address() as { port: number };
       const res = await fetch(`http://127.0.0.1:${addr.port}${url}`);
       await res.arrayBuffer();
+      // Node 18 的 fetch 会保持 keep-alive，server.close 要等空闲连接超时（约 5s）才回调，CI 上因此超时
+      server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
       return { status: res.status, headers: res.headers };
     };
