@@ -67,3 +67,11 @@ test('文件页提供归档和文件文件夹分享入口', () => {
   assert.match(archive, /\/api\/projects\/\$\{projectId\}\/archive/);
   assert.match(archive, /\/api\/projects\/\$\{projectId\}\/unarchive/);
 });
+
+test('项目组树头部有「归档」按钮，「已归档」分组常驻并可折叠', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/components/FileManagerApp.tsx', import.meta.url), 'utf8');
+  assert.match(src, /tree-archive-btn/);
+  assert.match(src, /已归档（\{archivedNodes\.length\}）/);
+  assert.match(src, /setShowArchivedProjects/);
+});

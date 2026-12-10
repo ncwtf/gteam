@@ -2144,6 +2144,23 @@ body {
   color: var(--text-secondary);
 }
 
+.tree-section-toggle {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-top: 1px solid var(--border, #ddd);
+  margin-top: 8px;
+  cursor: pointer;
+}
+
+.tree-section-hint {
+  padding: 2px 12px 8px 24px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .share-link-dialog {
   margin: 8px 12px;
   padding: 10px 12px;

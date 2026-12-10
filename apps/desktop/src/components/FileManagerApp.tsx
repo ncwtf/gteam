@@ -306,6 +306,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   );
   
   const [currentLocation, setCurrentLocation] = useState<Location | null>(null);
+  const [showArchivedProjects, setShowArchivedProjects] = useState(true);
   const currentLocationRef = useRef<Location | null>(null);
   currentLocationRef.current = currentLocation;
   const treeNodesRef = useRef<TreeNode[]>([]);
@@ -3338,6 +3339,34 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
               >
                 <span>项目组</span>
+                <span style={{ display: 'flex', gap: '4px' }}>
+                {(() => {
+                  const selectedProjectId = currentLocation && 'projectId' in currentLocation ? (currentLocation as { projectId?: string }).projectId : undefined;
+                  const selectedProject = selectedProjectId ? projects.find((item) => item.id === selectedProjectId) : undefined;
+                  const selectedArchived = isProjectArchived(selectedProject);
+                  return (
+                    <button
+                      type="button"
+                      className="btn-secondary tree-archive-btn"
+                      style={{ fontSize: '12px', padding: '4px 8px' }}
+                      title={selectedProject
+                        ? `${selectedArchived ? '取消归档' : '归档'}项目组「${selectedProject.name}」（也可在项目组上右键）`
+                        : '先在下面选中一个项目组，再点这里归档；也可以在项目组上右键 →「归档」'}
+                      onClick={() => {
+                        if (!selectedProject) {
+                          setError('先在左侧选中一个项目组，再点「归档」；也可以在项目组上右键 →「归档」。归档后的项目组在列表底部「已归档」里，按归档日期（年月日前缀）排序。');
+                          return;
+                        }
+                        const verb = selectedArchived ? '取消归档' : '归档';
+                        if (!window.confirm(`${verb}项目组「${selectedProject.name}」？`)) return;
+                        setShowArchivedProjects(true);
+                        void handleArchiveProject(selectedProject.id, !selectedArchived);
+                      }}
+                    >
+                      {selectedArchived ? '取消归档' : '归档'}
+                    </button>
+                  );
+                })()}
                 <button
                   onClick={() => setShowCreateProject(true)}
                   className="btn-secondary"
@@ -3346,6 +3375,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                 >
                   +
                 </button>
+                </span>
               </div>
               <div className="tree-content">
                 {treeNodes.length === 0 ? (
@@ -3373,12 +3403,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
                     return (
                       <>
                         {activeNodes.map((node) => renderTreeNode(node))}
-                        {archivedNodes.length > 0 && (
-                          <>
-                            <div className="tree-section-label">已归档</div>
-                            {archivedNodes.map((node) => renderTreeNode(node))}
-                          </>
-                        )}
+                        <button
+                          type="button"
+                          className="tree-section-label tree-section-toggle"
+                          aria-expanded={showArchivedProjects}
+                          onClick={() => setShowArchivedProjects((value) => !value)}
+                          title="归档后的项目组按归档日期排序，名称前加年月日"
+                        >
+                          {showArchivedProjects ? '▾' : '▸'} 已归档（{archivedNodes.length}）
+                        </button>
+                        {showArchivedProjects && (archivedNodes.length > 0
+                          ? archivedNodes.map((node) => renderTreeNode(node))
+                          : (
+                            <div className="tree-section-hint">
+                              暂无。选中项目组后点上方「归档」，或在项目组上右键 →「归档」。
+                            </div>
+                          ))}
                       </>
                     );
                   })()
