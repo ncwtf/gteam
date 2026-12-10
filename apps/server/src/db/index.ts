@@ -180,7 +180,6 @@ export const initDatabase = async () => {
       CREATE INDEX IF NOT EXISTS idx_requirements_project_id ON requirements(project_id);
       CREATE INDEX IF NOT EXISTS idx_requirements_branch ON requirements(git_branch);
       CREATE INDEX IF NOT EXISTS idx_git_progress_requirement_id ON git_progress(requirement_id);
-      CREATE INDEX IF NOT EXISTS idx_git_progress_project_id ON git_progress(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_project_id ON issues(project_id);
       CREATE INDEX IF NOT EXISTS idx_issues_created_by ON issues(created_by);
       CREATE INDEX IF NOT EXISTS idx_invites_code ON invites(code);
@@ -191,6 +190,8 @@ export const initDatabase = async () => {
     await client.query(`
       ALTER TABLE git_progress ADD COLUMN IF NOT EXISTS project_id UUID REFERENCES projects(id) ON DELETE CASCADE;
       ALTER TABLE git_progress ALTER COLUMN requirement_id DROP NOT NULL;
+      -- 列要先加再建索引：全新库里 git_progress 一开始没有 project_id（原来顺序反了，空库初始化会失败）
+      CREATE INDEX IF NOT EXISTS idx_git_progress_project_id ON git_progress(project_id);
     `);
 
     // 项目组下的 Git 项目：只登记名称和地址。不复用本机监控列表，也不把源码放进服务器。
