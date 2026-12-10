@@ -32,6 +32,29 @@ export function formatDate(value: unknown): string {
   return date.toLocaleString('zh-CN');
 }
 
+function sameLocalDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/**
+ * 文件列表「修改时间」：按本地日历日判断今天/昨天（以前按「距今不足 24 小时」算今天，
+ * 昨天下午改的文件会显示成「今天 16:50」）。时间一律按本机时区显示。
+ */
+export function formatModifiedTime(value: Date | string | null | undefined, now: Date = new Date()): string {
+  if (!value) return '-';
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(date.getTime())) return '-';
+  const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  if (sameLocalDay(date, now)) return `今天 ${hhmm}`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameLocalDay(date, yesterday)) return `昨天 ${hhmm}`;
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfThatDay = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const days = Math.round((startOfToday - startOfThatDay) / 86400000);
+  if (days > 1 && days < 7) return `${days} 天前 ${hhmm}`;
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${hhmm}`;
+}
+
 export function previewText(value: unknown, max = 200): string {
   const text = typeof value === 'string' ? value : '';
   if (text.length <= max) return text;

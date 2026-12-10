@@ -53,10 +53,13 @@ const SHARE_TTL_OPTIONS = [
   { label: '7 天', seconds: 60 * 60 * 24 * 7 }
 ];
 
+/**
+ * 打开时只在界面上按分组排序，不自动写回服务端：
+ * 以前一打开就因排序差异触发保存，文档「修改时间」会变成打开的时间。
+ */
 function openedTaskListMarkdown(doc: Document): { markdown: string; dirty: boolean } {
   const raw = documentContent(doc) || DEFAULT_TEST_FEEDBACK_MARKDOWN;
-  const markdown = sortTaskListByHeading(raw);
-  return { markdown, dirty: markdown !== raw };
+  return { markdown: raw, dirty: false };
 }
 
 function insertAtCursor(textarea: HTMLTextAreaElement, current: string, insert: string): string {

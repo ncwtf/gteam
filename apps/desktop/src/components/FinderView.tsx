@@ -10,7 +10,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
+import { formatModifiedTime, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument } from '../lib/normalize';
 import ErrorBanner from './ErrorBanner';
 import Modal from './Modal';
 
@@ -90,21 +90,7 @@ function rowsToPayload(rows: StageRow[]) {
 }
 
 function formatTime(dateStr: Date | string | null): string {
-  if (!dateStr) return '-';
-  const date = typeof dateStr === 'string' ? new Date(dateStr) : dateStr;
-  const now = new Date();
-  const diff = now.getTime() - date.getTime();
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  
-  if (days === 0) {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    return `今天 ${hours}:${minutes.toString().padStart(2, '0')}`;
-  } else if (days < 7) {
-    return `${days} 天前`;
-  } else {
-    return date.toLocaleDateString('zh-CN');
-  }
+  return formatModifiedTime(dateStr);
 }
 
 function FinderView({ projectId, projectName, connection }: FinderViewProps) {

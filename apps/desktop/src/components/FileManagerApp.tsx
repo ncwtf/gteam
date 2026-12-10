@@ -16,7 +16,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
+import { formatModifiedTime, messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
 import { authorLabel, membersByUserId } from '../lib/authorLabel';
 import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
@@ -218,21 +218,7 @@ interface TreeNode {
 }
 
 function formatTime(dateStr: Date | string | null): string {
-  if (!dateStr) return '-';
-  const date = typeof dateStr === 'string' ? new Date(dateStr) : dateStr;
-  const now = new Date();
-  const diff = now.getTime() - date.getTime();
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  
-  if (days === 0) {
-    const hours = date.getHours();
-    const minutes = date.getMinutes();
-    return `今天 ${hours}:${minutes.toString().padStart(2, '0')}`;
-  } else if (days < 7) {
-    return `${days} 天前`;
-  } else {
-    return date.toLocaleDateString('zh-CN');
-  }
+  return formatModifiedTime(dateStr);
 }
 
 function getDocumentPath(location: Location, fileName?: string): string {
