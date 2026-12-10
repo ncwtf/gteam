@@ -108,3 +108,21 @@ test('mac/Linux 下 IDE 配置文件是点开头路径：能力文件必须显�
   const mkdir = fsPerms.find((p: any) => p.identifier === 'fs:allow-mkdir');
   assert.ok(mkdir.allow.some((a: any) => a.path === '$HOME'), 'mkdir 父目录为 $HOME（~/.claude.json）');
 });
+
+test('能力文件不再静态放行整个家目录：用户选的同步目录/另存路径走运行时 allow_user_fs_path；预览窗口没有任何 fs 路径', () => {
+  const cap = JSON.parse(read('../src-tauri/capabilities/default.json'));
+  const fsPerms = cap.permissions.filter((p: any) => typeof p === 'object' && String(p.identifier).startsWith('fs:'));
+  assert.ok(fsPerms.length >= 10);
+  for (const perm of fsPerms) {
+    const paths: string[] = perm.allow.map((a: any) => a.path);
+    assert.ok(!paths.includes('$HOME/**'), `${perm.identifier} 仍放行 $HOME/**`);
+    for (const path of paths) {
+      assert.ok(path === '$HOME' || path === '$APPDATA/**' || /^\$HOME\/\.(cursor|claude\.json|codex|codebuddy|gteam)/.test(path), `${perm.identifier} 多出 ${path}`);
+    }
+    // $HOME 本身只能用于 exists/mkdir（mkdir -p 的父目录），不能读写
+    if (!['fs:allow-exists', 'fs:allow-mkdir'].includes(perm.identifier)) assert.ok(!paths.includes('$HOME'));
+  }
+  const preview = JSON.parse(read('../src-tauri/capabilities/preview.json'));
+  const previewFs = preview.permissions.filter((p: any) => typeof p === 'object' && String(p.identifier).startsWith('fs:'));
+  assert.deepEqual(previewFs, []);
+});
