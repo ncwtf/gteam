@@ -80,7 +80,7 @@ import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
 import ShareLinkDialog from './ShareLinkDialog';
 import RoleOnboardingModal from './RoleOnboardingModal';
-import { fetchMyWorkRole } from '../lib/memberRole';
+import { fetchMyWorkRole, shouldAutoOpenRoleOnboarding } from '../lib/memberRole';
 import ShareLinksManager from './ShareLinksManager';
 import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
@@ -384,14 +384,17 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   useEffect(() => {
     if (!connection?.id) return;
     const key = `gteam.role-onboarding:${connection.id}`;
+    let shown = false;
     try {
-      if (localStorage.getItem(key)) return;
+      shown = Boolean(localStorage.getItem(key));
     } catch { /* ignore */ }
+    if (shown) return;
+    // 邀请加入时服务端默认给「其他」、建团给「管理员」，都算还没选过角色
     void fetchMyWorkRole(connection).then((role) => {
-      if (!role) {
+      if (shouldAutoOpenRoleOnboarding(false, role)) {
         setRoleOnboardingOpen(true);
-        try { localStorage.setItem(key, '1'); } catch { /* ignore */ }
       }
+      try { localStorage.setItem(key, '1'); } catch { /* ignore */ }
     });
   }, [connection.id, connection.token]);
   const [shareManagerOpen, setShareManagerOpen] = useState(false);

@@ -34,6 +34,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -45,6 +78,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -56,6 +122,42 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -67,6 +169,42 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -78,6 +216,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -89,6 +260,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -100,6 +304,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -111,6 +348,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -122,6 +392,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     },
@@ -133,6 +436,39 @@
         },
         {
           "path": "$APPDATA/**"
+        },
+        {
+          "path": "$HOME/.cursor"
+        },
+        {
+          "path": "$HOME/.cursor/**"
+        },
+        {
+          "path": "$HOME/.claude.json"
+        },
+        {
+          "path": "$HOME/.codex"
+        },
+        {
+          "path": "$HOME/.codex/**"
+        },
+        {
+          "path": "$HOME/.codebuddy"
+        },
+        {
+          "path": "$HOME/.codebuddy/**"
+        },
+        {
+          "path": "$HOME/.codebuddy.json"
+        },
+        {
+          "path": "$HOME/.gteam"
+        },
+        {
+          "path": "$HOME/.gteam/**"
+        },
+        {
+          "path": "$HOME/.codebuddy/.mcp.json"
         }
       ]
     }

@@ -157,3 +157,37 @@ export async function deleteTeamWorkRole(connection: TeamConnection, roleId: str
   });
   if (response.data?.success === false) throw new Error(response.data.error || '删除角色失败');
 }
+
+/** 加入团队时服务端给的占位角色（邀请加入=其他，建团=管理员），视为「还没选过」。 */
+const PLACEHOLDER_ROLES = new Set<string>([MemberRole.Other, '管理员']);
+
+/**
+ * 首次加入团队是否自动弹出角色教程：
+ * 本机没弹过，且当前角色为空或仍是加入时的占位角色。
+ */
+export function shouldAutoOpenRoleOnboarding(alreadyShown: boolean, role: string | null | undefined): boolean {
+  if (alreadyShown) return false;
+  const value = String(role ?? '').trim();
+  return !value || PLACEHOLDER_ROLES.has(value);
+}
+
+/**
+ * 团队还在用内置默认列表（没有 id）时，管理员要改名/删除，先把默认角色写成团队自己的列表。
+ * 服务端首次 POST 会先种入默认角色，这里按原顺序逐个 upsert，返回带 id 的完整列表。
+ */
+export async function materializeTeamWorkRoles(
+  connection: TeamConnection,
+  roles: TeamWorkRole[]
+): Promise<TeamWorkRole[]> {
+  if (roles.length > 0 && roles.every((role) => role.id)) return roles;
+  const names = roles.length ? roles.map((role) => role.name) : [...WORK_ROLES];
+  for (let index = 0; index < names.length; index += 1) {
+    await createTeamWorkRole(connection, names[index], index);
+  }
+  return fetchTeamWorkRoles(connection);
+}
+
+/** 新角色排到最后。 */
+export function nextRoleSortOrder(roles: TeamWorkRole[]): number {
+  return roles.reduce((max, role) => Math.max(max, Number.isFinite(role.sortOrder) ? role.sortOrder : 0), -1) + 1;
+}
