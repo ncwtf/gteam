@@ -25,7 +25,7 @@ import {
   getCurrentVersion,
   installAndRelaunch,
 } from '../lib/updater';
-import { rememberToken, forgetToken } from '../lib/session';
+import { rememberToken, forgetLocalToken } from '../lib/session';
 import axios from 'axios';
 import { checkServerConnection, insecureHttpHint } from '../lib/connectionCheck';
 import { refreshTeamInfo, reloadProjects } from '../lib/teamData';
@@ -432,8 +432,8 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                               setTeamMessageOk(false);
                             }
                             
-                            // Clean up old token (don't block on failure)
-                            const forgetNotice = await forgetToken(oldUrl);
+                            // 只清本机旧地址条目；不能在服务端作废——令牌已迁到新地址继续使用（同一台服务器换地址时会被自己作废）
+                            const forgetNotice = await forgetLocalToken(oldUrl);
                             if (forgetNotice) {
                               console.warn('清理旧 token 时出现提示:', forgetNotice);
                             }

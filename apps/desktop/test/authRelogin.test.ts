@@ -22,6 +22,15 @@ test('认证失败时给出重新登录入口；改服务器地址后实际检�
   assert.match(settings, />\s*重新登录\s*</);
 });
 
+test('改服务器地址时不在服务端作废令牌（同一台服务器换地址会把自己踢下线）', () => {
+  const settings = readFileSync(new URL('../src/components/SettingsView.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(settings, /forgetToken\(oldUrl\)/);
+  assert.match(settings, /forgetLocalToken\(oldUrl\)/);
+  const session = readFileSync(new URL('../src/lib/session.ts', import.meta.url), 'utf8');
+  const local = session.slice(session.indexOf('export async function forgetLocalToken'), session.indexOf('export async function forgetToken'));
+  assert.doesNotMatch(local, /revokeServerToken/);
+});
+
 test('macOS Info.plist 放开 ATS，允许自托管 http 服务端', () => {
   const plist = readFileSync(new URL('../src-tauri/Info.plist', import.meta.url), 'utf8');
   assert.match(plist, /NSAppTransportSecurity/);

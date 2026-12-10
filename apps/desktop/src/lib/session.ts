@@ -143,6 +143,21 @@ async function deleteLegacyCredentialsFile(): Promise<void> {
   await remove(filePath);
 }
 
+/**
+ * 只删本机密钥链里旧地址下的令牌，不请求服务端作废。
+ * 用于「修改服务器地址」：新旧地址往往是同一台服务器（换端口、http→https、IP→域名），
+ * 若调用 forgetToken 会把刚迁移到新地址的同一个令牌在服务端作废，导致新地址立刻「认证失败」。
+ */
+export async function forgetLocalToken(serverUrl: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    await deleteTeamToken(serverUrl);
+    return null;
+  } catch (error) {
+    return deletionFailure(error);
+  }
+}
+
 /** 先请求服务端作废令牌，再删密钥链和本地凭据。找不到条目视为已经删除。 */
 export async function forgetToken(serverUrl: string, token?: string): Promise<string | null> {
   if (!isTauri()) return null;

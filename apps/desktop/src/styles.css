@@ -1858,15 +1858,16 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap; /* 预览栏较窄时按钮换行，不把标题挤成一字一行 */
+  gap: 8px 16px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border-color);
   background: var(--bg-secondary);
 }
 
 .task-list-title {
-  min-width: 0;
-  flex: 1;
+  min-width: 220px;
+  flex: 1 1 220px;
 }
 
 .task-list-title h2 {
