@@ -1,3 +1,4 @@
+import { formatBeijingYmd } from './beijingTime';
 import type { AxiosInstance } from 'axios';
 import { httpErrorStatus } from './taskListApi';
 
@@ -13,12 +14,8 @@ export function isProjectArchived(project: { archivedAt?: Date | string | null }
 
 /** 归档项目组的显示名：年月日为前缀，例如 2026-12-07 原名称。 */
 export function archivedProjectLabel(name: string, archivedAt: Date | string): string {
-  const date = archivedAt instanceof Date ? archivedAt : new Date(archivedAt);
-  if (Number.isNaN(date.getTime())) return name;
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day} ${name}`;
+  const ymd = formatBeijingYmd(archivedAt);
+  return ymd ? `${ymd} ${name}` : name;
 }
 
 export function sortArchivedProjects<T extends { archivedAt?: Date | string | null }>(projects: T[]): T[] {

@@ -28,6 +28,7 @@ import {
 import { rememberToken, forgetLocalToken } from '../lib/session';
 import axios from 'axios';
 import { checkServerConnection, insecureHttpHint } from '../lib/connectionCheck';
+import { serverStatusView, shouldClearStaleTeamMessage } from '../lib/serverStatus';
 import { refreshTeamInfo, reloadProjects } from '../lib/teamData';
 import { chooseLocalDirectory, openLocalFolder } from '../lib/localSyncUi';
 import {
@@ -101,6 +102,13 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
   const [editServerUrl, setEditServerUrl] = useState('');
   const [teamMessage, setTeamMessage] = useState('');
   const [teamMessageOk, setTeamMessageOk] = useState(true);
+  const activeAuthFailed = useStore((state) => Boolean(activeConnectionId && state.authFailed[activeConnectionId]));
+  const prevAuthFailedRef = useRef(activeAuthFailed);
+  useEffect(() => {
+    // 重新登录成功后，清掉「服务器可达，但登录已失效…」这类残留提示
+    if (shouldClearStaleTeamMessage(prevAuthFailedRef.current, activeAuthFailed, teamMessageOk)) setTeamMessage('');
+    prevAuthFailedRef.current = activeAuthFailed;
+  }, [activeAuthFailed, teamMessageOk]);
 
   useEffect(() => {
     getCurrentVersion().then((version) => {
@@ -402,18 +410,23 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
                 <div style={{ marginBottom: '12px' }}>
                   <div style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>服务器状态</div>
                   <div style={{ fontSize: '14px' }}>
-                    {teamData[activeConnection.id]?.serverOnline === true ? (
-                      <span style={{ color: '#0a0' }}>● 在线</span>
-                    ) : teamData[activeConnection.id]?.serverOnline === false ? (
-                      <span style={{ color: '#c00' }}>● 离线</span>
-                    ) : (
-                      <span style={{ color: '#888' }}>○ 检测中...</span>
-                    )}
-                    {teamData[activeConnection.id]?.ws && (
-                      <span style={{ marginLeft: 8, fontSize: '12px', color: 'var(--text-secondary)' }}>
-                        (WebSocket 已连接)
-                      </span>
-                    )}
+                    {(() => {
+                      const view = serverStatusView({
+                        authFailed: activeAuthFailed,
+                        serverOnline: teamData[activeConnection.id]?.serverOnline,
+                        ws: Boolean(teamData[activeConnection.id]?.ws)
+                      });
+                      return (
+                        <>
+                          <span style={{ color: view.color }}>{view.label}</span>
+                          {view.showWs && (
+                            <span style={{ marginLeft: 8, fontSize: '12px', color: 'var(--text-secondary)' }}>
+                              (WebSocket 已连接)
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', marginTop: '16px' }}>

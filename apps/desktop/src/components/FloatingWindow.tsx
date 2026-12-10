@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useStore } from '../store';
+import { formatBeijingClock } from '../lib/beijingTime';
 import { WSEventType } from '@gteam/shared';
 
 function FloatingWindow() {
@@ -159,7 +160,7 @@ function FloatingWindow() {
                     {notification.payload?.title || notification.payload?.name || ''}
                   </div>
                   <div className="notification-time">
-                    {new Date(notification.timestamp).toLocaleTimeString('zh-CN')}
+                    {formatBeijingClock(notification.timestamp)}
                   </div>
                 </div>
               );

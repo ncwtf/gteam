@@ -2,6 +2,7 @@ import { useState } from 'react';
 import axios from 'axios';
 import { normalizeServerUrl, TeamConnection } from '@gteam/shared';
 import { getConnectionError } from '../lib/apiError';
+import { appendHttpHint } from '../lib/connectionCheck';
 import { reloginPrefill } from '../lib/legacySession';
 import { rememberToken } from '../lib/session';
 import { useStore } from '../store';
@@ -50,8 +51,8 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
     event.preventDefault();
     setError('');
     setLoading(true);
+    const serverUrl = normalizeServerUrl(editingUrl ? editUrl : prefill.serverUrl);
     try {
-      const serverUrl = normalizeServerUrl(editingUrl ? editUrl : prefill.serverUrl);
       const response = await axios.post(`${serverUrl}/api/auth/login`, { email, password });
       if (!response.data.success) {
         setError(response.data.error || '登录失败');
@@ -85,7 +86,7 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
       setTimeout(() => connectWebSocket(connection.id), 300);
       if (warning) setSessionNotice(warning);
     } catch (err: unknown) {
-      setError(getConnectionError(err, '无法连接服务器，请检查地址和端口'));
+      setError(appendHttpHint(getConnectionError(err, '无法连接服务器，请检查地址和端口'), serverUrl, err));
     } finally {
       setLoading(false);
     }
