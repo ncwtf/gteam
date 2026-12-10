@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    GTeam 是自托管团队服务端，很多团队用 http://IP:端口 部署（局域网或没配证书）。
+    macOS 的 App Transport Security 默认拦截明文 http，表现为 Network Error。
+    这里放开 ATS；客户端在 http 地址上会提示改用 https（例如 s5 的 :18443）。
+    Tauri 2 会把本文件合并进打包后的 Info.plist。
+  -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>
