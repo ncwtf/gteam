@@ -92,6 +92,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 TS="$(date +%Y%m%d-%H%M%S)"
+trap 'rc=$?; printf "[%s] 错误：第 %s 行命令失败（退出码 %s）：%s\n" "$(date +%H:%M:%S)" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
 log()  { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 warn() { printf '[%s] 警告：%s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die()  { printf '[%s] 错误：%s\n' "$(date +%H:%M:%S)" "$*" >&2; exit 1; }
@@ -180,7 +181,8 @@ OLD_IMAGE_REF="$(docker inspect -f '{{.Config.Image}}' "$CID")"
 ROLLBACK_TAG="$IMAGE_REPO:rollback-$TS"
 
 if [[ -z "$HEALTH_URL" ]]; then
-  HOST_PORT="$(docker port "$CID" 3000/tcp 2>/dev/null | head -n1 | sed -E 's/.*:([0-9]+)$/\1/')"
+  # 读容器的端口绑定配置（容器在重启/已停止时也能读到）
+  HOST_PORT="$(docker inspect -f '{{ with index .HostConfig.PortBindings "3000/tcp" }}{{ (index . 0).HostPort }}{{ end }}' "$CID" 2>/dev/null || true)"
   [[ -n "$HOST_PORT" ]] || die "无法从容器端口映射推断健康检查地址，请用 --health-url 指定"
   HEALTH_URL="http://127.0.0.1:$HOST_PORT/health"
 fi
