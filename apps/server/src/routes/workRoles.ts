@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { MemberRole } from '@gteam/shared';
+import { MemberRole, windowsNameError } from '@gteam/shared';
 import { query } from '../db';
 import { field, isUuid } from '../http';
 import { loadTeamAccess, sendAccessError } from '../access';
@@ -73,6 +73,11 @@ router.post('/:teamId/work-roles', async (req, res) => {
     const name = typeof field(req.body, 'name') === 'string' ? String(field(req.body, 'name')).trim() : '';
     if (!name) return res.status(400).json({ success: false, error: '角色名称不能为空' });
     if (name.length > 40) return res.status(400).json({ success: false, error: '角色名称不能超过 40 个字符' });
+    {
+      // 角色名会变成项目组里的角色文件夹名，并同步到本地磁盘；Windows 保留名（CON、NUL、COM1…）建不出来
+      const fsError = windowsNameError(name, '角色名称');
+      if (fsError) return res.status(400).json({ success: false, error: fsError });
+    }
     const sortRaw = field(req.body, 'sortOrder', 'sort_order');
     const sortOrder = typeof sortRaw === 'number' && Number.isInteger(sortRaw) ? sortRaw : 0;
 
@@ -118,6 +123,11 @@ router.put('/:teamId/work-roles/:roleId', async (req, res) => {
     const name = typeof field(req.body, 'name') === 'string' ? String(field(req.body, 'name')).trim() : '';
     if (!name) return res.status(400).json({ success: false, error: '角色名称不能为空' });
     if (name.length > 40) return res.status(400).json({ success: false, error: '角色名称不能超过 40 个字符' });
+    {
+      // 角色名会变成项目组里的角色文件夹名，并同步到本地磁盘；Windows 保留名（CON、NUL、COM1…）建不出来
+      const fsError = windowsNameError(name, '角色名称');
+      if (fsError) return res.status(400).json({ success: false, error: fsError });
+    }
     const sortRaw = field(req.body, 'sortOrder', 'sort_order');
     const sortOrder = typeof sortRaw === 'number' && Number.isInteger(sortRaw) ? sortRaw : undefined;
 

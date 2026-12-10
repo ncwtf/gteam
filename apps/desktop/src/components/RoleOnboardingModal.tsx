@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { TeamConnection } from '@gteam/shared';
+import { windowsNameError, type TeamConnection } from '@gteam/shared';
 import { getApiErrorMessage } from '../lib/apiError';
 import {
   WORK_ROLES,
@@ -180,6 +180,8 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
 
   const addRole = () => withEditableRoles(async (list) => {
     const name = newRoleName.trim();
+    const fsError = windowsNameError(name, '角色名称');
+    if (fsError) throw new Error(fsError);
     await createTeamWorkRole(connection, name, nextRoleSortOrder(list));
     setNewRoleName('');
     return `已添加角色「${name}」。`;
@@ -189,6 +191,8 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
     const name = editingValue.trim();
     const target = list.find((item) => item.name === oldName);
     if (!target?.id) throw new Error('角色不存在');
+    const fsError = windowsNameError(name, '角色名称');
+    if (fsError) throw new Error(fsError);
     const updated = await updateTeamWorkRole(connection, target.id, name);
     if (role === oldName) setRole(updated.name);
     setEditingName(null);

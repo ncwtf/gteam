@@ -118,4 +118,15 @@ describe('团队工作角色 CRUD', () => {
     expect(deleted.status).toBe(200);
     expect(deleted.body.data.id).toBe(roleId);
   });
+
+  it('角色名不能是 Windows 保留名或含非法字符', async () => {
+    const created = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: '测试' });
+    const roleId = created.body.data.id;
+    for (const bad of ['CON', 'nul', 'Com1', 'LPT9.txt', 'a:b', '角色.']) {
+      const r = await call('PUT', `/api/teams/${TEAM}/work-roles/${roleId}`, { name: bad });
+      expect(r.status).toBe(400);
+      const c = await call('POST', `/api/teams/${TEAM}/work-roles`, { name: bad });
+      expect(c.status).toBe(400);
+    }
+  });
 });

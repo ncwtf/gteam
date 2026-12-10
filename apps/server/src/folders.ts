@@ -1,4 +1,4 @@
-import { FOLDER_PARENT_TYPES, FolderParentType, normalizeRequirementStages } from '@gteam/shared';
+import { FOLDER_PARENT_TYPES, FolderParentType, normalizeRequirementStages, windowsNameError } from '@gteam/shared';
 import { isUuid } from './http';
 import { removeStoredFiles } from './files';
 
@@ -23,6 +23,8 @@ export function normalizeFolderName(raw: unknown): { ok: true; name: string } | 
   if (name === '.' || name === '..' || INVALID_NAME.test(name)) {
     return { ok: false, error: '文件夹名称无效' };
   }
+  const fsError = windowsNameError(name, '文件夹名称');
+  if (fsError) return { ok: false, error: fsError };
   return { ok: true, name };
 }
 
