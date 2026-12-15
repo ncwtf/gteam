@@ -102,6 +102,20 @@ MCP 一般由**已安装的桌面客户端**在「设置 → IDE 连接」写入
 
 常用能力包括：列项目组与文档、搜索/读写文档、创建文件夹与上传、需求与待办、交接草稿、登记仓库与写入规则、分享任务清单的查看/勾选、问题与 Git 进度等。细节见 [packages/mcp-server/README.md](./packages/mcp-server/README.md) 与 [docs/SPEC.md](./docs/SPEC.md)。
 
+### macOS：第一次打开与「无法验证」
+
+macOS 版是 ad-hoc 签名、没有 Apple 公证，所以：
+
+1. **第一次打开 GTeam** 时，系统会拦一次。请把 `gteam.app` 拖进「应用程序」，再到「系统设置 → 隐私与安全性」里点「仍要打开」，只需要允许这一次。
+2. 之后 GTeam 每次启动都会检查**自己的** `gteam.app`（只处理这一个 App，不碰其他路径），发现 `com.apple.quarantine` 隔离标记就自动移除，相当于 `xattr -dr com.apple.quarantine /Applications/gteam.app`，并在 `~/Library/Logs/com.gteam.desktop/gteam.log` 记一行结果。移除后，Codex / Cursor / Claude Code 拉起 `gteam.app/Contents/MacOS/gteam-mcp` 就不会再被 Gatekeeper 拦住。
+3. 如果自动移除失败（App 不在「应用程序」里、没有写权限、只读卷等），「设置 → IDE 连接」页会显示提示和命令（用你实际的安装路径）和「复制命令」按钮；一键配置之后如果检测到标记还在，也会警告。手动执行即可，然后重启 IDE：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/gteam.app
+```
+
+没有拖进「应用程序」、直接在 dmg 或「下载」里运行时，macOS 会把 App 放到临时的只读路径运行；此时「一键配置」会拒绝写入并提示先拖进「应用程序」，避免把一个退出后就失效的路径写进配置。
+
 **安全要点**
 
 - 不要把 JWT / AI 令牌写进 git、`mcp.json` 或安装包
