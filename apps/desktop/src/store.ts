@@ -16,6 +16,7 @@ import { projectSourceChanged } from './lib/projectSource';
 import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequirement, notificationSystemTitle } from './lib/normalize';
 import { showTrayNotification } from './lib/trayNotifications';
 import { forgetToken } from './lib/session';
+import { isMemberAdminEvent } from './lib/memberAdmin';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
 
@@ -32,6 +33,8 @@ interface TeamData {
   lastContentEvent: WSEvent | null;
   /** 最近一次 AI 进度回填 / 待回填变化，供「待回填」标记刷新 */
   lastProgressEvent: WSEvent | null;
+  /** 最近一次成员管理员身份变更（team:updated 且 reason=member-admin），供「成员」页刷新成员列表 */
+  lastMembersEvent: WSEvent | null;
   ws: WebSocket | null;
   projectsLoaded: boolean;
   projectsError: string | null;
@@ -95,6 +98,7 @@ const createDefaultTeamData = (): TeamData => ({
   notifications: [],
   lastContentEvent: null,
   lastProgressEvent: null,
+  lastMembersEvent: null,
   ws: null,
   projectsLoaded: false,
   projectsError: null,
@@ -380,6 +384,9 @@ export const useStore = create<AppState>()(
             if (data.type === 'auth_success') {
               console.log(`WebSocket 认证成功: ${connection.teamName}`);
               get().setRealtimeError(connectionId, null);
+              // 断线期间可能有人改了我的管理员身份：连上后以服务端为准刷新一次
+              const fresh = get().connections.find((item) => item.id === connectionId);
+              if (fresh?.token) void import('./lib/teamData').then(({ refreshTeamInfo }) => refreshTeamInfo(fresh));
               return;
             }
 
@@ -403,6 +410,19 @@ export const useStore = create<AppState>()(
               const current = get().connections.find((item) => item.id === connectionId);
               if (name && current && current.teamName !== name) {
                 get().updateConnection(connectionId, { teamName: name });
+              }
+              // 成员管理员身份变了：重新拉 team-info，拿到「我自己」的 isAdmin，管理员界面随之出现/消失，不用重新登录
+              if (current && isMemberAdminEvent(wsEvent.payload)) {
+                void import('./lib/teamData').then(({ refreshTeamInfo }) => refreshTeamInfo(current));
+                set((state) => ({
+                  teamData: {
+                    ...state.teamData,
+                    [connectionId]: {
+                      ...teamBucket(state, connectionId),
+                      lastMembersEvent: wsEvent
+                    }
+                  }
+                }));
               }
               return;
             }
