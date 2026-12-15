@@ -15,6 +15,7 @@ import {
   normalizeEntry,
   parentDir,
   readCodexGteam,
+  stripVerbatimPrefix,
   removeClaudeConfig,
   removeCodexConfig,
   removeJsonMcp,
@@ -41,12 +42,14 @@ import {
   parseWslListOutput,
   shouldAlsoConfigureWsl,
   summarizeWslConfigureResults,
+  combineNativeAndWsl,
   wslMcpEntry,
   wslReachableServerUrl,
   type WslDistro,
   rewriteTeamsForWsl,
   windowsPathToWsl,
 } from './wslMcp';
+import { appendQuarantineWarning, type QuarantineStatus } from './quarantineCore';
 import { defaultMcpCredentialsPath } from './mcpCredentials';
 import { loadMcpAgentChoices } from './mcpAgentChoice';
 import { storeTeamToken } from './keyring';
@@ -75,7 +78,7 @@ export async function resolveMcpLaunch(): Promise<McpLaunch> {
       // Installed builds resolve gteam-mcp(.exe) beside the app, not the
       // target-triple filename used before packaging.
       const command = await invoke<string>('mcp_server_path');
-      if (command) return { command, args: [] };
+      if (command) return { command: stripVerbatimPrefix(command), args: [] };
     } catch (error) {
       if (!import.meta.env.DEV) {
         const message = error instanceof Error ? error.message : String(error);
@@ -150,7 +153,7 @@ async function resolveCredHelper(): Promise<string | undefined> {
   if (!inTauri()) return undefined;
   try {
     const command = await invoke<string>('cred_helper_path');
-    return command || undefined;
+    return command ? stripVerbatimPrefix(command) : undefined;
   } catch {
     return undefined;
   }
@@ -273,11 +276,57 @@ export async function configureAllWslCursors(
   return { ...summarizeWslConfigureResults(results), results };
 }
 
+export interface ConfigureResult {
+  success: boolean;
+  message: string;
+  /** macOS：写完配置后检测到的隔离标记状态（只读检测）。其他平台为空。 */
+  quarantine?: QuarantineStatus;
+}
+
+/** 只读检测，永远不会移除标记。失败（不在 Tauri 里、命令不可用）返回 null。 */
+export async function fetchQuarantineStatus(): Promise<QuarantineStatus | null> {
+  if (!inTauri()) return null;
+  try {
+    return await invoke<QuarantineStatus>('quarantine_status');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 本机配置已经写成功之后的收尾：
+ * - Windows：顺带写 WSL，但 WSL 的失败只做提示，不能把本机的成功显示成失败；
+ * - macOS：检测 gteam-mcp / gteam.app 是否仍带 com.apple.quarantine，有就警告并给出命令（不自动移除）。
+ */
+async function finishConfigure(
+  os: DesktopOs,
+  nativeMessage: string,
+  connections: TeamConnection[],
+  activeConnectionId: string | null,
+): Promise<ConfigureResult> {
+  let result = { success: true, message: nativeMessage };
+  if (shouldAlsoConfigureWsl(os)) {
+    try {
+      const wsl = await configureAllWslCursors(connections, activeConnectionId);
+      result = combineNativeAndWsl(nativeMessage, wsl);
+    } catch (error) {
+      result = combineNativeAndWsl(nativeMessage, { error });
+    }
+  }
+  if (os === 'macos') {
+    const quarantine = await fetchQuarantineStatus();
+    if (quarantine) {
+      return { ...result, message: appendQuarantineWarning(result.message, quarantine), quarantine };
+    }
+  }
+  return result;
+}
+
 export async function configureIde(
   id: IdeId,
   connections: TeamConnection[],
   activeConnectionId: string | null,
-): Promise<{ success: boolean; message: string }> {
+): Promise<ConfigureResult> {
   if (connections.length === 0) {
     return { success: false, message: '请先添加团队，再配置 IDE' };
   }
@@ -310,13 +359,7 @@ export async function configureIde(
         await writeConfig(file.path, removeJsonMcp(file.text));
       }
       await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
-      let message = `已写入 ${destination}`;
-      if (shouldAlsoConfigureWsl(os)) {
-        const wsl = await configureAllWslCursors(connections, activeConnectionId);
-        message = `${message}；${wsl.message}`;
-        return { success: wsl.success, message };
-      }
-      return { success: true, message };
+      return finishConfigure(os, `已写入 ${destination}`, connections, activeConnectionId);
     }
 
     const filePath = target.paths[0];
@@ -329,13 +372,7 @@ export async function configureIde(
           : upsertJsonMcp(current, entry);
     await writeConfig(filePath, next);
     await deleteLegacyCredentialsFile(home, os).catch(() => undefined);
-    let message = `已写入 ${filePath}`;
-    if (shouldAlsoConfigureWsl(os)) {
-      const wsl = await configureAllWslCursors(connections, activeConnectionId);
-      message = `${message}；${wsl.message}`;
-      return { success: wsl.success, message };
-    }
-    return { success: true, message };
+    return finishConfigure(os, `已写入 ${filePath}`, connections, activeConnectionId);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { success: false, message: `写入失败: ${message}` };

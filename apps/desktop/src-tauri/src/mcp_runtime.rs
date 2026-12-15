@@ -11,7 +11,15 @@ pub fn mcp_server_path(app: tauri::AppHandle) -> Result<String, String> {
         crate::mcp_sidecar_path::SIDECAR_STEM,
         crate::mcp_sidecar_path::missing_message,
     )
-    .map(|path| path.to_string_lossy().to_string())
+    .and_then(config_path_for_ide)
+}
+
+/// 写进 IDE 配置的路径：去掉 Windows verbatim 前缀；macOS 上被 App Translocation 的路径直接拒绝。
+fn config_path_for_ide(path: PathBuf) -> Result<String, String> {
+    if crate::mcp_sidecar_path::is_app_translocated(&path) {
+        return Err(crate::mcp_sidecar_path::TRANSLOCATED_MESSAGE.to_string());
+    }
+    Ok(crate::mcp_sidecar_path::config_command_path(&path))
 }
 
 /// Absolute path of the gteam-cred helper that reads the OS credential store.
@@ -22,7 +30,7 @@ pub fn cred_helper_path(app: tauri::AppHandle) -> Result<String, String> {
         crate::mcp_sidecar_path::CRED_HELPER_STEM,
         crate::mcp_sidecar_path::cred_helper_missing_message,
     )
-    .map(|path| path.to_string_lossy().to_string())
+    .and_then(config_path_for_ide)
 }
 
 /// Existence check that is not limited to the webview filesystem scope.

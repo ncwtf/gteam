@@ -126,9 +126,86 @@ pub fn cred_helper_missing_message(target_triple: &str, windows: bool) -> String
     format!("未找到随应用安装的凭据助手（{}）", names[0])
 }
 
+
+/// Windows 的 `Path::canonicalize` 返回 verbatim 路径（以 \\?\ 开头），
+/// Tauri 的 `current_exe()` 用的就是它（tauri-utils 2.10.2 的 StartingBinary 直接 canonicalize，没有 dunce 化）。
+/// 写进 IDE 的 mcp.json / config.toml 的命令不能带这个前缀：Node 的 spawn / cross-spawn / which
+/// 等 MCP 客户端按普通盘符路径处理命令，verbatim 前缀可能让它们找不到或无法启动程序。
+/// 非 Windows 路径原样返回。
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if drive {
+            return rest.to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// 写进 IDE 配置的命令路径：去掉 Windows verbatim 前缀。
+pub fn config_command_path(path: &Path) -> String {
+    strip_verbatim_prefix(&path.to_string_lossy())
+}
+
+/// macOS 的 App Translocation：从下载目录或 dmg 里直接打开、没有拖进「应用程序」的 App，
+/// 会被系统放进随机的只读路径（`/private/var/folders/.../AppTranslocation/<uuid>/d/gteam.app`），
+/// 退出后路径就没了。写进 IDE 配置的话 MCP 之后一定启动失败。
+pub fn is_app_translocated(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+pub const TRANSLOCATED_MESSAGE: &str =
+    "gteam 正在被 macOS 临时隔离运行（路径含 AppTranslocation）。请先把 gteam.app 拖进「应用程序」，重新打开后再配置 MCP";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_stripped_for_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Program Files\gteam\gteam-mcp.exe"),
+            r"C:\Program Files\gteam\gteam-mcp.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\nas\share\gteam\gteam-mcp.exe"),
+            r"\\nas\share\gteam\gteam-mcp.exe"
+        );
+    }
+
+    #[test]
+    fn non_verbatim_and_unix_paths_are_untouched() {
+        for path in [
+            r"C:\Program Files\gteam\gteam-mcp.exe",
+            "/Applications/gteam.app/Contents/MacOS/gteam-mcp",
+            "/usr/bin/gteam-mcp",
+            r"\\?\Volume{1234}\x.exe", // 不是盘符也不是 UNC，保持原样
+        ] {
+            assert_eq!(strip_verbatim_prefix(path), path);
+        }
+    }
+
+    #[test]
+    fn config_command_path_uses_the_stripped_form() {
+        let p = PathBuf::from(r"\\?\D:\Apps\gteam\gteam-cred.exe");
+        assert_eq!(config_command_path(&p), r"D:\Apps\gteam\gteam-cred.exe");
+    }
+
+    #[test]
+    fn translocated_paths_are_detected() {
+        assert!(is_app_translocated(Path::new(
+            "/private/var/folders/ab/xyz/T/AppTranslocation/6F1B/d/gteam.app/Contents/MacOS/gteam-mcp"
+        )));
+        assert!(!is_app_translocated(Path::new(
+            "/Applications/gteam.app/Contents/MacOS/gteam-mcp"
+        )));
+        assert!(!is_app_translocated(Path::new("/Users/me/AppTranslocationNotes/gteam.app")));
+    }
 
     #[test]
     fn windows_install_prefers_the_unsuffixed_exe_beside_the_app() {

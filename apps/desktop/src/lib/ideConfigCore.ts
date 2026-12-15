@@ -47,6 +47,19 @@ const CODEBUDDY_RELATIVE = [
   ['.codebuddy.json'],
 ] as const;
 
+/**
+ * Windows 的 canonicalize 会给路径加 verbatim 前缀（\\?\C:\...）。写进 IDE 配置的 command / GTEAM_CRED_HELPER
+ * 必须是普通盘符路径。Rust 侧已处理，这里再兜一层（旧版本命令或测试注入的路径）。非 Windows 路径原样返回。
+ */
+export function stripVerbatimPrefix(value: string): string {
+  const unc = /^\\\\\?\\UNC\\/i;
+  if (unc.test(value)) return `\\\\${value.replace(unc, '')}`;
+  const drive = /^\\\\\?\\([A-Za-z]:[\\/])/;
+  const match = drive.exec(value);
+  if (match) return value.slice(4);
+  return value;
+}
+
 export function joinHome(home: string, os: DesktopOs, ...parts: string[]): string {
   const sep = os === 'windows' ? '\\' : '/';
   return [home.replace(/[\\/]+$/, ''), ...parts].join(sep);
@@ -239,6 +252,8 @@ export function entryStatus(
 ): IdeConfigStatus {
   if (!entry) return 'unconfigured';
   const paths = commandPaths(entry);
+  // 0.3.0 / 0.3.1 在 Windows 上写进了带 verbatim 前缀（\\?\C:\...）的命令，需要重新写入
+  if (paths.some((filePath) => stripVerbatimPrefix(filePath) !== filePath)) return 'needs_repair';
   if (paths.some((filePath) => !pathExists(filePath))) return 'needs_repair';
   if (!teamsMatch(entry, expected)) return 'needs_repair';
   return 'configured';

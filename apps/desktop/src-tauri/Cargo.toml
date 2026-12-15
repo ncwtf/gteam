@@ -31,5 +31,11 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 tauri-plugin-window-state = "2"
 tauri-plugin-global-shortcut = "2"
 
+[dev-dependencies]
+glob = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+xattr = "1"
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]

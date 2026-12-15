@@ -15,7 +15,9 @@ import {
   type IdeId,
   type IdeInspection,
   type WslCursorInspection,
+  fetchQuarantineStatus,
 } from '../lib/ideConfig';
+import { quarantineHint, FIRST_LAUNCH_NOTE, type QuarantineStatus } from '../lib/quarantineCore';
 import { summarizeWslTag } from '../lib/wslMcp';
 import { platform } from '@tauri-apps/plugin-os';
 import {
@@ -88,6 +90,9 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
   const [wslChecking, setWslChecking] = useState(false);
   const [wslInspectError, setWslInspectError] = useState('');
   const [showWsl, setShowWsl] = useState(false);
+  const [isMac, setIsMac] = useState(false);
+  const [quarantine, setQuarantine] = useState<QuarantineStatus | null>(null);
+  const [quarantineCopied, setQuarantineCopied] = useState(false);
   const ideMessageTimer = useRef<number | null>(null);
   const [mcpAgentChoices, setMcpAgentChoices] = useState<Record<string, McpAgentChoice>>({});
   const [mcpAgentsByConnection, setMcpAgentsByConnection] = useState<Record<string, TeamMemberInfo[]>>({});
@@ -147,7 +152,12 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
         if (!cancelled) {
           const windows = os === 'windows';
           setShowWsl(windows);
+          setIsMac(os === 'macos');
           if (windows) setWslChecking(true);
+        }
+        if (os === 'macos') {
+          const status = await fetchQuarantineStatus();
+          if (!cancelled) setQuarantine(status);
         }
       } catch {
         if (!cancelled) setShowWsl(false);
@@ -235,7 +245,9 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
     setIdeMessage('');
     try {
       const result = await configureIde(id, connections, activeConnectionId);
-      showIdeResult(result.success, result.message);
+      if (result.quarantine) setQuarantine(result.quarantine);
+      // 有警告时不要 20 秒后自动消失，用户需要时间复制命令
+      showIdeResult(result.success, result.message, result.quarantine && (result.quarantine.appQuarantined || result.quarantine.mcpQuarantined) ? { lingerSuccessMs: 120_000 } : undefined);
       await refreshIdes();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -627,6 +639,44 @@ function SettingsView({ onSyncStateChange }: { onSyncStateChange?: (state: Local
               {ideMessage}
             </div>
           )}
+
+          {isMac && (() => {
+            const hint = quarantineHint(quarantine, 'macos');
+            if (!hint.show) return null;
+            return (
+              <div
+                className="card"
+                style={{
+                  marginBottom: '16px',
+                  backgroundColor: hint.urgent ? '#fff4e5' : undefined,
+                  borderColor: hint.urgent ? '#e08600' : undefined,
+                }}
+              >
+                <div className="card-title" style={{ fontSize: '14px' }}>{hint.title}</div>
+                <div className="card-content" style={{ lineHeight: 1.6 }}>
+                  <div>{hint.body}</div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '8px', flexWrap: 'wrap' }}>
+                    <code style={{ backgroundColor: 'white', padding: '4px 8px', borderRadius: '4px', wordBreak: 'break-all' }}>{hint.command}</code>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(hint.command);
+                          setQuarantineCopied(true);
+                          window.setTimeout(() => setQuarantineCopied(false), 3000);
+                        } catch {
+                          setQuarantineCopied(false);
+                        }
+                      }}
+                    >
+                      {quarantineCopied ? '已复制' : '复制命令'}
+                    </button>
+                  </div>
+                  <div style={{ marginTop: '8px', color: 'var(--text-secondary)', fontSize: '12px' }}>{FIRST_LAUNCH_NOTE}</div>
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="card">
             <div className="card-title" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>

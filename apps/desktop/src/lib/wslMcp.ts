@@ -220,3 +220,21 @@ export function summarizeWslTag(
   if (configured.length === 0) return { label: 'WSL 未同步', kind: 'off' };
   return { label: 'WSL 未全部同步', kind: 'fail' };
 }
+
+/**
+ * Windows 上「一键配置」先写本机 IDE 配置，再顺带写 WSL。
+ * - WSL 根本用不了（没装 WSL、wsl.exe 超时或报错、没有发行版）：整次调用会抛错。本机已经写成功，
+ *   这时整体算成功，只在提示里说明 WSL 没配置；以前这种情况会把成功的本机写入显示成「写入失败」。
+ * - WSL 可用但写入失败：保持原有约定，整体记为失败（用户需要知道 WSL 里没配好），
+ *   提示以「已写入 <本机路径>」开头，说明本机那份是好的。
+ */
+export function combineNativeAndWsl(
+  nativeMessage: string,
+  wsl: { success: boolean; message: string } | { error: unknown },
+): { success: boolean; message: string } {
+  if ('error' in wsl) {
+    const detail = wsl.error instanceof Error ? wsl.error.message : String(wsl.error);
+    return { success: true, message: `${nativeMessage}；WSL 未配置（${detail || '无法访问 WSL'}），不影响 Windows 上的 IDE` };
+  }
+  return { success: wsl.success, message: `${nativeMessage}；${wsl.message}` };
+}

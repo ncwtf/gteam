@@ -10,6 +10,9 @@ mod mcp_sidecar_stop;
 mod wsl_mcp;
 mod local_fs_scope;
 mod process_win;
+mod quarantine;
+#[cfg(test)]
+mod capability_scope_tests;
 mod window_guard;
 
 use tauri::Emitter;
@@ -52,6 +55,7 @@ fn main() {
         )
         .manage(git_watcher::GitWatcher::new())
         .manage(window_guard::HiddenMainSnapshot::default())
+        .manage(quarantine::StartupState::default())
         .invoke_handler(tauri::generate_handler![
             git_watcher::list_git_monitors,
             git_watcher::inspect_git_source,
@@ -79,6 +83,7 @@ fn main() {
             wsl_mcp::write_restricted_file,
             local_fs_scope::allow_user_fs_path,
             local_fs_scope::open_user_fs_path,
+            quarantine::quarantine_status,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -95,6 +100,12 @@ fn main() {
             // window-state 插件已在窗口创建时还原了上次的位置尺寸；最小化/细条/屏外则兜底成默认尺寸居中
             window_guard::restore_main_window(app.handle(), MAIN_STATE_FLAGS);
             git_watcher::restore(app.handle())?;
+            // macOS：移除自己 .app 的 Gatekeeper 隔离标记（只处理自己的 bundle），其他平台无操作。
+            // 放到后台线程：遍历 bundle 文件不拖慢窗口显示。
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || quarantine::run_startup_cleanup(&handle));
+            }
             #[cfg(desktop)]
             setup_tray(app)?;
 

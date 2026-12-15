@@ -58,7 +58,9 @@ test('WSL 调用继续带 CREATE_NO_WINDOW', () => {
 
 test('Windows 写入 IDE 时若 WSL 失败则整体记为失败', () => {
   const src = readFileSync(path.join(here, '../src/lib/ideConfig.ts'), 'utf8');
-  assert.match(src, /return \{ success: wsl\.success, message \}/);
+  assert.match(src, /combineNativeAndWsl\(nativeMessage, wsl\)/);
+  const wslSrc = readFileSync(path.join(here, '../src/lib/wslMcp.ts'), 'utf8');
+  assert.match(wslSrc, /return \{ success: wsl\.success, message:/);
   assert.match(src, /inspect_wsl_cursor_mcp/);
   assert.match(src, /发行版未运行，未检查配置/);
   assert.match(src, /assertMcpJsonHasNoToken/);
