@@ -15,6 +15,7 @@ import { WORK_ROLES } from '../lib/memberRole';
 import { getApiErrorMessage } from '../lib/apiError';
 import ErrorBanner from './ErrorBanner';
 import { refreshTeamInfo, renameTeam } from '../lib/teamData';
+import { adminToggleFor, fetchTeamMembers, setMemberAdmin } from '../lib/memberAdmin';
 
 function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const teamData = useStore((state) => state.teamData);
@@ -31,6 +32,9 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const [teamNameDraft, setTeamNameDraft] = useState(connection.teamName || '');
   const [teamNameNotice, setTeamNameNotice] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [adminBusy, setAdminBusy] = useState('');
+  const [adminNotice, setAdminNotice] = useState('');
+  const membersEvent = useStore((state) => state.teamData[connection.id]?.lastMembersEvent);
 
   useEffect(() => {
     setTeamNameDraft(connection.teamName || '');
@@ -61,7 +65,7 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   }, [projects, projectId]);
 
   const load = async () => {
-    if (!connection.token || !projectId) {
+    if (!connection.token) {
       setMembers([]);
       return;
     }
@@ -69,10 +73,16 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
     setError('');
     setGap('');
     try {
-      const [memberList, agentResult] = await Promise.all([
-        fetchProjectMembers(connection, projectId),
-        fetchConnectedAgents(connection)
-      ]);
+      // 优先按团队取成员：团队还没有项目组（或项目组都删了）时也能看到成员、设置管理员
+      let memberList = await fetchTeamMembers(connection);
+      if (memberList === null) {
+        if (!projectId) {
+          setMembers([]);
+          return;
+        }
+        memberList = await fetchProjectMembers(connection, projectId);
+      }
+      const agentResult = await fetchConnectedAgents(connection);
       setMembers(mergeMembersWithAgents(memberList, agentResult.agents));
       if (agentResult.unavailableReason) setGap(agentResult.unavailableReason);
     } catch (err) {
@@ -84,7 +94,30 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
 
   useEffect(() => {
     void load();
-  }, [connection.id, connection.token, connection.teamId, projectId]);
+  }, [connection.id, connection.token, connection.teamId, projectId, membersEvent]);
+
+  const toggleAdmin = async (member: TeamMemberInfo) => {
+    const toggle = adminToggleFor(connection, member);
+    if (!toggle.show) return;
+    setAdminBusy(member.userId);
+    setAdminNotice('');
+    setError('');
+    try {
+      await setMemberAdmin(connection, member.userId, toggle.nextIsAdmin);
+      setAdminNotice(
+        toggle.nextIsAdmin
+          ? `已把「${member.name}」设为管理员，对方的客户端会自动刷新。`
+          : `已取消「${member.name}」的管理员身份，对方的客户端会自动刷新。`
+      );
+      await load();
+      // 改的是自己（自己取消管理员）时，本机的管理员界面也要立刻更新
+      await refreshTeamInfo(connection);
+    } catch (err) {
+      setError(getApiErrorMessage(err, '修改管理员身份失败'));
+    } finally {
+      setAdminBusy('');
+    }
+  };
 
   const agents = useMemo(() => members.filter((item) => item.isAgent), [members]);
   const humans = useMemo(() => members.filter((item) => !item.isAgent), [members]);
@@ -198,6 +231,9 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
         </form>
       )}
 
+      {adminNotice && (
+        <div className="card-content" role="status" style={{ marginBottom: 12 }}>{adminNotice}</div>
+      )}
       <ErrorBanner message={error} />
       {gap && (
         <div className="card" style={{ marginBottom: 16, background: 'var(--bg-secondary)', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
@@ -214,19 +250,38 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
             {humans.length === 0 ? (
               <div className="card-content">这个项目组还没有人员成员。</div>
             ) : (
-              humans.map((member) => (
-                <div key={member.userId} className="sync-path-row">
-                  <div>
-                    <div className="sync-path-name">{member.name}{member.isAdmin ? ' · 管理员' : ''}</div>
-                    <div className="sync-path-value">
-                      角色：{member.role || '未设置'} · {mentionToken(member)} · {member.kind || 'human'}
+              humans.map((member) => {
+                const toggle = adminToggleFor(connection, member);
+                return (
+                  <div key={member.userId} className="sync-path-row">
+                    <div>
+                      <div className="sync-path-name">
+                        {member.name}{member.isAdmin ? ' · 管理员' : ''}
+                        {member.userId === connection.userId ? ' · 我' : ''}
+                      </div>
+                      <div className="sync-path-value">
+                        角色：{member.role || '未设置'} · {mentionToken(member)} · {member.kind || 'human'}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {toggle.show && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          data-testid={`admin-toggle-${member.userId}`}
+                          disabled={adminBusy === member.userId}
+                          onClick={() => void toggleAdmin(member)}
+                        >
+                          {adminBusy === member.userId ? '处理中...' : toggle.label}
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copyMention(member)}>
+                        {copied === member.userId ? '已复制' : '复制 @'}
+                      </button>
                     </div>
                   </div>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copyMention(member)}>
-                    {copied === member.userId ? '已复制' : '复制 @'}
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 

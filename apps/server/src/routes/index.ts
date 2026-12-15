@@ -14,6 +14,7 @@ import { agentsRouter, mcpSessionsRouter, teamAgentsRouter } from './agents';
 import taskListRoutes from './taskLists';
 import shareRoutes from './shares';
 import workRolesRoutes from './workRoles';
+import teamMembersRoutes from './teamMembers';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
@@ -33,6 +34,7 @@ export function setupRoutes(app: Express) {
   app.use('/api/mcp/sessions', mcpSessionsRouter);
   app.use('/api/teams', teamAgentsRouter);
   app.use('/api/teams', workRolesRoutes);
+  app.use('/api/teams', teamMembersRoutes);
   app.use('/api/task-lists', taskListRoutes);
   app.use('/api/shares', shareRoutes);
 }
