@@ -423,6 +423,16 @@ fn parse_home_files_output(stdout: &str, count: usize) -> Vec<Option<String>> {
     files
 }
 
+/// 把 Linux 版 gteam-mcp 装到 WSL 的 ~/.local/share/gteam/gteam-mcp。
+/// 先复制到同目录的临时文件，再 mv 替换。目标文件正在被 WSL 里的 IDE 运行时，
+/// 直接 cp 覆盖会报 "Text file busy"；mv 只替换目录项，正在运行的旧进程不受影响。
+fn wsl_install_binary_script(wsl_binary: &str) -> String {
+    format!(
+        "set -e; mkdir -p \"$HOME/.local/share/gteam\"; tmp=\"$HOME/.local/share/gteam/.gteam-mcp.tmp.$$\"; trap 'rm -f \"$tmp\"' EXIT; cp {bin} \"$tmp\"; chmod +x \"$tmp\"; mv -f \"$tmp\" \"$HOME/.local/share/gteam/gteam-mcp\"; trap - EXIT; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
+        bin = sh_single(wsl_binary),
+    )
+}
+
 #[tauri::command]
 pub fn install_wsl_cursor_mcp(
     app: tauri::AppHandle,
@@ -457,10 +467,7 @@ pub fn install_wsl_cursor_mcp(
     let wsl_binary = windows_path_to_wsl(&binary.to_string_lossy());
     assert_wsl_reachable_path(&wsl_binary, &binary.to_string_lossy())?;
     let mut temps = Vec::new();
-    let mut script = format!(
-        "set -e; mkdir -p \"$HOME/.local/share/gteam\"; cp {bin} \"$HOME/.local/share/gteam/gteam-mcp\"; chmod +x \"$HOME/.local/share/gteam/gteam-mcp\"; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
-        bin = sh_single(&wsl_binary),
-    );
+    let mut script = wsl_install_binary_script(&wsl_binary);
     let pid = std::process::id();
     for (index, file) in files.iter().enumerate() {
         assert_safe_home_relative(&file.relative_path)?;
@@ -581,5 +588,49 @@ mod tests {
         let files = parse_home_files_output(out, 2);
         assert_eq!(files[0].as_deref(), Some("{\"ok\":true}"));
         assert_eq!(files[1], None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_running_wsl_mcp_without_text_file_busy() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let root = std::env::temp_dir().join(format!("gteam-wsl-busy-{}", std::process::id()));
+        let home = root.join("home");
+        let dest_dir = home.join(".local/share/gteam");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let src = root.join("gteam-mcp-linux");
+        fs::copy("/bin/sleep", &src).unwrap();
+        let dest = dest_dir.join("gteam-mcp");
+        fs::copy("/bin/sleep", &dest).unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut running = Command::new(&dest).arg("40").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let direct = Command::new("cp").arg(&src).arg(&dest).output().unwrap();
+        assert!(!direct.status.success(), "直接覆盖正在运行的程序应当失败");
+        assert!(String::from_utf8_lossy(&direct.stderr).contains("Text file busy"));
+
+        let script = wsl_install_binary_script(&src.to_string_lossy());
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("HOME", &home)
+            .stdout(Stdio::null())
+            .output()
+            .unwrap();
+        let still_running = running.try_wait().unwrap().is_none();
+        let leftovers: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".gteam-mcp.tmp."))
+            .collect();
+        let _ = running.kill();
+        let _ = running.wait();
+        let _ = fs::remove_dir_all(&root);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(still_running, "替换后旧进程应继续运行");
+        assert!(leftovers.is_empty(), "不应留下临时文件: {:?}", leftovers);
     }
 }
