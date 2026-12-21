@@ -9,6 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+mod redact;
+mod source;
+
+pub(crate) use redact::redact;
+use redact::{is_auth_failure, url_uses_ssh, with_auth};
+#[cfg(test)]
+use redact::base64_encode;
+pub(crate) use source::{classify_source, duplicate_key};
+#[cfg(test)]
+use source::canonical_key;
+
 const MONITORS_FILE: &str = "git-monitors.json";
 const SECRETS_FILE: &str = "git-monitor-secrets.json";
 
@@ -163,40 +174,6 @@ struct SecretFile {
     tokens: HashMap<String, String>,
 }
 
-pub fn classify_source(input: &str) -> Result<ClassifiedSource, String> {
-    let trimmed = trim_wrapping(input);
-    if trimmed.is_empty() {
-        return Err("请填写仓库路径或远程仓库地址".into());
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("仓库路径或地址包含无法识别的字符".into());
-    }
-
-    let lower = trimmed.to_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        return classify_http(&trimmed);
-    }
-    if lower.starts_with("ssh://") || lower.starts_with("git://") {
-        return classify_ssh_url(&trimmed);
-    }
-    if lower.starts_with("file://") {
-        let path = file_url_to_path(&trimmed)?;
-        return Ok(ClassifiedSource {
-            kind: SourceKind::Local,
-            normalized: path,
-            embedded_token: None,
-        });
-    }
-    if looks_like_scp(&trimmed) {
-        return classify_scp(&trimmed);
-    }
-    Ok(ClassifiedSource {
-        kind: SourceKind::Local,
-        normalized: trimmed,
-        embedded_token: None,
-    })
-}
-
 /// 在真正创建文件系统监听之前决定策略。远程地址和 WSL 路径都不会走 notify。
 pub fn plan_watch(input: &str) -> Result<WatchStrategy, String> {
     let classified = classify_source(input)?;
@@ -230,17 +207,6 @@ pub fn poll_interval(kind: SourceKind, local_path: &str, notify_active: bool) ->
     } else {
         Duration::from_secs(5)
     }
-}
-
-pub fn canonical_key(source: &ClassifiedSource) -> String {
-    match source.kind {
-        SourceKind::Local => canonical_local(&source.normalized),
-        SourceKind::RemoteHttps | SourceKind::RemoteSsh => strip_dot_git(&source.normalized),
-    }
-}
-
-pub fn duplicate_key(connection_id: &str, source: &ClassifiedSource) -> String {
-    format!("{}\n{}", connection_id.trim(), canonical_key(source))
 }
 
 pub fn normalize_requirement_id(raw: Option<String>) -> Option<String> {
@@ -351,20 +317,6 @@ pub fn ownership_note(path: &str) -> String {
     format!(
         "Git 认为该目录所有者不可信（dubious ownership / safe.directory）。本应用会继续读取提交。若终端中的 Git 仍然失败，请执行：git config --global --add safe.directory \"{shown}\""
     )
-}
-
-pub fn redact(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    let mut secrets: Vec<&str> = secrets
-        .iter()
-        .map(String::as_str)
-        .filter(|s| s.len() >= 6)
-        .collect();
-    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in secrets {
-        out = out.replace(secret, "******");
-    }
-    redact_url_userinfo(&out)
 }
 
 pub fn clone_spec(
@@ -534,247 +486,6 @@ pub fn to_dto(monitor: &Monitor, has_access_token: bool) -> GitMonitorDto {
     }
 }
 
-fn classify_http(raw: &str) -> Result<ClassifiedSource, String> {
-    if raw.contains(char::is_whitespace) {
-        return Err("远程仓库地址不能包含空格".into());
-    }
-    let scheme_end = raw
-        .find("://")
-        .ok_or_else(|| "远程仓库地址无效".to_string())?;
-    let scheme = raw[..scheme_end].to_lowercase();
-    if scheme != "https" && scheme != "http" {
-        return Err("不支持该协议。请使用 https://、http://、ssh:// 或 git@ 开头的地址".into());
-    }
-    let rest = &raw[scheme_end + 3..];
-    if rest.is_empty() {
-        return Err("远程仓库地址不完整。请填写类似 https://github.com/owner/repo 的地址".into());
-    }
-    let (userinfo, hostpath) = split_userinfo(rest)?;
-    let (host, path) = split_host_and_path(hostpath)?;
-    let token = token_from_userinfo(userinfo);
-    let normalized = format!(
-        "{scheme}://{}{}",
-        host.to_lowercase(),
-        normalize_repo_path(path)
-    );
-    if authority_has_userinfo(&normalized) {
-        return Err("远程仓库地址无效".into());
-    }
-    Ok(ClassifiedSource {
-        kind: SourceKind::RemoteHttps,
-        normalized,
-        embedded_token: token,
-    })
-}
-
-fn classify_ssh_url(raw: &str) -> Result<ClassifiedSource, String> {
-    if raw.contains(char::is_whitespace) {
-        return Err("远程仓库地址不能包含空格".into());
-    }
-    let scheme_end = raw
-        .find("://")
-        .ok_or_else(|| "远程仓库地址无效".to_string())?;
-    let scheme = raw[..scheme_end].to_lowercase();
-    if scheme != "ssh" && scheme != "git" {
-        return Err("不支持该协议。请使用 https://、http://、ssh:// 或 git@ 开头的地址".into());
-    }
-    let rest = &raw[scheme_end + 3..];
-    let (userinfo, hostpath) = split_userinfo(rest)?;
-    let (host, path) = split_host_and_path(hostpath)?;
-    let user = userinfo
-        .split_once(':')
-        .map(|(user, _)| user)
-        .unwrap_or(userinfo);
-    let auth = if user.is_empty() {
-        String::new()
-    } else {
-        format!("{user}@")
-    };
-    let normalized = format!(
-        "{scheme}://{auth}{}{}",
-        host.to_lowercase(),
-        normalize_repo_path(path)
-    );
-    Ok(ClassifiedSource {
-        kind: SourceKind::RemoteSsh,
-        normalized,
-        embedded_token: None,
-    })
-}
-
-fn classify_scp(raw: &str) -> Result<ClassifiedSource, String> {
-    if raw.contains(char::is_whitespace) {
-        return Err("远程仓库地址不能包含空格".into());
-    }
-    let Some((user_host, path)) = raw.split_once(':') else {
-        return Err("远程仓库地址无效。SSH 地址请使用 git@host:owner/repo.git".into());
-    };
-    let Some((user, host)) = user_host.rsplit_once('@') else {
-        return Err(
-            "远程仓库地址无效。SSH 地址请使用 git@host:owner/repo.git 或 ssh:// 形式".into(),
-        );
-    };
-    if user.is_empty() || host.is_empty() || path.trim_matches('/').is_empty() {
-        return Err("远程仓库地址不完整。SSH 地址请使用 git@host:owner/repo.git".into());
-    }
-    Ok(ClassifiedSource {
-        kind: SourceKind::RemoteSsh,
-        normalized: format!("{user}@{}:{}", host.to_lowercase(), path.trim_matches('/')),
-        embedded_token: None,
-    })
-}
-
-fn looks_like_scp(value: &str) -> bool {
-    if value.contains("://") || value.contains('\\') {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return false;
-    }
-    let Some((user_host, path)) = value.split_once(':') else {
-        return false;
-    };
-    !user_host.is_empty() && !path.is_empty() && user_host.contains('@')
-}
-
-fn file_url_to_path(url: &str) -> Result<String, String> {
-    let Some((_, rest)) = url.split_once("://") else {
-        return Err("file:// 地址无效".into());
-    };
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    if rest.is_empty() || rest == "/" {
-        return Err("file:// 地址无效".into());
-    }
-    if rest.len() >= 3 && rest.as_bytes()[0] == b'/' && rest.as_bytes()[2] == b':' {
-        return Ok(rest[1..].to_string());
-    }
-    Ok(rest.to_string())
-}
-
-fn split_userinfo(rest: &str) -> Result<(&str, &str), String> {
-    let path_start = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..path_start];
-    if let Some(at) = authority.rfind('@') {
-        let host = &authority[at + 1..];
-        if host.is_empty() {
-            return Err("远程仓库地址无效".into());
-        }
-        Ok((&authority[..at], &rest[at + 1..]))
-    } else {
-        Ok(("", rest))
-    }
-}
-
-fn split_host_and_path(hostpath: &str) -> Result<(&str, &str), String> {
-    let Some(slash) = hostpath.find('/') else {
-        return Err(
-            "远程仓库地址不完整。需要包含主机名和仓库路径，例如 https://github.com/owner/repo"
-                .into(),
-        );
-    };
-    let host = &hostpath[..slash];
-    let path = &hostpath[slash..];
-    if host.is_empty() || path.trim_matches('/').is_empty() {
-        return Err(
-            "远程仓库地址不完整。需要包含主机名和仓库路径，例如 https://github.com/owner/repo"
-                .into(),
-        );
-    }
-    Ok((host, path))
-}
-
-fn normalize_repo_path(path: &str) -> String {
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let mut cleaned = path.trim_end_matches('/').to_string();
-    if !cleaned.starts_with('/') {
-        cleaned.insert(0, '/');
-    }
-    cleaned
-}
-
-fn token_from_userinfo(userinfo: &str) -> Option<String> {
-    if userinfo.is_empty() {
-        return None;
-    }
-    let decoded = percent_decode(userinfo);
-    let token = decoded
-        .split_once(':')
-        .map(|(_, password)| password.to_string())
-        .unwrap_or(decoded);
-    let token = token.trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
-}
-
-fn authority_has_userinfo(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    rest.split('/').next().unwrap_or(rest).contains('@')
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
-                16,
-            ) {
-                out.push(value);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn canonical_local(path: &str) -> String {
-    let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    if is_wsl_path(trimmed) {
-        return trimmed.replace('/', "\\").to_lowercase();
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return trimmed.replace('/', "\\").to_lowercase();
-    }
-    trimmed.to_string()
-}
-
-fn strip_dot_git(value: &str) -> String {
-    let trimmed = value.trim().trim_end_matches('/');
-    if trimmed.to_lowercase().ends_with(".git") {
-        trimmed[..trimmed.len() - 4].to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn trim_wrapping(input: &str) -> String {
-    let trimmed = input.trim();
-    let mut chars = trimmed.chars();
-    let first = chars.next();
-    let last = trimmed.chars().next_back();
-    if matches!(
-        (first, last),
-        (Some('"'), Some('"')) | (Some('\''), Some('\''))
-    ) && trimmed.len() >= 2
-    {
-        trimmed[1..trimmed.len() - 1].trim().to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn ensure_local_dir(path: &str) -> Result<(), String> {
     let path = path.trim();
     if path.is_empty() {
@@ -902,112 +613,6 @@ fn commit_info(commit: &git2::Commit, branch: String) -> CommitInfo {
         author: commit.author().name().unwrap_or("unknown").to_string(),
         timestamp: commit.time().seconds(),
     }
-}
-
-fn with_auth(args: Vec<String>, token: Option<&str>, ssh: bool) -> GitCommandSpec {
-    let mut env = Vec::new();
-    let mut redactions = Vec::new();
-    if ssh {
-        env.push(("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into()));
-    }
-    if let Some(token) = token
-        .map(str::trim)
-        .filter(|token| !token.is_empty() && !ssh)
-    {
-        let header = basic_header(token);
-        env.push(("GIT_CONFIG_COUNT".into(), "2".into()));
-        env.push(("GIT_CONFIG_KEY_0".into(), "http.extraheader".into()));
-        env.push(("GIT_CONFIG_VALUE_0".into(), header.clone()));
-        env.push(("GIT_CONFIG_KEY_1".into(), "credential.helper".into()));
-        env.push(("GIT_CONFIG_VALUE_1".into(), String::new()));
-        redactions.push(token.to_string());
-        redactions.push(base64_encode(token.as_bytes()));
-        redactions.push(base64_encode(format!("oauth2:{token}").as_bytes()));
-        redactions.push(header);
-    }
-    GitCommandSpec {
-        args,
-        env,
-        redactions,
-    }
-}
-
-fn url_uses_ssh(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    lower.starts_with("ssh://") || lower.starts_with("git@") || looks_like_scp(url)
-}
-
-fn basic_header(token: &str) -> String {
-    format!(
-        "Authorization: Basic {}",
-        base64_encode(format!("oauth2:{token}").as_bytes())
-    )
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= data.len() {
-        let chunk =
-            ((data[index] as u32) << 16) | ((data[index + 1] as u32) << 8) | data[index + 2] as u32;
-        out.push(TABLE[((chunk >> 18) & 63) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 63) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 63) as usize] as char);
-        out.push(TABLE[(chunk & 63) as usize] as char);
-        index += 3;
-    }
-    let rest = data.len() - index;
-    if rest == 1 {
-        let chunk = (data[index] as u32) << 16;
-        out.push(TABLE[((chunk >> 18) & 63) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 63) as usize] as char);
-        out.push('=');
-        out.push('=');
-    } else if rest == 2 {
-        let chunk = ((data[index] as u32) << 16) | ((data[index + 1] as u32) << 8);
-        out.push(TABLE[((chunk >> 18) & 63) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 63) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 63) as usize] as char);
-        out.push('=');
-    }
-    out
-}
-
-fn is_auth_failure(lower: &str) -> bool {
-    lower.contains("authentication failed")
-        || lower.contains("could not read username")
-        || lower.contains("permission denied")
-        || lower.contains("invalid username or token")
-        || lower.contains("terminal prompts disabled")
-        || lower.contains("authentication required")
-        || lower.contains("support for password authentication was removed")
-}
-
-fn redact_url_userinfo(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find("://") {
-        let after = index + 3;
-        result.push_str(&rest[..after]);
-        let tail = &rest[after..];
-        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-        let segment = &tail[..end];
-        if let Some(at) = segment.find('@') {
-            let before = &segment[..at];
-            if !before.is_empty() && !before.contains('/') {
-                result.push_str("******");
-                result.push_str(&segment[at..]);
-            } else {
-                result.push_str(segment);
-            }
-        } else {
-            result.push_str(segment);
-        }
-        rest = &tail[end..];
-    }
-    result.push_str(rest);
-    result
 }
 
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
