@@ -26,6 +26,8 @@ import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { canToggleRenderedPreview, sourceLanguage } from '../lib/syntaxHighlight';
 import { createApiClient, legacyTokenSnapshot, useStore } from '../store';
 import type { Document, TeamConnection } from '@gteam/shared';
+import { resolvePreviewWindowIssue } from '../lib/previewWindowState';
+import ErrorBoundary from './ErrorBoundary';
 import SimpleMarkdown from './SimpleMarkdown';
 import SourceCodeView from './SourceCodeView';
 import StoredFilePreview from './StoredFilePreview';
@@ -188,6 +190,17 @@ function PreviewWindowApp() {
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   const [tokenReady, setTokenReady] = useState(false);
   const [tokenMissing, setTokenMissing] = useState(false);
+  const [tokenRetrySeq, setTokenRetrySeq] = useState(0);
+
+  const closePreviewWindow = () => {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().close())
+        .catch(() => window.close());
+      return;
+    }
+    window.close();
+  };
 
   const applyPreview = (id: string, next: PreviewPayload) => {
     savePreviewPayload(id, next);
@@ -273,7 +286,7 @@ function PreviewWindowApp() {
     return () => {
       cancelled = true;
     };
-  }, [hydrated, payload?.connectionId, payload?.documentId, connections]);
+  }, [hydrated, payload?.connectionId, payload?.documentId, connections, tokenRetrySeq]);
 
   const siblings = (payload?.siblings || []) as PreviewSibling[];
   const currentId = previewId || '';
@@ -334,13 +347,47 @@ function PreviewWindowApp() {
     document.title = title;
   }, [title]);
 
-  if (!payload) {
-    return <div className="preview-window-page"><div className="preview-placeholder">预览已失效，请在主窗口重新打开。</div></div>;
-  }
-
-  const connection = payload.connectionId
+  const connection = payload?.connectionId
     ? connections.find((item) => item.id === payload.connectionId)
     : undefined;
+
+  const issue = resolvePreviewWindowIssue({
+    payload,
+    hydrated,
+    hasConnection: Boolean(connection),
+    hasToken: Boolean(connection?.token),
+    tokenMissing
+  });
+
+  if (issue) {
+    return (
+      <div className="preview-window-page">
+        <div className="preview-error-panel" role="alert">
+          <h3 className="preview-error-title">{issue.title}</h3>
+          <p className="preview-error-message">{issue.message}</p>
+          <div className="preview-error-actions">
+            {issue.canRetry && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setTokenMissing(false);
+                  setTokenRetrySeq((n) => n + 1);
+                }}
+              >
+                重试读取令牌
+              </button>
+            )}
+            <button type="button" className="btn btn-secondary" onClick={closePreviewWindow}>
+              关闭窗口
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!payload) return null;
 
   const nav = siblings.length > 1 ? (
     <div className="preview-nav">
@@ -360,13 +407,7 @@ function PreviewWindowApp() {
     if (!hydrated) {
       return <div className="preview-window-page"><div className="loading">正在恢复登录状态...</div></div>;
     }
-    if (!connection) {
-      return <div className="preview-window-page"><div className="preview-placeholder">找不到对应的团队连接，请重新登录后再打开预览。</div></div>;
-    }
-    if (tokenMissing && !connection.token) {
-      return <div className="preview-window-page"><div className="preview-placeholder">新窗口未能读取登录令牌，请在主窗口确认已登录后重试。</div></div>;
-    }
-    if (!connection.token || !tokenReady) {
+    if (!connection || !connection.token || !tokenReady) {
       return <div className="preview-window-page"><div className="loading">正在读取登录令牌...</div></div>;
     }
     const storedHash = pendingDocHash?.id === currentId ? pendingDocHash.hash : null;
@@ -376,7 +417,8 @@ function PreviewWindowApp() {
           <h3 className="preview-title">{payload.title}</h3>
           {nav}
         </div>
-        <StoredFilePreview
+        <ErrorBoundary title="文档预览渲染异常" resetKey={payload.documentId} compact>
+          <StoredFilePreview
           document={{
             id: payload.documentId,
             title: payload.title,
@@ -396,6 +438,7 @@ function PreviewWindowApp() {
             resolveDocLink(target);
           }}
         />
+        </ErrorBoundary>
       </div>
     );
   }
@@ -406,15 +449,17 @@ function PreviewWindowApp() {
         <h3 className="preview-title">{payload.title}</h3>
         {nav}
       </div>
-      <TextPreview
-        key={currentId}
+      <ErrorBoundary title="文档预览渲染异常" resetKey={currentId} compact>
+        <TextPreview
+          key={currentId}
         payload={payload}
         siblings={siblings}
         initialHash={pendingDocHash?.id === currentId ? pendingDocHash.hash : null}
         onInitialHashApplied={() => setPendingDocHash((current) => (current?.id === currentId ? null : current))}
         onOpenSibling={goTo}
         onResolveDocLink={resolveDocLink}
-      />
+        />
+      </ErrorBoundary>
     </div>
   );
 }

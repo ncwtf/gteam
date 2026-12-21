@@ -1,15 +1,5 @@
 export const TEST_FEEDBACK_LABEL = '测试反馈';
 
-/** @deprecated 状态已改为按待办行；保留常量供旧 UI/测试对照。 */
-export const TEST_FEEDBACK_STATUSES = [
-  { value: 'pending', label: '待处理' },
-  { value: 'fixed', label: '已修复' },
-  { value: 'retest_passed', label: '复测通过' },
-  { value: 'retest_failed', label: '复测不通过' }
-] as const;
-
-export type TestFeedbackStatus = (typeof TEST_FEEDBACK_STATUSES)[number]['value'];
-
 export const TEST_FEEDBACK_URGENCIES = [
   { value: '', label: '无' },
   { value: 'low', label: '低' },
@@ -28,8 +18,6 @@ export const DEFAULT_TEST_FEEDBACK_MARKDOWN = `## 问题描述
 export type TestFeedbackMetadata = {
   taskList?: boolean;
   testFeedback?: boolean;
-  /** @deprecated 整份文档级状态已废弃，改用行内 <!--gteam-status:…--> */
-  status?: unknown;
   urgency?: unknown;
   tags?: unknown;
 };
@@ -53,9 +41,9 @@ export function testFeedbackTags(metadata: TestFeedbackMetadata | null | undefin
     .filter(Boolean);
 }
 
-/** 只写 urgency/tags；故意不写 status。 */
+/** 只写 urgency/tags，并清理历史文档级 status 字段。 */
 export function testFeedbackMetadataPatch(
-  current: TestFeedbackMetadata | null | undefined,
+  current: (TestFeedbackMetadata & Record<string, unknown>) | null | undefined,
   patch: {
     urgency?: TestFeedbackUrgency | '';
     tags?: string[];
@@ -75,7 +63,7 @@ export function testFeedbackMetadataPatch(
 }
 
 export function documentImageMarkdown(fileName: string, documentId: string): string {
-  const safeName = fileName.replace(/[[\]]/g, '') || '图片';
+  const safeName = fileName.replace(/[\[\]]/g, '') || '图片';
   return `![${safeName}](/api/documents/${documentId}/content)`;
 }
 

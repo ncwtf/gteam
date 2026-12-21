@@ -67,7 +67,7 @@ test('Windows 写入 IDE 时若 WSL 失败则整体记为失败', () => {
 });
 
 test('设置页失败提示不会在 5 秒后消失，WSL 只用小标签', () => {
-  const src = readFileSync(path.join(here, '../src/components/SettingsView.tsx'), 'utf8');
+  const src = readFileSync(path.join(here, '../src/components/settings/SettingsIdeTab.tsx'), 'utf8');
   assert.match(src, /lingerSuccessMs/);
   assert.doesNotMatch(src, /setTimeout\(\(\) => setIdeMessage\(''\), 5000\)/);
   assert.match(src, /setWslChecking\(true\)/);

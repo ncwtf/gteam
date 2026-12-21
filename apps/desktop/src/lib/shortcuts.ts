@@ -99,3 +99,32 @@ export function consumeRequestedSettingsTab(): string | null {
   pendingSettingsTab = null;
   return tab;
 }
+
+export const SHORTCUTS_ENABLED_KEY = 'gteam.shortcuts.enabled';
+export const SHORTCUTS_CHANGED_EVENT = 'gteam:shortcuts-changed';
+
+type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+export function isInAppShortcutsEnabled(storage?: StorageLike | null): boolean {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (!store) return true;
+    return store.getItem(SHORTCUTS_ENABLED_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setInAppShortcutsEnabled(enabled: boolean, storage?: StorageLike | null): void {
+  try {
+    const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+    if (store) {
+      store.setItem(SHORTCUTS_ENABLED_KEY, enabled ? 'true' : 'false');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SHORTCUTS_CHANGED_EVENT, { detail: enabled }));
+    }
+  } catch {
+    // 忽略受限环境存储错误
+  }
+}

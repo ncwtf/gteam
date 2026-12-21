@@ -33,7 +33,7 @@ test('角色教程三块同页、没有先后顺序；可选 IDE；管理员可�
   assert.doesNotMatch(src, /configureIde\('cursor'/);
   assert.match(src, /materializeTeamWorkRoles/);
   assert.match(src, /selectableNames\.map\(\(name\) => \(\s*<li/);
-  const app = read('../src/components/FileManagerApp.tsx');
+  const app = read('../src/components/FileManagerApp.tsx') + read('../src/components/file-manager/FileManagerToolbar.tsx');
   assert.match(app, /shouldAutoOpenRoleOnboarding\(false, role\)/);
   assert.match(app, />\s*角色教程\s*</);
 });
@@ -70,8 +70,9 @@ test('快捷键：Win/Linux 用 Ctrl，mac 用 ⌘；设置页列出说明', () 
   assert.equal(consumeRequestedSettingsTab(), 'shortcuts');
   assert.equal(consumeRequestedSettingsTab(), null);
   const settings = read('../src/components/SettingsView.tsx');
+  const shortcutsTab = read('../src/components/settings/SettingsShortcutsTab.tsx');
   assert.match(settings, /tabBtn\('shortcuts', '快捷键'\)/);
-  assert.match(settings, /SHORTCUTS\.map/);
+  assert.match(shortcutsTab, /SHORTCUTS\.map/);
 });
 
 test('HTML 预览保留样式与 SVG，去掉脚本/事件/跳转并加 CSP', () => {

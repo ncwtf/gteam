@@ -1,3 +1,4 @@
+import { confirmAction } from '../lib/confirmDialog';
 import { useEffect, useState } from 'react';
 import { windowsNameError, type TeamConnection } from '@gteam/shared';
 import { getApiErrorMessage } from '../lib/apiError';
@@ -218,8 +219,14 @@ function RoleOnboardingModal({ connection, open, onClose, isAdmin }: RoleOnboard
     return `已把「${oldName}」改名为「${updated.name}」${synced}。已有的同名角色文件夹不会自动改名。`;
   });
 
-  const removeRole = (name: string) => {
-    if (!window.confirm(`删除角色「${name}」？已选这个角色的成员不受影响，但新成员不能再选它。`)) return;
+  const removeRole = async (name: string) => {
+    const confirmed = await confirmAction({
+      title: '删除角色',
+      message: `删除角色「${name}」？已选这个角色的成员不受影响，但新成员不能再选它。`,
+      confirmText: '删除',
+      danger: true
+    });
+    if (!confirmed) return;
     void withEditableRoles(async (list) => {
       const target = list.find((item) => item.name === name);
       if (!target?.id) throw new Error('角色不存在');

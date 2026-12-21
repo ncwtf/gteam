@@ -101,6 +101,36 @@ export function linkContextFromLibraryDoc(doc: {
   return null;
 }
 
+/** 从草稿/完成版（VersionedDocument）还原独立预览窗的相对链接定位上下文。 */
+export function linkContextFromVersionedDoc(doc: {
+  projectId?: string | null;
+  requirementId?: string | null;
+  stage?: string | null;
+}): PreviewLinkContext | null {
+  const projectId = typeof doc.projectId === 'string' ? doc.projectId : '';
+  if (!projectId) return null;
+  const requirementId = typeof doc.requirementId === 'string' && doc.requirementId ? doc.requirementId : null;
+  const stage = typeof doc.stage === 'string' && doc.stage ? doc.stage : null;
+  if (requirementId && stage) {
+    return { projectId, location: { type: 'stage', projectId, requirementId, stageName: stage } };
+  }
+  if (requirementId) {
+    return { projectId, location: { type: 'requirement', projectId, requirementId } };
+  }
+  return { projectId, location: { type: 'global', projectId } };
+}
+
+/** 统一从图书馆文档或版本化文档（草稿/完成版）推导 linkContext。 */
+export function linkContextFromDoc(doc: {
+  projectId?: string | null;
+  parentType?: string | null;
+  parentId?: string | null;
+  requirementId?: string | null;
+  stage?: string | null;
+}): PreviewLinkContext | null {
+  return linkContextFromLibraryDoc(doc) || linkContextFromVersionedDoc(doc);
+}
+
 function folderById(folders: FolderLike[], id: string): FolderLike | undefined {
   return folders.find((folder) => folder.id === id);
 }
