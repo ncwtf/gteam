@@ -426,10 +426,17 @@ fn parse_home_files_output(stdout: &str, count: usize) -> Vec<Option<String>> {
 /// 把 Linux 版 gteam-mcp 装到 WSL 的 ~/.local/share/gteam/gteam-mcp。
 /// 先复制到同目录的临时文件，再 mv 替换。目标文件正在被 WSL 里的 IDE 运行时，
 /// 直接 cp 覆盖会报 "Text file busy"；mv 只替换目录项，正在运行的旧进程不受影响。
-fn wsl_install_binary_script(wsl_binary: &str) -> String {
+/// 注意：wsl.exe -d <发行版> -- bash -lc <脚本> 在部分 WSL 上不会直接执行 bash，
+/// 而是把整行交给发行版的默认 shell（例如 zsh）解析。脚本里的 $tmp、$$ 这类变量
+/// 会在那一层被提前展开（未定义的 $tmp 变成空串），导致
+/// cp: cannot create regular file '': No such file or directory。
+/// 所以临时文件名不用 shell 变量，直接写入 Rust 进程号；脚本里只保留 $HOME。
+fn wsl_install_binary_script(wsl_binary: &str, pid: u32) -> String {
+    let tmp = format!("$HOME/.local/share/gteam/.gteam-mcp.tmp.{pid}");
     format!(
-        "set -e; mkdir -p \"$HOME/.local/share/gteam\"; tmp=\"$HOME/.local/share/gteam/.gteam-mcp.tmp.$$\"; trap 'rm -f \"$tmp\"' EXIT; cp {bin} \"$tmp\"; chmod +x \"$tmp\"; mv -f \"$tmp\" \"$HOME/.local/share/gteam/gteam-mcp\"; trap - EXIT; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
+        "set -e; mkdir -p \"$HOME/.local/share/gteam\"; trap 'rm -f \"{tmp}\"' EXIT; cp {bin} \"{tmp}\"; chmod +x \"{tmp}\"; mv -f \"{tmp}\" \"$HOME/.local/share/gteam/gteam-mcp\"; trap - EXIT; rm -f \"$HOME/.gteam/mcp-credentials.json\";",
         bin = sh_single(wsl_binary),
+        tmp = tmp,
     )
 }
 
@@ -467,8 +474,8 @@ pub fn install_wsl_cursor_mcp(
     let wsl_binary = windows_path_to_wsl(&binary.to_string_lossy());
     assert_wsl_reachable_path(&wsl_binary, &binary.to_string_lossy())?;
     let mut temps = Vec::new();
-    let mut script = wsl_install_binary_script(&wsl_binary);
     let pid = std::process::id();
+    let mut script = wsl_install_binary_script(&wsl_binary, pid);
     for (index, file) in files.iter().enumerate() {
         assert_safe_home_relative(&file.relative_path)?;
         let temp = std::env::temp_dir().join(format!("gteam-wsl-file-{pid}-{index}"));
@@ -611,10 +618,22 @@ mod tests {
         assert!(!direct.status.success(), "直接覆盖正在运行的程序应当失败");
         assert!(String::from_utf8_lossy(&direct.stderr).contains("Text file busy"));
 
-        let script = wsl_install_binary_script(&src.to_string_lossy());
+        let script = wsl_install_binary_script(&src.to_string_lossy(), std::process::id());
+        // 脚本会先经过 WSL 发行版的默认 shell（可能是 zsh），里面不能有 $tmp、$$ 这类局部变量，
+        // 只允许 $HOME。
+        assert!(!script.contains("$tmp"), "脚本不能使用 $tmp: {script}");
+        assert!(!script.contains("$$"), "脚本不能使用 $$: {script}");
+        assert!(
+            script.match_indices('$').all(|(i, _)| script[i..].starts_with("$HOME")),
+            "脚本里只允许出现 $HOME: {script}"
+        );
+        assert!(script.contains(&format!(".gteam-mcp.tmp.{}", std::process::id())));
+        // 模拟外层 shell 先展开一次：只有 $HOME 会被替换，其余内容原样交给 bash。
+        let outer_expanded = script.replace("$HOME", &home.to_string_lossy());
+        assert!(!outer_expanded.contains('$'), "外层展开后不应再有 $: {outer_expanded}");
         let out = Command::new("bash")
             .arg("-c")
-            .arg(&script)
+            .arg(&outer_expanded)
             .env("HOME", &home)
             .stdout(Stdio::null())
             .output()
