@@ -1,3 +1,7 @@
+import { buildAIPromptForFile, extractPlainTextForFile } from './file-manager/copyDocumentHelpers';
+import { buildLocationFiles } from './file-manager/buildLocationFiles';
+import ErrorBoundary from './ErrorBoundary';
+import { confirmAction } from '../lib/confirmDialog';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Issue,
@@ -5,7 +9,6 @@ import {
   Requirement,
   RequirementStage,
   StageTodo,
-  TeamConnection,
   VersionedDocument,
   AppNotification,
   WSEventType,
@@ -16,7 +19,7 @@ import {
 } from '@gteam/shared';
 import { createApiClient, useStore } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
-import { formatModifiedTime, messageAuthorLabel, normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
+import { normalizeDocument, normalizeRequirement, normalizeStageTodo, normalizeVersionedDocument, normalizeAppNotification, type DocumentAuthorFields } from '../lib/normalize';
 import { authorLabel, membersByUserId } from '../lib/authorLabel';
 import { isFolderNotEmptyError, planFolderCascade, runFolderCascade } from '../lib/folderDelete';
 import { nextSelection, selectionModeFromEvent } from '../lib/fileSelection';
@@ -40,36 +43,20 @@ import {
   getSyncedItemIds,
   startProjectSync,
   subscribeSyncEngine,
-  type ProjectSyncRequest
 } from '../lib/localSyncRuntime';
 import { reloadProjects } from '../lib/teamData';
 import { fetchPendingBackfill, groupPendingByItem, pendingBackfillTitle, type PendingBackfill } from '../lib/backfill';
 import {
-  LibraryParent,
-  cancelUploadSession,
-  filesFromDataTransfer,
   libraryListPath,
   fetchDocumentBytes,
-  rejectUploadLocally,
-  saveBlob,
-  transferPercent,
-  uploadLibraryFile,
-  uploadLibrarySession,
-  usesUploadSession
+  saveBlob
 } from '../lib/libraryFiles';
 import { canExtractInApp, defaultExtractFolderName } from '../lib/archiveExtract';
-import {
-  childParentFor,
-  collectDataTransferTree,
-  planUploadTree,
-  treeNeedsFolders
-} from '../lib/folderDrop';
-import { ensureLibraryFolder, folderToParent } from '../lib/libraryFolders';
+import { ensureLibraryFolder } from '../lib/libraryFolders';
 import { canOpenPreviewWindow, isZipArchiveName, storedPreviewKind } from '../lib/storedPreview';
 import { openPreviewWindow } from '../lib/previewWindow';
 import { payloadFromSibling, type PreviewSibling } from '../lib/previewNav';
 import {
-  docRelativePathInFolder,
   libraryParentFromLocation,
   linkContextFromLibraryDoc,
   resolveLinkLocation,
@@ -77,14 +64,10 @@ import {
 } from '../lib/markdownLinkResolve';
 import { basenamePath } from '../lib/simpleMarkdown';
 import ErrorBanner from './ErrorBanner';
-import ContextMenu from './ContextMenu';
 import TaskListView from './TaskListView';
-import ShareLinkDialog from './ShareLinkDialog';
-import RoleOnboardingModal from './RoleOnboardingModal';
 import { fetchMyWorkRole, shouldAutoOpenRoleOnboarding } from '../lib/memberRole';
-import { SHORTCUT_EVENT, matchShortcut, shortcutPlatform, isTypingTarget, requestSettingsTab, type ShortcutAction } from '../lib/shortcuts';
+import { SHORTCUT_EVENT, isInAppShortcutsEnabled, matchShortcut, shortcutPlatform, isTypingTarget, requestSettingsTab, type ShortcutAction } from '../lib/shortcuts';
 import ShareLinksManager from './ShareLinksManager';
-import ProjectReposDialog from './ProjectReposDialog';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
 import { TEST_FEEDBACK_LABEL } from '../lib/testFeedback';
 import {
@@ -93,198 +76,40 @@ import {
   isArchiveApiMissing,
   isProjectArchived,
   projectArchivedAt,
-  setProjectArchived,
-  sortArchivedProjects
+  setProjectArchived
 } from '../lib/projectArchive';
 import DocumentPreview from './DocumentPreview';
-import FileTypeIcon, { FileIconKind } from './FileTypeIcon';
 import SettingsView from './SettingsView';
 import ReconnectPrompt from './ReconnectPrompt';
-import CreateProjectModal from './CreateProjectModal';
-import SyncConflictDialog from './SyncConflictDialog';
-import MigrateProjectModal from './MigrateProjectModal';
 import { projectsForSpace } from '../lib/projectMigration';
 import { classifyLocationError } from '../lib/locationErrors';
 
-interface FileManagerAppProps {
-  connection: TeamConnection;
-  onAddTeam: () => void;
-  needsReconnect?: boolean;
-}
-
-type Location = 
-  | { type: 'project'; projectId: string; projectName: string }
-  | { type: 'global'; projectId: string; projectName: string }
-  | { type: 'requirement'; projectId: string; projectName: string; requirement: Requirement }
-  | { type: 'stage'; projectId: string; projectName: string; requirement: Requirement; stageName: string }
-  | { type: 'folder'; projectId: string; projectName: string; folder: ProjectFolder }
-  | { type: 'messages' }
-  | { type: 'issues' }
-  | { type: 'settings' };
-
-interface FileItem {
-  id: string;
-  name: string;
-  kind: string;
-  modified: string;
-  author: string;
-  data: VersionedDocument | Issue | AppNotification | Requirement | RequirementStage | any;
-  itemType: 'completed' | 'draft' | 'issue' | 'message' | 'folder' | 'library';
-  relativePath?: string;
-}
-
-type PendingMarkdownOpen = {
-  location: Location;
-  fileName: string;
-  hash: string | null;
-};
-
-function markdownFileNameOf(doc: Document): string {
-  return basenamePath(String(doc.kind === 'file' ? (doc.fileName || doc.title || '') : (doc.title || doc.fileName || '')));
-}
-
-function libraryParentOf(location: Location): LibraryParent | null {
-  if (location.type === 'project') return { type: 'project' };
-  if (location.type === 'global') return { type: 'global' };
-  if (location.type === 'requirement') return { type: 'requirement', requirementId: location.requirement.id };
-  if (location.type === 'stage') return { type: 'stage', requirementId: location.requirement.id, stage: location.stageName };
-  if (location.type === 'folder') return { type: 'folder', folderId: location.folder.id };
-  return null;
-}
-
-function documentInLocation(doc: Document, location: Location): boolean {
-  if (!('projectId' in location) || doc.projectId !== location.projectId) return false;
-  const parentType = doc.parentType ?? null;
-  const parentId = doc.parentId ?? null;
-  const stage = doc.stage ?? null;
-  if (location.type === 'project') return parentType === 'project' && !parentId && !stage;
-  if (location.type === 'global') return parentType === 'global' && !parentId && !stage;
-  if (location.type === 'requirement') {
-    return parentType === 'requirement' && parentId === location.requirement.id && !stage;
-  }
-  if (location.type === 'stage') {
-    return parentType === 'stage' && parentId === location.requirement.id && stage === location.stageName;
-  }
-  if (location.type === 'folder') return parentType === 'folder' && parentId === location.folder.id && !stage;
-  return false;
-}
-
-function samePlace(a: Location | null, b: Location | null): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.type !== b.type) return false;
-  if (a.type === 'messages' || a.type === 'issues' || a.type === 'settings') return true;
-  if ((a.type === 'project' && b.type === 'project') || (a.type === 'global' && b.type === 'global')) {
-    return a.projectId === b.projectId;
-  }
-  if (a.type === 'requirement' && b.type === 'requirement') {
-    return a.projectId === b.projectId && a.requirement.id === b.requirement.id;
-  }
-  if (a.type === 'stage' && b.type === 'stage') {
-    return a.projectId === b.projectId && a.requirement.id === b.requirement.id && a.stageName === b.stageName;
-  }
-  if (a.type === 'folder' && b.type === 'folder') {
-    return a.projectId === b.projectId && a.folder.id === b.folder.id;
-  }
-  return false;
-}
-
-type ProjectLocation = Exclude<Location, { type: 'messages' | 'issues' | 'settings' }>;
-
-function canCreateTextDocument(location: Location | null): boolean {
-  return !!location && (
-    location.type === 'global' ||
-    location.type === 'requirement' ||
-    location.type === 'stage' ||
-    location.type === 'folder'
-  );
-}
-
-interface ContextMenuState {
-  x: number;
-  y: number;
-  item: FileItem | null;
-  location: Location | null;
-  treeNode?: TreeNode | null;
-}
-
-interface TreeNode {
-  id: string;
-  label: string;
-  type: 'project' | 'global' | 'requirement' | 'stage' | 'folder';
-  expanded: boolean;
-  children: TreeNode[];
-  projectId: string;
-  projectName: string;
-  requirementData?: Requirement;
-  stageName?: string;
-  folderData?: ProjectFolder;
-}
-
-function formatTime(dateStr: Date | string | null): string {
-  return formatModifiedTime(dateStr);
-}
-
-function getDocumentPath(location: Location, fileName?: string): string {
-  const parts: string[] = [];
-  
-  if (location.type === 'project' || location.type === 'global' || location.type === 'requirement' || location.type === 'stage' || location.type === 'folder') {
-    parts.push(location.projectName);
-    
-    if (location.type === 'global') {
-      parts.push('全局文档');
-    } else if (location.type === 'requirement' || location.type === 'stage') {
-      parts.push(location.requirement.title);
-      
-      if (location.type === 'stage') {
-        parts.push(location.stageName);
-      }
-    } else if (location.type === 'folder') {
-      parts.push(location.folder.name);
-    }
-  } else if (location.type === 'messages') {
-    parts.push('消息');
-  } else if (location.type === 'issues') {
-    parts.push('问题');
-  } else if (location.type === 'settings') {
-    parts.push('设置');
-  }
-  
-  if (fileName) {
-    parts.push(fileName);
-  }
-  
-  return parts.join(' / ');
-}
-
-function formatAuthor(
-  doc: VersionedDocument,
-  connection: TeamConnection,
-  members?: Record<string, string>
-): string {
-  return authorLabel({
-    authorName: doc.authorName,
-    authorId: doc.authorId,
-    members,
-    currentUserId: connection.userId,
-    currentUserName: connection.userName
-  });
-}
-
-function isUserFolder(file: FileItem): boolean {
-  return file.itemType === 'folder' && file.id.startsWith('folder-');
-}
-
-function isDeletableFile(file: FileItem): boolean {
-  return file.itemType === 'completed' || file.itemType === 'draft' || file.itemType === 'library' || file.itemType === 'issue' || isUserFolder(file);
-}
-
-function isDownloadableFile(file: FileItem): boolean {
-  return file.itemType === 'library';
-}
-
-function mergeMemberMaps(maps: Array<Record<string, string> | undefined>): Record<string, string> {
-  return Object.assign({}, ...maps.filter(Boolean));
-}
+import type {
+  ContextMenuState,
+  FileItem,
+  FileManagerAppProps,
+  Location,
+  PendingMarkdownOpen,
+  ProjectLocation,
+  TreeNode
+} from './file-manager/types';
+import {
+  canCreateTextDocument,
+  documentInLocation,
+  formatTime,
+  isDeletableFile,
+  isDownloadableFile,
+  isUserFolder,
+  libraryParentOf,
+  markdownFileNameOf,
+  mergeMemberMaps,
+  samePlace
+} from './file-manager/utils';
+import { useTransferQueue } from './file-manager/useTransferQueue';
+import FileManagerToolbar from './file-manager/FileManagerToolbar';
+import FileTreeSidebar from './file-manager/FileTreeSidebar';
+import FileListPane from './file-manager/FileListPane';
+import FileManagerModals from './file-manager/FileManagerModals';
 
 function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAppProps) {
   const { teamData, connections, setActiveConnection } = useStore();
@@ -352,33 +177,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       return 'list';
     }
   });
-  const [transfers, setTransfers] = useState<Array<{
-    id: string;
-    name: string;
-    status: 'queued' | 'active' | 'done' | 'error' | 'cancelled';
-    loaded: number;
-    total?: number;
-    error?: string;
-    sessionId?: string;
-    resumable?: boolean;
-  }>>([]);
-  const uploadJobs = useRef(new Map<string, {
-    file: File;
-    projectId: string;
-    parent: LibraryParent;
-    location: Location;
-    sessionId?: string;
-  }>());
-  const uploadAborts = useRef(new Map<string, AbortController>());
-  const cancelledTransfers = useRef(new Set<string>());
-  const [transfersCollapsed, setTransfersCollapsed] = useState(() => {
-    try {
-      return localStorage.getItem('fileManager.transfersCollapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
-  
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   
@@ -444,6 +242,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!isInAppShortcutsEnabled()) return;
       const action = matchShortcut(event, platform, isTypingTarget(event.target));
       if (!action) return;
       event.preventDefault();
@@ -1151,261 +950,23 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       })
     : null;
 
-  const getFilesForLocation = (location: Location | null): FileItem[] => {
-    if (!location) return [];
-    
-    const files: FileItem[] = [];
-    
-    if (location.type === 'messages') {
-      // Show API notifications
-      messages.forEach((msg) => {
-        files.push({
-          id: `message-${msg.id}`,
-          name: msg.summary,
-          kind: msg.kind === 'publish' ? '发布' : '提醒',
-          modified: formatTime(msg.createdAt),
-          author: messageAuthorLabel(msg.authorName, msg.authorRole),
-          data: msg,
-          itemType: 'message'
-        });
-      });
-      
-      // Show real-time WebSocket notifications
-      const wsNotifications = bucket?.notifications || [];
-      wsNotifications.forEach((notification, index) => {
-        const eventLabel = getEventLabel(notification.type);
-        const title = notification.payload?.title || notification.payload?.name || eventLabel;
-        files.push({
-          id: `ws-notification-${index}`,
-          name: title,
-          kind: '实时通知',
-          modified: formatTime(new Date(notification.timestamp)),
-          author: messageAuthorLabel(notification.payload?.authorName, notification.payload?.authorRole),
-          data: notification,
-          itemType: 'message'
-        });
-      });
-    } else if (location.type === 'issues') {
-      allIssues.forEach((issue) => {
-        files.push({
-          id: `issue-${issue.id}`,
-          name: issue.title,
-          kind: '问题',
-          modified: formatTime(issue.updatedAt),
-          author: authorFromUserId(issue.createdBy, issue.projectId),
-          data: issue,
-          itemType: 'issue'
-        });
-      });
-    } else if (location.type === 'project') {
-      // Show folders: 全局文档 and requirements
-      files.push({
-        id: `global-${location.projectId}`,
-        name: '全局文档',
-        kind: '文件夹',
-        modified: '—',
-        author: '—',
-        data: { type: 'global', projectId: location.projectId, projectName: location.projectName },
-        itemType: 'folder'
-      });
-      
-      const reqs = projectRequirements[location.projectId] || [];
-      reqs.forEach((req) => {
-        files.push({
-          id: `req-${req.id}`,
-          name: req.title,
-          kind: '需求',
-          modified: formatTime(req.updatedAt),
-          author: authorFromUserId(req.createdBy, req.projectId),
-          data: req,
-          itemType: 'folder'
-        });
-      });
-      
-      // Show user-created folders at project root
-      const projectFolders = getFoldersForLocation(location.projectId, 'project', null);
-      projectFolders.forEach((folder) => {
-        files.push({
-          id: `folder-${folder.id}`,
-          name: displayFolderName(folder),
-          kind: '文件夹',
-          modified: formatTime(folder.createdAt),
-          author: authorFromUserId(folder.createdBy, folder.projectId),
-          data: folder,
-          itemType: 'folder'
-        });
-      });
-    } else if (location.type === 'global') {
-      // Show user-created folders in global
-      const globalFolders = getFoldersForLocation(location.projectId, 'global', null);
-      globalFolders.forEach((folder) => {
-        files.push({
-          id: `folder-${folder.id}`,
-          name: displayFolderName(folder),
-          kind: '文件夹',
-          modified: formatTime(folder.createdAt),
-          author: authorFromUserId(folder.createdBy, folder.projectId),
-          data: folder,
-          itemType: 'folder'
-        });
-      });
-      
-      // Show global docs
-      allDocs.filter(doc => !doc.requirementId).forEach((doc) => {
-        files.push({
-          id: `doc-${doc.id}`,
-          name: doc.title,
-          kind: '已完成',
-          modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'completed'
-        });
-      });
-      
-      allDrafts.filter(doc => !doc.requirementId).forEach((doc) => {
-        files.push({
-          id: `draft-${doc.id}`,
-          name: doc.title,
-          kind: '草稿',
-          modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'draft'
-        });
-      });
-    } else if (location.type === 'requirement') {
-      // Show stages as folders
-      location.requirement.stages.forEach((stage) => {
-        files.push({
-          id: `stage-${location.requirement.id}-${stage.name}`,
-          name: stage.name,
-          kind: '阶段',
-          modified: '-',
-          author: stage.role,
-          data: stage,
-          itemType: 'folder'
-        });
-      });
-      
-      // Show user-created folders in requirement
-      const reqFolders = getFoldersForLocation(location.projectId, 'requirement', location.requirement.id);
-      reqFolders.forEach((folder) => {
-        files.push({
-          id: `folder-${folder.id}`,
-          name: displayFolderName(folder),
-          kind: '文件夹',
-          modified: formatTime(folder.createdAt),
-          author: authorFromUserId(folder.createdBy, folder.projectId),
-          data: folder,
-          itemType: 'folder'
-        });
-      });
-      
-      // Show requirement docs not specific to a stage
-      allDocs.filter(doc => doc.requirementId === location.requirement.id && !doc.stage).forEach((doc) => {
-        files.push({
-          id: `doc-${doc.id}`,
-          name: doc.title,
-          kind: '已完成',
-          modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'completed'
-        });
-      });
-      
-      allDrafts.filter(doc => doc.requirementId === location.requirement.id && !doc.stage).forEach((doc) => {
-        files.push({
-          id: `draft-${doc.id}`,
-          name: doc.title,
-          kind: '草稿',
-          modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'draft'
-        });
-      });
-    } else if (location.type === 'stage') {
-      // Show user-created folders in stage
-      const stageFolders = getFoldersForLocation(location.projectId, 'stage', location.requirement.id, location.stageName);
-      stageFolders.forEach((folder) => {
-        files.push({
-          id: `folder-${folder.id}`,
-          name: displayFolderName(folder),
-          kind: '文件夹',
-          modified: formatTime(folder.createdAt),
-          author: authorFromUserId(folder.createdBy, folder.projectId),
-          data: folder,
-          itemType: 'folder'
-        });
-      });
-      
-      // Show stage docs
-      allDocs.filter(doc => 
-        doc.requirementId === location.requirement.id && 
-        doc.stage === location.stageName
-      ).forEach((doc) => {
-        files.push({
-          id: `doc-${doc.id}`,
-          name: doc.title,
-          kind: '已完成',
-          modified: formatTime(doc.version?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'completed'
-        });
-      });
-      
-      allDrafts.filter(doc => 
-        doc.requirementId === location.requirement.id && 
-        doc.stage === location.stageName
-      ).forEach((doc) => {
-        files.push({
-          id: `draft-${doc.id}`,
-          name: doc.title,
-          kind: '草稿',
-          modified: formatTime(doc.draft?.createdAt || null),
-          author: formatAuthor(doc, connection, currentMembers),
-          data: doc,
-          itemType: 'draft'
-        });
-      });
-    } else if (location.type === 'folder') {
-      // Show nested folders inside this user folder
-      const nestedFolders = getFoldersForLocation(location.projectId, 'folder', location.folder.id);
-      nestedFolders.forEach((folder) => {
-        files.push({
-          id: `folder-${folder.id}`,
-          name: displayFolderName(folder),
-          kind: '文件夹',
-          modified: formatTime(folder.createdAt),
-          author: authorFromUserId(folder.createdBy, folder.projectId),
-          data: folder,
-          itemType: 'folder'
-        });
-      });
-    }
-
-    if (libraryParentOf(location)) {
-      libraryDocs.filter((doc) => documentInLocation(doc, location)).forEach((doc) => {
-        const fileName = doc.kind === 'file' ? (doc.fileName || doc.title) : doc.title;
-        const folderId = location.type === 'folder' ? location.folder.id : (doc.parentType === 'folder' ? doc.parentId : null);
-        files.push({
-          id: `library-${doc.id}`,
-          name: fileName,
-          kind: isTaskListDocument(doc) ? TEST_FEEDBACK_LABEL : doc.kind === 'file' ? '文件' : '文档',
-          modified: formatTime(doc.updatedAt),
-          author: libraryAuthor(doc),
-          data: doc,
-          itemType: 'library',
-          relativePath: docRelativePathInFolder(folderId, fileName, allFolders)
-        });
-      });
-    }
-    
-    return files;
-  };
+  const getFilesForLocation = (location: Location | null): FileItem[] => buildLocationFiles({
+    location,
+    connection,
+    messages,
+    wsNotifications: bucket?.notifications || [],
+    allIssues,
+    projectRequirements,
+    allFolders,
+    allDocs,
+    allDrafts,
+    libraryDocs,
+    currentMembers,
+    getFoldersForLocation,
+    displayFolderName,
+    authorFromUserId,
+    libraryAuthor
+  });
 
   const filteredFiles = getFilesForLocation(currentLocation).filter(file => {
     if (!searchQuery) return true;
@@ -2717,79 +2278,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   };
 
   const copyAIPrompt = (file: FileItem) => {
-    const path = getDocumentPath(currentLocation!, file.name);
-    let content = `文档路径: 「${path}」\n\n`;
-    
-    if (file.itemType === 'completed') {
-      const doc = file.data as VersionedDocument;
-      const body = doc.version?.body || '';
-      const format = detectFormat(doc.title, body);
-      content += `如何阅读本文档: 已完成文档，格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
-      if (doc.role) content += `角色: ${doc.role}\n`;
-      if (doc.stage) content += `阶段: ${doc.stage}\n`;
-      if (doc.version) {
-        content += `版本: ${doc.version.version}\n`;
-        if (doc.version.summary) content += `摘要: ${doc.version.summary}\n`;
-        content += `\n正文:\n${body}`;
-      }
-    } else if (file.itemType === 'draft') {
-      const doc = file.data as VersionedDocument;
-      const body = doc.draft?.body || '';
-      const format = detectFormat(doc.title, body);
-      content += `如何阅读本文档: 草稿（未发布），格式为 ${format === 'markdown' ? 'Markdown' : format === 'text' ? '纯文本' : format}\n`;
-      if (doc.role) content += `角色: ${doc.role}\n`;
-      if (doc.stage) content += `阶段: ${doc.stage}\n`;
-      if (doc.draft) {
-        content += `草稿版本: ${doc.draft.version}\n`;
-        if (doc.draft.summary) content += `摘要: ${doc.draft.summary}\n`;
-        content += `\n正文:\n${body}`;
-      }
-    } else if (file.itemType === 'issue') {
-      const issue = file.data as Issue;
-      content += `如何阅读本文档: 问题，纯文本格式\n`;
-      content += `优先级: ${issue.priority}\n`;
-      content += `状态: ${issue.status}\n`;
-      content += `\n描述:\n${issue.description}`;
-    } else if (file.itemType === 'message') {
-      const msg = file.data as AppNotification & { payload?: { authorName?: string | null; authorRole?: string | null; kind?: string; summary?: string } };
-      const authorName = msg.authorName || msg.payload?.authorName;
-      const authorRole = msg.authorRole || msg.payload?.authorRole;
-      const kind = msg.kind || msg.payload?.kind;
-      const summary = msg.summary || msg.payload?.summary || '';
-      content += `如何阅读本文档: ${kind === 'publish' ? '发布' : '提醒'}消息，纯文本格式\n`;
-      content += `作者: ${messageAuthorLabel(authorName, authorRole)}\n`;
-      content += `\n内容:\n${summary}`;
-    } else if (file.itemType === 'library') {
-      const doc = file.data as Document;
-      if (doc.kind === 'file') {
-        content += `如何阅读本文档: 文件 ${doc.fileName || doc.title}，请下载原始内容\n`;
-      } else {
-        content += `如何阅读本文档: Markdown\n\n正文:\n${doc.content}`;
-      }
-    }
-    
-    navigator.clipboard.writeText(content);
+    if (!currentLocation) return;
+    navigator.clipboard.writeText(buildAIPromptForFile(currentLocation, file));
   };
 
   const copyContent = (file: FileItem) => {
-    let content = '';
-    if (file.itemType === 'draft') {
-      const doc = file.data as VersionedDocument;
-      content = doc.draft?.body || '';
-    } else if (file.itemType === 'completed') {
-      const doc = file.data as VersionedDocument;
-      content = doc.version?.body || '';
-    } else if (file.itemType === 'issue') {
-      const issue = file.data as Issue;
-      content = issue.description || '';
-    } else if (file.itemType === 'message') {
-      const msg = file.data as AppNotification;
-      content = msg.summary || '';
-    } else if (file.itemType === 'library') {
-      const doc = file.data as Document;
-      content = doc.kind === 'file' ? '' : (doc.content || '');
-    }
-    navigator.clipboard.writeText(content);
+    navigator.clipboard.writeText(extractPlainTextForFile(file));
   };
 
   const choosePaneView = (view: 'list' | 'grid') => {
@@ -2801,247 +2295,22 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
-  const uploadFilesToLocation = async (location: Location, incoming: File[]) => {
-    const parent = libraryParentOf(location);
-    if (!parent || !('projectId' in location) || incoming.length === 0) return;
-    const stamp = Date.now();
-    const rows = incoming.map((file, index) => ({
-      id: `${stamp}-${index}`,
-      name: file.name || '未命名文件',
-      status: 'queued' as const,
-      loaded: 0,
-      total: file.size > 0 ? file.size : undefined
-    }));
-    setTransfers((prev) => [...rows, ...prev].slice(0, 30));
-    const errors: string[] = [];
-    for (let index = 0; index < incoming.length; index += 1) {
-      const file = incoming[index];
-      const id = rows[index].id;
-      const label = file.name || '未命名文件';
-      if (cancelledTransfers.current.has(id)) {
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
-        )));
-        continue;
-      }
-      const rejected = rejectUploadLocally(file);
-      if (rejected) {
-        errors.push(rejected);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'error', error: rejected } : item
-        )));
-        continue;
-      }
-      uploadJobs.current.set(id, { file, projectId: location.projectId, parent, location });
-      const controller = new AbortController();
-      uploadAborts.current.set(id, controller);
-      if (cancelledTransfers.current.has(id)) {
-        controller.abort();
-        uploadJobs.current.delete(id);
-        uploadAborts.current.delete(id);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
-        )));
-        continue;
-      }
-      setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'active' } : item)));
-      try {
-        const onProgress = (progress: { loaded: number; total?: number }) => {
-          setTransfers((prev) => prev.map((item) => (
-            item.id === id
-              ? { ...item, status: 'active', loaded: progress.loaded, total: progress.total ?? item.total }
-              : item
-          )));
-        };
-        if (usesUploadSession(file)) {
-          await uploadLibrarySession(connection, file, location.projectId, parent, {
-            signal: controller.signal,
-            onProgress,
-            onSession: (sessionId) => {
-              const job = uploadJobs.current.get(id);
-              if (job) job.sessionId = sessionId;
-              setTransfers((prev) => prev.map((item) => (
-                item.id === id ? { ...item, sessionId, resumable: true } : item
-              )));
-            }
-          });
-        } else {
-          await uploadLibraryFile(connection, file, location.projectId, parent, onProgress, controller.signal);
-        }
-        uploadJobs.current.delete(id);
-        uploadAborts.current.delete(id);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded, resumable: false } : item
-        )));
-      } catch (err) {
-        const message = err instanceof Error ? err.message : '上传失败';
-        uploadAborts.current.delete(id);
-        if (message === '已取消') {
-          uploadJobs.current.delete(id);
-          setTransfers((prev) => prev.map((item) => (
-            item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
-          )));
-          continue;
-        }
-        const detail = message.startsWith(label) ? message : `${label}：${message}`;
-        errors.push(detail);
-        const resumable = Boolean(uploadJobs.current.get(id)?.sessionId);
-        if (!resumable) uploadJobs.current.delete(id);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'error', error: detail, resumable } : item
-        )));
-      }
-    }
-    if (samePlace(currentLocationRef.current, location)) {
-      await loadLocation(location);
-    }
-    if (errors.length > 0) setError(errors.join('；'));
-  };
 
-
-  const chooseTransfersCollapsed = (collapsed: boolean) => {
-    setTransfersCollapsed(collapsed);
-    try {
-      localStorage.setItem('fileManager.transfersCollapsed', collapsed ? '1' : '0');
-    } catch {
-      // 记不住时仍切换当前这次。
-    }
-  };
-
-  const uploadPlanToLocation = async (
-    location: Location,
-    plan: ReturnType<typeof planUploadTree>
-  ) => {
-    const rootParent = libraryParentOf(location);
-    if (!rootParent || !('projectId' in location)) return;
-    const created: Record<string, LibraryParent> = {};
-    const errors: string[] = [];
-    for (const folder of plan.folders) {
-      try {
-        const parent = childParentFor(folder.parentRelativePath, rootParent, created);
-        const row = await ensureLibraryFolder(connection, location.projectId, folder.name, parent);
-        created[folder.relativePath] = folderToParent(row);
-      } catch (err) {
-        errors.push(`${folder.relativePath}：${err instanceof Error ? err.message : '创建文件夹失败'}`);
-      }
-    }
-    const pending = plan.files.filter((item) => {
-      if (!item.parentRelativePath) return true;
-      if (created[item.parentRelativePath]) return true;
-      errors.push(`${item.relativePath}：上级文件夹未能创建`);
-      return false;
-    });
-    for (const item of pending) {
-      const parent = childParentFor(item.parentRelativePath, rootParent, created);
-      const renamed = item.file.name === item.name
-        ? item.file
-        : new File([item.file], item.name, { type: item.file.type, lastModified: item.file.lastModified });
-      await uploadFilesToLocationWithParent(location, parent, [renamed]);
-    }
-    if (samePlace(currentLocationRef.current, location)) {
-      await loadLocation(location);
-    }
-    if (errors.length > 0) setError(errors.join('；'));
-  };
-
-  const uploadFilesToLocationWithParent = async (location: Location, parent: LibraryParent, incoming: File[]) => {
-    if (!('projectId' in location) || incoming.length === 0) return;
-    const stamp = Date.now();
-    const rows = incoming.map((file, index) => ({
-      id: `${stamp}-${index}`,
-      name: file.name || '未命名文件',
-      status: 'queued' as const,
-      loaded: 0,
-      total: file.size > 0 ? file.size : undefined
-    }));
-    setTransfers((prev) => [...rows, ...prev].slice(0, 30));
-    const errors: string[] = [];
-    for (let index = 0; index < incoming.length; index += 1) {
-      const file = incoming[index];
-      const id = rows[index].id;
-      const label = file.name || '未命名文件';
-      if (cancelledTransfers.current.has(id)) {
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
-        )));
-        continue;
-      }
-      const rejected = rejectUploadLocally(file);
-      if (rejected) {
-        errors.push(rejected);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'error', error: rejected } : item
-        )));
-        continue;
-      }
-      uploadJobs.current.set(id, { file, projectId: location.projectId, parent, location });
-      const controller = new AbortController();
-      uploadAborts.current.set(id, controller);
-      setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, status: 'active' } : item)));
-      try {
-        const onProgress = (progress: { loaded: number; total?: number }) => {
-          setTransfers((prev) => prev.map((item) => (
-            item.id === id
-              ? { ...item, status: 'active', loaded: progress.loaded, total: progress.total ?? item.total }
-              : item
-          )));
-        };
-        if (usesUploadSession(file)) {
-          await uploadLibrarySession(connection, file, location.projectId, parent, {
-            signal: controller.signal,
-            onProgress,
-            onSession: (sessionId) => {
-              const job = uploadJobs.current.get(id);
-              if (job) job.sessionId = sessionId;
-              setTransfers((prev) => prev.map((item) => (
-                item.id === id ? { ...item, sessionId, resumable: true } : item
-              )));
-            }
-          });
-        } else {
-          await uploadLibraryFile(connection, file, location.projectId, parent, onProgress, controller.signal);
-        }
-        uploadJobs.current.delete(id);
-        uploadAborts.current.delete(id);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'done', loaded: item.total ?? item.loaded, resumable: false } : item
-        )));
-      } catch (err) {
-        const message = err instanceof Error ? err.message : '上传失败';
-        uploadAborts.current.delete(id);
-        if (message === '已取消') {
-          uploadJobs.current.delete(id);
-          setTransfers((prev) => prev.map((item) => (
-            item.id === id ? { ...item, status: 'cancelled', error: '已取消', resumable: false } : item
-          )));
-          continue;
-        }
-        const detail = message.startsWith(label) ? message : `${label}：${message}`;
-        errors.push(detail);
-        const resumable = Boolean(uploadJobs.current.get(id)?.sessionId);
-        if (!resumable) uploadJobs.current.delete(id);
-        setTransfers((prev) => prev.map((item) => (
-          item.id === id ? { ...item, status: 'error', error: detail, resumable } : item
-        )));
-      }
-    }
-    if (errors.length > 0) setError((prev) => prev ? `${prev}；${errors.join('；')}` : errors.join('；'));
-  };
-
-  const handleDropUpload = async (location: Location, data: DataTransfer | null) => {
-    const tree = await collectDataTransferTree(data);
-    const plan = planUploadTree(tree.files, tree.emptyDirs);
-    if (plan.files.length === 0 && plan.folders.length === 0) {
-      const fallback = filesFromDataTransfer(data);
-      if (fallback.length) await uploadFilesToLocation(location, fallback);
-      return;
-    }
-    if (!treeNeedsFolders(plan)) {
-      await uploadFilesToLocation(location, plan.files.map((item) => item.file));
-      return;
-    }
-    await uploadPlanToLocation(location, plan);
-  };
+  const {
+    transfers,
+    transfersCollapsed,
+    chooseTransfersCollapsed,
+    clearCompletedTransfers,
+    handleDropUpload,
+    cancelTransfer,
+    retryTransfer
+  } = useTransferQueue({
+    connection,
+    currentLocation,
+    currentLocationRef,
+    loadLocation,
+    setError
+  });
 
   const handleExtractArchive = async (item: FileItem) => {
     if (item.itemType !== 'library') return;
@@ -3081,7 +2350,12 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
       setError('需要管理员权限才能删除项目组');
       return;
     }
-    const confirmed = window.confirm(`确定删除项目组「${projectName}」？其中的文件夹、文档和记录也会一并删除，且无法恢复。`);
+    const confirmed = await confirmAction({
+      title: '删除项目组',
+      message: `确定删除项目组「${projectName}」？其中的文件夹、文档和记录也会一并删除，且无法恢复。`,
+      confirmText: '删除',
+      danger: true
+    });
     if (!confirmed) return;
     setError('');
     try {
@@ -3113,295 +2387,31 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     }
   };
 
-    const patchTransfer = (id: string, patch: Partial<(typeof transfers)[number]>) => {
-    setTransfers((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
-  };
-
-  const cancelTransfer = async (id: string) => {
-    cancelledTransfers.current.add(id);
-    uploadAborts.current.get(id)?.abort();
-    const job = uploadJobs.current.get(id);
-    uploadJobs.current.delete(id);
-    if (job?.sessionId) {
-      try {
-        await cancelUploadSession(connection, job.sessionId);
-      } catch (err) {
-        setError(getApiErrorMessage(err, '取消上传失败'));
-      }
-    }
-    patchTransfer(id, { status: 'cancelled', error: '已取消', resumable: false });
-  };
-
-  const retryTransfer = async (id: string) => {
-    const job = uploadJobs.current.get(id);
-    if (!job) return;
-    const controller = new AbortController();
-    uploadAborts.current.set(id, controller);
-    patchTransfer(id, { status: 'active', error: undefined });
-    try {
-      const onProgress = (progress: { loaded: number; total?: number }) => {
-        patchTransfer(id, { status: 'active', loaded: progress.loaded, total: progress.total, error: undefined });
-      };
-      if (job.sessionId) {
-        await uploadLibrarySession(connection, job.file, job.projectId, job.parent, {
-          sessionId: job.sessionId,
-          signal: controller.signal,
-          onProgress
-        });
-      } else {
-        await uploadLibraryFile(connection, job.file, job.projectId, job.parent, onProgress, controller.signal);
-      }
-      uploadJobs.current.delete(id);
-      uploadAborts.current.delete(id);
-      patchTransfer(id, { status: 'done', resumable: false });
-      if (samePlace(currentLocationRef.current, job.location)) {
-        await loadLocation(job.location);
-      }
-    } catch (err) {
-      uploadAborts.current.delete(id);
-      const message = err instanceof Error ? err.message : '上传失败';
-      if (message === '已取消') {
-        uploadJobs.current.delete(id);
-        patchTransfer(id, { status: 'cancelled', error: '已取消', resumable: false });
-        return;
-      }
-      const label = job.file.name || '未命名文件';
-      const detail = message.startsWith(label) ? message : `${label}：${message}`;
-      const gone = detail.includes('上传会话不存在');
-      if (gone) uploadJobs.current.delete(id);
-      setError(detail);
-      patchTransfer(id, { status: 'error', error: detail, resumable: gone ? false : Boolean(job.sessionId) });
-    }
-  };
-
-  useEffect(() => {
-    const onPaste = (event: ClipboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest('input, textarea, [contenteditable="true"]')) return;
-      if (!currentLocation || !libraryParentOf(currentLocation)) return;
-      const files = filesFromDataTransfer(event.clipboardData);
-      if (files.length === 0) return;
-      event.preventDefault();
-      void uploadFilesToLocation(currentLocation, files);
-    };
-    window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
-  }, [currentLocation, connection]);
-
-  function getEventLabel(type: WSEventType): string {
-    const labels: Record<WSEventType, string> = {
-      [WSEventType.ProjectCreated]: '新项目组',
-      [WSEventType.ProjectUpdated]: '项目组更新',
-      [WSEventType.ProjectDeleted]: '项目组删除',
-      [WSEventType.DocumentCreated]: '新文档',
-      [WSEventType.DocumentUpdated]: '文档更新',
-      [WSEventType.DocumentDeleted]: '文档删除',
-      [WSEventType.FolderCreated]: '新文件夹',
-      [WSEventType.FolderUpdated]: '文件夹更新',
-      [WSEventType.FolderDeleted]: '文件夹删除',
-      [WSEventType.RequirementCreated]: '新需求',
-      [WSEventType.RequirementUpdated]: '需求更新',
-      [WSEventType.RequirementStatusChanged]: '需求状态变更',
-      [WSEventType.RequirementDeleted]: '需求删除',
-      [WSEventType.GitProgressUpdated]: 'Git 提交',
-      [WSEventType.IssueCreated]: '新问题',
-      [WSEventType.IssueUpdated]: '问题更新',
-      [WSEventType.IssueReplied]: '问题回复',
-      [WSEventType.IssueDeleted]: '问题删除',
-      [WSEventType.TeamUpdated]: '团队信息更新',
-      [WSEventType.UserJoined]: '成员加入',
-      [WSEventType.UserLeft]: '成员离开',
-      [WSEventType.DocumentPublished]: '文档已发布',
-      [WSEventType.NotificationCreated]: '新提醒',
-      [WSEventType.ProgressUpdated]: 'AI 进度回填'
-    };
-    return labels[type] || type;
-  }
-
-  function detectFormat(title: string, content: string): 'markdown' | 'text' | 'image' | 'office' {
-    const ext = title.split('.').pop()?.toLowerCase();
-    
-    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp'].includes(ext || '')) {
-      return 'image';
-    }
-    
-    if (['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'].includes(ext || '')) {
-      return 'office';
-    }
-    
-    if (ext === 'md' || content.includes('# ') || content.includes('## ')) {
-      return 'markdown';
-    }
-    
-    return 'text';
-  }
-
-  function getFileIconKind(item: FileItem): FileIconKind {
-    if (item.itemType === 'folder') {
-      return 'folder';
-    }
-
-    const filename = item.name;
-    const parts = filename.split('.');
-    const possibleExt = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-    const knownExtensions = [
-      'jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico',
-      'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-      'pdf',
-      'txt', 'log', 'csv',
-      'js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php',
-      'json', 'yaml', 'yml', 'xml', 'toml',
-      'zip', 'tar', 'gz', '7z', 'rar',
-      'mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv',
-      'md'
-    ];
-    const ext = knownExtensions.includes(possibleExt) ? possibleExt : '';
-
-    if (!ext || ext === 'md') return 'markdown';
-    if (['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'bmp', 'ico'].includes(ext)) return 'image';
-    if (['doc', 'docx'].includes(ext)) return 'word';
-    if (['xls', 'xlsx'].includes(ext)) return 'excel';
-    if (['ppt', 'pptx'].includes(ext)) return 'ppt';
-    if (ext === 'pdf') return 'pdf';
-    if (['txt', 'log', 'csv'].includes(ext)) return 'text';
-    if (['js', 'ts', 'jsx', 'tsx', 'py', 'java', 'cpp', 'c', 'h', 'go', 'rs', 'rb', 'php'].includes(ext)) return 'code';
-    if (['json', 'yaml', 'yml', 'xml', 'toml'].includes(ext)) return 'config';
-    if (['zip', 'tar', 'gz', '7z', 'rar'].includes(ext)) return 'archive';
-    if (['mp4', 'mov', 'webm', 'm4v', 'avi', 'mkv'].includes(ext)) return 'video';
-    return 'unknown';
-  }
-
-  const renderTreeNode = (node: TreeNode, depth: number = 0): JSX.Element => {
-    const isSelected = currentLocation &&
-      ((node.type === 'project' && currentLocation.type === 'project' && currentLocation.projectId === node.projectId) ||
-       (node.type === 'global' && currentLocation.type === 'global' && currentLocation.projectId === node.projectId) ||
-       (node.type === 'requirement' && currentLocation.type === 'requirement' && currentLocation.requirement?.id === node.requirementData?.id) ||
-       (node.type === 'stage' && currentLocation.type === 'stage' && currentLocation.requirement?.id === node.requirementData?.id && currentLocation.stageName === node.stageName) ||
-       (node.type === 'folder' && currentLocation.type === 'folder' && currentLocation.folder?.id === node.folderData?.id));
-    
-    return (
-      <div key={node.id} className="tree-node-container">
-        <div
-          className={`tree-node ${isSelected ? 'selected' : ''}`}
-          style={{ paddingLeft: `${depth * 16 + 8}px` }}
-          onClick={() => selectNode(node)}
-          onContextMenu={(e) => handleTreeNodeContextMenu(e, node)}
-        >
-          <span
-            className="tree-disclosure"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleNode(node);
-            }}
-          >
-            {node.expanded ? '▾' : '▸'}
-          </span>
-          <span className="tree-icon"><FileTypeIcon kind="folder" /></span>
-          <span className="tree-label">{node.label}</span>
-        </div>
-        {node.expanded && node.children.map(child => renderTreeNode(child, depth + 1))}
-      </div>
-    );
-  };
-
   return (
     <div className="file-manager-root">
       {error && <ErrorBanner message={error} />}
       {leftoverHint && <div className="file-manager-notice" role="status">{leftoverHint}</div>}
-      
-      {/* Top toolbar */}
-      <div className="file-manager-toolbar">
-        <div className="toolbar-left">
-          {/* Team switcher */}
-          <select
-            className="team-switcher"
-            value={connection.id}
-            onChange={(e) => {
-              const conn = connections.find(c => c.id === e.target.value);
-              if (conn) setActiveConnection(conn.id);
-            }}
-          >
-            {connections.map((conn) => (
-              <option key={conn.id} value={conn.id}>
-                {conn.teamName || conn.userName || conn.serverUrl}
-              </option>
-            ))}
-          </select>
-          <button
-            className="toolbar-button"
-            onClick={onAddTeam}
-            title="添加团队"
-          >
-            + 添加团队
-          </button>
-          <span className="toolbar-team-divider" aria-hidden="true" />
-          <button
-            type="button"
-            className="toolbar-button"
-            onClick={() => setRoleOnboardingOpen(true)}
-            title="选择角色、配置 MCP、生成项目规则文件（Ctrl/⌘+Shift+M）"
-          >
-            角色教程
-          </button>
-          <button
-            type="button"
-            className={`toolbar-button ${shareManagerOpen ? 'active' : ''}`}
-            onClick={() => setShareManagerOpen((open) => !open)}
-            aria-pressed={shareManagerOpen}
-            title="查看全部已生成的分享链接：续期、改只读/读写、重新生成链接"
-          >
-            我的分享
-          </button>
-        </div>
-        
-        <div className="toolbar-center">
-          <button
-            className={`toolbar-button ${topView === 'files' ? 'active' : ''}`}
-            onClick={() => { setTopView('files'); setShareManagerOpen(false); }}
-          >
-            文件
-          </button>
-          <button
-            className={`toolbar-button ${topView === 'messages' ? 'active' : ''}`}
-            onClick={() => {
-              setTopView('messages');
-              setShareManagerOpen(false);
-              setLastViewedMessagesTime(Date.now());
-            }}
-            style={{ position: 'relative' }}
-          >
-            消息
-            {getUnreadNotificationCount() > 0 && (
-              <span className="unread-badge">{getUnreadNotificationCount()}</span>
-            )}
-          </button>
-          <button
-            className={`toolbar-button ${topView === 'issues' ? 'active' : ''}`}
-            onClick={() => { setTopView('issues'); setShareManagerOpen(false); }}
-          >
-            问题
-          </button>
-          <button
-            className={`toolbar-button ${topView === 'settings' ? 'active' : ''}`}
-            onClick={() => { setTopView('settings'); setShareManagerOpen(false); }}
-          >
-            设置
-          </button>
-        </div>
-        
-        <div className="toolbar-right">
-          <input
-            type="text"
-            className="toolbar-search"
-            ref={searchInputRef}
-            placeholder="搜索...（Ctrl/⌘+K）"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-        </div>
-      </div>
 
-      {/* Reconnect prompt banner */}
+      <FileManagerToolbar
+        connection={connection}
+        connections={connections}
+        onSelectConnection={setActiveConnection}
+        onAddTeam={onAddTeam}
+        onOpenRoleOnboarding={() => setRoleOnboardingOpen(true)}
+        shareManagerOpen={shareManagerOpen}
+        onToggleShareManager={() => setShareManagerOpen((open) => !open)}
+        topView={topView}
+        onSelectTopView={(view) => {
+          setTopView(view);
+          setShareManagerOpen(false);
+          if (view === 'messages') setLastViewedMessagesTime(Date.now());
+        }}
+        unreadCount={getUnreadNotificationCount()}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchInputRef={searchInputRef}
+      />
+
       {needsReconnect && (
         <div style={{ padding: '16px', background: 'var(--bg-secondary)', borderBottom: '1px solid var(--border-color)' }}>
           <ReconnectPrompt connection={connection} />
@@ -3415,481 +2425,154 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
           </div>
         ) : (
         <>
-        {/* Left tree sidebar */}
-        {topView === 'files' && (
-          <>
-            <div className="file-manager-tree" style={{ width: `${treeWidth}px` }}>
-              <div
-                className="tree-header"
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-              >
-                <span>项目组</span>
-                <span style={{ display: 'flex', gap: '4px' }}>
-                {(() => {
-                  const selectedProjectId = currentLocation && 'projectId' in currentLocation ? (currentLocation as { projectId?: string }).projectId : undefined;
-                  const selectedProject = selectedProjectId ? projects.find((item) => item.id === selectedProjectId) : undefined;
-                  const selectedArchived = isProjectArchived(selectedProject);
-                  return (
-                    <button
-                      type="button"
-                      className="btn-secondary tree-archive-btn"
-                      style={{ fontSize: '12px', padding: '4px 8px' }}
-                      title={selectedProject
-                        ? `${selectedArchived ? '取消归档' : '归档'}项目组「${selectedProject.name}」（也可在项目组上右键）`
-                        : '先在下面选中一个项目组，再点这里归档；也可以在项目组上右键 →「归档」'}
-                      onClick={() => {
-                        if (!selectedProject) {
-                          setError('先在左侧选中一个项目组，再点「归档」；也可以在项目组上右键 →「归档」。归档后的项目组在列表底部「已归档」里，按归档日期（年月日前缀）排序。');
-                          return;
-                        }
-                        const verb = selectedArchived ? '取消归档' : '归档';
-                        if (!window.confirm(`${verb}项目组「${selectedProject.name}」？`)) return;
-                        setShowArchivedProjects(true);
-                        void handleArchiveProject(selectedProject.id, !selectedArchived);
-                      }}
-                    >
-                      {selectedArchived ? '取消归档' : '归档'}
-                    </button>
-                  );
-                })()}
-                <button
-                  onClick={() => setShowCreateProject(true)}
-                  className="btn-secondary"
-                  style={{ fontSize: '12px', padding: '4px 8px' }}
-                  title="新建项目组"
-                >
-                  +
-                </button>
-                </span>
-              </div>
-              <div className="tree-content">
-                {treeNodes.length === 0 && bucket && !bucket.projectsLoaded && connection.token ? (
-                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
-                    正在加载项目组…
-                  </div>
-                ) : treeNodes.length === 0 && (needsReconnect || bucket?.projectsError) ? (
-                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '13px' }}>
-                    {needsReconnect ? '重新登录后显示项目组' : `项目组加载失败：${bucket?.projectsError}`}
-                  </div>
-                ) : treeNodes.length === 0 ? (
-                  <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)' }}>
-                    <div style={{ fontSize: '13px', marginBottom: '12px' }}>还没有项目组</div>
-                    <button
-                      onClick={() => setShowCreateProject(true)}
-                      className="btn"
-                      style={{ fontSize: '13px', padding: '6px 12px' }}
-                    >
-                      新建项目组
-                    </button>
-                  </div>
-                ) : (
-                  (() => {
-                    const activeNodes = treeNodes.filter((node) => !isProjectArchived(projects.find((item) => item.id === node.projectId)));
-                    const archivedNodes = sortArchivedProjects(
-                      treeNodes
-                        .map((node) => {
-                          const project = projects.find((item) => item.id === node.projectId);
-                          return project && isProjectArchived(project) ? { node, archivedAt: project.archivedAt } : null;
-                        })
-                        .filter((item): item is { node: TreeNode; archivedAt: Date | string | null } => item != null)
-                    ).map((item) => item.node);
-                    return (
-                      <>
-                        {activeNodes.map((node) => renderTreeNode(node))}
-                        <button
-                          type="button"
-                          className="tree-section-label tree-section-toggle"
-                          aria-expanded={showArchivedProjects}
-                          onClick={() => setShowArchivedProjects((value) => !value)}
-                          title="归档后的项目组按归档日期排序，名称前加年月日"
-                        >
-                          {showArchivedProjects ? '▾' : '▸'} 已归档（{archivedNodes.length}）
-                        </button>
-                        {showArchivedProjects && (archivedNodes.length > 0
-                          ? archivedNodes.map((node) => renderTreeNode(node))
-                          : (
-                            <div className="tree-section-hint">
-                              暂无。选中项目组后点上方「归档」，或在项目组上右键 →「归档」。
-                            </div>
-                          ))}
-                      </>
-                    );
-                  })()
-                )}
-              </div>
-            </div>
-            <div
-              className="resize-handle"
-              onMouseDown={() => setResizing('tree')}
-            />
-          </>
-        )}
-
-        <>
-        {/* Middle file list */}
-        {shareManagerOpen ? (
-          <ShareLinksManager
-            connection={connection}
-            onClose={() => setShareManagerOpen(false)}
-          />
-        ) : (
-        <div
-          className={`file-manager-list${dragOver ? ' drag-over' : ''}`}
-          tabIndex={0}
-          onClick={handleListBackgroundClick}
-          onKeyDown={(event) => {
-            if (renaming) return;
-            const key = event.key;
-            if ((event.metaKey || event.ctrlKey) && (key === 'a' || key === 'A')) {
-              event.preventDefault();
-              applySelection({
-                selectedIds: filteredFiles.map((file) => file.id),
-                anchorId: filteredFiles[0]?.id || null
-              });
-              return;
-            }
-            if (key === 'Delete' || key === 'Backspace') {
-              if (selectedFiles.length === 0) return;
-              event.preventDefault();
-              void handleBatchDelete(selectedFiles);
-            }
-          }}
-          onDragEnter={(event) => {
-            if (!currentLocation || !libraryParentOf(currentLocation)) return;
-            if (filesFromDataTransfer(event.dataTransfer).length === 0 && !event.dataTransfer.types.includes('Files')) return;
-            event.preventDefault();
-            setDragOver(true);
-          }}
-          onDragOver={(event) => {
-            if (!currentLocation || !libraryParentOf(currentLocation)) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'copy';
-          }}
-          onDragLeave={(event) => {
-            if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-            setDragOver(false);
-          }}
-          onDrop={(event) => {
-            if (!currentLocation || !libraryParentOf(currentLocation)) return;
-            event.preventDefault();
-            setDragOver(false);
-            void handleDropUpload(currentLocation, event.dataTransfer);
-          }}
-        >
-          <div className="file-manager-breadcrumb">
-            <span className="file-manager-breadcrumb-path">
-              {currentLocation ? getDocumentPath(currentLocation) : '选择一个位置'}
-            </span>
-            {selectedFiles.length > 1 && (
-              <div className="batch-actions">
-                <span>已选 {selectedFiles.length} 项</span>
-                {selectedFiles.some(isDownloadableFile) && (
-                  <button type="button" onClick={() => void handleBatchDownload(selectedFiles)}>下载</button>
-                )}
-                {selectedFiles.some(isDeletableFile) && (
-                  <button type="button" onClick={() => void handleBatchDelete(selectedFiles)}>删除</button>
-                )}
-              </div>
-            )}
-            <div className="pane-view-toggle" role="group" aria-label="中栏视图">
-              <button
-                type="button"
-                className={paneView === 'list' ? 'active' : ''}
-                aria-pressed={paneView === 'list'}
-                onClick={() => choosePaneView('list')}
-              >
-                列表
-              </button>
-              <button
-                type="button"
-                className={paneView === 'grid' ? 'active' : ''}
-                aria-pressed={paneView === 'grid'}
-                onClick={() => choosePaneView('grid')}
-              >
-                平铺
-              </button>
-            </div>
-          </div>
-          
-          {paneView === 'list' && (
-            <div className="file-manager-file-list-header">
-              <div className="file-manager-file-col-name">名称</div>
-              <div className="file-manager-file-col-kind">种类</div>
-              <div className="file-manager-file-col-modified">修改时间</div>
-              <div className="file-manager-file-col-author">作者</div>
-            </div>
-          )}
-          
-          <div
-            className={paneView === 'grid' ? 'file-manager-file-list-body file-grid-body' : 'file-manager-file-list-body'}
-            onContextMenu={(e) => {
-              const target = e.target as HTMLElement;
-              if (
-                target.classList.contains('file-manager-file-list-body') ||
-                target.classList.contains('file-grid-body') ||
-                target.classList.contains('file-manager-empty')
-              ) {
-                handleContextMenu(e, null);
-              }
-            }}
-          >
-            {loading && <div className="loading">加载中...</div>}
-            {!loading && filteredFiles.length === 0 && currentLocation?.type !== 'settings' && (
-              <div className="file-manager-empty">此位置为空</div>
-            )}
-            {!loading && filteredFiles.map((file) => {
-              const selected = selectedIds.includes(file.id) || selectedFile?.id === file.id;
-              const synced = syncedIds.includes(file.id);
-              const syncMark = synced ? (
-                <span className="file-sync-mark" title="已同步到本地" aria-label="已同步到本地">✓</span>
-              ) : null;
-              const nameNode = renaming === file.id ? (
-                <input
-                  type="text"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  onBlur={() => void saveRename(file)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void saveRename(file);
-                    if (e.key === 'Escape') setRenaming(null);
-                  }}
-                  autoFocus
-                  className="rename-input"
-                />
-              ) : paneView === 'grid' ? (
-                <span className="file-grid-name">{file.name}</span>
-              ) : (
-                <span className="file-row-label">{file.name}</span>
-              );
-              if (paneView === 'grid') {
-                return (
-                  <div
-                    key={file.id}
-                    className={`file-grid-card${selected ? ' selected' : ''}`}
-                    onClick={(event) => handleFileClick(file, event)}
-                    onDoubleClick={() => handleFileDoubleClick(file)}
-                    onContextMenu={(e) => handleContextMenu(e, file)}
-                    onMouseDown={(event) => {
-                      if (event.shiftKey || event.ctrlKey || event.metaKey) event.preventDefault();
-                    }}
-                  >
-                    <span className="file-grid-icon"><FileTypeIcon kind={getFileIconKind(file)} /></span>
-                    {nameNode}
-                    {backfillBadge(file)}
-                    {syncMark}
-                  </div>
-                );
-              }
-              return (
-                <div
-                  key={file.id}
-                  className={`file-manager-file-row${selected ? ' selected' : ''}`}
-                  onClick={(event) => handleFileClick(file, event)}
-                  onDoubleClick={() => handleFileDoubleClick(file)}
-                  onContextMenu={(e) => handleContextMenu(e, file)}
-                  onMouseDown={(event) => {
-                    if (event.shiftKey || event.ctrlKey || event.metaKey) event.preventDefault();
-                  }}
-                >
-                  <div className="file-manager-file-col-name">
-                    <span className="file-icon-simple"><FileTypeIcon kind={getFileIconKind(file)} /></span>
-                    {nameNode}
-                    {backfillBadge(file)}
-                    {syncMark}
-                  </div>
-                  <div className="file-manager-file-col-kind">{file.kind}</div>
-                  <div className="file-manager-file-col-modified">{file.modified}</div>
-                  <div className="file-manager-file-col-author">{file.author}</div>
-                </div>
-              );
-            })}
-          </div>
-          {transfers.length > 0 && (
-            <div className={`transfer-panel${transfersCollapsed ? ' collapsed' : ''}`} aria-live="polite">
-              <div className="transfer-panel-head">
-                <span>传输（{transfers.length}）</span>
-                <div className="transfer-panel-head-actions">
-                  <button
-                    type="button"
-                    onClick={() => chooseTransfersCollapsed(!transfersCollapsed)}
-                  >
-                    {transfersCollapsed ? '展开' : '折叠'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTransfers((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'active' || item.status === 'error'))}
-                  >
-                    清除已完成
-                  </button>
-                </div>
-              </div>
-              {transfers.map((item) => {
-                const percent = transferPercent(item);
-                const statusText = item.status === 'queued'
-                  ? '等待'
-                  : item.status === 'done'
-                    ? '完成'
-                    : item.status === 'cancelled'
-                      ? '已取消'
-                      : item.status === 'error'
-                        ? (item.error || '失败')
-                        : percent == null
-                          ? '上传中'
-                          : `${percent}%`;
-                return (
-                  <div key={item.id} className={`transfer-row ${item.status}`}>
-                    <span className="transfer-name">{item.name}</span>
-                    <span className="transfer-status">{statusText}</span>
-                    <span className="transfer-actions">
-                      {(item.status === 'active' || item.status === 'queued') && (
-                        <button type="button" onClick={() => void cancelTransfer(item.id)}>取消</button>
-                      )}
-                      {item.status === 'error' && item.resumable && (
-                        <button type="button" onClick={() => void retryTransfer(item.id)}>重试</button>
-                      )}
-                      {item.status === 'error' && item.sessionId && (
-                        <button type="button" onClick={() => void cancelTransfer(item.id)}>取消</button>
-                      )}
-                    </span>
-                    {item.status === 'active' && percent != null && (
-                      <span className="transfer-bar" aria-hidden="true">
-                        <span style={{ width: `${percent}%` }} />
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-        )}
-
-        {/* Right preview pane */}
-        <div
-          className="resize-handle"
-          onMouseDown={() => setResizing('preview')}
-        />
-        <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
-          {selectedFile && currentLocation && currentLocation.type !== 'settings' && selectedFile.itemType === 'library' && isTaskListDocument(selectedFile.data as Document) ? (
-            <TaskListView
+          {topView === 'files' && (
+            <FileTreeSidebar
+              width={treeWidth}
               connection={connection}
-              document={selectedFile.data as Document}
-              projectId={'projectId' in currentLocation ? currentLocation.projectId : undefined}
-              parent={libraryParentOf(currentLocation)}
-              onSaved={(saved) => { void refreshSavedLibraryText(saved); }}
+              needsReconnect={needsReconnect}
+              projectsLoaded={bucket?.projectsLoaded}
+              projectsError={bucket?.projectsError}
+              projects={projects}
+              treeNodes={treeNodes}
+              currentLocation={currentLocation}
+              showArchivedProjects={showArchivedProjects}
+              onToggleArchivedProjects={() => setShowArchivedProjects((value) => !value)}
+              onShowArchivedProjects={() => setShowArchivedProjects(true)}
+              onArchiveProject={handleArchiveProject}
+              onCreateProject={() => setShowCreateProject(true)}
+              onSelectNode={selectNode}
+              onToggleNode={toggleNode}
+              onNodeContextMenu={handleTreeNodeContextMenu}
+              onError={setError}
+              onStartResize={() => setResizing('tree')}
             />
-          ) : selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
-            <DocumentPreview
-              file={selectedFile}
-              folderFiles={filteredFiles}
+          )}
+
+          {shareManagerOpen ? (
+            <ShareLinksManager
               connection={connection}
-              todos={todos}
-              canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
-              onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
-              onReload={() => currentLocation && loadLocation(currentLocation)}
-              onLibraryTextSaved={(saved) => { void refreshSavedLibraryText(saved); }}
-              onRename={() => handleRename(selectedFile)}
-              onDelete={() => void handleDelete(selectedFile)}
-              onCopyContent={() => copyContent(selectedFile)}
-              onExtract={() => void handleExtractArchive(selectedFile)}
-              externalDocHash={externalDocHash?.fileId === selectedFile.id ? externalDocHash.hash : null}
-              onExternalDocHashApplied={() => setExternalDocHash(null)}
-              onResolveMarkdownPath={(path, hash, opts) => handleResolveMarkdownPath(path, hash, opts)}
-              onOpenSiblingFile={(file) => {
-                setSelectedFile(file);
-                setSelectedIds([file.id]);
-                setSelectionAnchor(file.id);
-              }}
+              onClose={() => setShareManagerOpen(false)}
             />
           ) : (
-            <div className="file-manager-preview-empty">
-              <div>选择一个文件查看预览</div>
-            </div>
+            <FileListPane
+              currentLocation={currentLocation}
+              loading={loading}
+              dragOver={dragOver}
+              onDragOverChange={setDragOver}
+              paneView={paneView}
+              onChoosePaneView={choosePaneView}
+              filteredFiles={filteredFiles}
+              selectedFile={selectedFile}
+              selectedIds={selectedIds}
+              selectedFiles={selectedFiles}
+              syncedIds={syncedIds}
+              renaming={renaming}
+              newName={newName}
+              onNewNameChange={setNewName}
+              onCancelRename={() => setRenaming(null)}
+              onSaveRename={(file) => void saveRename(file)}
+              onSelectAll={() => {
+                applySelection({
+                  selectedIds: filteredFiles.map((file) => file.id),
+                  anchorId: filteredFiles[0]?.id || null
+                });
+              }}
+              onBatchDelete={(files) => void handleBatchDelete(files)}
+              onBatchDownload={(files) => void handleBatchDownload(files)}
+              onDropUpload={(location, data) => void handleDropUpload(location, data)}
+              onListBackgroundClick={handleListBackgroundClick}
+              onFileClick={handleFileClick}
+              onFileDoubleClick={handleFileDoubleClick}
+              onContextMenu={handleContextMenu}
+              renderBackfillBadge={backfillBadge}
+              transfers={transfers}
+              transfersCollapsed={transfersCollapsed}
+              onToggleTransfersCollapsed={chooseTransfersCollapsed}
+              onClearCompletedTransfers={clearCompletedTransfers}
+              onCancelTransfer={(id) => void cancelTransfer(id)}
+              onRetryTransfer={(id) => void retryTransfer(id)}
+            />
           )}
-        </div>
-        </>
+
+          <div
+            className="resize-handle"
+            onMouseDown={() => setResizing('preview')}
+          />
+          <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
+            {selectedFile && currentLocation && currentLocation.type !== 'settings' && selectedFile.itemType === 'library' && isTaskListDocument(selectedFile.data as Document) ? (
+              <ErrorBoundary title="任务清单渲染异常" resetKey={selectedFile.id} compact>
+                <TaskListView
+                  connection={connection}
+                  document={selectedFile.data as Document}
+                  projectId={'projectId' in currentLocation ? currentLocation.projectId : undefined}
+                  parent={libraryParentOf(currentLocation)}
+                  onSaved={(saved) => { void refreshSavedLibraryText(saved); }}
+                />
+              </ErrorBoundary>
+            ) : selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
+              <ErrorBoundary title="文档预览渲染异常" resetKey={selectedFile.id} compact>
+                <DocumentPreview
+                  file={selectedFile}
+                  folderFiles={filteredFiles}
+                  connection={connection}
+                  todos={todos}
+                  canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
+                  onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
+                  onReload={() => currentLocation && loadLocation(currentLocation)}
+                  onLibraryTextSaved={(saved) => { void refreshSavedLibraryText(saved); }}
+                  onRename={() => handleRename(selectedFile)}
+                  onDelete={() => void handleDelete(selectedFile)}
+                  onCopyContent={() => copyContent(selectedFile)}
+                  onExtract={() => void handleExtractArchive(selectedFile)}
+                  externalDocHash={externalDocHash?.fileId === selectedFile.id ? externalDocHash.hash : null}
+                  onExternalDocHashApplied={() => setExternalDocHash(null)}
+                  onResolveMarkdownPath={(path, hash, opts) => handleResolveMarkdownPath(path, hash, opts)}
+                  onOpenSiblingFile={(file) => {
+                    setSelectedFile(file);
+                    setSelectedIds([file.id]);
+                    setSelectionAnchor(file.id);
+                  }}
+                />
+              </ErrorBoundary>
+            ) : (
+              <div className="file-manager-preview-empty">
+                <div>选择一个文件查看预览</div>
+              </div>
+            )}
+          </div>
         </>
         )}
       </div>
 
-            {roleOnboardingOpen && (
-        <RoleOnboardingModal
-          connection={connection}
-          open={roleOnboardingOpen}
-          onClose={() => setRoleOnboardingOpen(false)}
-          isAdmin={Boolean((connection as any).isAdmin)}
-        />
-      )}
-      {shareDialog && (
-        <ShareLinkDialog
-          connection={connection}
-          targetType={shareDialog.targetType}
-          targetId={shareDialog.targetId}
-          name={shareDialog.name}
-          onClose={() => setShareDialog(null)}
-        />
-      )}
-      {reposDialog && (
-        <ProjectReposDialog
-          connection={connection}
-          projectId={reposDialog.projectId}
-          projectName={reposDialog.projectName}
-          onClose={() => setReposDialog(null)}
-        />
-      )}
-      {contextMenu && (
-        <ContextMenu
-          x={contextMenu.x}
-          y={contextMenu.y}
-          onClose={() => setContextMenu(null)}
-          items={getContextMenuItems()}
-        />
-      )}
-      
-      {migrateProjectTarget && (
-        <MigrateProjectModal
-          connection={connection}
-          project={migrateProjectTarget}
-          onClose={() => setMigrateProjectTarget(null)}
-          onMigrated={() => {
-            if (currentLocation && 'projectId' in currentLocation && currentLocation.projectId === migrateProjectTarget.id) {
-              setCurrentLocation(null);
-              setSelectedFile(null);
-              setLastFileLocation(null);
-            }
-          }}
-        />
-      )}
-
-      {showCreateProject && (
-        <CreateProjectModal
-          connection={connection}
-          onClose={() => setShowCreateProject(false)}
-          onCreated={handleProjectCreated}
-        />
-      )}
-
-      <SyncConflictDialog
-        projectNames={Object.fromEntries(projects.map((project) => [project.id, project.name]))}
-        getRequest={(projectId): ProjectSyncRequest | null => {
-          const project = projects.find((item) => item.id === projectId);
-          if (!project) return null;
-          const root = engineRootForProject(syncState, {
-            projectId,
-            projectName: project.name,
-            teamName: teamNameForSync,
-            teamId: connection.teamId
-          });
-          if (!root) return null;
-          return {
-            connection,
-            projectId,
-            projectName: project.name,
-            root,
-            folders: allFolders.filter((folder) => folder.projectId === projectId),
-            requirements: projectRequirements[projectId] || []
-          };
+      <FileManagerModals
+        connection={connection}
+        projects={projects}
+        allFolders={allFolders}
+        projectRequirements={projectRequirements}
+        syncState={syncState}
+        teamNameForSync={teamNameForSync}
+        currentLocation={currentLocation}
+        roleOnboardingOpen={roleOnboardingOpen}
+        onCloseRoleOnboarding={() => setRoleOnboardingOpen(false)}
+        shareDialog={shareDialog}
+        onCloseShareDialog={() => setShareDialog(null)}
+        reposDialog={reposDialog}
+        onCloseReposDialog={() => setReposDialog(null)}
+        contextMenu={contextMenu}
+        onCloseContextMenu={() => setContextMenu(null)}
+        contextMenuItems={getContextMenuItems()}
+        migrateProjectTarget={migrateProjectTarget}
+        onCloseMigrateProject={() => setMigrateProjectTarget(null)}
+        onProjectMigrated={(projectId) => {
+          if (currentLocation && 'projectId' in currentLocation && currentLocation.projectId === projectId) {
+            setCurrentLocation(null);
+            setSelectedFile(null);
+            setLastFileLocation(null);
+          }
         }}
+        showCreateProject={showCreateProject}
+        onCloseCreateProject={() => setShowCreateProject(false)}
+        onProjectCreated={handleProjectCreated}
       />
     </div>
   );

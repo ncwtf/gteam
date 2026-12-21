@@ -54,7 +54,9 @@ test('归档项目组按时间排序，名称以年月日为前缀且不改本�
 
 test('文件页提供归档和文件文件夹分享入口', () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const src = readFileSync(path.join(here, '../src/components/FileManagerApp.tsx'), 'utf8');
+  const src = readFileSync(path.join(here, '../src/components/FileManagerApp.tsx'), 'utf8')
+    + readFileSync(path.join(here, '../src/components/file-manager/FileTreeSidebar.tsx'), 'utf8')
+    + readFileSync(path.join(here, '../src/components/file-manager/FileManagerModals.tsx'), 'utf8');
   const share = readFileSync(path.join(here, '../src/lib/libraryShare.ts'), 'utf8');
   const archive = readFileSync(path.join(here, '../src/lib/projectArchive.ts'), 'utf8');
   assert.match(src, /归档/);
@@ -70,7 +72,8 @@ test('文件页提供归档和文件文件夹分享入口', () => {
 
 test('项目组树头部有「归档」按钮，「已归档」分组常驻并可折叠', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../src/components/FileManagerApp.tsx', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../src/components/FileManagerApp.tsx', import.meta.url), 'utf8')
+    + readFileSync(new URL('../src/components/file-manager/FileTreeSidebar.tsx', import.meta.url), 'utf8');
   assert.match(src, /tree-archive-btn/);
   assert.match(src, /已归档（\{archivedNodes\.length\}）/);
   assert.match(src, /setShowArchivedProjects/);

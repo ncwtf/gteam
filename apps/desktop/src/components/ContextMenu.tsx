@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 
-interface ContextMenuItem {
+export interface ContextMenuItem {
   label: string;
   onClick: () => void;
   disabled?: boolean;

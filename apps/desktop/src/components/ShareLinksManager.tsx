@@ -1,3 +1,4 @@
+import { confirmAction } from '../lib/confirmDialog';
 import { useEffect, useState } from 'react';
 import type { TeamConnection } from '@gteam/shared';
 import { createApiClient } from '../store';
@@ -92,7 +93,13 @@ function ShareLinksManager({ connection, onClose, targetId, embedded }: ShareLin
   };
 
   const rotate = async (id: string, name: string) => {
-    if (!window.confirm(`为「${name}」重新生成链接？\n新链接权限不变；旧链接会立即失效，需要把新链接重新发给对方。`)) return;
+    const confirmed = await confirmAction({
+      title: '重新生成分享链接',
+      message: `为「${name}」重新生成链接？\n新链接权限不变；旧链接会立即失效，需要把新链接重新发给对方。`,
+      confirmText: '重新生成',
+      danger: true
+    });
+    if (!confirmed) return;
     setBusy(true);
     try {
       const created = await rotateLibraryShareById(createApiClient(connection), id, expiresInSeconds);

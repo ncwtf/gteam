@@ -1,5 +1,5 @@
 import type { PreviewPayload } from './previewWindow';
-import { linkContextFromLibraryDoc } from './markdownLinkResolve';
+import { linkContextFromLibraryDoc, linkContextFromVersionedDoc } from './markdownLinkResolve';
 import { basenamePath } from './simpleMarkdown';
 import { canOpenPreviewWindow, storedPreviewKind } from './storedPreview';
 
@@ -55,6 +55,7 @@ type FolderPreviewItem = {
     projectId?: string;
     parentType?: string | null;
     parentId?: string | null;
+    requirementId?: string | null;
     stage?: string | null;
     version?: { body?: string } | null;
     draft?: { body?: string } | null;
@@ -123,7 +124,8 @@ export function previewSiblingsFromFolderItems(
         text: body,
         fileName: data.fileName || title,
         itemType: item.itemType,
-        relativePath
+        relativePath,
+        linkContext: linkContextFromVersionedDoc(data)
       });
     }
   }

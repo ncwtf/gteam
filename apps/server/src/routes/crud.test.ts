@@ -2,7 +2,7 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import { query } from '../db';
+import { getClient, query } from '../db';
 import { setupRoutes } from './index';
 
 jest.mock('../db', () => ({
@@ -16,6 +16,7 @@ jest.mock('../websocket', () => ({
 }));
 
 const mockQuery = query as jest.MockedFunction<typeof query>;
+const mockGetClient = getClient as jest.MockedFunction<typeof getClient>;
 
 const USER = 'user-1';
 const TEAM = '22222222-2222-4222-8222-222222222222';
@@ -111,6 +112,16 @@ interface Scenario {
 let scenario: Scenario = {};
 
 function installScenario(next: Scenario = {}) {
+  mockGetClient.mockImplementation(async () => ({
+    query: (sql: string, params?: any[]) => {
+      const normalized = String(sql).trim().toUpperCase();
+      if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
+        return Promise.resolve({ rows: [] } as any);
+      }
+      return mockQuery(sql, params);
+    },
+    release: jest.fn()
+  }) as any);
   scenario = {
     admin: true,
     member: true,

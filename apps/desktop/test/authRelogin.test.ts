@@ -16,14 +16,14 @@ test('认证失败时给出重新登录入口；改服务器地址后实际检�
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(app, /authFailed\[activeConnection\.id\]/);
   assert.match(app, /retryLabel="重新登录"/);
-  const settings = readFileSync(new URL('../src/components/SettingsView.tsx', import.meta.url), 'utf8');
+  const settings = readFileSync(new URL('../src/components/settings/SettingsTeamTab.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(settings, /服务器地址已更新，重新连接中/);
   assert.match(settings, /checkServerConnection/);
   assert.match(settings, />\s*重新登录\s*</);
 });
 
 test('改服务器地址时不在服务端作废令牌（同一台服务器换地址会把自己踢下线）', () => {
-  const settings = readFileSync(new URL('../src/components/SettingsView.tsx', import.meta.url), 'utf8');
+  const settings = readFileSync(new URL('../src/components/settings/SettingsTeamTab.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(settings, /forgetToken\(oldUrl\)/);
   assert.match(settings, /forgetLocalToken\(oldUrl\)/);
   const session = readFileSync(new URL('../src/lib/session.ts', import.meta.url), 'utf8');

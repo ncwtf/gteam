@@ -10,11 +10,36 @@ export const TOKEN_EXPIRED = '令牌已失效，请在 gteam 客户端重新连�
 export const PUBLISH_FIELDS_REQUIRED = '没验证什么和需要确认的点需要填写';
 
 export function restErrorMessage(error: unknown): string {
-  const response = (error as { response?: { status?: number; data?: { error?: unknown } } })?.response;
+  const err = error as {
+    code?: unknown;
+    message?: unknown;
+    config?: { url?: unknown };
+    response?: { status?: number; data?: { error?: unknown } };
+  };
+  const response = err?.response;
   if (response?.status === 401) return TOKEN_EXPIRED;
-  if (typeof response?.data?.error === 'string' && response.data.error.trim()) return response.data.error;
-  const message = (error as { message?: unknown })?.message;
-  if (typeof message === 'string' && message.trim()) return message;
+  if (typeof response?.data?.error === 'string' && response.data.error.trim()) {
+    return response.data.error;
+  }
+
+  const code = typeof err?.code === 'string' ? err.code : '';
+  const message = typeof err?.message === 'string' ? err.message : '';
+
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout of \d+ms exceeded/i.test(message)) {
+    return '请求服务端超时，请检查网络连接或服务端状态（可通过环境变量 GTEAM_API_TIMEOUT_MS 调整超时时间）';
+  }
+  if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EHOSTUNREACH') {
+    return '无法连接到 GTeam 服务端，请检查服务地址和网络状态';
+  }
+  if (response?.status === 404) {
+    const reqUrl = typeof err?.config?.url === 'string' ? err.config.url : '';
+    if (reqUrl.includes('/api/progress')) {
+      return '服务端返回 404（当前服务端不支持 /api/progress 进度回填接口），请升级 GTeam 服务端到最新版本';
+    }
+    return '服务端接口不存在（404），可能是服务端版本过旧，请升级 GTeam 服务端后重试';
+  }
+
+  if (message.trim()) return message;
   return '请求失败';
 }
 

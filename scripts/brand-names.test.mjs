@@ -48,7 +48,10 @@ test('守卫本身认得出各种写法', () => {
 });
 
 test('界面里的产品名是 GTeam', () => {
-  const settings = fs.readFileSync(path.join(root, 'apps/desktop/src/components/SettingsView.tsx'), 'utf8');
+  const settings = [
+    fs.readFileSync(path.join(root, 'apps/desktop/src/components/SettingsView.tsx'), 'utf8'),
+    fs.readFileSync(path.join(root, 'apps/desktop/src/components/settings/SettingsAboutTab.tsx'), 'utf8'),
+  ].join('\n');
   assert.ok(settings.includes('关于 GTeam'));
   assert.ok(settings.includes('GTeam 是一个去中心化的团队协作工具'));
   const conf = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8'));

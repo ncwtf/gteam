@@ -9,6 +9,11 @@ fn wsl_exe() -> &'static str {
     "wsl.exe"
 }
 
+/// 解码 wsl.exe 输出（部分版本输出 UTF-16LE）。mcp_verify 也用它读取经 wsl.exe 启动的进程输出。
+pub(crate) fn decode_output(bytes: &[u8]) -> String {
+    decode_wsl_output(bytes)
+}
+
 fn decode_wsl_output(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes.first().copied().unwrap_or(1) != 0 && bytes.get(1) == Some(&0)))
     {
@@ -49,14 +54,38 @@ fn run_wsl(args: &[&str]) -> Result<(String, String, i32), String> {
 }
 
 fn run_wsl_timeout(args: &[&str], timeout: Duration) -> Result<(String, String, i32), String> {
+    run_wsl_timeout_with_stdin(args, None, timeout)
+}
+
+fn run_wsl_timeout_with_stdin(
+    args: &[&str],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, String, i32), String> {
     let mut command = Command::new(wsl_exe());
     crate::process_win::hide_console(&mut command);
-    let child = command
+    let mut child = command
         .args(args)
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("无法运行 wsl.exe: {err}"))?;
+    if let Some(text) = stdin_text {
+        // 脚本经 stdin 交给 /bin/sh -s。写完立刻关掉 stdin，让 sh 读到 EOF 后开始执行。
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let mut payload = text.as_bytes().to_vec();
+            if !payload.ends_with(b"\n") {
+                payload.push(b'\n');
+            }
+            let _ = stdin.write_all(&payload);
+        }
+    }
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -79,8 +108,23 @@ fn run_wsl_timeout(args: &[&str], timeout: Duration) -> Result<(String, String, 
     }
 }
 
-fn run_wsl_in_distro(distro: &str, bash: &str, timeout: Duration) -> Result<String, String> {
-    let (stdout, stderr, code) = run_wsl_timeout(&["-d", distro, "--", "bash", "-lc", bash], timeout)?;
+/// `wsl.exe -d <发行版> -e /bin/sh -s` 的参数。`-e` 直接执行 /bin/sh，不经过发行版默认登录 shell。
+fn wsl_script_args(distro: &str) -> [&str; 5] {
+    ["-d", distro, "-e", "/bin/sh", "-s"]
+}
+
+/// 在发行版里用 /bin/sh 执行脚本。脚本通过 stdin 传入，不作为命令行参数，
+/// 因此不会被 wsl.exe 或默认 shell（zsh/fish 等）二次展开或改写引号。
+fn run_wsl_script_timeout(
+    distro: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<(String, String, i32), String> {
+    run_wsl_timeout_with_stdin(&wsl_script_args(distro), Some(script), timeout)
+}
+
+fn run_wsl_in_distro(distro: &str, script: &str, timeout: Duration) -> Result<String, String> {
+    let (stdout, stderr, code) = run_wsl_script_timeout(distro, script, timeout)?;
     if code != 0 {
         let detail = if stderr.trim().is_empty() { stdout } else { stderr };
         return Err(detail.trim().to_string().if_empty("WSL 命令失败"));
@@ -302,15 +346,9 @@ pub fn read_wsl_cursor_mcp(distro: String) -> Result<Option<String>, String> {
     if !cfg!(windows) {
         return Err("当前系统不是 Windows，没有 WSL".into());
     }
-    let (stdout, stderr, code) = run_wsl_timeout(
-        &[
-            "-d",
-            &distro,
-            "--",
-            "bash",
-            "-lc",
-            "if [ -f \"$HOME/.cursor/mcp.json\" ]; then cat \"$HOME/.cursor/mcp.json\"; else exit 44; fi",
-        ],
+    let (stdout, stderr, code) = run_wsl_script_timeout(
+        &distro,
+        "if [ -f \"$HOME/.cursor/mcp.json\" ]; then cat \"$HOME/.cursor/mcp.json\"; else exit 44; fi",
         WSL_INSPECT_TIMEOUT,
     )?;
     if code == 44 {
@@ -426,11 +464,8 @@ fn parse_home_files_output(stdout: &str, count: usize) -> Vec<Option<String>> {
 /// 把 Linux 版 gteam-mcp 装到 WSL 的 ~/.local/share/gteam/gteam-mcp。
 /// 先复制到同目录的临时文件，再 mv 替换。目标文件正在被 WSL 里的 IDE 运行时，
 /// 直接 cp 覆盖会报 "Text file busy"；mv 只替换目录项，正在运行的旧进程不受影响。
-/// 注意：wsl.exe -d <发行版> -- bash -lc <脚本> 在部分 WSL 上不会直接执行 bash，
-/// 而是把整行交给发行版的默认 shell（例如 zsh）解析。脚本里的 $tmp、$$ 这类变量
-/// 会在那一层被提前展开（未定义的 $tmp 变成空串），导致
-/// cp: cannot create regular file '': No such file or directory。
-/// 所以临时文件名不用 shell 变量，直接写入 Rust 进程号；脚本里只保留 $HOME。
+/// 脚本经 stdin 交给 `wsl.exe -d <发行版> -e /bin/sh -s` 执行，不经过默认登录 shell。
+/// 临时文件名仍直接写入 Rust 进程号，脚本里只保留 $HOME，即使脚本被别的方式调用也不会误展开。
 fn wsl_install_binary_script(wsl_binary: &str, pid: u32) -> String {
     let tmp = format!("$HOME/.local/share/gteam/.gteam-mcp.tmp.{pid}");
     format!(
@@ -601,18 +636,34 @@ mod tests {
     #[test]
     fn replaces_running_wsl_mcp_without_text_file_busy() {
         use std::os::unix::fs::PermissionsExt;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         let root = std::env::temp_dir().join(format!("gteam-wsl-busy-{}", std::process::id()));
         let home = root.join("home");
         let dest_dir = home.join(".local/share/gteam");
         fs::create_dir_all(&dest_dir).unwrap();
+        // 不用 /bin/sleep 改名：Ubuntu 25.10+ 的 coreutils 是 uutils 多合一程序，
+        // 按 argv[0] 选择命令，改名成 gteam-mcp 后会立刻报错退出，进程不再驻留。
+        // 这里用 cc 编译一个只调用 sleep 的独立 ELF，行为与程序名无关。
+        let stub_c = root.join("sleeper.c");
+        fs::write(&stub_c, "#include <unistd.h>\nint main(void){sleep(40);return 0;}\n").unwrap();
+        let stub = root.join("sleeper");
+        let cc = Command::new("cc").arg(&stub_c).arg("-o").arg(&stub).output().unwrap();
+        assert!(
+            cc.status.success(),
+            "编译测试用独立 ELF 失败: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
         let src = root.join("gteam-mcp-linux");
-        fs::copy("/bin/sleep", &src).unwrap();
+        fs::copy(&stub, &src).unwrap();
         let dest = dest_dir.join("gteam-mcp");
-        fs::copy("/bin/sleep", &dest).unwrap();
+        fs::copy(&stub, &dest).unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut running = Command::new(&dest).arg("40").spawn().unwrap();
+        let mut running = Command::new(&dest).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            running.try_wait().unwrap().is_none(),
+            "测试用程序应保持运行，才能复现 Text file busy"
+        );
 
         let direct = Command::new("cp").arg(&src).arg(&dest).output().unwrap();
         assert!(!direct.status.success(), "直接覆盖正在运行的程序应当失败");
@@ -628,16 +679,8 @@ mod tests {
             "脚本里只允许出现 $HOME: {script}"
         );
         assert!(script.contains(&format!(".gteam-mcp.tmp.{}", std::process::id())));
-        // 模拟外层 shell 先展开一次：只有 $HOME 会被替换，其余内容原样交给 bash。
-        let outer_expanded = script.replace("$HOME", &home.to_string_lossy());
-        assert!(!outer_expanded.contains('$'), "外层展开后不应再有 $: {outer_expanded}");
-        let out = Command::new("bash")
-            .arg("-c")
-            .arg(&outer_expanded)
-            .env("HOME", &home)
-            .stdout(Stdio::null())
-            .output()
-            .unwrap();
+        // 与线上一致：脚本原样经 stdin 交给 /bin/sh -s，由它自己展开 $HOME。
+        let out = run_sh_stdin(&script, &home);
         let still_running = running.try_wait().unwrap().is_none();
         let leftovers: Vec<_> = fs::read_dir(&dest_dir)
             .unwrap()
@@ -651,5 +694,84 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(still_running, "替换后旧进程应继续运行");
         assert!(leftovers.is_empty(), "不应留下临时文件: {:?}", leftovers);
+    }
+
+    /// 把脚本写进 `/bin/sh -s` 的 stdin 并关闭，返回输出。模拟 `wsl.exe ... -e /bin/sh -s`。
+    #[cfg(unix)]
+    fn run_sh_stdin(script: &str, home: &std::path::Path) -> std::process::Output {
+        use std::io::Write;
+        let mut child = Command::new("/bin/sh")
+            .arg("-s")
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(script.as_bytes()).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn wsl_scripts_are_passed_via_stdin_to_sh() {
+        let args = wsl_script_args("Ubuntu-22.04");
+        assert_eq!(args, ["-d", "Ubuntu-22.04", "-e", "/bin/sh", "-s"]);
+        assert!(!args.contains(&"bash"));
+        assert!(!args.contains(&"-lc"));
+        assert!(!args.contains(&"--"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_stdin_does_not_expand_script_before_sh_sees_it() {
+        let home = std::env::temp_dir();
+        // 这些内容若先被外层 shell（zsh 等）解析，会被提前展开或改写。
+        let script = r#"tmp="a b"; printf '%s|%s|%s\n' "$tmp" "$$" '$HOME'; printf '%s\n' "it's quoted"; exit 7"#;
+        let out = run_sh_stdin(script, &home);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut lines = stdout.lines();
+        let first = lines.next().unwrap_or("");
+        let parts: Vec<&str> = first.split('|').collect();
+        assert_eq!(parts.len(), 3, "{stdout}");
+        assert_eq!(parts[0], "a b");
+        assert!(parts[1].chars().all(|c| c.is_ascii_digit()) && !parts[1].is_empty(), "$$ 应由 sh 展开: {first}");
+        assert_eq!(parts[2], "$HOME", "单引号里的 $HOME 不应展开");
+        assert_eq!(lines.next(), Some("it's quoted"));
+        assert_eq!(out.status.code(), Some(7), "退出码应原样传回");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_script_keeps_atomic_replace_when_run_via_sh_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("gteam-wsl-stdin-{}", std::process::id()));
+        let home = root.join("home");
+        let dest_dir = home.join(".local/share/gteam");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let src = root.join("gteam-mcp-linux");
+        fs::write(&src, b"#!/bin/sh\necho new\n").unwrap();
+        let dest = dest_dir.join("gteam-mcp");
+        fs::write(&dest, b"old").unwrap();
+
+        let script = wsl_install_binary_script(&src.to_string_lossy(), std::process::id());
+        let out = run_sh_stdin(&script, &home);
+        let installed = fs::read(&dest).unwrap_or_default();
+        let mode = fs::metadata(&dest).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+        let leftovers: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".gteam-mcp.tmp."))
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(installed, b"#!/bin/sh\necho new\n");
+        assert_eq!(mode, 0o755, "安装后的 gteam-mcp 应可执行");
+        assert!(leftovers.is_empty(), "不应留下临时文件: {:?}", leftovers);
+        assert!(script.contains("mv -f"), "应保留 mv 原子替换: {script}");
     }
 }

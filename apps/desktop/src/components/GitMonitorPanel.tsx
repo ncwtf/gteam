@@ -1,3 +1,4 @@
+import { confirmAction } from '../lib/confirmDialog';
 import { useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useStore } from '../store';
@@ -243,7 +244,13 @@ function GitMonitorPanel() {
   };
 
   const removeRepo = async (repo: GitMonitor) => {
-    if (!window.confirm('停止监控这个仓库？你的代码不会被删除。')) return;
+    const confirmed = await confirmAction({
+      title: '停止监控仓库',
+      message: '停止监控这个仓库？你的代码不会被删除。',
+      confirmText: '停止监控',
+      danger: true
+    });
+    if (!confirmed) return;
     try {
       await removeGitMonitor(repo.id);
       setRepos((current) => current.filter((item) => item.id !== repo.id));
