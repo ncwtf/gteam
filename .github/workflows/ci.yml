@@ -218,6 +218,86 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/
 
+  rust-test:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          shared-key: rust-test-linux
+
+      - name: Install dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      # binaries/ 不入库；tauri-build 要求 externalBin 和 resources 指向的文件存在。
+      # 单测不运行这些程序，用占位文件即可，不必安装 Node/pnpm 去打包 sidecar。
+      - name: Prepare sidecar placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=apps/desktop/src-tauri/binaries
+          mkdir -p "$dir"
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          for f in "gteam-mcp-$triple" gteam-mcp-x86_64-unknown-linux-gnu; do
+            [ -e "$dir/$f" ] || printf '#!/bin/sh\n' > "$dir/$f"
+          done
+
+      - name: cargo test
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  # PR 阶段只在 Linux 打包，Windows / macOS 的条件编译代码原本要到发版时才首次编译。
+  # 这里只做 cargo check，提前发现 #[cfg(windows)] / #[cfg(target_os = "macos")] 的编译错误。
+  rust-check-platforms:
+    name: Rust check (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          shared-key: rust-check-${{ matrix.target }}
+
+      - name: Prepare sidecar placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=apps/desktop/src-tauri/binaries
+          mkdir -p "$dir"
+          ext=""
+          case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
+          for f in "gteam-mcp-${{ matrix.target }}$ext" gteam-mcp-x86_64-unknown-linux-gnu; do
+            [ -e "$dir/$f" ] || printf '#!/bin/sh\n' > "$dir/$f"
+          done
+
+      - name: cargo check
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target ${{ matrix.target }}
+
   docker-server:
     name: Docker server image
     needs: [changes]
@@ -227,7 +307,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build server image
-        run: docker build -f apps/server/Dockerfile .
+        run: docker build -t gteam-server:ci -f apps/server/Dockerfile .
+
+      # 最小冒烟：镜像存在、入口命令与工作目录正确、入口文件存在且能被 node 解析。不需要 registry 凭据和数据库。
+      - name: Smoke check server image
+        run: bash scripts/docker-server-smoke.sh gteam-server:ci
 
   release:
     name: Publish Release
