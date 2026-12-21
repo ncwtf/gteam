@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { TeamConnection } from '@gteam/shared';
 import {
+  canWslReachServerUrl,
   decodeWslListBuffer,
   parseWslListOutput,
   rewriteTeamsForWsl,
@@ -16,6 +17,54 @@ test('qkk.local 换成可在 WSL 访问的 IP', () => {
   assert.equal(wslReachableServerUrl('http://qkk.local:3000', '192.168.1.200'), 'http://192.168.1.200:3000');
   assert.equal(wslReachableServerUrl('http://192.168.1.200:3000/', '10.0.0.1'), 'http://192.168.1.200:3000');
   assert.equal(wslReachableServerUrl('http://127.0.0.1:3000', '192.168.1.200'), 'http://192.168.1.200:3000');
+});
+
+test('HTTPS 域名在 WSL 配置中保持原域名，不改写成 IP', () => {
+  assert.equal(
+    wslReachableServerUrl('https://s5.qikangkang.com:18443', '198.18.5.190'),
+    'https://s5.qikangkang.com:18443',
+  );
+  assert.equal(
+    wslReachableServerUrl('https://s5.qikangkang.com:18443/', '198.18.5.190'),
+    'https://s5.qikangkang.com:18443',
+  );
+  assert.equal(canWslReachServerUrl('https://s5.qikangkang.com:18443', null), true);
+  assert.equal(canWslReachServerUrl('https://localhost:18443', '192.168.1.200'), false);
+  assert.equal(canWslReachServerUrl('http://qkk.local:3000', null), false);
+  assert.equal(canWslReachServerUrl('http://qkk.local:3000', '192.168.1.200'), true);
+
+  let resolvedCalled = false;
+  const rewritten = rewriteTeamsForWsl(
+    [
+      { serverUrl: 'https://s5.qikangkang.com:18443/', teamName: '苏商E家' },
+      { serverUrl: 'http://qkk.local:3000', teamName: 'qkk' },
+    ],
+    (host) => {
+      if (host === 's5.qikangkang.com') resolvedCalled = true;
+      return host === 'qkk.local' ? '192.168.1.200' : '198.18.5.190';
+    },
+  );
+  assert.equal(resolvedCalled, false);
+  assert.equal(rewritten[0].serverUrl, 'https://s5.qikangkang.com:18443');
+  assert.equal(rewritten[0].credentialUrl, undefined);
+  assert.equal(rewritten[1].serverUrl, 'http://192.168.1.200:3000');
+  assert.equal(rewritten[1].credentialUrl, 'http://qkk.local:3000');
+
+  const connections: TeamConnection[] = [{
+    id: 'https-1',
+    serverUrl: 'https://s5.qikangkang.com:18443',
+    token: 'secret-token',
+    teamName: '苏商E家',
+    userId: 'u',
+    userName: 'n',
+    isActive: true,
+    joinedAt: new Date(),
+  }];
+  const entry = wslMcpEntry(connections, 'https-1', () => '198.18.5.190');
+  const teams = JSON.parse(entry.env.GTEAM_TEAMS);
+  assert.equal(teams[0].serverUrl, 'https://s5.qikangkang.com:18443');
+  assert.equal(teams[0].credentialUrl, undefined);
+  assert.equal(teams[0].token, undefined);
 });
 
 test('写入 WSL 的 MCP 条目使用 Linux 程序路径和解析后的地址', () => {

@@ -36,15 +36,14 @@ import {
   WSL_LINUX_CONFIG_PATHS,
   WSL_MCP_COMMAND,
   assertMcpJsonHasNoToken,
-  isIpAddress,
   isLoopbackHost,
   mergeWslCursorConfig,
   parseWslListOutput,
   shouldAlsoConfigureWsl,
   summarizeWslConfigureResults,
   combineNativeAndWsl,
+  canWslReachServerUrl,
   wslMcpEntry,
-  wslReachableServerUrl,
   type WslDistro,
   rewriteTeamsForWsl,
   windowsPathToWsl,
@@ -474,7 +473,9 @@ async function resolveHosts(hosts: string[]): Promise<(host: string) => string |
 function teamHosts(connections: TeamConnection[]): string[] {
   return connections.map((connection) => {
     try {
-      return new URL(connection.serverUrl).hostname;
+      const url = new URL(connection.serverUrl);
+      if (url.protocol === 'https:') return '';
+      return url.hostname;
     } catch {
       return '';
     }
@@ -541,12 +542,16 @@ export async function configureWslCursor(
     const resolve = await resolveHosts(teamHosts(connections));
     for (const connection of connections) {
       let host = '';
-      try { host = new URL(connection.serverUrl).hostname; } catch { host = ''; }
-      const ip = resolve(host);
-      const reachable = wslReachableServerUrl(connection.serverUrl, ip);
-      let reachableHost = '';
-      try { reachableHost = new URL(reachable).hostname; } catch { reachableHost = ''; }
-      if (!reachableHost || isLoopbackHost(reachableHost) || (!isIpAddress(reachableHost) && !ip)) {
+      let isHttps = false;
+      try {
+        const parsed = new URL(connection.serverUrl);
+        host = parsed.hostname;
+        isHttps = parsed.protocol === 'https:';
+      } catch {
+        host = '';
+      }
+      const ip = isHttps ? null : resolve(host);
+      if (!canWslReachServerUrl(connection.serverUrl, ip)) {
         return {
           success: false,
           message: `无法把 ${host || connection.serverUrl} 解析成 WSL 能访问的 IP，请改用例如 192.168.1.200 这样的地址`,

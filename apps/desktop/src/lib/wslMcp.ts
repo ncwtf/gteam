@@ -37,12 +37,19 @@ export function isLoopbackHost(host: string): boolean {
   return value === 'localhost' || value === '127.0.0.1' || value === '::1' || value === '0.0.0.0';
 }
 
-/** 把服务地址写成 WSL 能访问的 IP，避免只写 qkk.local 这种在 WSL 里解析失败的名字。 */
+/**
+ * 把服务地址写成 WSL 能访问的地址：
+ * - `https://` 保留原域名，不改写成 IP，避免 TLS SNI / 证书 SAN 不匹配以及代理 IP 失效；
+ * - `http://` 下的局域网/mDNS 域名（如 qkk.local）或回环地址改写成解析出的 IP。
+ */
 export function wslReachableServerUrl(serverUrl: string, resolvedIp?: string | null): string {
   const trimmed = serverUrl.trim();
   try {
     const url = new URL(trimmed);
     const host = url.hostname;
+    if (url.protocol === 'https:') {
+      return url.toString().replace(/\/+$/, '');
+    }
     if (isIpAddress(host) && !isLoopbackHost(host)) {
       return url.toString().replace(/\/+$/, '');
     }
@@ -57,15 +64,33 @@ export function wslReachableServerUrl(serverUrl: string, resolvedIp?: string | n
   return trimmed.replace(/\/+$/, '');
 }
 
+export function canWslReachServerUrl(serverUrl: string, resolvedIp?: string | null): boolean {
+  const reachable = wslReachableServerUrl(serverUrl, resolvedIp);
+  try {
+    const parsed = new URL(reachable);
+    const host = parsed.hostname;
+    if (!host || isLoopbackHost(host)) return false;
+    if (parsed.protocol === 'https:') return true;
+    return isIpAddress(host) || Boolean(resolvedIp?.trim());
+  } catch {
+    return false;
+  }
+}
+
 export function rewriteTeamsForWsl(teams: McpTeam[], resolveHost: (host: string) => string | null | undefined): McpTeam[] {
   return teams.map((team) => {
     let host = '';
+    let isHttps = false;
     try {
-      host = new URL(team.serverUrl).hostname;
+      const parsed = new URL(team.serverUrl);
+      host = parsed.hostname;
+      isHttps = parsed.protocol === 'https:';
     } catch {
       host = '';
     }
-    const ip = host && !isIpAddress(host) ? resolveHost(host) : (isLoopbackHost(host) ? resolveHost(host) : host);
+    const ip = isHttps
+      ? null
+      : (host && !isIpAddress(host) ? resolveHost(host) : (isLoopbackHost(host) ? resolveHost(host) : host));
     const original = team.serverUrl.replace(/\/+$/, '');
     const serverUrl = wslReachableServerUrl(team.serverUrl, ip || null);
     const next: McpTeam = { ...team, serverUrl };
