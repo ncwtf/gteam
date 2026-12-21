@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -14,27 +20,39 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    logging: *default-logging
     restart: unless-stopped
 
   server:
     build:
       context: .
       dockerfile: apps/server/Dockerfile
+    # 默认仅监听 127.0.0.1，避免启用 Caddy HTTPS (--profile https) 时明文端口直接暴露到公网。
+    # 如直接走 HTTP 部署（例如已有 gteam-3000.env），可在 env 中设置 HTTP_BIND=0.0.0.0 / WS_BIND=0.0.0.0 或 BIND_HOST=0.0.0.0。
     ports:
-      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-3000}:3000"
-      - "${WS_BIND:-0.0.0.0}:${WS_PORT:-3001}:3001"
+      - "${HTTP_BIND:-${BIND_HOST:-127.0.0.1}}:${HTTP_PORT:-3000}:3000"
+      - "${WS_BIND:-${BIND_HOST:-127.0.0.1}}:${WS_PORT:-3001}:3001"
     environment:
       NODE_ENV: production
       PORT: 3000
       WS_PORT: 3001
       DATABASE_URL: postgresql://gteam:${POSTGRES_PASSWORD:-gteam}@postgres:5432/gteam
+      # 生产环境服务端启动时会强校验 JWT_SECRET（长度 >= 16 且禁止默认占位值）
       JWT_SECRET: ${JWT_SECRET:-change-this-in-production}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
-      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
       SERVER_URL: ${SERVER_URL:-http://localhost:3000}
+      GIT_COMMIT: ${GIT_COMMIT:-}
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
     restart: unless-stopped
 
   # Optional HTTPS. Started only with: docker compose --profile https up
@@ -53,7 +71,9 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - server
+      server:
+        condition: service_healthy
+    logging: *default-logging
     restart: unless-stopped
 
 volumes:

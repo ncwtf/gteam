@@ -6,12 +6,33 @@ import { query, getClient } from '../db';
 import { MemberRole, WSEventType } from '@gteam/shared';
 import { mapInvite, mapTeam, mapUser } from '../serialize';
 import { asString, field, isUuid } from '../http';
+import { getJwtSecret } from '../config';
+import { createRateLimiter } from '../middleware/rateLimit';
 import { isTokenRevoked, revokeToken } from '../tokenRevocation';
-import { broadcastEvent } from '../websocket';
+import { broadcastEvent, disconnectByToken } from '../websocket';
 
 const router = Router();
 
-const JWT_SECRET: string = process.env.JWT_SECRET || 'dev-secret-change-in-production';
+const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  keyPrefix: 'auth:login',
+  message: '登录尝试过于频繁，请稍后再试'
+});
+
+const registerRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'auth:register',
+  message: '注册请求过于频繁，请稍后再试'
+});
+
+const joinInviteRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'auth:join-invite',
+  message: '加入邀请尝试过于频繁，请稍后再试'
+});
 const JWT_EXPIRES_IN: string = process.env.JWT_EXPIRES_IN || '7d';
 const WORK_ROLES = new Set<string>(Object.values(MemberRole));
 
@@ -34,7 +55,7 @@ async function resolveAllowedWorkRoles(teamId: string): Promise<Set<string>> {
 export function signUserToken(user: { id: string; email: string }): string {
   return jwt.sign(
     { userId: user.id, email: user.email },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: JWT_EXPIRES_IN, jwtid: randomUUID() } as jwt.SignOptions
   );
 }
@@ -72,7 +93,7 @@ export function signAgentToken(
       scopes: [...AGENT_TOKEN_SCOPES],
       issuedBy: options.issuedBy
     },
-    JWT_SECRET,
+    getJwtSecret(),
     { expiresIn: AGENT_JWT_EXPIRES_IN, jwtid: randomUUID() } as jwt.SignOptions
   );
 }
@@ -168,7 +189,7 @@ router.post('/setup', async (req, res) => {
 });
 
 // 注册
-router.post('/register', async (req, res) => {
+router.post('/register', registerRateLimiter, async (req, res) => {
   try {
     const { email, password, name } = req.body;
 
@@ -213,7 +234,7 @@ router.post('/register', async (req, res) => {
 });
 
 // 登录
-router.post('/login', async (req, res) => {
+router.post('/login', loginRateLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
 
@@ -327,8 +348,8 @@ router.post('/create-invite', authenticateToken, async (req, res) => {
   }
 });
 
-// 使用邀请码加入团队
-router.post('/join-invite', async (req, res) => {
+// 使用邀请码加入团队（事务 + 原子扣减，避免并发超用）
+router.post('/join-invite', joinInviteRateLimiter, async (req, res) => {
   try {
     const { inviteCode, email, password, name } = req.body;
 
@@ -336,37 +357,23 @@ router.post('/join-invite', async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
 
-    // 查找邀请码
-    const inviteResult = await query(
-      'SELECT * FROM invites WHERE code = $1',
-      [inviteCode]
-    );
-
-    if (inviteResult.rows.length === 0) {
+    // 事务外先做轻量预查与慢速密码校验/哈希，避免长时间持有数据库锁
+    const preInviteResult = await query('SELECT * FROM invites WHERE code = $1', [inviteCode]);
+    if (preInviteResult.rows.length === 0) {
       return res.status(404).json({ success: false, error: '邀请码不存在' });
     }
-
-    const invite = inviteResult.rows[0];
-
-    // 检查邀请码是否过期
-    if (invite.expires_at && new Date(invite.expires_at) < new Date()) {
+    const preInvite = preInviteResult.rows[0];
+    if (preInvite.expires_at && new Date(preInvite.expires_at) < new Date()) {
       return res.status(400).json({ success: false, error: '邀请码已过期' });
     }
-
-    // 检查使用次数
-    if (invite.max_uses && invite.current_uses >= invite.max_uses) {
+    if (preInvite.max_uses && preInvite.current_uses >= preInvite.max_uses) {
       return res.status(400).json({ success: false, error: '邀请码使用次数已达上限' });
     }
 
-    // 检查用户是否已存在
-    let user;
-    const existingUser = await query('SELECT * FROM users WHERE email = $1', [email]);
-
-    let isAdmin = false;
-    if (existingUser.rows.length > 0) {
-      // 用户已存在，验证密码
-      user = existingUser.rows[0];
-      const valid = await bcrypt.compare(password, user.password_hash);
+    const existingPre = await query('SELECT * FROM users WHERE email = $1', [email]);
+    let preparedPasswordHash: string | null = null;
+    if (existingPre.rows.length > 0) {
+      const valid = await bcrypt.compare(password, existingPre.rows[0].password_hash);
       if (!valid) {
         return res.status(401).json({ success: false, error: '邮箱或密码错误' });
       }
@@ -374,38 +381,88 @@ router.post('/join-invite', async (req, res) => {
       if (String(password).length < 8) {
         return res.status(400).json({ success: false, error: '密码至少 8 位' });
       }
-      // 创建新用户
-      const passwordHash = await bcrypt.hash(password, 10);
-      const newUserResult = await query(
-        'INSERT INTO users (email, password_hash, name) VALUES ($1, $2, $3) RETURNING *',
-        [email, passwordHash, name || email.split('@')[0]]
-      );
-      user = newUserResult.rows[0];
+      preparedPasswordHash = await bcrypt.hash(password, 10);
     }
 
-    // 检查用户是否已在团队中
-    const memberCheck = await query(
-      'SELECT * FROM team_members WHERE team_id = $1 AND user_id = $2',
-      [invite.team_id, user.id]
-    );
+    const client = await getClient();
+    let user: any;
+    let isAdmin = false;
+    let teamId: string;
+    let teamName = 'Team';
 
-    if (memberCheck.rows.length === 0) {
-      // 添加用户到团队，并只在真正加入时消耗邀请码
-      await query(
-        'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
-        [invite.team_id, user.id, '其他', false]
+    try {
+      await client.query('BEGIN');
+
+      const inviteResult = await client.query('SELECT * FROM invites WHERE code = $1', [inviteCode]);
+      if (inviteResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, error: '邀请码不存在' });
+      }
+      const invite = inviteResult.rows[0];
+      if (invite.expires_at && new Date(invite.expires_at) < new Date()) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, error: '邀请码已过期' });
+      }
+
+      const existingUser = await client.query('SELECT * FROM users WHERE email = $1', [email]);
+      if (existingUser.rows.length > 0) {
+        user = existingUser.rows[0];
+        if (existingPre.rows.length === 0) {
+          const valid = await bcrypt.compare(password, user.password_hash);
+          if (!valid) {
+            await client.query('ROLLBACK');
+            return res.status(401).json({ success: false, error: '邮箱或密码错误' });
+          }
+        }
+      } else {
+        const passwordHash = preparedPasswordHash ?? (await bcrypt.hash(password, 10));
+        const newUserResult = await client.query(
+          'INSERT INTO users (email, password_hash, name) VALUES ($1, $2, $3) RETURNING *',
+          [email, passwordHash, name || email.split('@')[0]]
+        );
+        user = newUserResult.rows[0];
+      }
+
+      const memberCheck = await client.query(
+        'SELECT * FROM team_members WHERE team_id = $1 AND user_id = $2',
+        [invite.team_id, user.id]
       );
-      await query(
-        'UPDATE invites SET current_uses = current_uses + 1 WHERE id = $1',
-        [invite.id]
-      );
-    } else {
-      isAdmin = Boolean(memberCheck.rows[0].is_admin);
+
+      if (memberCheck.rows.length === 0) {
+        // 先原子扣减邀请码配额，防止并发超额使用
+        const consumed = await client.query(
+          `UPDATE invites
+           SET current_uses = current_uses + 1
+           WHERE id = $1
+             AND (max_uses IS NULL OR current_uses < max_uses)
+             AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+           RETURNING *`,
+          [invite.id]
+        );
+        if (consumed.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ success: false, error: '邀请码使用次数已达上限或已过期' });
+        }
+
+        await client.query(
+          'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
+          [invite.team_id, user.id, '其他', false]
+        );
+      } else {
+        isAdmin = Boolean(memberCheck.rows[0].is_admin);
+      }
+
+      teamId = invite.team_id;
+      const teamResult = await client.query('SELECT name FROM teams WHERE id = $1', [teamId]);
+      teamName = teamResult.rows[0]?.name || 'Team';
+
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw txError;
+    } finally {
+      client.release();
     }
-
-    // 获取团队信息
-    const teamResult = await query('SELECT name FROM teams WHERE id = $1', [invite.team_id]);
-    const teamName = teamResult.rows[0]?.name || 'Team';
 
     // 生成 JWT
     const token = signUserToken(user);
@@ -416,7 +473,7 @@ router.post('/join-invite', async (req, res) => {
         user: mapUser(user),
         token,
         teamName,
-        teamId: invite.team_id,
+        teamId,
         isAdmin
       }
     });
@@ -588,11 +645,12 @@ router.post('/revoke', async (req, res) => {
     }
     let payload: any;
     try {
-      payload = jwt.verify(token, JWT_SECRET);
+      payload = jwt.verify(token, getJwtSecret());
     } catch {
       return res.status(401).json({ success: false, error: '令牌无效' });
     }
     await revokeToken(token, payload);
+    disconnectByToken?.(token);
     res.json({ success: true, data: { revoked: true } });
   } catch (error) {
     console.error('作废令牌错误:', error);
@@ -609,7 +667,7 @@ export async function authenticateToken(req: any, res: any, next: any) {
 
   let user: any;
   try {
-    user = jwt.verify(token, JWT_SECRET);
+    user = jwt.verify(token, getJwtSecret());
   } catch {
     return res.status(401).json({ success: false, error: '令牌无效' });
   }

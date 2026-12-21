@@ -38,7 +38,23 @@ import {
   type ItemShare
 } from '../shareAccess';
 
+import { createRateLimiter } from '../middleware/rateLimit';
+
 const router = Router();
+
+const publicShareReadLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 120,
+  keyPrefix: 'shares:read',
+  message: '公开分享访问过于频繁，请稍后再试'
+});
+
+const publicShareWriteLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyPrefix: 'shares:write',
+  message: '公开分享写入过于频繁，请稍后再试'
+});
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 }
@@ -283,7 +299,7 @@ router.get('/', authenticateToken, async (req, res) => {
   }
 });
 
-router.get('/:token', async (req, res) => {
+router.get('/:token', publicShareReadLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -619,7 +635,7 @@ router.patch('/:token/expiry', authenticateToken, async (req, res) => {
   }
 });
 
-router.get('/:token/documents/:documentId', async (req, res) => {
+router.get('/:token/documents/:documentId', publicShareReadLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -637,7 +653,7 @@ router.get('/:token/documents/:documentId', async (req, res) => {
   }
 });
 
-router.get('/:token/documents/:documentId/content', async (req, res) => {
+router.get('/:token/documents/:documentId/content', publicShareReadLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -652,7 +668,7 @@ router.get('/:token/documents/:documentId/content', async (req, res) => {
   }
 });
 
-router.put('/:token', async (req, res) => {
+router.put('/:token', publicShareWriteLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -669,7 +685,7 @@ router.put('/:token', async (req, res) => {
   }
 });
 
-router.put('/:token/documents/:documentId', async (req, res) => {
+router.put('/:token/documents/:documentId', publicShareWriteLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -690,7 +706,7 @@ router.put('/:token/documents/:documentId', async (req, res) => {
   }
 });
 
-router.post('/:token/documents', async (req, res) => {
+router.post('/:token/documents', publicShareWriteLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
@@ -737,7 +753,7 @@ router.post('/:token/documents', async (req, res) => {
   }
 });
 
-router.post('/:token/upload', (req, res) => {
+router.post('/:token/upload', publicShareWriteLimiter, (req, res) => {
   upload.single('file')(req, res, (err: unknown) => {
     if (err) {
       if ((err as any)?.code === 'LIMIT_FILE_SIZE') {
@@ -749,7 +765,7 @@ router.post('/:token/upload', (req, res) => {
   });
 });
 
-router.post('/:token/folders', async (req, res) => {
+router.post('/:token/folders', publicShareWriteLimiter, async (req, res) => {
   try {
     const share = await requireLiveShare(req, res);
     if (!share) return;
