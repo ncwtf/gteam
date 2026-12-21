@@ -95,6 +95,16 @@ interface ServerConfig {
   defaultTeam?: string; // serverUrl 或 teamName
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 15_000;
+
+export function resolveApiTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.GTEAM_API_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_API_TIMEOUT_MS;
+}
+
 class GteamMCPServer {
   private server: Server;
   private config: ServerConfig;
@@ -104,10 +114,12 @@ class GteamMCPServer {
   constructor(config: ServerConfig) {
     this.config = config;
     
-    // 为每个团队创建 API 客户端
+    // 为每个团队创建 API 客户端（统一默认超时，防止网络抖动或服务端异常导致 MCP 工具挂死）
+    const timeoutMs = resolveApiTimeoutMs();
     config.teams.forEach((team) => {
       this.apiClients.set(team.serverUrl, axios.create({
         baseURL: team.serverUrl,
+        timeout: timeoutMs,
         headers: {
           'Authorization': `Bearer ${team.token}`,
           'Content-Type': 'application/json'
@@ -118,7 +130,7 @@ class GteamMCPServer {
     this.server = new Server(
       {
         name: 'gteam-multi',
-        version: '0.2.0'
+        version: '0.3.4'
       },
       {
         capabilities: {

@@ -236,3 +236,49 @@ test('create_draft 只给 requirementId 或只给 stage 时拒绝', () => {
     new RegExp(CREATE_DRAFT_REQUIREMENT_PAIR)
   );
 });
+
+test('restErrorMessage 对超时、连接失败和旧服务端 404 给出清晰中文提示', () => {
+  assert.match(
+    restErrorMessage({ code: 'ECONNABORTED', message: 'timeout of 15000ms exceeded' }),
+    /超时.*GTEAM_API_TIMEOUT_MS/
+  );
+  assert.match(
+    restErrorMessage({ code: 'ETIMEDOUT', message: 'connect ETIMEDOUT' }),
+    /超时/
+  );
+  assert.match(
+    restErrorMessage({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 127.0.0.1:3000' }),
+    /无法连接到 GTeam 服务端/
+  );
+  assert.match(
+    restErrorMessage({
+      response: { status: 404, data: 'Cannot POST /api/progress' },
+      config: { url: '/api/progress' }
+    }),
+    /404.*\/api\/progress.*升级/
+  );
+  assert.match(
+    restErrorMessage({
+      response: { status: 404, data: {} },
+      config: { url: '/api/some-new-endpoint' }
+    }),
+    /服务端接口不存在（404）.*升级/
+  );
+  // 服务端返回明确业务 404 错误时保留原错误文案
+  assert.equal(
+    restErrorMessage({
+      response: { status: 404, data: { error: '文档不存在' } },
+      config: { url: '/api/documents/123' }
+    }),
+    '文档不存在'
+  );
+});
+
+test('resolveApiTimeoutMs 支持默认 15s 与 GTEAM_API_TIMEOUT_MS 覆盖', async () => {
+  const { DEFAULT_API_TIMEOUT_MS, resolveApiTimeoutMs } = await import('./index.js');
+  assert.equal(DEFAULT_API_TIMEOUT_MS, 15000);
+  assert.equal(resolveApiTimeoutMs({}), 15000);
+  assert.equal(resolveApiTimeoutMs({ GTEAM_API_TIMEOUT_MS: '30000' }), 30000);
+  assert.equal(resolveApiTimeoutMs({ GTEAM_API_TIMEOUT_MS: '0' }), 15000);
+  assert.equal(resolveApiTimeoutMs({ GTEAM_API_TIMEOUT_MS: 'invalid' }), 15000);
+});

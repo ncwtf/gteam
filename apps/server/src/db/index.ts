@@ -20,15 +20,63 @@ const pool = new Pool({
   options: '-c timezone=UTC'
 });
 
+export function getSqlSlowThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.SQL_SLOW_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 200;
+}
+
+export function shouldLogSql(durationMs: number, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.DEBUG_SQL === 'true' || env.DEBUG_SQL === '1') return true;
+  return durationMs >= getSqlSlowThresholdMs(env);
+}
+
 export const query = async (text: string, params?: any[]) => {
   const start = Date.now();
   const res = await pool.query(text, params);
   const duration = Date.now() - start;
-  console.log('执行查询', { text, duration, rows: res.rowCount });
+  if (shouldLogSql(duration)) {
+    const isSlow = duration >= getSqlSlowThresholdMs();
+    const label = isSlow ? '慢查询' : '执行查询';
+    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 240);
+    console.log(label, { text: preview, duration, rows: res.rowCount });
+  }
   return res;
 };
 
 export const getClient = () => pool.connect();
+
+export async function checkDatabaseHealth(timeoutMs = 2000): Promise<{ ok: true; latencyMs: number } | { ok: false; error: string }> {
+  const start = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      pool.query('SELECT 1'),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('数据库探活超时')), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+    return { ok: true, latencyMs: Date.now() - start };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : '数据库连接失败'
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function closeDatabase(): Promise<void> {
+  await pool.end();
+}
+
+export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: string }> = [
+  {
+    version: '20261221_001_baseline_schema',
+    description: 'Baseline idempotent tables, columns and indexes'
+  }
+];
 
 export const initDatabase = async () => {
   const client = await pool.connect();
@@ -580,6 +628,23 @@ export const initDatabase = async () => {
       );
       CREATE INDEX IF NOT EXISTS idx_backfill_watches_pending ON backfill_watches(project_id) WHERE backfilled_at IS NULL;
     `);
+
+    // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version VARCHAR(64) PRIMARY KEY,
+        description TEXT NOT NULL DEFAULT '',
+        applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    for (const migration of SCHEMA_MIGRATIONS) {
+      await client.query(
+        `INSERT INTO schema_migrations (version, description)
+         VALUES ($1, $2)
+         ON CONFLICT (version) DO NOTHING`,
+        [migration.version, migration.description]
+      );
+    }
 
     await client.query('COMMIT');
     console.log('✅ 数据库表创建完成');
