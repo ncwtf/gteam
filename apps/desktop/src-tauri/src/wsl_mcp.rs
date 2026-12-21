@@ -641,13 +641,29 @@ mod tests {
         let home = root.join("home");
         let dest_dir = home.join(".local/share/gteam");
         fs::create_dir_all(&dest_dir).unwrap();
+        // 不用 /bin/sleep 改名：Ubuntu 25.10+ 的 coreutils 是 uutils 多合一程序，
+        // 按 argv[0] 选择命令，改名成 gteam-mcp 后会立刻报错退出，进程不再驻留。
+        // 这里用 cc 编译一个只调用 sleep 的独立 ELF，行为与程序名无关。
+        let stub_c = root.join("sleeper.c");
+        fs::write(&stub_c, "#include <unistd.h>\nint main(void){sleep(40);return 0;}\n").unwrap();
+        let stub = root.join("sleeper");
+        let cc = Command::new("cc").arg(&stub_c).arg("-o").arg(&stub).output().unwrap();
+        assert!(
+            cc.status.success(),
+            "编译测试用独立 ELF 失败: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
         let src = root.join("gteam-mcp-linux");
-        fs::copy("/bin/sleep", &src).unwrap();
+        fs::copy(&stub, &src).unwrap();
         let dest = dest_dir.join("gteam-mcp");
-        fs::copy("/bin/sleep", &dest).unwrap();
+        fs::copy(&stub, &dest).unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut running = Command::new(&dest).arg("40").spawn().unwrap();
+        let mut running = Command::new(&dest).spawn().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            running.try_wait().unwrap().is_none(),
+            "测试用程序应保持运行，才能复现 Text file busy"
+        );
 
         let direct = Command::new("cp").arg(&src).arg(&dest).output().unwrap();
         assert!(!direct.status.success(), "直接覆盖正在运行的程序应当失败");
