@@ -17,6 +17,7 @@ import { normalizeDocument, normalizeIssue, normalizeProject, normalizeRequireme
 import { showTrayNotification } from './lib/trayNotifications';
 import { forgetToken } from './lib/session';
 import { isMemberAdminEvent } from './lib/memberAdmin';
+import { parseServerHealthPayload, type ServerHealthInfo } from './lib/serverHealth';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
 
@@ -40,6 +41,7 @@ interface TeamData {
   projectsError: string | null;
   realtimeError: string | null;
   serverOnline: boolean | null; // null = unknown, true = reachable, false = unreachable
+  serverHealth?: ServerHealthInfo | null;
   lastProbeTime: number | null;
 }
 
@@ -104,6 +106,7 @@ const createDefaultTeamData = (): TeamData => ({
   projectsError: null,
   realtimeError: null,
   serverOnline: null,
+  serverHealth: null,
   lastProbeTime: null
 });
 
@@ -546,25 +549,72 @@ export const useStore = create<AppState>()(
         const state = get();
         const connection = state.connections.find((c) => c.id === connectionId);
         if (!connection) return;
+        const base = String(connection.serverUrl || '').replace(/\/+$/, '');
+        const now = Date.now();
         
         try {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 5000);
           
-          const response = await fetch(`${connection.serverUrl}/api/auth/setup-status`, {
+          const response = await fetch(`${base}/health`, {
             signal: controller.signal,
             method: 'GET'
           });
           
           clearTimeout(timeoutId);
-          
+
+          if (response.ok) {
+            let parsed: ServerHealthInfo | null = null;
+            try {
+              const data = await response.json();
+              parsed = parseServerHealthPayload(data, now);
+            } catch {
+              parsed = parseServerHealthPayload(null, now);
+            }
+            set((current) => ({
+              teamData: {
+                ...current.teamData,
+                [connectionId]: {
+                  ...teamBucket(current, connectionId),
+                  serverOnline: true,
+                  serverHealth: parsed,
+                  lastProbeTime: now
+                }
+              }
+            }));
+            return;
+          }
+
+          // 老服务端没有 /health 时兼容回退到 /api/auth/setup-status
+          if (response.status === 404) {
+            const fallbackController = new AbortController();
+            const fallbackTimer = setTimeout(() => fallbackController.abort(), 5000);
+            const fallback = await fetch(`${base}/api/auth/setup-status`, {
+              signal: fallbackController.signal,
+              method: 'GET'
+            });
+            clearTimeout(fallbackTimer);
+            set((current) => ({
+              teamData: {
+                ...current.teamData,
+                [connectionId]: {
+                  ...teamBucket(current, connectionId),
+                  serverOnline: fallback.ok,
+                  serverHealth: null,
+                  lastProbeTime: Date.now()
+                }
+              }
+            }));
+            return;
+          }
+
           set((current) => ({
             teamData: {
               ...current.teamData,
               [connectionId]: {
                 ...teamBucket(current, connectionId),
-                serverOnline: response.ok,
-                lastProbeTime: Date.now()
+                serverOnline: false,
+                lastProbeTime: now
               }
             }
           }));

@@ -17,7 +17,9 @@ import { canOpenPreviewWindow, storedPreviewKind } from '../lib/storedPreview';
 import { sourceLanguage } from '../lib/syntaxHighlight';
 import ContextMenu from './ContextMenu';
 import {
+  linkContextFromDoc,
   linkContextFromLibraryDoc,
+  linkContextFromVersionedDoc,
   matchByMarkdownLink,
   shouldResolveOutsideCurrentFolder
 } from '../lib/markdownLinkResolve';
@@ -236,7 +238,7 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
           fileName: data.fileName || next.name,
           itemType: next.itemType,
           relativePath: fileRelativePath(next),
-          linkContext: linkContextFromLibraryDoc(dataParent)
+          linkContext: linkContextFromDoc(dataParent)
         }
       );
       return;
@@ -539,7 +541,12 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
-                  void openTextPreviewWindow(doc.id, doc.title, format, content, connection, previewSiblings).catch((err) => {
+                  void openTextPreviewWindow(doc.id, doc.title, format, content, connection, previewSiblings, null, {
+                    fileName: doc.title,
+                    itemType: 'draft',
+                    relativePath: fileRelativePath(file),
+                    linkContext: linkContextFromVersionedDoc(doc)
+                  }).catch((err) => {
                     setError(err instanceof Error ? err.message : '无法打开预览窗口');
                   });
                 }}
@@ -724,7 +731,12 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
-                  void openTextPreviewWindow(doc.id, doc.title, detectFormat(doc.title, doc.content || ''), doc.content || '', connection, previewSiblings).catch((err) => {
+                  void openTextPreviewWindow(doc.id, doc.title, detectFormat(doc.title, doc.content || ''), doc.content || '', connection, previewSiblings, null, {
+                    fileName: doc.fileName || doc.title,
+                    itemType: 'library',
+                    relativePath: fileRelativePath(file),
+                    linkContext: linkContextFromLibraryDoc(doc)
+                  }).catch((err) => {
                     setError(err instanceof Error ? err.message : '无法打开预览窗口');
                   });
                 }}
@@ -829,7 +841,12 @@ function DocumentPreview({ file, connection, todos, canPublish = false, onCopyAI
                 : file.itemType === 'completed'
                   ? ((file.data as VersionedDocument).version?.body || '')
                   : '';
-              void openTextPreviewWindow(file.id, title, detectFormat(title, body), body, connection, previewSiblings).catch((err) => {
+              void openTextPreviewWindow(doc.id || file.id, title, detectFormat(title, body), body, connection, previewSiblings, null, {
+                fileName: title,
+                itemType: file.itemType,
+                relativePath: fileRelativePath(file),
+                linkContext: linkContextFromVersionedDoc(doc)
+              }).catch((err) => {
                 setError(err instanceof Error ? err.message : '无法打开预览窗口');
               });
             }}

@@ -5,8 +5,12 @@ import FileManagerApp from './components/FileManagerApp';
 import AddTeamModal from './components/AddTeamModal';
 import UpdateBanner from './components/UpdateBanner';
 import ErrorBanner from './components/ErrorBanner';
+import ErrorBoundary from './components/ErrorBoundary';
+import { ConfirmDialogHost } from './components/ConfirmDialog';
 import { projectReloadKey, refreshTeamInfo, reloadProjects } from './lib/teamData';
 import { restoreConnection } from './lib/session';
+import { serverCompatibilityNotice } from './lib/serverHealth';
+import pkg from '../package.json';
 import { useGitProgressSync } from './lib/gitSync';
 import { requestTrayNotificationPermission } from './lib/trayNotifications';
 import { legacyTokenSnapshot, useStore } from './store';
@@ -27,6 +31,7 @@ function App() {
     setAuthFailed
   } = useStore();
   const [showAddTeam, setShowAddTeam] = useState(false);
+  const [dismissedCompatKey, setDismissedCompatKey] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(() => useStore.persist.hasHydrated());
   useEffect(() => {
     void requestTrayNotificationPermission();
@@ -164,6 +169,9 @@ function App() {
     (activeConnection.token && authFailed[activeConnection.id])
   ));
   const realtimeError = activeConnectionId ? teamData[activeConnectionId]?.realtimeError : null;
+  const activeServerHealth = activeConnectionId ? teamData[activeConnectionId]?.serverHealth : null;
+  const compatNotice = !needsReconnect ? serverCompatibilityNotice(activeServerHealth, pkg.version) : null;
+  const compatKey = compatNotice && activeConnectionId ? `${activeConnectionId}:${compatNotice.message}` : null;
   
   return (
     <div className="container">
@@ -177,18 +185,33 @@ function App() {
             : undefined}
           retryLabel="重新登录"
         />
+        {compatNotice && compatKey && dismissedCompatKey !== compatKey && (
+          <div className={`server-compat-banner server-compat-${compatNotice.level}`} role="status">
+            <span>{compatNotice.message}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setDismissedCompatKey(compatKey)}
+            >
+              知道了
+            </button>
+          </div>
+        )}
         {activeConnection && !activeConnection.token && tokenRestore[activeConnection.id] !== 'missing' && (
           <div className="loading">正在恢复登录状态...</div>
         )}
         {activeConnection && (
-          <FileManagerApp 
-            connection={activeConnection} 
-            onAddTeam={() => setShowAddTeam(true)}
-            needsReconnect={needsReconnect}
-          />
+          <ErrorBoundary title="主工作区渲染异常" resetKey={activeConnection.id}>
+            <FileManagerApp 
+              connection={activeConnection} 
+              onAddTeam={() => setShowAddTeam(true)}
+              needsReconnect={needsReconnect}
+            />
+          </ErrorBoundary>
         )}
       </div>
       {showAddTeam && <AddTeamModal onClose={() => setShowAddTeam(false)} />}
+      <ConfirmDialogHost />
     </div>
   );
 }
