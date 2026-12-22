@@ -23,7 +23,7 @@ import {
   restErrorMessage
 } from './specTools.js';
 import { assertRegisteredRepo, registerProjectRepo } from './repoGuard.js';
-import { mergeTeamsWithCredentials } from './credentials.js';
+import { CredentialLoader, type LoadedConfig } from './credentialLoader.js';
 import {
   createFolder,
   createFolderTool,
@@ -105,26 +105,20 @@ export function resolveApiTimeoutMs(env: NodeJS.ProcessEnv = process.env): numbe
   return DEFAULT_API_TIMEOUT_MS;
 }
 
-class GteamMCPServer {
+export class GteamMCPServer {
   private server: Server;
   private config: ServerConfig;
   private apiClients: Map<string, AxiosInstance> = new Map();
   private agentSessions: AgentSessionStore = new Map();
+  private loader?: CredentialLoader;
 
-  constructor(config: ServerConfig) {
+  constructor(config: ServerConfig, loader?: CredentialLoader) {
     this.config = config;
+    this.loader = loader;
     
     // 为每个团队创建 API 客户端（统一默认超时，防止网络抖动或服务端异常导致 MCP 工具挂死）
-    const timeoutMs = resolveApiTimeoutMs();
     config.teams.forEach((team) => {
-      this.apiClients.set(team.serverUrl, axios.create({
-        baseURL: team.serverUrl,
-        timeout: timeoutMs,
-        headers: {
-          'Authorization': `Bearer ${team.token}`,
-          'Content-Type': 'application/json'
-        }
-      }));
+      this.apiClients.set(team.serverUrl, this.createApiClient(team));
     });
 
     this.server = new Server(
@@ -140,6 +134,106 @@ class GteamMCPServer {
     );
 
     this.setupHandlers();
+  }
+
+  private createApiClient(team: TeamConfig): AxiosInstance {
+    const api = axios.create({
+      baseURL: team.serverUrl,
+      timeout: resolveApiTimeoutMs(),
+      headers: {
+        'Authorization': `Bearer ${team.token}`,
+        'Content-Type': 'application/json'
+      }
+    });
+    this.attachAuthReload(api, team.serverUrl);
+    return api;
+  }
+
+  /**
+   * 收到 401 时重新读取凭据库 / 配置文件；若拿到了不同的新令牌，用新令牌把原请求重试一次。
+   * 新令牌为空、与发出的令牌相同、或重试后仍 401：不再重试，让 401 原样向上抛（提示令牌已失效）。
+   */
+  private attachAuthReload(api: AxiosInstance, serverUrl: string) {
+    api.interceptors.response.use(
+      (response) => response,
+      async (error: any) => {
+        const original = error?.config as (Record<string, any> & { headers?: any }) | undefined;
+        if (
+          !this.loader ||
+          error?.response?.status !== 401 ||
+          !original ||
+          original._gteamRetriedAfterReload
+        ) {
+          throw error;
+        }
+        const sentToken = bearerToken(original.headers) ??
+          this.config.teams.find((t) => t.serverUrl === serverUrl)?.token ?? '';
+        let freshToken = '';
+        const currentToken = this.config.teams.find((t) => t.serverUrl === serverUrl)?.token ?? '';
+        if (currentToken && currentToken !== sentToken) {
+          // 同一时刻的其他请求已经重载出新令牌，直接复用，不再重复读取凭据库
+          freshToken = currentToken;
+        } else {
+          try {
+            const loaded = await this.loader.reload();
+            this.applyLoadedConfig(loaded);
+            freshToken = loaded.teams.find((t) => t.serverUrl === serverUrl)?.token ?? '';
+          } catch {
+            throw error;
+          }
+        }
+        if (!freshToken || freshToken === sentToken) {
+          throw error;
+        }
+        original._gteamRetriedAfterReload = true;
+        setAuthorization(original.headers, freshToken);
+        return api.request(original as any);
+      }
+    );
+  }
+
+  /** 把重新加载的团队列表和令牌应用到内存配置与 API 客户端。 */
+  private applyLoadedConfig(loaded: LoadedConfig) {
+    const previous = new Map(this.config.teams.map((team) => [team.serverUrl, team]));
+    const nextClients = new Map<string, AxiosInstance>();
+    for (const team of loaded.teams) {
+      const existing = this.apiClients.get(team.serverUrl);
+      const before = previous.get(team.serverUrl);
+      if (existing) {
+        if (!before || before.token !== team.token) {
+          existing.defaults.headers.common['Authorization'] = `Bearer ${team.token}`;
+          (existing.defaults.headers as any)['Authorization'] = `Bearer ${team.token}`;
+          // 人类令牌换了，之前用旧令牌签发的 AI 会话一并作废
+          this.agentSessions.delete(team.serverUrl);
+        }
+        nextClients.set(team.serverUrl, existing);
+      } else {
+        nextClients.set(team.serverUrl, this.createApiClient(team as TeamConfig));
+      }
+    }
+    for (const [url] of this.apiClients) {
+      if (!nextClients.has(url)) this.agentSessions.delete(url);
+    }
+    this.apiClients = nextClients;
+    this.config = {
+      teams: loaded.teams as TeamConfig[],
+      defaultTeam: loaded.defaultTeam ?? this.config.defaultTeam
+    };
+  }
+
+  /** 配置文件有变化时，在处理工具调用前先重新加载团队与令牌。失败时保留上次状态。 */
+  async refreshIfConfigChanged(): Promise<void> {
+    if (!this.loader || !this.loader.configChanged()) return;
+    try {
+      this.applyLoadedConfig(await this.loader.reload());
+    } catch {
+      // 配置文件正在被重写等情况：保留上次可用状态，下次调用或 401 时再试
+    }
+  }
+
+  /** 仅供测试：按团队取当前 API 客户端。 */
+  apiClientForTest(teamIdentifier?: string): AxiosInstance {
+    return this.getApiClient(teamIdentifier).api;
   }
 
   /**
@@ -223,6 +317,7 @@ class GteamMCPServer {
       const { name, arguments: args } = request.params;
 
       try {
+        await this.refreshIfConfigChanged();
         if (
           name !== 'list_teams' &&
           name !== 'get_shared_task_list' &&
@@ -1244,6 +1339,22 @@ class GteamMCPServer {
   }
 }
 
+function bearerToken(headers: any): string | undefined {
+  if (!headers) return undefined;
+  const raw = typeof headers.get === 'function'
+    ? headers.get('Authorization')
+    : (headers.Authorization ?? headers.authorization);
+  if (typeof raw !== 'string') return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(raw.trim());
+  return match ? match[1].trim() : raw.trim();
+}
+
+function setAuthorization(headers: any, token: string) {
+  if (!headers) return;
+  if (typeof headers.set === 'function') headers.set('Authorization', `Bearer ${token}`);
+  else headers.Authorization = `Bearer ${token}`;
+}
+
 function safeOrigin(url: string): string | null {
   try {
     return new URL(url).origin;
@@ -1264,21 +1375,24 @@ export async function main() {
   }
 
   let config: ServerConfig;
+  let loader: CredentialLoader;
   try {
-    const teams = mergeTeamsWithCredentials(JSON.parse(teamsConfig));
+    loader = new CredentialLoader();
+    const initial = loader.loadInitial();
+    const teams = initial.teams;
     if (teams.some((team) => !team.token)) {
       console.error('错误: 未找到团队令牌，请在 gteam 客户端重新连接。令牌保存在系统凭据库，不写在 mcp.json 里');
       process.exit(1);
     }
     config = {
       teams,
-      defaultTeam: process.env.GTEAM_DEFAULT_TEAM || teams[0]?.serverUrl
+      defaultTeam: initial.defaultTeam || process.env.GTEAM_DEFAULT_TEAM || teams[0]?.serverUrl
     };
   } catch (error) {
     console.error('错误: GTEAM_TEAMS 配置格式不正确');
     process.exit(1);
   }
 
-  const server = new GteamMCPServer(config);
+  const server = new GteamMCPServer(config, loader);
   await server.run();
 }
