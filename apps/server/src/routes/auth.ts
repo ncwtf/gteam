@@ -715,7 +715,7 @@ router.post('/forgot-password', async (req, res) => {
 
     const { resetCodeTtlMinutes } = await getGeneralSettings();
     const code = generateResetCode();
-    const codeHash = hashResetCode(code);
+    const codeHash = hashResetCode(code, String(user.id));
     const expiresAt = new Date(Date.now() + resetCodeTtlMinutes * 60 * 1000);
 
     const client = await getClient();
@@ -819,7 +819,7 @@ router.post('/reset-password', async (req, res) => {
       await client.query('COMMIT');
       return invalid();
     }
-    if (!resetCodeMatches(code, row.code_hash)) {
+    if (!resetCodeMatches(code, row.code_hash, String(user.id))) {
       const attempts = Number(row.attempts) + 1;
       if (attempts >= MAX_RESET_CODE_ATTEMPTS) {
         await client.query(

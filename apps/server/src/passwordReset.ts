@@ -1,4 +1,5 @@
-import { createHash, randomInt, timingSafeEqual } from 'crypto';
+import { createHmac, randomInt, timingSafeEqual } from 'crypto';
+import { getJwtSecret } from './config';
 import { query } from './db';
 import { isRateLimitEnabled } from './middleware/rateLimit';
 
@@ -22,13 +23,14 @@ export function generateResetCode(): string {
   return String(randomInt(0, 1_000_000)).padStart(6, '0');
 }
 
-export function hashResetCode(code: string): string {
-  return createHash('sha256').update(code, 'utf8').digest('hex');
+/** 使用服务端密钥 + userId 做 HMAC-SHA256，防止拖库后离线穷举 6 位验证码。 */
+export function hashResetCode(code: string, userId = ''): string {
+  return createHmac('sha256', getJwtSecret()).update(`${userId}:${code}`, 'utf8').digest('hex');
 }
 
-/** 等长 Buffer 的常量时间比对（均为 64 位十六进制 SHA-256）。 */
-export function resetCodeMatches(code: string, storedHash: string): boolean {
-  const a = Buffer.from(hashResetCode(code), 'hex');
+/** 等长 Buffer 的常量时间比对（均为 64 位十六进制 HMAC-SHA256）。 */
+export function resetCodeMatches(code: string, storedHash: string, userId = ''): boolean {
+  const a = Buffer.from(hashResetCode(code, userId), 'hex');
   const b = Buffer.from(String(storedHash || ''), 'hex');
   if (a.length !== 32 || b.length !== 32) return false;
   return timingSafeEqual(a, b);

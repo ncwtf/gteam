@@ -9,7 +9,9 @@ import * as websocket from '../websocket';
 import {
   checkForgotPasswordRateLimit,
   checkResetPasswordRateLimit,
+  hashResetCode,
   isIssuedBeforeTokenValidAfter,
+  resetCodeMatches,
   resetPasswordResetRateLimits
 } from '../passwordReset';
 
@@ -242,7 +244,11 @@ describe('POST /api/auth/forgot-password', () => {
     expect(code).toMatch(/^\d{6}$/);
     expect(mockSendCode.mock.calls[0][2]).toBe(30);
     expect(db.codes).toHaveLength(1);
-    expect(db.codes[0].code_hash).toBe(sha(code));
+    expect(db.codes[0].code_hash).toBe(hashResetCode(code, HUMAN_ID));
+    expect(db.codes[0].code_hash).not.toBe(sha(code));
+    expect(hashResetCode(code, HUMAN_ID)).not.toBe(hashResetCode(code, AGENT_ID));
+    expect(resetCodeMatches(code, db.codes[0].code_hash, HUMAN_ID)).toBe(true);
+    expect(resetCodeMatches(code, db.codes[0].code_hash, AGENT_ID)).toBe(false);
     expect(db.codes[0].code_hash).not.toBe(code);
     expect(JSON.stringify(db.codes)).not.toContain(`"${code}"`);
     const ttl = db.codes[0].expires_at.getTime() - before;
