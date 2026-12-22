@@ -69,6 +69,7 @@ async function interpret(sql: string, params: any[] = []) {
   const text = textOf(sql);
 
   if (text.includes('FROM revoked_tokens')) return { rows: [] };
+  if (text.includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
 
   if (text.includes('FROM teams t') && text.includes('JOIN team_members tm') && text.includes('tm.user_id = $2') && text.includes('t.id = $1')) {
     const member = db.members.find((row) => row.team_id === params[0] && row.user_id === params[1]);

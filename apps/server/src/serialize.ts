@@ -44,6 +44,9 @@ export function mapTeamMember(row: any) {
     name,
     role: row.role ?? null,
     isAdmin: Boolean(row.isAdmin ?? row.is_admin),
+    ...(row.isOwner !== undefined || row.is_owner !== undefined
+      ? { isOwner: Boolean(row.isOwner ?? row.is_owner) }
+      : {}),
     isAgent,
     kind: isAgent ? (isAgentKind(kind) ? kind : 'agent') : 'human',
     mention: mentionTokenForName(name, userId),

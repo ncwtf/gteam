@@ -9,7 +9,21 @@ import { asString, field, isUuid } from '../http';
 import { getJwtSecret } from '../config';
 import { createRateLimiter } from '../middleware/rateLimit';
 import { isTokenRevoked, revokeToken } from '../tokenRevocation';
-import { broadcastEvent, disconnectByToken } from '../websocket';
+import { broadcastEvent, disconnectByToken, disconnectUser } from '../websocket';
+import {
+  FORGOT_PASSWORD_COOLDOWN_SECONDS,
+  MAX_RESET_CODE_ATTEMPTS,
+  checkForgotPasswordRateLimit,
+  checkResetPasswordRateLimit,
+  clientIp,
+  generateResetCode,
+  hashResetCode,
+  isTokenInvalidatedByPasswordChange,
+  normalizeEmail,
+  resetCodeMatches
+} from '../passwordReset';
+import { getEffectiveSmtpConfig, getGeneralSettings } from '../settings';
+import { MailerError, isValidEmailAddress, sendPasswordResetCodeEmail } from '../mailer';
 
 const router = Router();
 
@@ -169,7 +183,7 @@ router.post('/setup', async (req, res) => {
     const teamResult = await client.query('INSERT INTO teams (name) VALUES ($1) RETURNING id, name', [teamName]);
     const team = teamResult.rows[0];
     await client.query(
-      'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
+      'INSERT INTO team_members (team_id, user_id, role, is_admin, is_owner) VALUES ($1, $2, $3, $4, TRUE)',
       [team.id, user.id, '管理员', true]
     );
     await client.query('COMMIT');
@@ -196,15 +210,21 @@ router.post('/register', registerRateLimiter, async (req, res) => {
     if (!email || !password || !name) {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
-
-    // 关闭开放注册：已有用户后，新成员必须通过邀请码加入
-    const anyUser = await query('SELECT 1 FROM users LIMIT 1');
-    if (anyUser.rows.length > 0) {
-      return res.status(403).json({ success: false, error: '请使用邀请码加入团队' });
+    if (String(password).length < 8) {
+      return res.status(400).json({ success: false, error: '密码至少 8 位' });
     }
 
-    // 检查用户是否已存在
-    const existing = await query('SELECT id FROM users WHERE email = $1', [email]);
+    // 已有用户后，遵循系统设置 allowPublicRegistration（默认关闭，需邀请码加入）
+    const anyUser = await query('SELECT 1 FROM users LIMIT 1');
+    if (anyUser.rows.length > 0) {
+      const general = await getGeneralSettings();
+      if (!general.allowPublicRegistration) {
+        return res.status(403).json({ success: false, error: '请使用邀请码加入团队' });
+      }
+    }
+
+    // 检查用户是否已存在（大小写不敏感）
+    const existing = await query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
     if (existing.rows.length > 0) {
       return res.status(409).json({ success: false, error: '用户已存在' });
     }
@@ -242,8 +262,8 @@ router.post('/login', loginRateLimiter, async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少邮箱或密码' });
     }
 
-    // 查找用户
-    const result = await query('SELECT * FROM users WHERE email = $1', [email]);
+    // 查找用户（大小写不敏感，与忘记/重置密码保持一致）
+    const result = await query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
     if (result.rows.length === 0) {
       return res.status(401).json({ success: false, error: '邮箱或密码错误' });
     }
@@ -636,6 +656,216 @@ router.put('/member-role', authenticateToken, async (req, res) => {
   }
 });
 
+
+const FORGOT_PASSWORD_UNIFORM_MESSAGE = '如果该邮箱已注册，我们已发送 6 位验证码，请查收邮件。';
+const RESET_CODE_INVALID_MESSAGE = '验证码无效或已过期，请重新获取验证码';
+
+// 忘记密码：向注册邮箱发送 6 位验证码。
+// 防邮箱枚举：SMTP 已配置时，无论邮箱是否存在、是否为 AI 成员，都返回相同的 200 响应；
+// 限流按 IP + 归一化邮箱计数，且对不存在的邮箱同样计数。
+router.post('/forgot-password', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const email = normalizeEmail(req.body?.email);
+  if (!email || !isValidEmailAddress(email)) {
+    return res.status(400).json({ success: false, error: '请提供有效的邮箱地址' });
+  }
+
+  const limit = checkForgotPasswordRateLimit(clientIp(req), email);
+  if (!limit.allowed) {
+    if (limit.retryAfterSeconds) res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      error: '验证码请求过于频繁，请稍后再试',
+      code: 'RATE_LIMITED',
+      data: { retryAfterSeconds: limit.retryAfterSeconds ?? FORGOT_PASSWORD_COOLDOWN_SECONDS }
+    });
+  }
+
+  try {
+    const smtp = await getEffectiveSmtpConfig().catch(() => null);
+    if (!smtp || !smtp.host) {
+      return res.status(503).json({
+        success: false,
+        error: '当前服务器尚未配置邮件服务（SMTP），请联系管理员重置密码',
+        code: 'SMTP_NOT_CONFIGURED'
+      });
+    }
+
+    const uniformOk = () =>
+      res.json({
+        success: true,
+        data: {
+          cooldownSeconds: FORGOT_PASSWORD_COOLDOWN_SECONDS,
+          message: FORGOT_PASSWORD_UNIFORM_MESSAGE
+        }
+      });
+
+    const userRes = await query(
+      `SELECT id, email, COALESCE(kind, 'human') AS kind
+       FROM users
+       WHERE LOWER(email) = $1
+       ORDER BY created_at ASC
+       LIMIT 1`,
+      [email]
+    );
+    const user = userRes.rows[0];
+    if (!user || String(user.kind || 'human').toLowerCase() !== 'human') {
+      return uniformOk();
+    }
+
+    const { resetCodeTtlMinutes } = await getGeneralSettings();
+    const code = generateResetCode();
+    const codeHash = hashResetCode(code, String(user.id));
+    const expiresAt = new Date(Date.now() + resetCodeTtlMinutes * 60 * 1000);
+
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      // 同一用户的发码串行，避免并发重发留下多个有效验证码
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [user.id]);
+      await client.query(
+        'UPDATE password_reset_codes SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND used_at IS NULL',
+        [user.id]
+      );
+      await client.query(
+        `INSERT INTO password_reset_codes (user_id, email, code_hash, expires_at)
+         VALUES ($1, $2, $3, $4)`,
+        [user.id, email, codeHash, expiresAt]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    try {
+      await sendPasswordResetCodeEmail(String(user.email || email), code, resetCodeTtlMinutes);
+    } catch (error) {
+      // 发信失败不向客户端暴露（否则可据此枚举邮箱），只记录脱敏后的原因；同时作废刚生成的验证码
+      const reason = error instanceof MailerError ? `${error.code}: ${error.message}` : 'unknown';
+      console.error('发送密码重置验证码邮件失败:', reason);
+      await query(
+        'UPDATE password_reset_codes SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL',
+        [user.id, codeHash]
+      ).catch(() => {});
+    }
+    return uniformOk();
+  } catch (error) {
+    console.error('忘记密码处理错误:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '发送验证码失败' });
+  }
+});
+
+// 提交 6 位验证码 + 新密码，完成自助重置。
+router.post('/reset-password', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const email = normalizeEmail(req.body?.email);
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const newPassword = req.body?.newPassword;
+
+  const limit = checkResetPasswordRateLimit(clientIp(req), email);
+  if (!limit.allowed) {
+    if (limit.retryAfterSeconds) res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    return res.status(429).json({ success: false, error: '重置密码尝试过于频繁，请稍后再试', code: 'RATE_LIMITED' });
+  }
+
+  if (!email || !isValidEmailAddress(email)) {
+    return res.status(400).json({ success: false, error: '请提供有效的邮箱地址' });
+  }
+  if (!/^\d{6}$/.test(code)) {
+    return res.status(400).json({ success: false, error: '请输入 6 位数字验证码' });
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 8) {
+    return res.status(400).json({ success: false, error: '新密码至少 8 位' });
+  }
+  if (newPassword.length > 128) {
+    return res.status(400).json({ success: false, error: '新密码长度不能超过 128 位' });
+  }
+
+  const invalid = () => res.status(400).json({ success: false, error: RESET_CODE_INVALID_MESSAGE });
+
+  const client = await getClient();
+  let committedUserId: string | null = null;
+  try {
+    await client.query('BEGIN');
+    const userRes = await client.query(
+      `SELECT id, COALESCE(kind, 'human') AS kind FROM users WHERE LOWER(email) = $1 ORDER BY created_at ASC LIMIT 1 FOR UPDATE`,
+      [email]
+    );
+    const user = userRes.rows[0];
+    if (!user || String(user.kind || 'human').toLowerCase() !== 'human') {
+      await client.query('ROLLBACK');
+      return invalid();
+    }
+    const codeRes = await client.query(
+      `SELECT id, code_hash, attempts, expires_at
+       FROM password_reset_codes
+       WHERE user_id = $1 AND used_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [user.id]
+    );
+    const row = codeRes.rows[0];
+    if (!row) {
+      await client.query('ROLLBACK');
+      return invalid();
+    }
+    const expiresMs = row.expires_at instanceof Date ? row.expires_at.getTime() : new Date(row.expires_at).getTime();
+    if (!(expiresMs > Date.now()) || Number(row.attempts) >= MAX_RESET_CODE_ATTEMPTS) {
+      await client.query('UPDATE password_reset_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1', [row.id]);
+      await client.query('COMMIT');
+      return invalid();
+    }
+    if (!resetCodeMatches(code, row.code_hash, String(user.id))) {
+      const attempts = Number(row.attempts) + 1;
+      if (attempts >= MAX_RESET_CODE_ATTEMPTS) {
+        await client.query(
+          'UPDATE password_reset_codes SET attempts = $1, used_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [attempts, row.id]
+        );
+      } else {
+        await client.query('UPDATE password_reset_codes SET attempts = $1 WHERE id = $2', [attempts, row.id]);
+      }
+      await client.query('COMMIT');
+      return invalid();
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await client.query(
+      `UPDATE users
+       SET password_hash = $1,
+           token_valid_after = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [passwordHash, user.id]
+    );
+    await client.query(
+      'UPDATE password_reset_codes SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND used_at IS NULL',
+      [user.id]
+    );
+    await client.query('COMMIT');
+    committedUserId = String(user.id);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('重置密码错误:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '重置密码失败' });
+  } finally {
+    client.release();
+  }
+
+  if (committedUserId) {
+    try {
+      disconnectUser(committedUserId, '密码已重置');
+    } catch (error) {
+      console.error('断开用户 WebSocket 失败:', error instanceof Error ? error.message : 'unknown');
+    }
+  }
+  return res.json({ success: true, data: { message: '密码已重置，请使用新密码登录' } });
+});
+
 // 作废当前请求使用的令牌。已作废的令牌再调用仍然成功。
 router.post('/revoke', async (req, res) => {
   try {
@@ -678,6 +908,15 @@ export async function authenticateToken(req: any, res: any, next: any) {
     }
   } catch (error) {
     console.error('检查令牌作废状态错误:', error);
+    return res.status(500).json({ success: false, error: '认证失败' });
+  }
+
+  try {
+    if (await isTokenInvalidatedByPasswordChange(user)) {
+      return res.status(401).json({ success: false, error: '密码已变更，请重新登录', code: 'TOKEN_INVALIDATED' });
+    }
+  } catch (error) {
+    console.error('检查密码变更状态错误:', error);
     return res.status(500).json({ success: false, error: '认证失败' });
   }
 

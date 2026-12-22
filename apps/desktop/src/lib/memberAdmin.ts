@@ -73,3 +73,63 @@ export async function fetchTeamMembers(connection: TeamConnection): Promise<Team
     throw new Error(getApiErrorMessage(err, '加载成员失败'));
   }
 }
+
+/**
+ * 某个成员那一行要不要显示「重置密码」按钮。
+ * 只有管理员看得到；禁止重置 AI 成员；若服务端返回了 canResetPassword 以服务端为准，
+ * 否则保护其他团队所有者（isOwner）不被普通管理员重置。
+ */
+export function canResetMemberPassword(
+  connection: Pick<TeamConnection, 'isAdmin' | 'userId'>,
+  member: Pick<TeamMemberInfo, 'userId' | 'isAgent' | 'isOwner' | 'canResetPassword'>
+): boolean {
+  if (!canManageMemberAdmins(connection)) return false;
+  if (member.isAgent) return false;
+  if (typeof member.canResetPassword === 'boolean') return member.canResetPassword;
+  if (member.isOwner && member.userId !== connection.userId) return false;
+  return true;
+}
+
+export interface ResetMemberPasswordResult {
+  userId: string;
+  temporaryPassword?: string;
+}
+
+/** 团队管理员重置指定成员密码；newPassword 留空时由服务端生成一次性随机密码并返回一次。 */
+export async function resetMemberPassword(
+  connection: TeamConnection,
+  userId: string,
+  newPassword?: string
+): Promise<ResetMemberPasswordResult> {
+  const teamId = connection.teamId?.trim();
+  if (!teamId) throw new Error('还不知道团队 ID，请稍后重试');
+  const trimmedUserId = userId.trim();
+  if (!trimmedUserId) throw new Error('缺少成员 ID');
+  const body: { newPassword?: string } = {};
+  if (newPassword !== undefined && newPassword !== '') {
+    if (newPassword.length < 8) throw new Error('新密码至少 8 位');
+    if (newPassword.length > 128) throw new Error('新密码长度不能超过 128 位');
+    body.newPassword = newPassword;
+  }
+  const base = connection.serverUrl.replace(/\/$/, '');
+  try {
+    const response = await axios.post(
+      `${base}/api/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(trimmedUserId)}/reset-password`,
+      body,
+      { headers: { Authorization: `Bearer ${connection.token}` } }
+    );
+    if (response.data?.success === false) {
+      throw new Error(response.data.error || '重置密码失败');
+    }
+    const data = (response.data?.data ?? {}) as { userId?: unknown; temporaryPassword?: unknown };
+    return {
+      userId: typeof data.userId === 'string' && data.userId ? data.userId : trimmedUserId,
+      ...(typeof data.temporaryPassword === 'string' && data.temporaryPassword
+        ? { temporaryPassword: data.temporaryPassword }
+        : {})
+    };
+  } catch (err) {
+    if (err instanceof Error && !axios.isAxiosError(err)) throw err;
+    throw new Error(getApiErrorMessage(err, '重置密码失败'));
+  }
+}

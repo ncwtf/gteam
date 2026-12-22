@@ -1,4 +1,5 @@
 import express, { Express } from 'express';
+import path from 'path';
 import cors from 'cors';
 import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
@@ -80,6 +81,23 @@ export function createApp(options?: { env?: NodeJS.ProcessEnv; healthDeps?: Heal
   });
 
   setupRoutes(app);
+
+  // 托管轻量管理后台静态页面（apps/server/public/admin），并附加严格安全头
+  const adminPublicDir = path.resolve(__dirname, '../public/admin');
+  app.use('/admin', (_req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+    );
+    next();
+  });
+  app.use('/admin', express.static(adminPublicDir));
+  app.get('/admin', (_req, res) => {
+    res.sendFile(path.join(adminPublicDir, 'index.html'));
+  });
+
   return app;
 }
 

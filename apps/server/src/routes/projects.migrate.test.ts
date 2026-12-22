@@ -66,6 +66,7 @@ function resetDb() {
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
   if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
   if (text.startsWith('SELECT * FROM projects WHERE id')) {
     const row = db.projects.find((item) => item.id === params[0]);
     return { rows: row ? [{ ...row }] : [] };

@@ -24,6 +24,7 @@ const revoked = new Map<string, { expires_at: Date; user_id: string | null }>();
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
   if (text.startsWith('SELECT 1 FROM revoked_tokens')) {
     const row = revoked.get(params[0]);
     if (row && row.expires_at.getTime() > Date.now()) return { rows: [{ '?column?': 1 }] };

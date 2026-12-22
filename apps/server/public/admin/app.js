@@ -1,0 +1,614 @@
+(() => {
+  'use strict';
+
+  const TOKEN_KEY = 'gteam_admin_token';
+  const USER_EMAIL_KEY = 'gteam_admin_email';
+
+  const state = {
+    token: sessionStorage.getItem(TOKEN_KEY) || '',
+    userEmail: sessionStorage.getItem(USER_EMAIL_KEY) || '',
+    activeTab: 'status',
+    resetTarget: null
+  };
+
+  const els = {
+    loginView: document.getElementById('login-view'),
+    appView: document.getElementById('app-view'),
+    loginForm: document.getElementById('login-form'),
+    loginEmail: document.getElementById('login-email'),
+    loginPassword: document.getElementById('login-password'),
+    loginSubmit: document.getElementById('login-submit'),
+    loginError: document.getElementById('login-error'),
+    currentUserEmail: document.getElementById('current-user-email'),
+    refreshAllBtn: document.getElementById('refresh-all-btn'),
+    logoutBtn: document.getElementById('logout-btn'),
+    globalAlert: document.getElementById('global-alert'),
+    tabButtons: Array.from(document.querySelectorAll('.tab-btn')),
+    tabPanels: {
+      status: document.getElementById('tab-status'),
+      settings: document.getElementById('tab-settings'),
+      users: document.getElementById('tab-users')
+    },
+    statusCards: document.getElementById('status-cards'),
+    statusMeta: document.getElementById('status-meta'),
+    reloadStatusBtn: document.getElementById('reload-status-btn'),
+    settingsForm: document.getElementById('settings-form'),
+    smtpSourceBadge: document.getElementById('smtp-source-badge'),
+    smtpHost: document.getElementById('smtp-host'),
+    smtpPort: document.getElementById('smtp-port'),
+    smtpUser: document.getElementById('smtp-user'),
+    smtpPass: document.getElementById('smtp-pass'),
+    smtpClearPassWrap: document.getElementById('smtp-clear-pass-wrap'),
+    smtpClearPass: document.getElementById('smtp-clear-pass'),
+    smtpFrom: document.getElementById('smtp-from'),
+    smtpSecure: document.getElementById('smtp-secure'),
+    generalPublicUrl: document.getElementById('general-public-url'),
+    generalResetTtl: document.getElementById('general-reset-ttl'),
+    generalAllowReg: document.getElementById('general-allow-reg'),
+    saveSettingsBtn: document.getElementById('save-settings-btn'),
+    smtpTestForm: document.getElementById('smtp-test-form'),
+    smtpTestTo: document.getElementById('smtp-test-to'),
+    smtpTestBtn: document.getElementById('smtp-test-btn'),
+    usersTotalBadge: document.getElementById('users-total-badge'),
+    userSearchForm: document.getElementById('user-search-form'),
+    userSearchInput: document.getElementById('user-search-input'),
+    usersTbody: document.getElementById('users-tbody'),
+    resetBackdrop: document.getElementById('reset-modal-backdrop'),
+    resetTitle: document.getElementById('reset-modal-title'),
+    resetClose: document.getElementById('reset-modal-close'),
+    resetError: document.getElementById('reset-modal-error'),
+    resetForm: document.getElementById('reset-modal-form'),
+    resetDesc: document.getElementById('reset-modal-desc'),
+    resetNewPassword: document.getElementById('reset-new-password'),
+    resetCancel: document.getElementById('reset-modal-cancel'),
+    resetSubmit: document.getElementById('reset-modal-submit'),
+    resetResult: document.getElementById('reset-modal-result'),
+    resetTempPassword: document.getElementById('reset-temp-password'),
+    resetCopyBtn: document.getElementById('reset-copy-btn'),
+    resetDoneBtn: document.getElementById('reset-done-btn')
+  };
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function showGlobalAlert(message, type) {
+    if (!message) {
+      els.globalAlert.classList.add('hidden');
+      els.globalAlert.textContent = '';
+      return;
+    }
+    els.globalAlert.textContent = message;
+    els.globalAlert.className = 'alert ' + (type === 'error' ? 'alert-error' : 'alert-success');
+  }
+
+  function showLoginError(message) {
+    if (!message) {
+      els.loginError.classList.add('hidden');
+      els.loginError.textContent = '';
+      return;
+    }
+    els.loginError.textContent = message;
+    els.loginError.classList.remove('hidden');
+  }
+
+  function setSession(token, email) {
+    state.token = token || '';
+    state.userEmail = email || '';
+    if (state.token) {
+      sessionStorage.setItem(TOKEN_KEY, state.token);
+      sessionStorage.setItem(USER_EMAIL_KEY, state.userEmail);
+    } else {
+      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(USER_EMAIL_KEY);
+    }
+  }
+
+  function showLoginView(errorMessage) {
+    els.appView.classList.add('hidden');
+    els.loginView.classList.remove('hidden');
+    showGlobalAlert('', 'success');
+    showLoginError(errorMessage || '');
+  }
+
+  function showAppView() {
+    els.loginView.classList.add('hidden');
+    els.appView.classList.remove('hidden');
+    els.currentUserEmail.textContent = state.userEmail || '管理员';
+  }
+
+  async function apiRequest(path, options) {
+    const opts = options || {};
+    const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    if (state.token) {
+      headers.Authorization = 'Bearer ' + state.token;
+    }
+    const response = await fetch(path, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+    });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (response.status === 401 || response.status === 403) {
+      const msg = (payload && payload.error) || (response.status === 403 ? '无权访问管理后台' : '登录状态已失效，请重新登录');
+      if (!opts.skipAuthRedirect) {
+        setSession('', '');
+        showLoginView(msg);
+      }
+      const err = new Error(msg);
+      err.status = response.status;
+      throw err;
+    }
+    if (!response.ok || (payload && payload.success === false)) {
+      const err = new Error((payload && payload.error) || ('请求失败（HTTP ' + response.status + '）'));
+      err.status = response.status;
+      throw err;
+    }
+    return payload && payload.data !== undefined ? payload.data : payload;
+  }
+
+  function formatDateTime(value) {
+    if (!value) return '-';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return String(value);
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function smtpSourceLabel(source) {
+    if (source === 'db') return '数据库配置生效';
+    if (source === 'env') return '环境变量回退生效';
+    return '未配置';
+  }
+
+  function renderStatus(data) {
+    clearNode(els.statusCards);
+    const counts = data.counts || {};
+    const cards = [
+      {
+        label: '服务状态',
+        value: data.status === 'ok' ? '正常' : '降级',
+        sub: '版本 ' + (data.version || '-') + (data.commit ? ' (' + String(data.commit).slice(0, 7) + ')' : '')
+      },
+      {
+        label: '数据库连通',
+        value: data.db === 'ok' ? '正常' : '异常',
+        sub: data.db === 'ok' ? ('延迟 ' + (data.dbLatencyMs ?? '-') + ' ms') : (data.error || '连接失败')
+      },
+      {
+        label: '在线 WS 连接',
+        value: String(data.wsConnections ?? 0),
+        sub: '实时在线客户端'
+      },
+      {
+        label: '团队 / 用户 / 文档',
+        value: [counts.teams ?? 0, counts.users ?? 0, counts.documents ?? 0].join(' / '),
+        sub: '当前实例总量'
+      },
+      {
+        label: 'SMTP 发信状态',
+        value: data.smtpConfigured ? '已就绪' : '未配置',
+        sub: smtpSourceLabel(data.smtpSource)
+      }
+    ];
+    cards.forEach((item) => {
+      const card = document.createElement('div');
+      card.className = 'stat-card';
+      const label = document.createElement('div');
+      label.className = 'stat-label';
+      label.textContent = item.label;
+      const value = document.createElement('div');
+      value.className = 'stat-value';
+      value.textContent = item.value;
+      const sub = document.createElement('div');
+      sub.className = 'stat-sub';
+      sub.textContent = item.sub;
+      card.appendChild(label);
+      card.appendChild(value);
+      card.appendChild(sub);
+      els.statusCards.appendChild(card);
+    });
+
+    clearNode(els.statusMeta);
+    const metaEntries = [
+      ['探测时间', formatDateTime(data.timestamp)],
+      ['服务端版本', String(data.version || '-')],
+      ['Git Commit', String(data.commit || '-')],
+      ['SMTP 配置来源', smtpSourceLabel(data.smtpSource)]
+    ];
+    metaEntries.forEach(([k, v]) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'meta-item';
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      wrap.appendChild(dt);
+      wrap.appendChild(dd);
+      els.statusMeta.appendChild(wrap);
+    });
+  }
+
+  function renderSettings(data) {
+    const smtp = data.smtp || {};
+    const general = data.general || {};
+    els.smtpHost.value = smtp.host || '';
+    els.smtpPort.value = smtp.port ? String(smtp.port) : '';
+    els.smtpUser.value = smtp.user || '';
+    els.smtpPass.value = '';
+    els.smtpPass.placeholder = smtp.hasPassword ? '已配置（留空保留原密码）' : '未配置，输入 SMTP 密码或授权码';
+    els.smtpClearPass.checked = false;
+    if (smtp.hasPassword) {
+      els.smtpClearPassWrap.classList.remove('hidden');
+    } else {
+      els.smtpClearPassWrap.classList.add('hidden');
+    }
+    els.smtpFrom.value = smtp.from || '';
+    els.smtpSecure.checked = Boolean(smtp.secure);
+
+    els.smtpSourceBadge.textContent = smtpSourceLabel(smtp.source);
+    els.smtpSourceBadge.className = 'badge ' + (smtp.source === 'none' ? 'badge-warn' : 'badge-ok');
+
+    els.generalPublicUrl.value = general.publicBaseUrl || '';
+    els.generalResetTtl.value = String(general.resetCodeTtlMinutes ?? 10);
+    els.generalAllowReg.checked = Boolean(general.allowPublicRegistration);
+  }
+
+  function renderUsers(data) {
+    const users = Array.isArray(data.users) ? data.users : [];
+    els.usersTotalBadge.textContent = String(data.total ?? users.length);
+    clearNode(els.usersTbody);
+
+    if (users.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = '没有匹配的用户记录。';
+      tr.appendChild(td);
+      els.usersTbody.appendChild(tr);
+      return;
+    }
+
+    users.forEach((user) => {
+      const tr = document.createElement('tr');
+
+      const nameTd = document.createElement('td');
+      nameTd.textContent = user.name || '-';
+      tr.appendChild(nameTd);
+
+      const emailTd = document.createElement('td');
+      emailTd.textContent = user.email || '-';
+      tr.appendChild(emailTd);
+
+      const roleTd = document.createElement('td');
+      const roleTags = document.createElement('div');
+      roleTags.className = 'tag-list';
+      if (user.kind !== 'human') {
+        const aiTag = document.createElement('span');
+        aiTag.className = 'badge';
+        aiTag.textContent = 'AI';
+        roleTags.appendChild(aiTag);
+      } else {
+        const humanTag = document.createElement('span');
+        humanTag.className = 'badge';
+        humanTag.textContent = '人员';
+        roleTags.appendChild(humanTag);
+      }
+      if (user.isOwner) {
+        const ownerTag = document.createElement('span');
+        ownerTag.className = 'badge badge-primary';
+        ownerTag.textContent = '所有者';
+        roleTags.appendChild(ownerTag);
+      } else if (user.isAdmin) {
+        const adminTag = document.createElement('span');
+        adminTag.className = 'badge badge-ok';
+        adminTag.textContent = '管理员';
+        roleTags.appendChild(adminTag);
+      }
+      roleTd.appendChild(roleTags);
+      tr.appendChild(roleTd);
+
+      const teamsTd = document.createElement('td');
+      const teamNames = Array.isArray(user.teams)
+        ? user.teams.map((t) => t.teamName).filter(Boolean)
+        : [];
+      teamsTd.textContent = teamNames.length > 0 ? teamNames.join('、') : '-';
+      tr.appendChild(teamsTd);
+
+      const createdTd = document.createElement('td');
+      createdTd.textContent = formatDateTime(user.createdAt);
+      tr.appendChild(createdTd);
+
+      const actionTd = document.createElement('td');
+      actionTd.className = 'col-action';
+      if (user.canResetPassword) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.textContent = '重置密码';
+        btn.addEventListener('click', () => openResetModal(user));
+        actionTd.appendChild(btn);
+      } else {
+        const muted = document.createElement('span');
+        muted.className = 'hint';
+        muted.textContent = user.kind !== 'human' ? 'AI 成员' : '受保护';
+        actionTd.appendChild(muted);
+      }
+      tr.appendChild(actionTd);
+
+      els.usersTbody.appendChild(tr);
+    });
+  }
+
+  async function loadStatus() {
+    const data = await apiRequest('/api/admin/status');
+    renderStatus(data);
+  }
+
+  async function loadSettings() {
+    const data = await apiRequest('/api/admin/settings');
+    renderSettings(data);
+  }
+
+  async function loadUsers() {
+    const q = els.userSearchInput.value.trim();
+    const qs = q ? ('?q=' + encodeURIComponent(q)) : '';
+    const data = await apiRequest('/api/admin/users' + qs);
+    renderUsers(data);
+  }
+
+  async function loadActiveTab() {
+    showGlobalAlert('', 'success');
+    try {
+      if (state.activeTab === 'status') {
+        await loadStatus();
+      } else if (state.activeTab === 'settings') {
+        await loadSettings();
+      } else if (state.activeTab === 'users') {
+        await loadUsers();
+      }
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) return;
+      showGlobalAlert(err.message || '加载失败', 'error');
+    }
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    els.tabButtons.forEach((btn) => {
+      const isActive = btn.dataset.tab === tabName;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+    Object.keys(els.tabPanels).forEach((key) => {
+      els.tabPanels[key].classList.toggle('hidden', key !== tabName);
+    });
+    void loadActiveTab();
+  }
+
+  function openResetModal(user) {
+    state.resetTarget = user;
+    els.resetTitle.textContent = '重置密码 · ' + (user.name || user.email);
+    els.resetDesc.textContent =
+      '将重置用户「' + (user.name || user.email) + '」（' + (user.email || '无邮箱') +
+      '）的密码。操作会立即让该用户所有旧登录令牌失效并断开在线连接。';
+    els.resetNewPassword.value = '';
+    els.resetError.classList.add('hidden');
+    els.resetError.textContent = '';
+    els.resetForm.classList.remove('hidden');
+    els.resetResult.classList.add('hidden');
+    els.resetTempPassword.textContent = '';
+    els.resetCopyBtn.textContent = '复制密码';
+    els.resetBackdrop.classList.remove('hidden');
+  }
+
+  function closeResetModal() {
+    state.resetTarget = null;
+    els.resetBackdrop.classList.add('hidden');
+    els.resetNewPassword.value = '';
+    els.resetTempPassword.textContent = '';
+  }
+
+  els.loginForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showLoginError('');
+    const email = els.loginEmail.value.trim();
+    const password = els.loginPassword.value;
+    if (!email || !password) return;
+    els.loginSubmit.disabled = true;
+    els.loginSubmit.textContent = '登录中...';
+    try {
+      const data = await apiRequest('/api/auth/login', {
+        method: 'POST',
+        body: { email, password },
+        skipAuthRedirect: true
+      });
+      if (!data || !data.token) {
+        throw new Error('登录响应缺少令牌');
+      }
+      setSession(data.token, (data.user && data.user.email) || email);
+      els.loginPassword.value = '';
+      // 验证管理后台权限
+      const statusData = await apiRequest('/api/admin/status', { skipAuthRedirect: true });
+      showAppView();
+      renderStatus(statusData);
+      switchTab('status');
+    } catch (err) {
+      setSession('', '');
+      showLoginError(err.message || '登录失败');
+    } finally {
+      els.loginSubmit.disabled = false;
+      els.loginSubmit.textContent = '登录管理后台';
+    }
+  });
+
+  els.logoutBtn.addEventListener('click', () => {
+    setSession('', '');
+    showLoginView('');
+  });
+
+  els.refreshAllBtn.addEventListener('click', () => {
+    void loadActiveTab();
+  });
+
+  els.reloadStatusBtn.addEventListener('click', () => {
+    void loadActiveTab();
+  });
+
+  els.tabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      switchTab(btn.dataset.tab || 'status');
+    });
+  });
+
+  els.settingsForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showGlobalAlert('', 'success');
+    els.saveSettingsBtn.disabled = true;
+    els.saveSettingsBtn.textContent = '保存中...';
+    try {
+      const portRaw = els.smtpPort.value.trim();
+      const smtpPayload = {
+        host: els.smtpHost.value.trim(),
+        port: portRaw ? Number(portRaw) : undefined,
+        secure: els.smtpSecure.checked,
+        user: els.smtpUser.value.trim(),
+        from: els.smtpFrom.value.trim()
+      };
+      if (els.smtpClearPass.checked) {
+        smtpPayload.clearPassword = true;
+      } else if (els.smtpPass.value) {
+        smtpPayload.pass = els.smtpPass.value;
+      }
+      const generalPayload = {
+        publicBaseUrl: els.generalPublicUrl.value.trim(),
+        allowPublicRegistration: els.generalAllowReg.checked,
+        resetCodeTtlMinutes: Number(els.generalResetTtl.value)
+      };
+      const updated = await apiRequest('/api/admin/settings', {
+        method: 'PUT',
+        body: { smtp: smtpPayload, general: generalPayload }
+      });
+      renderSettings(updated);
+      showGlobalAlert('系统参数已保存并立即生效。', 'success');
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) return;
+      showGlobalAlert(err.message || '保存配置失败', 'error');
+    } finally {
+      els.saveSettingsBtn.disabled = false;
+      els.saveSettingsBtn.textContent = '保存配置（热生效）';
+    }
+  });
+
+  els.smtpTestForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const to = els.smtpTestTo.value.trim();
+    if (!to) return;
+    showGlobalAlert('', 'success');
+    els.smtpTestBtn.disabled = true;
+    els.smtpTestBtn.textContent = '发送中...';
+    try {
+      const data = await apiRequest('/api/admin/settings/smtp/test', {
+        method: 'POST',
+        body: { to }
+      });
+      showGlobalAlert((data && data.message) || '测试邮件已发送，请检查收件箱。', 'success');
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) return;
+      showGlobalAlert(err.message || '发送测试邮件失败', 'error');
+    } finally {
+      els.smtpTestBtn.disabled = false;
+      els.smtpTestBtn.textContent = '发送测试邮件';
+    }
+  });
+
+  els.userSearchForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void loadUsers().catch((err) => {
+      if (err && (err.status === 401 || err.status === 403)) return;
+      showGlobalAlert(err.message || '搜索用户失败', 'error');
+    });
+  });
+
+  els.resetClose.addEventListener('click', closeResetModal);
+  els.resetCancel.addEventListener('click', closeResetModal);
+  els.resetDoneBtn.addEventListener('click', closeResetModal);
+
+  els.resetForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!state.resetTarget) return;
+    els.resetError.classList.add('hidden');
+    els.resetError.textContent = '';
+    const newPassword = els.resetNewPassword.value;
+    if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) {
+      els.resetError.textContent = '新密码长度需在 8–128 位之间';
+      els.resetError.classList.remove('hidden');
+      return;
+    }
+    els.resetSubmit.disabled = true;
+    els.resetSubmit.textContent = '重置中...';
+    try {
+      const data = await apiRequest(
+        '/api/admin/users/' + encodeURIComponent(state.resetTarget.id) + '/reset-password',
+        {
+          method: 'POST',
+          body: newPassword ? { newPassword } : {}
+        }
+      );
+      if (data && data.temporaryPassword) {
+        els.resetTempPassword.textContent = data.temporaryPassword;
+        els.resetForm.classList.add('hidden');
+        els.resetResult.classList.remove('hidden');
+        showGlobalAlert('已为「' + (state.resetTarget.name || state.resetTarget.email) + '」生成一次性临时密码。', 'success');
+      } else {
+        const label = state.resetTarget.name || state.resetTarget.email;
+        closeResetModal();
+        showGlobalAlert('已重置「' + label + '」的密码，原有登录态已失效。', 'success');
+      }
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) {
+        closeResetModal();
+        return;
+      }
+      els.resetError.textContent = err.message || '重置密码失败';
+      els.resetError.classList.remove('hidden');
+    } finally {
+      els.resetSubmit.disabled = false;
+      els.resetSubmit.textContent = '确认重置';
+    }
+  });
+
+  els.resetCopyBtn.addEventListener('click', async () => {
+    const pwd = els.resetTempPassword.textContent || '';
+    if (!pwd) return;
+    try {
+      await navigator.clipboard.writeText(pwd);
+      els.resetCopyBtn.textContent = '已复制';
+    } catch {
+      els.resetError.textContent = '复制失败，请手动选中密码复制';
+      els.resetError.classList.remove('hidden');
+    }
+  });
+
+  async function bootstrap() {
+    if (!state.token) {
+      showLoginView('');
+      return;
+    }
+    try {
+      const statusData = await apiRequest('/api/admin/status');
+      showAppView();
+      renderStatus(statusData);
+    } catch {
+      // apiRequest 已处理 401/403 跳转
+    }
+  }
+
+  void bootstrap();
+})();

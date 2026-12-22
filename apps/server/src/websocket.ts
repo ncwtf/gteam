@@ -137,6 +137,12 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
             ws.close();
             return;
           }
+          const { isTokenInvalidatedByPasswordChange } = await import('./passwordReset');
+          if (await isTokenInvalidatedByPasswordChange(decoded as any)) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: '密码已变更，请重新登录' }));
+            ws.close();
+            return;
+          }
           const { query } = await import('./db');
           const result = await query(
             'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',
@@ -276,6 +282,15 @@ export async function refreshUserTeamIds(userId: string): Promise<void> {
     entry.teamIds = new Set(nextTeams);
     entry.ws.teamIds = entry.teamIds;
   }
+}
+
+/** 返回当前处于 OPEN 状态的在线 WebSocket 连接数。 */
+export function getOnlineWebSocketCount(): number {
+  let count = 0;
+  for (const entry of liveSockets.values()) {
+    if (entry.ws.readyState === WebSocket.OPEN) count++;
+  }
+  return count;
 }
 
 /** 优雅停机：清理所有心跳定时器、关闭在线套接字及 WebSocketServer。 */

@@ -117,6 +117,7 @@ function insertVersion(text: string, params: any[] = []) {
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
   if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
   if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(text)) return { rows: [] };
 
   if (text.startsWith('SELECT id, name, team_id FROM projects WHERE id')) {

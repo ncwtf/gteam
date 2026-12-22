@@ -153,6 +153,7 @@ beforeEach(() => {
   mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
     const text = sql.replace(/\s+/g, ' ').trim();
     if (text.includes('revoked_tokens')) return { rows: [] } as any;
+    if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] } as any;
     if (text.includes('d.id = ANY') || text.includes('WHERE d.id = ANY')) {
       const ids = (params?.[0] || []).map((id: string) => String(id).toLowerCase());
       return {
