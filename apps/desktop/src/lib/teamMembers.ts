@@ -8,6 +8,8 @@ export type TeamMemberInfo = {
   name: string;
   role: string | null;
   isAdmin: boolean;
+  isOwner?: boolean;
+  canResetPassword?: boolean;
   /** 正式 AI 成员 */
   isAgent: boolean;
   /** human | agent | ai | bot 等 */
@@ -56,6 +58,17 @@ export function normalizeTeamMember(raw: unknown): TeamMemberInfo | null {
     name,
     role,
     isAdmin: Boolean(row.isAdmin ?? row.is_admin),
+    ...(row.isOwner !== undefined || row.is_owner !== undefined
+      ? { isOwner: Boolean(row.isOwner ?? row.is_owner) }
+      : {}),
+    ...(typeof row.canResetPassword === "boolean" || typeof row.can_reset_password === "boolean"
+      ? {
+          canResetPassword:
+            typeof row.canResetPassword === "boolean"
+              ? row.canResetPassword
+              : Boolean(row.can_reset_password)
+        }
+      : {}),
     isAgent,
     kind,
     mention,

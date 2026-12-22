@@ -14,8 +14,15 @@ import {
 import { WORK_ROLES } from '../lib/memberRole';
 import { getApiErrorMessage } from '../lib/apiError';
 import ErrorBanner from './ErrorBanner';
+import Modal from './Modal';
 import { refreshTeamInfo, renameTeam } from '../lib/teamData';
-import { adminToggleFor, fetchTeamMembers, setMemberAdmin } from '../lib/memberAdmin';
+import {
+  adminToggleFor,
+  canResetMemberPassword,
+  fetchTeamMembers,
+  resetMemberPassword,
+  setMemberAdmin
+} from '../lib/memberAdmin';
 
 function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const teamData = useStore((state) => state.teamData);
@@ -34,6 +41,12 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
   const [renaming, setRenaming] = useState(false);
   const [adminBusy, setAdminBusy] = useState('');
   const [adminNotice, setAdminNotice] = useState('');
+  const [resetTarget, setResetTarget] = useState<TeamMemberInfo | null>(null);
+  const [resetCustomPassword, setResetCustomPassword] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const [generatedPassword, setGeneratedPassword] = useState('');
+  const [copiedTempPassword, setCopiedTempPassword] = useState(false);
   const membersEvent = useStore((state) => state.teamData[connection.id]?.lastMembersEvent);
 
   useEffect(() => {
@@ -116,6 +129,60 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
       setError(getApiErrorMessage(err, '修改管理员身份失败'));
     } finally {
       setAdminBusy('');
+    }
+  };
+
+  const openResetModal = (member: TeamMemberInfo) => {
+    setResetTarget(member);
+    setResetCustomPassword('');
+    setResetError('');
+    setGeneratedPassword('');
+    setCopiedTempPassword(false);
+  };
+
+  const closeResetModal = () => {
+    if (resetBusy) return;
+    setResetTarget(null);
+    setResetCustomPassword('');
+    setResetError('');
+    setGeneratedPassword('');
+    setCopiedTempPassword(false);
+  };
+
+  const submitResetPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!resetTarget) return;
+    setResetBusy(true);
+    setResetError('');
+    try {
+      const result = await resetMemberPassword(
+        connection,
+        resetTarget.userId,
+        resetCustomPassword || undefined
+      );
+      if (result.temporaryPassword) {
+        setGeneratedPassword(result.temporaryPassword);
+        setAdminNotice(`已为「${resetTarget.name}」生成一次性临时密码，对方原有登录状态已失效。`);
+      } else {
+        setAdminNotice(`已重置「${resetTarget.name}」的密码，对方原有登录状态已失效。`);
+        setResetTarget(null);
+        setResetCustomPassword('');
+      }
+    } catch (err) {
+      setResetError(getApiErrorMessage(err, '重置密码失败'));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const copyTempPassword = async () => {
+    if (!generatedPassword) return;
+    try {
+      await navigator.clipboard.writeText(generatedPassword);
+      setCopiedTempPassword(true);
+      window.setTimeout(() => setCopiedTempPassword(false), 1800);
+    } catch {
+      setResetError('复制临时密码失败，请手动选中复制');
     }
   };
 
@@ -252,18 +319,30 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
             ) : (
               humans.map((member) => {
                 const toggle = adminToggleFor(connection, member);
+                const showReset = canResetMemberPassword(connection, member);
                 return (
                   <div key={member.userId} className="sync-path-row">
                     <div>
                       <div className="sync-path-name">
-                        {member.name}{member.isAdmin ? ' · 管理员' : ''}
+                        {member.name}
+                        {member.isOwner ? ' · 所有者' : member.isAdmin ? ' · 管理员' : ''}
                         {member.userId === connection.userId ? ' · 我' : ''}
                       </div>
                       <div className="sync-path-value">
                         角色：{member.role || '未设置'} · {mentionToken(member)} · {member.kind || 'human'}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {showReset && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          data-testid={`reset-password-${member.userId}`}
+                          onClick={() => openResetModal(member)}
+                        >
+                          重置密码
+                        </button>
+                      )}
                       {toggle.show && (
                         <button
                           type="button"
@@ -311,6 +390,70 @@ function TeamMembersPanel({ connection }: { connection: TeamConnection }) {
             )}
           </div>
         </>
+      )}
+
+      {resetTarget && (
+        <Modal title={`重置密码 · ${resetTarget.name}`} onClose={closeResetModal}>
+          {generatedPassword ? (
+            <div>
+              <p style={{ marginTop: 0, fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                已为 <strong>{resetTarget.name}</strong> 生成一次性临时密码，对方在所有设备上的原有登录态已立即失效。该密码仅显示这一次，请复制并安全发送给对方：
+              </p>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  backgroundColor: 'var(--bg-secondary)',
+                  fontFamily: 'monospace',
+                  fontSize: 15,
+                  wordBreak: 'break-all',
+                  marginBottom: 16
+                }}
+              >
+                <span style={{ flex: 1 }}>{generatedPassword}</span>
+                <button type="button" className="btn btn-sm" onClick={() => void copyTempPassword()}>
+                  {copiedTempPassword ? '已复制' : '复制密码'}
+                </button>
+              </div>
+              {resetError && <div className="error" style={{ marginBottom: 12 }}>{resetError}</div>}
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button type="button" className="btn" onClick={closeResetModal}>
+                  我已记下，关闭
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form onSubmit={(event) => void submitResetPassword(event)}>
+              <p style={{ marginTop: 0, fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                重置后，<strong>{resetTarget.name}</strong> 的旧登录令牌和在线连接会立即失效，需要使用新密码重新登录。
+              </p>
+              {resetError && <div className="error" style={{ marginBottom: 12 }}>{resetError}</div>}
+              <div className="form-group">
+                <label>新密码（可选，留空由服务器自动生成 16 位一次性强随机密码）</label>
+                <input
+                  type="password"
+                  value={resetCustomPassword}
+                  onChange={(event) => setResetCustomPassword(event.target.value)}
+                  placeholder="留空自动生成，或输入至少 8 位新密码"
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={closeResetModal} disabled={resetBusy}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-danger" disabled={resetBusy}>
+                  {resetBusy ? '重置中...' : resetCustomPassword ? '确认设为该密码' : '生成临时密码并重置'}
+                </button>
+              </div>
+            </form>
+          )}
+        </Modal>
       )}
     </div>
   );

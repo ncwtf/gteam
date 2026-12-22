@@ -4,11 +4,207 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GTeam 管理后台</title>
+  <link rel="stylesheet" href="/admin/styles.css" />
 </head>
 <body>
-  <main>
-    <h1>GTeam 管理后台</h1>
-    <p>后端 /api/admin/* 接口已就绪，等待前端管理页面接入。</p>
-  </main>
+  <div id="login-view" class="auth-shell">
+    <div class="auth-card">
+      <div class="brand-badge">GTeam</div>
+      <h1 class="auth-title">服务端管理后台</h1>
+      <p class="auth-subtitle">仅限团队所有者或系统管理员登录管理 SMTP、系统参数与用户密码。</p>
+      <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+      <form id="login-form" class="form-stack">
+        <div class="field">
+          <label for="login-email">管理员邮箱</label>
+          <input id="login-email" type="email" autocomplete="username" placeholder="admin@example.com" required />
+        </div>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">登录管理后台</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-badge">GTeam</span>
+        <span class="topbar-title">管理后台</span>
+      </div>
+      <div class="topbar-right">
+        <span id="current-user-email" class="user-pill"></span>
+        <button id="refresh-all-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+        <button id="logout-btn" type="button" class="btn btn-secondary btn-sm">退出登录</button>
+      </div>
+    </header>
+
+    <div class="main-wrap">
+      <nav class="tabs" role="tablist" aria-label="管理模块">
+        <button type="button" class="tab-btn active" data-tab="status" role="tab" aria-selected="true">服务状态</button>
+        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数与 SMTP</button>
+        <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
+      </nav>
+
+      <div id="global-alert" class="alert hidden" role="status"></div>
+
+      <!-- Tab 1: 服务状态 -->
+      <section id="tab-status" class="tab-panel">
+        <div class="stats-grid" id="status-cards"></div>
+        <div class="card">
+          <div class="card-header">
+            <h2>运行详情</h2>
+            <button id="reload-status-btn" type="button" class="btn btn-secondary btn-sm">重新探测</button>
+          </div>
+          <dl class="meta-list" id="status-meta"></dl>
+        </div>
+      </section>
+
+      <!-- Tab 2: 系统参数与 SMTP -->
+      <section id="tab-settings" class="tab-panel hidden">
+        <form id="settings-form" class="card form-stack">
+          <div class="card-header">
+            <h2>SMTP 邮件配置</h2>
+            <span id="smtp-source-badge" class="badge"></span>
+          </div>
+          <p class="hint">发信时优先读取数据库配置，未配置时自动回退服务端 <code>SMTP_*</code> 环境变量。密码加密存储且永不回显明文。</p>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="smtp-host">SMTP 主机（Host）</label>
+              <input id="smtp-host" type="text" placeholder="smtp.example.com" />
+            </div>
+            <div class="field">
+              <label for="smtp-port">端口（Port）</label>
+              <input id="smtp-port" type="number" min="1" max="65535" placeholder="465 或 587" />
+            </div>
+            <div class="field">
+              <label for="smtp-user">发信账号（User）</label>
+              <input id="smtp-user" type="text" autocomplete="off" placeholder="noreply@example.com" />
+            </div>
+            <div class="field">
+              <label for="smtp-pass">发信密码 / 授权码（Pass）</label>
+              <input id="smtp-pass" type="password" autocomplete="new-password" placeholder="留空表示保留原密码" />
+              <label class="checkbox-inline hidden" id="smtp-clear-pass-wrap">
+                <input id="smtp-clear-pass" type="checkbox" />
+                <span>清除已保存的密码</span>
+              </label>
+            </div>
+            <div class="field field-wide">
+              <label for="smtp-from">发件人地址（From）</label>
+              <input id="smtp-from" type="text" placeholder="GTeam &lt;noreply@example.com&gt;" />
+            </div>
+          </div>
+
+          <label class="checkbox-inline">
+            <input id="smtp-secure" type="checkbox" />
+            <span>启用 SSL/TLS（465 端口通常开启，587 STARTTLS 通常关闭）</span>
+          </label>
+
+          <hr class="divider" />
+
+          <div class="card-header">
+            <h2>基础系统参数</h2>
+          </div>
+          <div class="form-grid">
+            <div class="field field-wide">
+              <label for="general-public-url">站点 / 外网访问地址</label>
+              <input id="general-public-url" type="url" placeholder="https://team.example.com" />
+            </div>
+            <div class="field">
+              <label for="general-reset-ttl">重置验证码有效期（分钟，5–30）</label>
+              <input id="general-reset-ttl" type="number" min="5" max="30" required />
+            </div>
+            <div class="field field-align-end">
+              <label class="checkbox-inline">
+                <input id="general-allow-reg" type="checkbox" />
+                <span>允许公开注册（关闭后仅能通过邀请加入）</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button id="save-settings-btn" type="submit" class="btn btn-primary">保存配置（热生效）</button>
+          </div>
+        </form>
+
+        <form id="smtp-test-form" class="card form-stack">
+          <div class="card-header">
+            <h2>发送测试邮件</h2>
+          </div>
+          <p class="hint">测试接口仅使用<strong>已保存</strong>的数据库或环境变量配置发信；若刚改过上方参数，请先点击「保存配置」。</p>
+          <div class="inline-row">
+            <input id="smtp-test-to" type="email" placeholder="输入收件人邮箱，例如 test@example.com" required />
+            <button id="smtp-test-btn" type="submit" class="btn btn-secondary">发送测试邮件</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 3: 用户管理 -->
+      <section id="tab-users" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <h2>用户列表 <span id="users-total-badge" class="badge">0</span></h2>
+            <form id="user-search-form" class="inline-row">
+              <input id="user-search-input" type="search" placeholder="按姓名或邮箱搜索..." />
+              <button type="submit" class="btn btn-secondary btn-sm">搜索</button>
+            </form>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>姓名</th>
+                  <th>邮箱</th>
+                  <th>身份</th>
+                  <th>所属团队</th>
+                  <th>创建时间</th>
+                  <th class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 重置密码模态框 -->
+  <div id="reset-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reset-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="reset-modal-title">重置用户密码</h3>
+        <button id="reset-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="reset-modal-error" class="alert alert-error hidden" role="alert"></div>
+
+      <form id="reset-modal-form" class="form-stack">
+        <p id="reset-modal-desc" class="hint"></p>
+        <div class="field">
+          <label for="reset-new-password">新密码（留空则自动生成 16 位一次性强随机密码）</label>
+          <input id="reset-new-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="留空自动生成，或输入至少 8 位新密码" />
+        </div>
+        <div class="modal-actions">
+          <button id="reset-modal-cancel" type="button" class="btn btn-secondary">取消</button>
+          <button id="reset-modal-submit" type="submit" class="btn btn-danger">确认重置</button>
+        </div>
+      </form>
+
+      <div id="reset-modal-result" class="form-stack hidden">
+        <p class="hint">已生成一次性临时密码，该用户原有登录态和在线连接已立即失效。密码仅显示一次，请尽快复制并安全发送给对方：</p>
+        <div class="temp-password-box">
+          <code id="reset-temp-password"></code>
+          <button id="reset-copy-btn" type="button" class="btn btn-primary btn-sm">复制密码</button>
+        </div>
+        <div class="modal-actions">
+          <button id="reset-done-btn" type="button" class="btn btn-primary">我已记下，关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/admin/app.js" defer></script>
 </body>
 </html>
