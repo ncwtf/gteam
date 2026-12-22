@@ -92,7 +92,7 @@ describe('/api/admin routes & /admin static page', () => {
     mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
       const text = sql.replace(/\s+/g, ' ').trim();
       if (text.includes('revoked_tokens')) return { rows: [] } as any;
-      if (text.includes('FROM team_members WHERE user_id = $1 AND is_owner = TRUE')) {
+      if (text.includes('FROM team_members tm WHERE tm.user_id = $1 AND tm.is_owner = TRUE')) {
         return { rows: params?.[0] === OWNER_ID ? [{ '?column?': 1 }] : [] } as any;
       }
       if (text.includes('FROM system_settings')) {

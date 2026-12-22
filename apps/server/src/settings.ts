@@ -191,7 +191,7 @@ export async function getGeneralSettings(
   ).trim();
   const allowPublicRegistration = parseBoolean(
     map.get(SETTING_KEYS.allowPublicRegistration) ?? env.ALLOW_PUBLIC_REGISTRATION,
-    true
+    false
   );
   const resetCodeTtlMinutes = clampResetTtlMinutes(
     map.get(SETTING_KEYS.resetCodeTtlMinutes) ?? env.RESET_CODE_TTL_MINUTES
@@ -257,7 +257,7 @@ export async function getPublicSettings(
   ).trim();
   const allowPublicRegistration = parseBoolean(
     map.get(SETTING_KEYS.allowPublicRegistration) ?? env.ALLOW_PUBLIC_REGISTRATION,
-    true
+    false
   );
   const resetCodeTtlMinutes = clampResetTtlMinutes(
     map.get(SETTING_KEYS.resetCodeTtlMinutes) ?? env.RESET_CODE_TTL_MINUTES

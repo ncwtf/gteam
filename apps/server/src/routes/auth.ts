@@ -210,15 +210,21 @@ router.post('/register', registerRateLimiter, async (req, res) => {
     if (!email || !password || !name) {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
-
-    // 关闭开放注册：已有用户后，新成员必须通过邀请码加入
-    const anyUser = await query('SELECT 1 FROM users LIMIT 1');
-    if (anyUser.rows.length > 0) {
-      return res.status(403).json({ success: false, error: '请使用邀请码加入团队' });
+    if (String(password).length < 8) {
+      return res.status(400).json({ success: false, error: '密码至少 8 位' });
     }
 
-    // 检查用户是否已存在
-    const existing = await query('SELECT id FROM users WHERE email = $1', [email]);
+    // 已有用户后，遵循系统设置 allowPublicRegistration（默认关闭，需邀请码加入）
+    const anyUser = await query('SELECT 1 FROM users LIMIT 1');
+    if (anyUser.rows.length > 0) {
+      const general = await getGeneralSettings();
+      if (!general.allowPublicRegistration) {
+        return res.status(403).json({ success: false, error: '请使用邀请码加入团队' });
+      }
+    }
+
+    // 检查用户是否已存在（大小写不敏感）
+    const existing = await query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
     if (existing.rows.length > 0) {
       return res.status(409).json({ success: false, error: '用户已存在' });
     }
@@ -256,8 +262,8 @@ router.post('/login', loginRateLimiter, async (req, res) => {
       return res.status(400).json({ success: false, error: '缺少邮箱或密码' });
     }
 
-    // 查找用户
-    const result = await query('SELECT * FROM users WHERE email = $1', [email]);
+    // 查找用户（大小写不敏感，与忘记/重置密码保持一致）
+    const result = await query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
     if (result.rows.length === 0) {
       return res.status(401).json({ success: false, error: '邮箱或密码错误' });
     }

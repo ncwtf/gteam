@@ -87,7 +87,12 @@ export async function requireSystemAdmin(req: Request, res: Response, next: Next
 
   try {
     const ownerRes = await query(
-      'SELECT 1 FROM team_members WHERE user_id = $1 AND is_owner = TRUE LIMIT 1',
+      `SELECT 1
+       FROM team_members tm
+       WHERE tm.user_id = $1
+         AND tm.is_owner = TRUE
+         AND tm.team_id = (SELECT id FROM teams ORDER BY created_at ASC, id ASC LIMIT 1)
+       LIMIT 1`,
       [userId]
     );
     const isOwner = ownerRes.rows.length > 0;
