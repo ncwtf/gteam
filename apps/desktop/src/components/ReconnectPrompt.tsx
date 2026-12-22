@@ -6,6 +6,7 @@ import { appendHttpHint } from '../lib/connectionCheck';
 import { reloginPrefill } from '../lib/legacySession';
 import { rememberToken } from '../lib/session';
 import { useStore } from '../store';
+import ForgotPasswordForm from './ForgotPasswordForm';
 
 interface ReconnectPromptProps {
   connection: TeamConnection;
@@ -19,6 +20,8 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
   const [loading, setLoading] = useState(false);
   const [editingUrl, setEditingUrl] = useState(false);
   const [editUrl, setEditUrl] = useState(prefill.serverUrl);
+  const [resetting, setResetting] = useState(false);
+  const [notice, setNotice] = useState('');
   const { connections, updateConnection, setTokenRestore, setSessionNotice, setActiveConnection, setAuthFailed, setRealtimeError } = useStore();
   
   // 显示所有其他团队，不仅是有 token 的
@@ -95,9 +98,36 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
   return (
     <div className="card" style={{ maxWidth: 640 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-        <h1 className="card-title" style={{ marginBottom: 0 }}>重新登录到 {connection.teamName}</h1>
+        <h1 className="card-title" style={{ marginBottom: 0 }}>{resetting ? '重置密码' : '重新登录到 ' + connection.teamName}</h1>
       </div>
       
+      {resetting ? (
+        <ForgotPasswordForm
+          initialServerUrl={editingUrl ? editUrl : prefill.serverUrl}
+          initialEmail={email}
+          idPrefix="relogin-reset"
+          onBack={({ serverUrl, email: mail }) => {
+            setEditUrl(serverUrl);
+            // 重置表单里改过地址时，回到登录表单后继续使用改过的地址
+            if (serverUrl !== prefill.serverUrl) setEditingUrl(true);
+            setEmail(mail);
+            setResetting(false);
+            setError('');
+            setNotice('');
+          }}
+          onSuccess={({ serverUrl, email: mail }) => {
+            setEditUrl(serverUrl);
+            setEmail(mail);
+            // 重置表单里改过地址时，回到登录表单后继续使用改过的地址
+            if (serverUrl !== prefill.serverUrl) setEditingUrl(true);
+            setPassword('');
+            setResetting(false);
+            setError('');
+            setNotice('密码已重置，请使用新密码登录。');
+          }}
+        />
+      ) : (
+      <>
       {otherTeams.length > 0 && (
         <div style={{ marginBottom: 16, padding: '12px', background: 'var(--surface-secondary)', borderRadius: 6 }}>
           <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: 8 }}>
@@ -125,6 +155,23 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
         <p className="card-content" style={{ marginBottom: 16 }}>当前账号：{connection.userName}</p>
       )}
       {error && <div className="error" role="alert">{error}</div>}
+      {notice && (
+        <div
+          role="status"
+          style={{
+            marginBottom: '16px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            backgroundColor: '#ecfdf5',
+            color: '#065f46',
+            border: '1px solid #a7f3d0',
+            fontSize: '13px',
+            lineHeight: 1.5
+          }}
+        >
+          {notice}
+        </div>
+      )}
       <form onSubmit={handleSubmit}>
         <div className="form-group">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -183,7 +230,27 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
           />
         </div>
         <div className="form-group">
-          <label htmlFor="relogin-password">密码</label>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <label htmlFor="relogin-password" style={{ marginBottom: 0 }}>密码</label>
+            <button
+              type="button"
+              onClick={() => {
+                setResetting(true);
+                setError('');
+                setNotice('');
+              }}
+              style={{
+                border: 'none',
+                background: 'none',
+                color: 'var(--primary-color, #2563eb)',
+                fontSize: '12px',
+                cursor: 'pointer',
+                padding: 0
+              }}
+            >
+              忘记密码？
+            </button>
+          </div>
           <input
             id="relogin-password"
             type="password"
@@ -197,6 +264,8 @@ function ReconnectPrompt({ connection }: ReconnectPromptProps) {
           {loading ? '登录中...' : '登录'}
         </button>
       </form>
+      </>
+      )}
     </div>
   );
 }

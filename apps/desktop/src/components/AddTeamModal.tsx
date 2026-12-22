@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import axios from 'axios';
 import { normalizeServerUrl, parseInviteTarget, TeamConnection } from '@gteam/shared';
 import { useStore } from '../store';
 import { getConnectionError } from '../lib/apiError';
 import { appendHttpHint } from '../lib/connectionCheck';
 import { rememberToken } from '../lib/session';
-import { requestPasswordResetCode, submitPasswordReset } from '../lib/passwordReset';
+import ForgotPasswordForm from './ForgotPasswordForm';
 
 interface AddTeamModalProps {
   onClose: () => void;
@@ -22,21 +22,8 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
   const [mode, setMode] = useState<'login' | 'invite' | 'setup' | 'reset'>('login');
   const [teamName, setTeamName] = useState('');
   const [userName, setUserName] = useState('');
-  const [resetCode, setResetCode] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [sendingCode, setSendingCode] = useState(false);
-  const [cooldown, setCooldown] = useState(0);
 
   const { addConnection } = useStore();
-
-  useEffect(() => {
-    if (cooldown <= 0) return;
-    const timer = window.setInterval(() => {
-      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [cooldown]);
 
   const switchMode = (next: 'login' | 'invite' | 'setup' | 'reset') => {
     setMode(next);
@@ -131,58 +118,6 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
       });
     } catch (err: unknown) {
       setError(appendHttpHint(getConnectionError(err), serverUrl, err));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSendResetCode = async () => {
-    setError('');
-    setNotice('');
-    if (!serverUrl.trim()) {
-      setError('请先填写团队服务器 URL');
-      return;
-    }
-    if (!email.trim()) {
-      setError('请先填写注册邮箱');
-      return;
-    }
-    setSendingCode(true);
-    try {
-      const result = await requestPasswordResetCode(serverUrl, email);
-      setCooldown(result.cooldownSeconds);
-      setNotice(result.message);
-    } catch (err: unknown) {
-      setError(appendHttpHint(getConnectionError(err, '发送验证码失败'), serverUrl, err));
-    } finally {
-      setSendingCode(false);
-    }
-  };
-
-  const handleResetPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    setNotice('');
-    if (newPassword !== confirmPassword) {
-      setError('两次输入的新密码不一致');
-      return;
-    }
-    setLoading(true);
-    try {
-      await submitPasswordReset(serverUrl, {
-        email,
-        code: resetCode,
-        newPassword
-      });
-      setPassword('');
-      setResetCode('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setCooldown(0);
-      setMode('login');
-      setNotice('密码已重置，请使用新密码登录。');
-    } catch (err: unknown) {
-      setError(appendHttpHint(getConnectionError(err, '重置密码失败'), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -339,90 +274,24 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
             </button>
           </form>
         ) : mode === 'reset' ? (
-          <form onSubmit={handleResetPassword}>
-            <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: 0, lineHeight: 1.6 }}>
-              输入注册邮箱获取 6 位验证码完成重置；若账号未绑定邮箱或服务器未配置邮件服务，请联系团队管理员重置密码。
-            </p>
-            <div className="form-group">
-              <label>团队服务器 URL</label>
-              <input
-                type="text"
-                value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
-                placeholder="https://team.example.com 或 http://host:3000"
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label>注册邮箱</label>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <input
-                  type="email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  required
-                  style={{ flex: 1 }}
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={sendingCode || cooldown > 0 || !serverUrl.trim() || !email.trim()}
-                  onClick={() => void handleSendResetCode()}
-                  style={{ whiteSpace: 'nowrap' }}
-                >
-                  {sendingCode ? '发送中...' : cooldown > 0 ? `${cooldown}s 后重发` : '发送验证码'}
-                </button>
-              </div>
-            </div>
-            <div className="form-group">
-              <label>6 位验证码</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                value={resetCode}
-                onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="请输入邮件中的 6 位数字验证码"
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label>新密码（至少 8 位）</label>
-              <input
-                type="password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                minLength={8}
-                maxLength={128}
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label>确认新密码</label>
-              <input
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                minLength={8}
-                maxLength={128}
-                required
-              />
-            </div>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => switchMode('login')}
-                disabled={loading}
-              >
-                返回登录
-              </button>
-              <button type="submit" className="btn" disabled={loading} style={{ flex: 1 }}>
-                {loading ? '重置中...' : '确认重置密码'}
-              </button>
-            </div>
-          </form>
+          <ForgotPasswordForm
+            initialServerUrl={serverUrl}
+            initialEmail={email}
+            idPrefix="add-team-reset"
+            onBack={({ serverUrl: url, email: mail }) => {
+              setServerUrl(url);
+              setEmail(mail);
+              switchMode('login');
+            }}
+            onSuccess={({ serverUrl: url, email: mail }) => {
+              setServerUrl(url);
+              setEmail(mail);
+              setPassword('');
+              setMode('login');
+              setError('');
+              setNotice('密码已重置，请使用新密码登录。');
+            }}
+          />
         ) : mode === 'login' ? (
           <form onSubmit={handleLogin}>
             <div className="form-group">
