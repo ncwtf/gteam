@@ -169,7 +169,7 @@ router.post('/setup', async (req, res) => {
     const teamResult = await client.query('INSERT INTO teams (name) VALUES ($1) RETURNING id, name', [teamName]);
     const team = teamResult.rows[0];
     await client.query(
-      'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
+      'INSERT INTO team_members (team_id, user_id, role, is_admin, is_owner) VALUES ($1, $2, $3, $4, TRUE)',
       [team.id, user.id, '管理员', true]
     );
     await client.query('COMMIT');

@@ -278,6 +278,15 @@ export async function refreshUserTeamIds(userId: string): Promise<void> {
   }
 }
 
+/** 返回当前处于 OPEN 状态的在线 WebSocket 连接数。 */
+export function getOnlineWebSocketCount(): number {
+  let count = 0;
+  for (const entry of liveSockets.values()) {
+    if (entry.ws.readyState === WebSocket.OPEN) count++;
+  }
+  return count;
+}
+
 /** 优雅停机：清理所有心跳定时器、关闭在线套接字及 WebSocketServer。 */
 export async function closeAllWebSockets(): Promise<void> {
   const servers = Array.from(managedServers);

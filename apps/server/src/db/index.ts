@@ -75,6 +75,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261221_001_baseline_schema',
     description: 'Baseline idempotent tables, columns and indexes'
+  },
+  {
+    version: '20261222_002_password_reset_and_admin',
+    description: 'Add users.password_changed_at, team_members.is_owner, password_reset_codes and system_settings'
   }
 ];
 
@@ -627,6 +631,60 @@ export const initDatabase = async () => {
         UNIQUE (item_type, item_id, reader_id)
       );
       CREATE INDEX IF NOT EXISTS idx_backfill_watches_pending ON backfill_watches(project_id) WHERE backfilled_at IS NULL;
+    `);
+
+    // 密码重置与管理后台（幂等迁移，兼容已有老库）
+    await client.query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP;
+      ALTER TABLE team_members ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE;
+    `);
+
+    // 老库确定性回填团队 owner：对尚无 is_owner 的团队，取最早加入的管理员作为 owner
+    await client.query(`
+      WITH teams_without_owner AS (
+        SELECT t.id AS team_id
+        FROM teams t
+        WHERE NOT EXISTS (
+          SELECT 1 FROM team_members tm WHERE tm.team_id = t.id AND tm.is_owner = TRUE
+        )
+      ),
+      first_admins AS (
+        SELECT DISTINCT ON (tm.team_id) tm.id
+        FROM team_members tm
+        JOIN teams_without_owner two ON two.team_id = tm.team_id
+        WHERE tm.is_admin = TRUE
+        ORDER BY tm.team_id, tm.joined_at ASC, tm.id ASC
+      )
+      UPDATE team_members
+      SET is_owner = TRUE
+      WHERE id IN (SELECT id FROM first_admins);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS password_reset_codes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        email VARCHAR(255) NOT NULL,
+        code_hash VARCHAR(64) NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at TIMESTAMP NOT NULL,
+        used_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_password_reset_codes_email_created
+        ON password_reset_codes(LOWER(email), created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_password_reset_codes_user_id
+        ON password_reset_codes(user_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS system_settings (
+        key VARCHAR(100) PRIMARY KEY,
+        value TEXT NOT NULL,
+        is_secret BOOLEAN NOT NULL DEFAULT FALSE,
+        updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
