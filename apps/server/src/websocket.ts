@@ -137,6 +137,12 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
             ws.close();
             return;
           }
+          const { isTokenInvalidatedByPasswordChange } = await import('./passwordReset');
+          if (await isTokenInvalidatedByPasswordChange(decoded as any)) {
+            ws.send(JSON.stringify({ type: 'auth_error', error: '密码已变更，请重新登录' }));
+            ws.close();
+            return;
+          }
           const { query } = await import('./db');
           const result = await query(
             'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',

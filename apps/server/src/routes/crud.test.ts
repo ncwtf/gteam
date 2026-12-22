@@ -137,6 +137,7 @@ function installScenario(next: Scenario = {}) {
   mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
     const text = sql.replace(/\s+/g, ' ').trim();
   if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
 
     if (text.includes('SELECT is_admin FROM team_members')) {
       return { rows: scenario.admin ? [{ is_admin: true }] : [] } as any;

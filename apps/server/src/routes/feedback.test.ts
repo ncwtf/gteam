@@ -27,6 +27,7 @@ const originalFetch = global.fetch;
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
   if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
   if (text.startsWith('SELECT email, name FROM users WHERE id')) {
     if (params[0] !== USER) return { rows: [] };
     return { rows: [{ email: 'owner@example.com', name: '范宏涛' }] };

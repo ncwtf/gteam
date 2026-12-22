@@ -112,6 +112,7 @@ function seedDoc(partial: Partial<DocRow> & Pick<DocRow, 'id' | 'project_id' | '
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
   if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
 
   if (text.startsWith('SELECT markdown FROM user_task_lists WHERE user_id')) {
     const row = lists.get(params[0]);

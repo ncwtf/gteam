@@ -63,6 +63,7 @@ beforeEach(() => {
   mockQuery.mockImplementation(async (sql: string) => {
     const text = sql.replace(/\s+/g, ' ').trim();
     if (text.includes('revoked_tokens')) return { rows: [] } as any;
+    if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] } as any;
     if (text.includes('SELECT p.*, tm.is_admin')) {
       return { rows: [{ ...projectRow(), is_admin: true }] } as any;
     }

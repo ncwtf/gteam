@@ -1,8 +1,10 @@
 import { Router } from 'express';
+import bcrypt from 'bcryptjs';
 import { getClient, query } from '../db';
 import { loadTeamAccess, sendAccessError } from '../access';
 import { mapTeamMember } from '../serialize';
-import { broadcastEvent } from '../websocket';
+import { broadcastEvent, disconnectUser } from '../websocket';
+import { generateTemporaryPassword } from './admin';
 import { isUuid } from '../http';
 import { authenticateToken } from './auth';
 import { WSEventType } from '@gteam/shared';
@@ -110,14 +112,28 @@ router.get('/:teamId/members', async (req, res) => {
     const access = await loadTeamAccess(userId, teamId);
     if (!access.ok) return sendAccessError(res, access);
     const result = await query(
-      `SELECT tm.user_id, tm.role, tm.is_admin, u.name, u.kind
+      `SELECT tm.user_id, tm.role, tm.is_admin, tm.is_owner, u.name, u.kind
        FROM team_members tm
        JOIN users u ON u.id = tm.user_id
        WHERE tm.team_id = $1
        ORDER BY u.name ASC`,
       [access.access.teamId]
     );
-    return res.json({ success: true, data: result.rows.map(mapTeamMember) });
+    const viewerIsAdmin = access.access.isAdmin;
+    return res.json({
+      success: true,
+      data: result.rows.map((row: any) => {
+        const member = mapTeamMember(row);
+        const isOwner = Boolean(row.is_owner);
+        return {
+          ...member,
+          isOwner,
+          // 供前端控制「重置密码」按钮：管理员可见，AI 成员不可重置，其他团队所有者受保护（本人除外）
+          canResetPassword:
+            viewerIsAdmin && member.kind === 'human' && (!isOwner || member.userId === userId)
+        };
+      })
+    });
   } catch (error) {
     console.error('列出团队成员错误:', error);
     return res.status(500).json({ success: false, error: '列出成员失败' });
@@ -164,6 +180,106 @@ router.put('/:teamId/members/:userId/admin', async (req, res) => {
   } catch (error) {
     console.error('修改成员管理员身份失败:', error);
     return res.status(500).json({ success: false, error: '修改成员管理员身份失败' });
+  }
+});
+
+
+// 团队管理员重置本团队某个成员的密码。
+// POST /api/teams/:teamId/members/:userId/reset-password   body: { newPassword?: string }
+// 不传 newPassword 时由服务端生成一次性随机密码，仅在本次响应中返回。
+router.post('/:teamId/members/:userId/reset-password', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const actorId = String((req as any).user?.userId || '');
+    const teamId = String(req.params.teamId || '');
+    const targetId = String(req.params.userId || '');
+    if (!isUuid(teamId)) return res.status(400).json({ success: false, error: '团队 ID 无效' });
+    if (!isUuid(targetId)) return res.status(400).json({ success: false, error: '成员 ID 无效' });
+
+    const rawPassword = req.body?.newPassword;
+    let nextPassword: string;
+    let generated = false;
+    if (rawPassword === undefined || rawPassword === null || rawPassword === '') {
+      nextPassword = generateTemporaryPassword(16);
+      generated = true;
+    } else if (typeof rawPassword !== 'string' || rawPassword.length < 8) {
+      return res.status(400).json({ success: false, error: '新密码至少 8 位' });
+    } else if (rawPassword.length > 128) {
+      return res.status(400).json({ success: false, error: '新密码长度不能超过 128 位' });
+    } else {
+      nextPassword = rawPassword;
+    }
+
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const actor = await client.query(
+        'SELECT is_admin, is_owner FROM team_members WHERE team_id = $1 AND user_id = $2',
+        [teamId, actorId]
+      );
+      if (actor.rows.length === 0) {
+        await client.query('ROLLBACK');
+        const exists = await client.query('SELECT id FROM teams WHERE id = $1', [teamId]);
+        if (exists.rows.length === 0) return res.status(404).json({ success: false, error: '未找到团队' });
+        return res.status(403).json({ success: false, error: '不是该团队成员' });
+      }
+      if (!actor.rows[0].is_admin) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ success: false, error: '只有团队管理员可以重置成员密码' });
+      }
+      const target = await client.query(
+        `SELECT tm.is_owner, COALESCE(u.kind, 'human') AS kind
+         FROM team_members tm
+         JOIN users u ON u.id = tm.user_id
+         WHERE tm.team_id = $1 AND tm.user_id = $2
+         FOR UPDATE OF tm`,
+        [teamId, targetId]
+      );
+      if (target.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, error: '该成员不在这个团队里' });
+      }
+      if (String(target.rows[0].kind || 'human').toLowerCase() !== 'human') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, error: '不支持重置 AI 成员密码' });
+      }
+      if (Boolean(target.rows[0].is_owner) && targetId !== actorId) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ success: false, error: '不能重置团队所有者的密码' });
+      }
+
+      const passwordHash = await bcrypt.hash(nextPassword, 10);
+      await client.query(
+        `UPDATE users
+         SET password_hash = $1,
+             token_valid_after = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [passwordHash, targetId]
+      );
+      await client.query(
+        'UPDATE password_reset_codes SET used_at = CURRENT_TIMESTAMP WHERE user_id = $1 AND used_at IS NULL',
+        [targetId]
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    disconnectUser(targetId, '密码已重置');
+    return res.json({
+      success: true,
+      data: {
+        userId: targetId,
+        ...(generated ? { temporaryPassword: nextPassword } : {})
+      }
+    });
+  } catch (error) {
+    console.error('重置成员密码失败:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '重置密码失败' });
   }
 });
 
