@@ -176,7 +176,7 @@ router.put('/settings', async (req, res) => {
 
 // POST /api/admin/settings/smtp/test
 // 仅使用已保存的 DB/环境变量配置发信，不接受请求体自定义 host/port，防内网探测与任意中继。
-router.post('/settings/smtp/test', smtpTestRateLimiter, async (req, res) => {
+router.post(['/settings/smtp/test', '/settings/smtp-test'], smtpTestRateLimiter, async (req, res) => {
   const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
   if (!isValidEmailAddress(to)) {
     return res.status(400).json({ success: false, error: '请提供有效的收件人邮箱地址' });
@@ -344,7 +344,7 @@ router.post('/users/:userId/reset-password', async (req, res) => {
     await client.query(
       `UPDATE users
        SET password_hash = $1,
-           password_changed_at = CURRENT_TIMESTAMP,
+           token_valid_after = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $2`,
       [passwordHash, targetUserId]

@@ -78,7 +78,7 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   },
   {
     version: '20261222_002_password_reset_and_admin',
-    description: 'Add users.password_changed_at, team_members.is_owner, password_reset_codes and system_settings'
+    description: 'Add users.token_valid_after, team_members.is_owner, password_reset_codes and system_settings'
   }
 ];
 
@@ -635,7 +635,7 @@ export const initDatabase = async () => {
 
     // 密码重置与管理后台（幂等迁移，兼容已有老库）
     await client.query(`
-      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_valid_after TIMESTAMP;
       ALTER TABLE team_members ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE;
     `);
 

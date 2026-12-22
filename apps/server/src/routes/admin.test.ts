@@ -213,13 +213,13 @@ describe('/api/admin routes & /admin static page', () => {
     expect(res.body.data.users[0].password_hash).toBeUndefined();
   });
 
-  test('POST /api/admin/users/:userId/reset-password generates temp password, updates password_changed_at, disconnects WS, and protects owner/AI', async () => {
+  test('POST /api/admin/users/:userId/reset-password generates temp password, updates token_valid_after, disconnects WS, and protects owner/AI', async () => {
     const ok = await request('POST', `/api/admin/users/${MEMBER_ID}/reset-password`, ownerToken, {});
     expect(ok.status).toBe(200);
     expect(ok.headers.get('cache-control')).toBe('no-store');
     expect(typeof ok.body.data.temporaryPassword).toBe('string');
     expect(ok.body.data.temporaryPassword.length).toBe(16);
-    expect(txCalls.some((c) => c.sql.includes('password_changed_at = CURRENT_TIMESTAMP'))).toBe(true);
+    expect(txCalls.some((c) => c.sql.includes('token_valid_after = CURRENT_TIMESTAMP'))).toBe(true);
     expect(txCalls.some((c) => c.sql.includes('UPDATE password_reset_codes'))).toBe(true);
     expect(mockDisconnectUser).toHaveBeenCalledWith(MEMBER_ID, '密码已重置');
 
