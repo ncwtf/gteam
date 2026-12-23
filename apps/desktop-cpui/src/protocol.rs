@@ -116,6 +116,59 @@ pub struct ChatReplyPreview {
     pub has_attachments: bool,
 }
 
+/// Structured mention sent with a chat message (`mentions[]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMention {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl ChatMention {
+    pub fn agent_seat(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            kind: "agent_seat".to_string(),
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// `data` of `POST /api/projects/:projectId/chat/attachments`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadResponse {
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+}
+
+impl AttachmentUploadResponse {
+    /// Returns the uploaded attachment ids from either response shape.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .attachment_ids
+            .iter()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            ids.extend(
+                self.attachments
+                    .iter()
+                    .map(|attachment| attachment.id.clone())
+                    .filter(|id| !id.is_empty()),
+            );
+        }
+        ids
+    }
+}
+
 fn default_message_kind() -> String {
     "chat".to_string()
 }
@@ -356,7 +409,7 @@ pub struct SendMessageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mentions: Vec<Value>,
+    pub mentions: Vec<ChatMention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
 }

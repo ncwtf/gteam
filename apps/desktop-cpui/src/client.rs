@@ -6,9 +6,11 @@
 //! into a Tokio channel. Every emitted event wakes the CPUI window through the [`Waker`].
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
@@ -17,12 +19,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::protocol::{
-    AgentSeat, AgentSeatPresencePayload, ApiEnvelope, ChatMessage, LoginRequest, LoginResponse,
-    MessagesData,
-    Project, RunnerTask, SendMessageRequest, UpdateSeatRequest, User,
-    WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
-    WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
-    auth_message, runner_hello_message,
+    AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse, ChatMention,
+    ChatMessage, LoginRequest, LoginResponse, MessagesData, Project, RunnerTask,
+    SendMessageRequest, UpdateSeatRequest, User, WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR,
+    WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED,
+    WS_RUNNER_TASK_UPDATED, WsServerEvent, auth_message, runner_hello_message,
 };
 use crate::runner_engine::{AgentRunnerEngine, RunnerConfig};
 
@@ -45,6 +46,19 @@ pub enum ClientCommand {
         reply_to_message_id: Option<String>,
         as_agent_seat_id: Option<String>,
         runner_task_id: Option<String>,
+        mentions: Vec<ChatMention>,
+        attachment_ids: Vec<String>,
+    },
+    /// Uploads a local image file as a `multipart/form-data` chat attachment.
+    UploadAttachment {
+        project_id: String,
+        file_path: String,
+    },
+    /// Downloads an image attachment with the user's Bearer token (same-origin only).
+    FetchAttachment {
+        project_id: String,
+        attachment_id: String,
+        url: String,
     },
     FetchAgentSeats {
         project_id: String,
@@ -102,6 +116,7 @@ pub enum ClientEvent {
     ProjectsLoaded(Vec<Project>),
     MessagesLoaded {
         project_id: String,
+        filter: String,
         messages: Vec<ChatMessage>,
         #[allow(dead_code)]
         has_more: bool,
@@ -127,6 +142,20 @@ pub enum ClientEvent {
         project_id: String,
         repo_root: Option<String>,
         project_ids: Vec<String>,
+    },
+    AttachmentUploaded {
+        project_id: String,
+        attachment_ids: Vec<String>,
+    },
+    AttachmentFetched {
+        project_id: String,
+        attachment_id: String,
+        bytes: Vec<u8>,
+    },
+    AttachmentFetchFailed {
+        project_id: String,
+        attachment_id: String,
+        error: String,
     },
     WsStatus(WsStatus),
     Error(String),
@@ -251,6 +280,106 @@ fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
 }
 
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Maps a supported image filename to its MIME type. SVG/HTML and other types return `None`.
+pub fn attachment_mime_for_name(filename: &str) -> Option<&'static str> {
+    let (_, ext) = filename.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Client-side pre-validation of a chat image attachment: PNG/JPEG/WEBP/GIF and <= 10MB.
+pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u64), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if filename.trim().is_empty() {
+        return Err("请输入图片文件路径".into());
+    }
+    let Some(mime) = attachment_mime_for_name(&filename) else {
+        return Err("仅支持 PNG / JPEG / WEBP / GIF 图片（不支持 SVG / HTML）".into());
+    };
+    let metadata = std::fs::metadata(path).map_err(|error| format!("读取文件失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("附件必须是有效文件".into());
+    }
+    let size = metadata.len();
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "图片大小超过 10MB 限制（当前 {:.1}MB）",
+            size as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok((filename, mime, size))
+}
+
+/// Resolves an attachment URL only when it is same-origin with the GTeam server.
+pub fn resolve_same_origin_attachment_url(server_url: &str, attachment_url: &str) -> Option<String> {
+    crate::runner_engine::resolve_attachment_url(server_url, attachment_url)
+}
+
+fn multipart_filename(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            '"' | '\r' | '\n' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+fn next_multipart_boundary() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("----gteamcpui{nanos}{count:x}")
+}
+
+fn build_multipart_body(boundary: &str, filename: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
+    let safe_name = multipart_filename(filename);
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str) -> Result<T, String> {
+    match serde_json::from_str::<ApiEnvelope<T>>(text) {
+        Ok(envelope) if envelope.success => {
+            envelope.data.ok_or_else(|| "服务器未返回数据".to_string())
+        }
+        Ok(envelope) => Err(envelope
+            .error
+            .or(envelope.message)
+            .unwrap_or_else(|| format!("请求失败（HTTP {}）", status.as_u16()))),
+        Err(_) if status.is_success() => {
+            serde_json::from_str::<T>(text).map_err(|error| format!("解析响应失败：{error}"))
+        }
+        Err(_) => {
+            let snippet: String = text.chars().take(200).collect();
+            Err(format!("请求失败（HTTP {}）：{}", status.as_u16(), snippet))
+        }
+    }
+}
+
 async fn api_request<T: DeserializeOwned>(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -274,22 +403,7 @@ async fn api_request<T: DeserializeOwned>(
         .text()
         .await
         .map_err(|error| format!("读取响应失败：{error}"))?;
-    match serde_json::from_str::<ApiEnvelope<T>>(&text) {
-        Ok(envelope) if envelope.success => {
-            envelope.data.ok_or_else(|| "服务器未返回数据".to_string())
-        }
-        Ok(envelope) => Err(envelope
-            .error
-            .or(envelope.message)
-            .unwrap_or_else(|| format!("请求失败（HTTP {}）", status.as_u16()))),
-        Err(_) if status.is_success() => {
-            serde_json::from_str::<T>(&text).map_err(|error| format!("解析响应失败：{error}"))
-        }
-        Err(_) => {
-            let snippet: String = text.chars().take(200).collect();
-            Err(format!("请求失败（HTTP {}）：{}", status.as_u16(), snippet))
-        }
-    }
+    decode_envelope(status, &text)
 }
 
 async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: EventSink) {
@@ -416,6 +530,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 {
                     Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
                         project_id,
+                        filter,
                         messages: data.messages,
                         has_more: data.has_more,
                     }),
@@ -429,6 +544,8 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 reply_to_message_id,
                 as_agent_seat_id,
                 runner_task_id,
+                mentions,
+                attachment_ids,
             } => {
                 let Some(state) = auth.as_ref().cloned() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
@@ -444,8 +561,8 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     reply_to_message_id,
                     as_agent_seat_id,
                     runner_task_id,
-                    mentions: Vec::new(),
-                    attachment_ids: Vec::new(),
+                    mentions,
+                    attachment_ids,
                 };
                 let body = match serde_json::to_value(&payload) {
                     Ok(value) => value,
@@ -470,6 +587,147 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     Ok(message) => sink.emit(ClientEvent::MessageCreated(message)),
                     Err(error) => sink.emit(ClientEvent::Error(format!("发送消息失败：{error}"))),
                 }
+            }
+            ClientCommand::UploadAttachment {
+                project_id,
+                file_path,
+            } => {
+                let Some(state) = auth.as_ref().cloned() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let path = std::path::PathBuf::from(file_path.trim());
+                let (filename, mime, _size) = match validate_attachment_path(&path) {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
+                        continue;
+                    }
+                };
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("读取附件失败：{error}")));
+                        continue;
+                    }
+                };
+                if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                    sink.emit(ClientEvent::Error("图片大小超过 10MB 限制".into()));
+                    continue;
+                }
+                let boundary = next_multipart_boundary();
+                let body = build_multipart_body(&boundary, &filename, mime, &bytes);
+                let url = api_url(
+                    &state.server_url,
+                    &format!("/api/projects/{project_id}/chat/attachments"),
+                );
+                let response = http
+                    .post(&url)
+                    .bearer_auth(&state.token)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(body)
+                    .send()
+                    .await;
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("上传附件失败：{error}")));
+                        continue;
+                    }
+                };
+                let status = response.status();
+                let text = match response.text().await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("读取上传响应失败：{error}")));
+                        continue;
+                    }
+                };
+                match decode_envelope::<AttachmentUploadResponse>(status, &text) {
+                    Ok(data) => {
+                        let attachment_ids = data.ids();
+                        if attachment_ids.is_empty() {
+                            sink.emit(ClientEvent::Error("服务器未返回附件 ID".into()));
+                        } else {
+                            sink.emit(ClientEvent::AttachmentUploaded {
+                                project_id,
+                                attachment_ids,
+                            });
+                        }
+                    }
+                    Err(error) => sink.emit(ClientEvent::Error(format!("上传附件失败：{error}"))),
+                }
+            }
+            ClientCommand::FetchAttachment {
+                project_id,
+                attachment_id,
+                url,
+            } => {
+                let Some(state) = auth.as_ref().cloned() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
+                else {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: "附件地址与服务器不同源，已拒绝加载".into(),
+                    });
+                    continue;
+                };
+                let response = http
+                    .get(&full_url)
+                    .bearer_auth(&state.token)
+                    .send()
+                    .await;
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        sink.emit(ClientEvent::AttachmentFetchFailed {
+                            project_id,
+                            attachment_id,
+                            error: format!("网络请求失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                let status = response.status();
+                if !status.is_success() {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: format!("加载附件失败（HTTP {}）", status.as_u16()),
+                    });
+                    continue;
+                }
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        sink.emit(ClientEvent::AttachmentFetchFailed {
+                            project_id,
+                            attachment_id,
+                            error: format!("读取附件失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: "附件内容为空或超过 10MB 限制".into(),
+                    });
+                    continue;
+                }
+                sink.emit(ClientEvent::AttachmentFetched {
+                    project_id,
+                    attachment_id,
+                    bytes: bytes.to_vec(),
+                });
             }
             ClientCommand::FetchAgentSeats { project_id } => {
                 let Some(state) = auth.as_ref().cloned() else {
@@ -888,5 +1146,75 @@ mod tests {
         let payload: AgentSeatPresencePayload = presence.payload_as().unwrap();
         assert_eq!(payload.seat_id.as_deref(), Some("s1"));
         assert!(payload.online);
+    }
+
+    #[test]
+    fn attachment_pre_validation_accepts_supported_images_and_rejects_unsafe_files() {
+        let dir = std::env::temp_dir().join(format!("gteam-cpui-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for name in ["shot.png", "photo.JPG", "pic.jpeg", "anim.webp", "loop.GIF"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"fake-image-bytes").unwrap();
+            assert!(
+                validate_attachment_path(&path).is_ok(),
+                "{name} should be accepted"
+            );
+        }
+
+        for name in ["vector.svg", "page.html", "script.js", "notes.txt"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"<svg></svg>").unwrap();
+            assert!(
+                validate_attachment_path(&path).is_err(),
+                "{name} should be rejected"
+            );
+        }
+
+        let oversized = dir.join("huge.png");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&oversized).is_err());
+
+        let at_limit = dir.join("limit.png");
+        let file = std::fs::File::create(&at_limit).unwrap();
+        file.set_len(MAX_ATTACHMENT_BYTES).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&at_limit).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_fetch_requires_same_origin_and_bearer_safe_url() {
+        let server = "https://gteam.example.com";
+        assert_eq!(
+            resolve_same_origin_attachment_url(server, "/api/projects/p/chat/attachments/a")
+                .as_deref(),
+            Some("https://gteam.example.com/api/projects/p/chat/attachments/a")
+        );
+        assert_eq!(
+            resolve_same_origin_attachment_url(
+                server,
+                "https://gteam.example.com/api/projects/p/chat/attachments/a?token=x"
+            )
+            .as_deref(),
+            Some("https://gteam.example.com/api/projects/p/chat/attachments/a?token=x")
+        );
+        assert!(resolve_same_origin_attachment_url(server, "https://evil.example/a.png").is_none());
+        assert!(resolve_same_origin_attachment_url(server, "http://gteam.example.com/a.png").is_none());
+        assert!(resolve_same_origin_attachment_url(server, "file:///etc/passwd").is_none());
+        assert!(resolve_same_origin_attachment_url(server, "").is_none());
+    }
+
+    #[test]
+    fn multipart_body_wraps_file_field() {
+        let body = build_multipart_body("BOUNDARY", "shot.png", "image/png", b"abc");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with("--BOUNDARY\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"shot.png\""));
+        assert!(text.contains("Content-Type: image/png\r\n\r\nabc"));
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
     }
 }

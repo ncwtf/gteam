@@ -6,13 +6,14 @@ mod protocol;
 mod runner_engine;
 mod runner_sandbox;
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use cpui::{App, Appearance, IconName, Options, Sizing, Ui, Waker};
 
 use crate::client::{ClientCommand, ClientEvent, ClientHandle, WsStatus};
 use crate::preview::{PreviewEngine, PreviewPalette};
-use crate::protocol::{AgentSeat, ChatMessage, Project, RunnerTask};
+use crate::protocol::{AgentSeat, ChatAttachment, ChatMention, ChatMessage, Project, RunnerTask};
 
 const SAMPLE_MARKDOWN: &str = r#"# GTeam v0.6 CPUI 预览演示
 
@@ -132,12 +133,24 @@ struct GTeamApp {
     // Workspace data.
     projects: Vec<Project>,
     selected_project: Option<String>,
-    messages: Vec<ChatMessage>,
+    /// Full chat timeline for the 群聊 view (kept isolated from decisions/artifacts).
+    chat_messages: Vec<ChatMessage>,
+    /// Messages cache for the 待我拍板 / 产出 view, filtered by `decision_filter`.
+    decision_messages: Vec<ChatMessage>,
     seats: Vec<AgentSeat>,
     tasks: Vec<RunnerTask>,
     active_tab: WorkspaceTab,
     decision_filter: DecisionFilter,
     message_input: String,
+
+    // Chat composer state: mentions, reply quote, image attachments.
+    pending_mentions: Vec<ChatMention>,
+    reply_to_message: Option<ChatMessage>,
+    attachment_path_input: String,
+    attachment_uploading: bool,
+    pending_attachments: Vec<String>,
+    attachment_bitmaps: HashMap<String, cpui::Bitmap>,
+    attachment_requests: HashSet<String>,
 
     // Runner repo binding.
     repo_root_input: String,
@@ -176,12 +189,20 @@ impl GTeamApp {
             ws_status: WsStatus::Disconnected,
             projects: Vec::new(),
             selected_project: None,
-            messages: Vec::new(),
+            chat_messages: Vec::new(),
+            decision_messages: Vec::new(),
             seats: Vec::new(),
             tasks: Vec::new(),
             active_tab: WorkspaceTab::Chat,
             decision_filter: DecisionFilter::Decisions,
             message_input: String::new(),
+            pending_mentions: Vec::new(),
+            reply_to_message: None,
+            attachment_path_input: String::new(),
+            attachment_uploading: false,
+            pending_attachments: Vec::new(),
+            attachment_bitmaps: HashMap::new(),
+            attachment_requests: HashSet::new(),
             repo_root_input: String::new(),
             repo_enabled: false,
             repo_bound: false,
@@ -264,36 +285,34 @@ impl GTeamApp {
                         self.select_project(id);
                     } else {
                         self.selected_project = None;
-                        self.messages.clear();
+                        self.chat_messages.clear();
+                        self.decision_messages.clear();
                         self.seats.clear();
                     }
                 }
             }
             ClientEvent::MessagesLoaded {
                 project_id,
+                filter,
                 messages,
                 has_more: _,
             } => {
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
-                    self.messages = messages;
-                    if self.active_tab == WorkspaceTab::Decisions {
-                        self.messages.retain(|m| self.decision_filter.matches(m));
+                    if filter == "all" {
+                        self.chat_messages = messages;
+                    } else {
+                        self.decision_messages = messages
+                            .into_iter()
+                            .filter(|message| self.decision_filter.matches(message))
+                            .collect();
                     }
                 }
             }
             ClientEvent::MessageCreated(message) => {
                 if self.selected_project.as_deref() == Some(message.project_id.as_str()) {
-                    let visible = match self.active_tab {
-                        WorkspaceTab::Decisions => self.decision_filter.matches(&message),
-                        _ => true,
-                    };
-                    if visible {
-                        if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id)
-                        {
-                            *existing = message;
-                        } else {
-                            self.messages.push(message);
-                        }
+                    upsert_message(&mut self.chat_messages, message.clone());
+                    if self.decision_filter.matches(&message) {
+                        upsert_message(&mut self.decision_messages, message);
                     }
                 }
             }
@@ -366,10 +385,59 @@ impl GTeamApp {
                     project_ids.len()
                 ));
             }
+            ClientEvent::AttachmentUploaded {
+                project_id,
+                attachment_ids,
+            } => {
+                self.attachment_uploading = false;
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    for id in attachment_ids {
+                        if !self.pending_attachments.contains(&id) {
+                            self.pending_attachments.push(id);
+                        }
+                    }
+                    self.attachment_path_input.clear();
+                    self.status_message = Some("图片已上传，发送消息时将一并提交".into());
+                }
+            }
+            ClientEvent::AttachmentFetched {
+                project_id,
+                attachment_id,
+                bytes,
+            } => {
+                let active = self.selected_project.as_deref() == Some(project_id.as_str());
+                match preview::decode_image_bitmap(&bytes) {
+                    Ok(bitmap) => {
+                        let label = short_id(&attachment_id).to_string();
+                        self.attachment_bitmaps.insert(attachment_id, bitmap);
+                        if active {
+                            self.status_message = Some(format!("图片缩略图已加载：{label}"));
+                        }
+                    }
+                    Err(error) => {
+                        if active {
+                            self.status_message = Some(format!("图片解码失败：{error}"));
+                        }
+                    }
+                }
+            }
+            ClientEvent::AttachmentFetchFailed {
+                project_id,
+                attachment_id,
+                error,
+            } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    self.status_message = Some(format!(
+                        "加载图片附件 {} 失败：{error}",
+                        short_id(&attachment_id)
+                    ));
+                }
+            }
             ClientEvent::WsStatus(status) => {
                 self.ws_status = status;
             }
             ClientEvent::Error(message) => {
+                self.attachment_uploading = false;
                 self.status_message = Some(message.clone());
                 if self.login_loading {
                     self.login_loading = false;
@@ -384,8 +452,14 @@ impl GTeamApp {
 
     fn select_project(&mut self, project_id: String) {
         self.selected_project = Some(project_id.clone());
-        self.messages.clear();
+        self.chat_messages.clear();
+        self.decision_messages.clear();
         self.seats.clear();
+        self.pending_mentions.clear();
+        self.reply_to_message = None;
+        self.pending_attachments.clear();
+        self.attachment_uploading = false;
+        self.attachment_path_input.clear();
         self.repo_root_input.clear();
         self.repo_enabled = false;
         self.repo_bound = false;
@@ -464,9 +538,16 @@ impl GTeamApp {
         self.offline = false;
         self.projects.clear();
         self.selected_project = None;
-        self.messages.clear();
+        self.chat_messages.clear();
+        self.decision_messages.clear();
         self.seats.clear();
         self.tasks.clear();
+        self.pending_mentions.clear();
+        self.reply_to_message = None;
+        self.pending_attachments.clear();
+        self.attachment_uploading = false;
+        self.attachment_bitmaps.clear();
+        self.attachment_requests.clear();
         self.password.clear();
         self.login_error = None;
         self.login_loading = false;
@@ -530,23 +611,79 @@ impl GTeamApp {
         });
     }
 
+    fn has_enabled_own_seat(&self) -> bool {
+        !self.user_id.is_empty()
+            && self
+                .seats
+                .iter()
+                .any(|seat| seat.owner_user_id == self.user_id && seat.enabled)
+    }
+
+    fn request_attachment_fetch(&mut self, project_id: &str, attachment_id: &str, url: &str) {
+        if attachment_id.is_empty() || url.is_empty() {
+            return;
+        }
+        if self.attachment_bitmaps.contains_key(attachment_id)
+            || self.attachment_requests.contains(attachment_id)
+        {
+            return;
+        }
+        self.attachment_requests.insert(attachment_id.to_string());
+        self.send_cmd(ClientCommand::FetchAttachment {
+            project_id: project_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            url: url.to_string(),
+        });
+    }
+
+    fn upload_attachment(&mut self) {
+        let Some(project_id) = self.selected_project.clone() else {
+            return;
+        };
+        let path_str = self.attachment_path_input.trim().to_string();
+        if path_str.is_empty() {
+            self.status_message = Some("请输入图片文件路径".into());
+            return;
+        }
+        match client::validate_attachment_path(Path::new(&path_str)) {
+            Ok((_filename, _mime, _size)) => {
+                self.attachment_uploading = true;
+                self.send_cmd(ClientCommand::UploadAttachment {
+                    project_id,
+                    file_path: path_str,
+                });
+            }
+            Err(error) => {
+                self.status_message = Some(format!("附件校验失败：{error}"));
+            }
+        }
+    }
+
     fn send_chat_message(&mut self) {
         let Some(project_id) = self.selected_project.clone() else {
             return;
         };
         let content = self.message_input.trim().to_string();
-        if content.is_empty() {
+        if content.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
+        let mentions = active_mentions(&self.pending_mentions, &content);
+        let attachment_ids = self.pending_attachments.clone();
+        let reply_to_message_id = self.reply_to_message.as_ref().map(|message| message.id.clone());
         self.send_cmd(ClientCommand::SendMessage {
             project_id,
             content,
             message_kind: "chat".into(),
-            reply_to_message_id: None,
+            reply_to_message_id,
             as_agent_seat_id: None,
             runner_task_id: None,
+            mentions,
+            attachment_ids,
         });
         self.message_input.clear();
+        self.pending_mentions.clear();
+        self.pending_attachments.clear();
+        self.reply_to_message = None;
     }
 
     fn load_sample_markdown(&mut self) {
@@ -1072,11 +1209,22 @@ impl GTeamApp {
             .filter(|task| task.project_id == project_id && task.is_active())
             .cloned()
             .collect();
-        let messages = self.messages.clone();
+        let messages = self.chat_messages.clone();
+        let seats = self.seats.clone();
+        let reply_to = self.reply_to_message.clone();
+        let pending_attachments = self.pending_attachments.clone();
         let theme = ui.theme();
+        let needs_repo_hint = !self.repo_bound;
+        let needs_seat_hint = !self.has_enabled_own_seat();
         let mut refresh = false;
         let mut send_requested = false;
         let mut cancel_task: Option<String> = None;
+        let mut quote_target: Option<ChatMessage> = None;
+        let mut add_mention: Option<ChatMention> = None;
+        let mut clear_reply = false;
+        let mut remove_attachment: Option<String> = None;
+        let mut upload_requested = false;
+        let mut fetch_requests: Vec<(String, String)> = Vec::new();
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -1089,6 +1237,19 @@ impl GTeamApp {
                         refresh = true;
                     }
                 });
+
+            if needs_repo_hint || needs_seat_hint {
+                let mut hints: Vec<&str> = Vec::new();
+                if needs_repo_hint {
+                    hints.push("尚未绑定本地仓库：在左侧「本地仓库绑定」填写仓库路径并点击「绑定并上线」");
+                }
+                if needs_seat_hint {
+                    hints.push("我的 Agent 席位尚未启用：在左侧「Agent 席位」点击「启用我的席位」");
+                }
+                ui.alert(hints.join("；"))
+                    .title("快速开始 · 聊天仍可正常使用")
+                    .primary();
+            }
 
             for task in &active_tasks {
                 ui.row()
@@ -1124,7 +1285,106 @@ impl GTeamApp {
                             .muted();
                     }
                     for message in &messages {
-                        message_card(ui, message);
+                        let card = message_card(ui, message, &self.attachment_bitmaps);
+                        if card.quote_requested {
+                            quote_target = Some(message.clone());
+                        }
+                        fetch_requests.extend(card.attachment_fetches);
+                    }
+                });
+
+            if !seats.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text("快速 @").text_sm().muted();
+                        for seat in &seats {
+                            let dot = if seat.online { "●" } else { "○" };
+                            let label = format!("{dot} {}", seat.display_name);
+                            if ui.button(label).small().outline().clicked() {
+                                add_mention = Some(ChatMention::agent_seat(
+                                    seat.id.clone(),
+                                    seat.display_name.clone(),
+                                ));
+                            }
+                        }
+                    });
+            }
+
+            if let Some(reply) = &reply_to {
+                let sender = if reply.sender_name.trim().is_empty() {
+                    "未知成员"
+                } else {
+                    reply.sender_name.as_str()
+                };
+                let excerpt = message_excerpt(reply, 80);
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .p(8)
+                    .bg(theme.muted)
+                    .border(1, theme.border)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.text(format!("引用 {sender}：{excerpt}")).text_sm().muted();
+                        ui.spacer();
+                        if ui
+                            .button("取消引用")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .clicked()
+                        {
+                            clear_reply = true;
+                        }
+                    });
+            }
+
+            if !pending_attachments.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text("待发送图片").text_sm().muted();
+                        for id in &pending_attachments {
+                            let label = format!("图片 {} ×", short_id(id));
+                            if ui.button(label).small().outline().clicked() {
+                                remove_attachment = Some(id.clone());
+                            }
+                        }
+                    });
+            }
+
+            ui.row()
+                .w_fill()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text_input(&mut self.attachment_path_input)
+                        .placeholder("/path/to/image.png · PNG/JPEG/WEBP/GIF ≤10MB")
+                        .mono()
+                        .small()
+                        .w(320);
+                    let can_upload = !self.attachment_uploading
+                        && !self.attachment_path_input.trim().is_empty();
+                    if ui
+                        .button(if self.attachment_uploading {
+                            "上传中…"
+                        } else {
+                            "上传图片"
+                        })
+                        .outline()
+                        .small()
+                        .icon(IconName::Paperclip)
+                        .disabled(!can_upload)
+                        .loading(self.attachment_uploading)
+                        .clicked()
+                    {
+                        upload_requested = true;
                     }
                 });
 
@@ -1149,6 +1409,36 @@ impl GTeamApp {
                 });
         });
 
+        if let Some(message) = quote_target {
+            self.reply_to_message = Some(message);
+        }
+        if clear_reply {
+            self.reply_to_message = None;
+        }
+        if let Some(mention) = add_mention {
+            if !self.message_input.is_empty()
+                && !self
+                    .message_input
+                    .chars()
+                    .last()
+                    .is_some_and(|ch| ch.is_whitespace())
+            {
+                self.message_input.push(' ');
+            }
+            self.message_input.push('@');
+            self.message_input.push_str(&mention.label);
+            self.message_input.push(' ');
+            self.pending_mentions.push(mention);
+        }
+        if let Some(id) = remove_attachment {
+            self.pending_attachments.retain(|attachment| attachment != &id);
+        }
+        if upload_requested {
+            self.upload_attachment();
+        }
+        for (attachment_id, url) in fetch_requests {
+            self.request_attachment_fetch(&project_id, &attachment_id, &url);
+        }
         if refresh {
             self.refresh_messages("all");
         }
@@ -1175,7 +1465,12 @@ impl GTeamApp {
         };
         let mut filter = self.decision_filter;
         let mut refresh = false;
-        let messages = self.messages.clone();
+        let messages: Vec<ChatMessage> = self
+            .decision_messages
+            .iter()
+            .filter(|message| filter.matches(message))
+            .cloned()
+            .collect();
         let tasks: Vec<RunnerTask> = self
             .tasks
             .iter()
@@ -1183,6 +1478,8 @@ impl GTeamApp {
             .cloned()
             .collect();
         let theme = ui.theme();
+        let mut quote_target: Option<ChatMessage> = None;
+        let mut fetch_requests: Vec<(String, String)> = Vec::new();
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -1207,7 +1504,11 @@ impl GTeamApp {
                     ui.text("暂无符合条件的消息。").muted();
                 }
                 for message in &messages {
-                    message_card(ui, message);
+                    let card = message_card(ui, message, &self.attachment_bitmaps);
+                    if card.quote_requested {
+                        quote_target = Some(message.clone());
+                    }
+                    fetch_requests.extend(card.attachment_fetches);
                 }
                 if !tasks.is_empty() {
                     ui.separator();
@@ -1238,6 +1539,12 @@ impl GTeamApp {
             });
         });
 
+        if let Some(message) = quote_target {
+            self.reply_to_message = Some(message);
+        }
+        for (attachment_id, url) in fetch_requests {
+            self.request_attachment_fetch(&project_id, &attachment_id, &url);
+        }
         if filter != self.decision_filter {
             self.decision_filter = filter;
             self.refresh_messages(filter.query());
@@ -1475,7 +1782,42 @@ impl GTeamApp {
     }
 }
 
-fn message_card(ui: &mut Ui<'_>, message: &ChatMessage) {
+struct MessageCardResult {
+    quote_requested: bool,
+    attachment_fetches: Vec<(String, String)>,
+}
+
+fn is_previewable_image_attachment(attachment: &ChatAttachment) -> bool {
+    let mime = attachment.mime_type.to_ascii_lowercase();
+    let mime = mime.split(';').next().unwrap_or("").trim();
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+}
+
+fn message_excerpt(message: &ChatMessage, max_chars: usize) -> String {
+    let source = if !message.content.trim().is_empty() {
+        message.content.trim().to_string()
+    } else if let Some(first) = message.attachments.first() {
+        format!("[图片] {}", first.filename)
+    } else {
+        "(空消息)".to_string()
+    };
+    let cleaned: String = source
+        .chars()
+        .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+        .collect();
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let truncated: String = cleaned.chars().take(max_chars).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn message_card(
+    ui: &mut Ui<'_>,
+    message: &ChatMessage,
+    bitmaps: &HashMap<String, cpui::Bitmap>,
+) -> MessageCardResult {
     let theme = ui.theme();
     let is_agent = message.is_agent();
     let background = if is_agent {
@@ -1487,6 +1829,10 @@ fn message_card(ui: &mut Ui<'_>, message: &ChatMessage) {
         "未知成员"
     } else {
         message.sender_name.as_str()
+    };
+    let mut result = MessageCardResult {
+        quote_requested: false,
+        attachment_fetches: Vec::new(),
     };
     ui.column()
         .w_fill()
@@ -1516,6 +1862,15 @@ fn message_card(ui: &mut Ui<'_>, message: &ChatMessage) {
                         ui.badge(format!("第 {} 轮", message.round));
                     }
                     ui.spacer();
+                    if ui
+                        .button("引用")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Quote)
+                        .clicked()
+                    {
+                        result.quote_requested = true;
+                    }
                     if let Some(created) = &message.created_at {
                         ui.text(short_time(created)).text_sm().muted();
                     }
@@ -1531,8 +1886,36 @@ fn message_card(ui: &mut Ui<'_>, message: &ChatMessage) {
             if !message.content.is_empty() {
                 ui.text(&message.content).selectable();
             }
-            if !message.attachments.is_empty() {
-                for attachment in &message.attachments {
+            for attachment in &message.attachments {
+                if is_previewable_image_attachment(attachment) {
+                    if let Some(bitmap) = bitmaps.get(&attachment.id) {
+                        let (bw, bh) = bitmap.size();
+                        let max_width = 240.0_f32;
+                        let max_height = 180.0_f32;
+                        let scale = if bw > 0 && bh > 0 {
+                            (max_width / bw as f32)
+                                .min(max_height / bh as f32)
+                                .min(1.0)
+                        } else {
+                            1.0
+                        };
+                        let dw = (bw as f32 * scale).max(1.0);
+                        let dh = (bh as f32 * scale).max(1.0);
+                        ui.image(bitmap)
+                            .size(dw, dh)
+                            .alt(attachment.filename.as_str());
+                        ui.text(&attachment.filename).text_sm().muted();
+                    } else {
+                        ui.text(format!("[图片] {}（加载中…）", attachment.filename))
+                            .text_sm()
+                            .muted();
+                        if !attachment.id.is_empty() && !attachment.url.is_empty() {
+                            result
+                                .attachment_fetches
+                                .push((attachment.id.clone(), attachment.url.clone()));
+                        }
+                    }
+                } else {
                     ui.text(format!(
                         "[附件] {} ({})",
                         attachment.filename, attachment.mime_type
@@ -1542,14 +1925,142 @@ fn message_card(ui: &mut Ui<'_>, message: &ChatMessage) {
                 }
             }
         });
+    result
+}
+
+fn upsert_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
+    if let Some(existing) = messages.iter_mut().find(|existing| existing.id == message.id) {
+        *existing = message;
+    } else {
+        messages.push(message);
+    }
+}
+
+/// Filters pending mentions to those whose `@label` is still present in `content`, deduplicated by
+/// `(kind, id)`.
+fn active_mentions(pending: &[ChatMention], content: &str) -> Vec<ChatMention> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut active = Vec::new();
+    for mention in pending {
+        if mention.label.is_empty() {
+            continue;
+        }
+        if !content.contains(&format!("@{}", mention.label)) {
+            continue;
+        }
+        if seen.insert((mention.kind.clone(), mention.id.clone())) {
+            active.push(mention.clone());
+        }
+    }
+    active
 }
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-fn short_time(timestamp: &str) -> &str {
-    timestamp.get(11..16).unwrap_or(timestamp)
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+fn format_shanghai_time(timestamp: &str) -> Option<String> {
+    let ts = timestamp.trim();
+    let bytes = ts.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = ts.get(0..4)?.parse().ok()?;
+    let month: i64 = ts.get(5..7)?.parse().ok()?;
+    let day: i64 = ts.get(8..10)?.parse().ok()?;
+    let hour: i64 = ts.get(11..13)?.parse().ok()?;
+    let minute: i64 = ts.get(14..16)?.parse().ok()?;
+    let second: i64 = ts.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &ts[19..];
+    if rest.starts_with('.') || rest.starts_with(',') {
+        let digits = rest[1..]
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        rest = &rest[1 + digits..];
+    }
+    let offset_seconds: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = match rest.as_bytes().first().copied()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let digits = &rest[1..];
+        let (offset_hours, offset_minutes) = if digits.len() == 5 && digits.as_bytes()[2] == b':' {
+            (
+                digits.get(0..2)?.parse::<i64>().ok()?,
+                digits.get(3..5)?.parse::<i64>().ok()?,
+            )
+        } else if digits.len() == 4 {
+            (
+                digits.get(0..2)?.parse::<i64>().ok()?,
+                digits.get(2..4)?.parse::<i64>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        if offset_hours > 23 || offset_minutes > 59 {
+            return None;
+        }
+        sign * (offset_hours * 3600 + offset_minutes * 60)
+    };
+    let days = days_from_civil(year, month, day);
+    let utc_seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset_seconds;
+    let shanghai_seconds = utc_seconds + 8 * 3600;
+    let day_number = shanghai_seconds.div_euclid(86400);
+    let second_of_day = shanghai_seconds.rem_euclid(86400);
+    let (_, out_month, out_day) = civil_from_days(day_number);
+    let out_hour = second_of_day / 3600;
+    let out_minute = (second_of_day % 3600) / 60;
+    Some(format!(
+        "{out_month:02}-{out_day:02} {out_hour:02}:{out_minute:02}"
+    ))
+}
+
+/// Formats an ISO-8601/RFC3339 timestamp in Asia/Shanghai (UTC+8) as `MM-DD HH:MM`.
+fn short_time(timestamp: &str) -> String {
+    format_shanghai_time(timestamp).unwrap_or_else(|| timestamp.to_string())
 }
 
 impl App for GTeamApp {
@@ -1586,8 +2097,49 @@ mod tests {
     fn short_helpers_handle_unicode_and_short_values() {
         assert_eq!(short_id("1234567890abcdef"), "12345678");
         assert_eq!(short_id("短"), "短");
-        assert_eq!(short_time("2026-12-23T09:30:00.000Z"), "09:30");
         assert_eq!(short_time("short"), "short");
+    }
+
+    #[test]
+    fn short_time_converts_utc_to_shanghai_with_rollover() {
+        assert_eq!(short_time("2026-12-23T09:30:00.000Z"), "12-23 17:30");
+        assert_eq!(short_time("2026-12-23T18:30:00Z"), "12-24 02:30");
+        // Explicit offsets: +00:00 matches Z, +08:00 is already Shanghai local time.
+        assert_eq!(short_time("2026-12-23T18:30:00+00:00"), "12-24 02:30");
+        assert_eq!(short_time("2026-12-23T18:30:00+08:00"), "12-23 18:30");
+        // Cross month and year boundaries.
+        assert_eq!(short_time("2026-12-31T20:00:00Z"), "01-01 04:00");
+        assert_eq!(short_time("2026-11-30T18:00:00Z"), "12-01 02:00");
+        // Negative offset input is normalized back to UTC then +8.
+        assert_eq!(short_time("2026-12-23T10:00:00-05:00"), "12-23 23:00");
+        // Unparseable input is preserved verbatim.
+        assert_eq!(short_time("short"), "short");
+    }
+
+    #[test]
+    fn active_mentions_filters_and_deduplicates() {
+        let pending = vec![
+            ChatMention::agent_seat("seat-1", "Ada"),
+            ChatMention::agent_seat("seat-2", "Bob"),
+            ChatMention::agent_seat("seat-1", "Ada"),
+            ChatMention::agent_seat("seat-3", "Ada"),
+        ];
+        let mentions = active_mentions(&pending, "@Ada 请看下这个 PR");
+        assert_eq!(mentions.len(), 2);
+        assert_eq!(mentions[0].id, "seat-1");
+        assert_eq!(mentions[0].label, "Ada");
+        assert_eq!(mentions[0].kind, "agent_seat");
+        assert_eq!(mentions[1].id, "seat-3");
+
+        // Removed @mention text is not sent.
+        assert!(active_mentions(&pending, "没有提及任何人").is_empty());
+        assert_eq!(
+            active_mentions(&pending, "@Bob hi")
+                .into_iter()
+                .map(|mention| mention.id)
+                .collect::<Vec<_>>(),
+            vec!["seat-2".to_string()]
+        );
     }
 
     #[test]
