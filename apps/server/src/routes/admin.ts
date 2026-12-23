@@ -7,11 +7,13 @@ import { buildHealthResponse } from '../index';
 import { MailerError, isValidEmailAddress, sendSmtpTestEmail } from '../mailer';
 import { createRateLimiter } from '../middleware/rateLimit';
 import {
+  getEffectiveAiConfig,
   getEffectiveSmtpConfig,
   getPublicSettings,
   SettingsValidationError,
   updateAdminSettings
 } from '../settings';
+import { AiClientError, callAiChatCompletions } from '../aiClient';
 import { disconnectUser, getOnlineWebSocketCount } from '../websocket';
 import { authenticateToken, isAgentScopedToken } from './auth';
 
@@ -22,6 +24,13 @@ const smtpTestRateLimiter = createRateLimiter({
   max: 5,
   keyPrefix: 'admin:smtp-test',
   message: '测试邮件发送过于频繁，请 1 分钟后再试'
+});
+
+const aiTestRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 5,
+  keyPrefix: 'admin:ai-test',
+  message: '测试 AI 连接过于频繁，请 1 分钟后再试'
 });
 
 const TEMP_PASSWORD_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -202,6 +211,47 @@ router.post(['/settings/smtp/test', '/settings/smtp-test'], smtpTestRateLimiter,
       });
     }
     return res.status(502).json({ success: false, error: '发送测试邮件失败' });
+  }
+});
+
+// POST /api/admin/settings/ai/test
+// 仅使用已保存的 DB/环境变量配置，不接受请求体自定义 baseUrl/apiKey/model，避免内网探测与密钥外泄。
+router.post('/settings/ai/test', aiTestRateLimiter, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const config = await getEffectiveAiConfig();
+    if (!config || !config.baseUrl || !config.model) {
+      return res.status(400).json({
+        success: false,
+        error: '尚未配置 AI 服务（Base URL 与模型）',
+        code: 'AI_NOT_CONFIGURED'
+      });
+    }
+    await callAiChatCompletions(
+      config,
+      {
+        model: config.model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 1,
+        stream: false
+      },
+      10_000
+    );
+    return res.json({
+      success: true,
+      data: { message: 'AI 服务连接测试成功', model: config.model }
+    });
+  } catch (error) {
+    if (error instanceof AiClientError) {
+      const status = error.code === 'AI_TIMEOUT' ? 504 : 502;
+      return res.status(status).json({
+        success: false,
+        error: error.message,
+        code: error.code
+      });
+    }
+    console.error('测试 AI 连接失败:', error instanceof Error ? error.name : 'unknown');
+    return res.status(502).json({ success: false, error: '测试 AI 连接失败' });
   }
 });
 

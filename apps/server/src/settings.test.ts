@@ -2,6 +2,7 @@ import { getClient, query } from './db';
 import {
   decryptSecret,
   encryptSecret,
+  getEffectiveAiConfig,
   getEffectiveSmtpConfig,
   getPublicSettings,
   SETTING_KEYS,
@@ -145,6 +146,114 @@ describe('settings encryption and persistence', () => {
     ).rejects.toThrow(SettingsValidationError);
     await expect(
       updateAdminSettings({ general: { publicBaseUrl: 'javascript:alert(1)' } }, null)
+    ).rejects.toThrow(SettingsValidationError);
+  });
+
+  test('AI settings encrypt api key, preserve blank key, clear key, and read effective config', async () => {
+    const env = { SETTINGS_ENCRYPTION_KEY: 'ai-test-key-123456' } as NodeJS.ProcessEnv;
+
+    const saved = await updateAdminSettings(
+      {
+        ai: {
+          baseUrl: 'https://api.example.com/v1/',
+          model: 'gpt-test',
+          apiKey: 'sk-ai-secret',
+          maxTokens: 4096
+        }
+      },
+      null,
+      env
+    );
+
+    expect(saved.ai).toEqual({
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-test',
+      hasApiKey: true,
+      maxTokens: 4096,
+      source: 'db'
+    });
+    expect((saved.ai as any).apiKey).toBeUndefined();
+    expect(store.get(SETTING_KEYS.aiApiKey)?.value).toMatch(/^enc:v1:/);
+    expect(store.get(SETTING_KEYS.aiApiKey)?.value).not.toContain('sk-ai-secret');
+    expect(store.get(SETTING_KEYS.aiApiKey)?.is_secret).toBe(true);
+
+    const eff = await getEffectiveAiConfig(env);
+    expect(eff).toEqual({
+      baseUrl: 'https://api.example.com/v1',
+      model: 'gpt-test',
+      apiKey: 'sk-ai-secret',
+      maxTokens: 4096,
+      source: 'db'
+    });
+
+    // 留空 apiKey 保留原有加密密钥
+    await updateAdminSettings({ ai: { model: 'gpt-test-2', apiKey: '' } }, null, env);
+    const effAfterKeep = await getEffectiveAiConfig(env);
+    expect(effAfterKeep?.model).toBe('gpt-test-2');
+    expect(effAfterKeep?.apiKey).toBe('sk-ai-secret');
+
+    // clearApiKey 显式清除
+    const cleared = await updateAdminSettings({ ai: { clearApiKey: true } }, null, env);
+    expect(cleared.ai.hasApiKey).toBe(false);
+    expect(store.has(SETTING_KEYS.aiApiKey)).toBe(false);
+    const effAfterClear = await getEffectiveAiConfig(env);
+    expect(effAfterClear?.apiKey).toBe('');
+    expect(effAfterClear?.baseUrl).toBe('https://api.example.com/v1');
+  });
+
+  test('AI settings fall back to env vars, clamp maxTokens, and report none when unconfigured', async () => {
+    const emptyEnv = {} as NodeJS.ProcessEnv;
+    const pubNone = await getPublicSettings(emptyEnv);
+    expect(pubNone.ai).toEqual({
+      baseUrl: '',
+      model: '',
+      hasApiKey: false,
+      maxTokens: 2048,
+      source: 'none'
+    });
+    expect(await getEffectiveAiConfig(emptyEnv)).toBeNull();
+
+    const env = {
+      AI_BASE_URL: 'http://localhost:11434/v1/',
+      AI_MODEL: 'qwen-test',
+      AI_API_KEY: 'env-ai-key',
+      AI_MAX_TOKENS: '99999'
+    } as NodeJS.ProcessEnv;
+    const pub = await getPublicSettings(env);
+    expect(pub.ai).toEqual({
+      baseUrl: 'http://localhost:11434/v1',
+      model: 'qwen-test',
+      hasApiKey: true,
+      maxTokens: 16384,
+      source: 'env'
+    });
+    expect(await getEffectiveAiConfig(env)).toEqual({
+      baseUrl: 'http://localhost:11434/v1',
+      model: 'qwen-test',
+      apiKey: 'env-ai-key',
+      maxTokens: 16384,
+      source: 'env'
+    });
+
+    const envLow = { ...env, AI_MAX_TOKENS: '10' } as NodeJS.ProcessEnv;
+    expect((await getEffectiveAiConfig(envLow))?.maxTokens).toBe(128);
+    const envDefault = { AI_BASE_URL: env.AI_BASE_URL, AI_MODEL: env.AI_MODEL } as NodeJS.ProcessEnv;
+    expect((await getEffectiveAiConfig(envDefault))?.maxTokens).toBe(2048);
+    expect((await getEffectiveAiConfig(envDefault))?.apiKey).toBe('');
+  });
+
+  test('rejects non-http AI baseUrl and non-numeric maxTokens', async () => {
+    await expect(
+      updateAdminSettings({ ai: { baseUrl: 'javascript:alert(1)' } }, null)
+    ).rejects.toThrow(SettingsValidationError);
+    await expect(
+      updateAdminSettings({ ai: { baseUrl: 'file:///etc/passwd' } }, null)
+    ).rejects.toThrow(SettingsValidationError);
+    await expect(
+      updateAdminSettings({ ai: { baseUrl: 'ftp://example.com/v1' } }, null)
+    ).rejects.toThrow(SettingsValidationError);
+    await expect(
+      updateAdminSettings({ ai: { baseUrl: 'https://example.com/v1', maxTokens: 'abc' as any } }, null)
     ).rejects.toThrow(SettingsValidationError);
   });
 });

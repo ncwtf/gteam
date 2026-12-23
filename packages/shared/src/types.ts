@@ -374,7 +374,14 @@ export enum WSEventType {
   NotificationCreated = 'notification.created',
 
   // AI 进度回填 / 待回填状态变化（report_progress、读取登记、提醒）
-  ProgressUpdated = 'progress:updated'
+  ProgressUpdated = 'progress:updated',
+
+  // 项目聊天 / Agent 席位 / Runner 任务事件
+  ChatMessageCreated = 'chat:message_created',
+  AgentSeatPresence = 'agent_seat:presence',
+  RunnerTaskUpdated = 'runner:task_updated',
+  RunnerTaskAssigned = 'runner:task_assigned',
+  RunnerCancel = 'runner:cancel'
 }
 
 export interface WSEvent<T = any> {

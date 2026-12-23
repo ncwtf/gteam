@@ -7,6 +7,8 @@ export interface RateLimitOptions {
   message?: string;
   /** 可选自定义开关；未传时遵循 DISABLE_RATE_LIMIT 与测试环境默认行为。 */
   enabled?: () => boolean;
+  /** 可选自定义限流 key（如按已登录用户 ID）；返回空/未传时回退到客户端 IP。 */
+  keyGenerator?: (req: Request) => string | undefined | null;
 }
 
 interface Bucket {
@@ -69,7 +71,8 @@ export function createRateLimiter(options: RateLimitOptions): RateLimiterMiddlew
 
     const now = Date.now();
     const cutoff = now - windowMs;
-    const key = `${keyPrefix}:${resolveClientIp(req)}`;
+    const customKey = options.keyGenerator?.(req);
+    const key = `${keyPrefix}:${customKey || resolveClientIp(req)}`;
 
     let bucket = buckets.get(key);
     if (!bucket) {

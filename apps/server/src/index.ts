@@ -73,6 +73,9 @@ export function createApp(options?: { env?: NodeJS.ProcessEnv; healthDeps?: Heal
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
   app.use(cors(createCorsOptions(options?.env ?? process.env)));
+  // AI 代理需要接收多模态 base64 图片（最大 10mb），单独提前挂载解析器；
+  // 已解析的请求体会被后面的全局默认解析器跳过，不影响全局默认大小限制。
+  app.use('/api/ai', express.json({ limit: '10mb' }));
   app.use(express.json());
 
   app.get('/health', async (_req, res) => {
