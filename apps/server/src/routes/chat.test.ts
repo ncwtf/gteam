@@ -14,7 +14,7 @@ import {
   resetRunnerState,
   setupWebSocket
 } from '../websocket';
-import { registerChatRunnerHandlers } from './chat';
+import { handleRunnerTaskStatus, registerChatRunnerHandlers } from './chat';
 
 jest.mock('../db', () => ({
   query: jest.fn()
@@ -1079,7 +1079,7 @@ describe('消息发送、@Agent 派发与防循环', () => {
   it('3 轮后自动升级 escalated 并写入系统 decision_needed 消息', async () => {
     const seatA = seedSeat({ id: SEAT_A, owner_user_id: OWNER, display_name: 'AgentA' });
     const seatB = seedSeat({ id: SEAT_B, owner_user_id: OTHER, display_name: 'AgentB' });
-    await connectRunner(OWNER, ownerToken, P1);
+    const ownerRunner = await connectRunner(OWNER, ownerToken, P1);
     await connectRunner(OTHER, otherToken, P1);
 
     const human = await request('POST', `/api/projects/${P1}/chat/messages`, {
@@ -1105,6 +1105,17 @@ describe('消息发送、@Agent 派发与防循环', () => {
     expect(replyA1.body.data.senderType).toBe('agent');
     expect(replyA1.body.data.senderName).toBe('AgentA');
     expect(taskA1.status).toBe('completed');
+    await waitFor(
+      () =>
+        ownerRunner.messages.some(
+          (m) =>
+            m.type === WSEventType.RunnerTaskUpdated &&
+            m.payload?.id === taskA1.id &&
+            m.payload?.status === 'completed'
+        ),
+      3000,
+      'RunnerTaskUpdated completed'
+    );
     const taskB1 = taskByTrigger(replyA1.body.data.id, seatB.id);
     expect(taskB1.status).toBe('dispatched');
     expect(taskB1.round).toBe(2);
@@ -1299,6 +1310,98 @@ describe('消息发送、@Agent 派发与防循环', () => {
     expect(tasks.status).toBe(200);
     expect(tasks.body.data).toHaveLength(1);
     expect(tasks.body.data[0].status).toBe('queued');
+  });
+});
+
+describe('Runner 任务状态回调 handleRunnerTaskStatus', () => {
+  function seedTask(overrides: any = {}) {
+    const row = {
+      id: overrides.id || randomUUID(),
+      idempotency_key: overrides.idempotency_key || randomUUID(),
+      project_id: P1,
+      team_id: TEAM,
+      seat_id: SEAT_A,
+      owner_user_id: OWNER,
+      trigger_message_id: randomUUID(),
+      reply_to_message_id: null,
+      root_thread_id: null,
+      round: 1,
+      status: 'dispatched',
+      error_message: null,
+      created_at: nextDate(),
+      updated_at: nextDate(),
+      completed_at: null,
+      ...overrides
+    };
+    state.tasks.set(row.id, row);
+    return row;
+  }
+
+  it('running 保持 completed_at 为空，failed/canceled 写入 completed_at 并广播 runner:task_updated', async () => {
+    seedSeat({ id: SEAT_A, owner_user_id: OWNER, display_name: 'CodeBot' });
+    const socket = await connectSocket(ownerToken);
+    mockQuery.mockClear();
+
+    const runningTask = seedTask();
+    await handleRunnerTaskStatus(OWNER, { taskId: runningTask.id, status: 'running' });
+    expect(runningTask.status).toBe('running');
+    expect(runningTask.completed_at).toBeNull();
+    await waitFor(
+      () =>
+        socket.messages.some(
+          (m) =>
+            m.type === WSEventType.RunnerTaskUpdated &&
+            m.payload?.id === runningTask.id &&
+            m.payload?.status === 'running'
+        ),
+      3000,
+      'running 状态广播'
+    );
+
+    await handleRunnerTaskStatus(OWNER, {
+      taskId: runningTask.id,
+      status: 'failed',
+      error: 'boom'
+    });
+    expect(runningTask.status).toBe('failed');
+    expect(runningTask.error_message).toBe('boom');
+    expect(runningTask.completed_at).toBeInstanceOf(Date);
+    await waitFor(
+      () =>
+        socket.messages.some(
+          (m) =>
+            m.type === WSEventType.RunnerTaskUpdated &&
+            m.payload?.id === runningTask.id &&
+            m.payload?.status === 'failed' &&
+            m.payload?.errorMessage === 'boom'
+        ),
+      3000,
+      'failed 状态广播'
+    );
+
+    const canceledTask = seedTask();
+    await handleRunnerTaskStatus(OWNER, { taskId: canceledTask.id, status: 'canceled' });
+    expect(canceledTask.status).toBe('canceled');
+    expect(canceledTask.completed_at).toBeInstanceOf(Date);
+    await waitFor(
+      () =>
+        socket.messages.some(
+          (m) =>
+            m.type === WSEventType.RunnerTaskUpdated &&
+            m.payload?.id === canceledTask.id &&
+            m.payload?.status === 'canceled'
+        ),
+      3000,
+      'canceled 状态广播'
+    );
+
+    const statusSql = mockQuery.mock.calls.find(([sql]) =>
+      String(sql).includes('SET status = $1::text')
+    );
+    expect(statusSql).toBeTruthy();
+    expect(String(statusSql![0])).toContain(
+      "$1::text IN ('failed', 'canceled')"
+    );
   });
 });
 

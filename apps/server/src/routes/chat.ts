@@ -765,6 +765,11 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       userId
     });
 
+    // Agent 回复完成回写任务后，同步广播任务状态变更。
+    if (taskRow) {
+      emitTaskUpdated(projectId, access.teamId, taskRow);
+    }
+
     // 任务派发与防循环：只有显式 @Agent（kind=agent 的提及或正文 @标签）
     // 或 handoff 才创建任务；普通闲聊/仅提及成员不产生任何任务。
     const hasAgentMention = mentions.some((mention) => !isNonAgentMention(mention));
@@ -1301,16 +1306,16 @@ async function dispatchQueuedTasksForOwner(userId: string, projectIds: string[])
   }
 }
 
-async function handleRunnerTaskStatus(userId: string, update: RunnerTaskStatusUpdate) {
+export async function handleRunnerTaskStatus(userId: string, update: RunnerTaskStatusUpdate) {
   if (!isUuid(update.taskId)) return;
   try {
     const updated = await query(
       `UPDATE agent_runner_tasks
-       SET status = $1,
+       SET status = $1::text,
            error_message = $2,
            updated_at = CURRENT_TIMESTAMP,
            completed_at = CASE
-             WHEN $1 = 'failed' OR $1 = 'canceled' THEN CURRENT_TIMESTAMP
+             WHEN $1::text IN ('failed', 'canceled') THEN CURRENT_TIMESTAMP
              ELSE completed_at
            END
        WHERE id = $3 AND owner_user_id = $4 AND status IN ('dispatched', 'running')
