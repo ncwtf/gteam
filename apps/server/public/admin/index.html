@@ -11,7 +11,7 @@
     <div class="auth-card">
       <div class="brand-badge">GTeam</div>
       <h1 class="auth-title">服务端管理后台</h1>
-      <p class="auth-subtitle">仅限团队所有者或系统管理员登录管理 SMTP、系统参数与用户密码。</p>
+      <p class="auth-subtitle">仅限团队所有者或系统管理员登录管理 SMTP、AI 模型代理、系统参数与用户密码。</p>
       <div id="login-error" class="alert alert-error hidden" role="alert"></div>
       <form id="login-form" class="form-stack">
         <div class="field">
@@ -43,7 +43,7 @@
     <div class="main-wrap">
       <nav class="tabs" role="tablist" aria-label="管理模块">
         <button type="button" class="tab-btn active" data-tab="status" role="tab" aria-selected="true">服务状态</button>
-        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数与 SMTP</button>
+        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数、SMTP 与 AI 模型</button>
         <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
       </nav>
 
@@ -105,6 +105,37 @@
           <hr class="divider" />
 
           <div class="card-header">
+            <h2>团队 AI 模型配置（服务端代理）</h2>
+            <span id="ai-source-badge" class="badge"></span>
+          </div>
+          <p class="hint">配置通用 OpenAI 兼容接口后，团队成员桌面端内置只读 Runner 将通过 GTeam 服务端代理转发推理，成员零配置且明文 API Key 永不下发客户端。未配置时回退服务端 <code>AI_*</code> 环境变量。</p>
+
+          <div class="form-grid">
+            <div class="field field-wide">
+              <label for="ai-base-url">模型接口地址（Base URL，仅支持 http/https）</label>
+              <input id="ai-base-url" type="url" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div class="field">
+              <label for="ai-model">默认模型名（Model，服务端强锁定）</label>
+              <input id="ai-model" type="text" placeholder="例如 deepseek-chat / gpt-4o-mini" />
+            </div>
+            <div class="field">
+              <label for="ai-max-tokens">单次最大输出 Token 上限（Max Tokens）</label>
+              <input id="ai-max-tokens" type="number" min="128" max="65536" placeholder="4096" />
+            </div>
+            <div class="field field-wide">
+              <label for="ai-api-key">API Key（加密存储，永不回显明文）</label>
+              <input id="ai-api-key" type="password" autocomplete="new-password" placeholder="留空表示保留原密钥" />
+              <label class="checkbox-inline hidden" id="ai-clear-key-wrap">
+                <input id="ai-clear-key" type="checkbox" />
+                <span>清除已保存的 API Key</span>
+              </label>
+            </div>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="card-header">
             <h2>基础系统参数</h2>
           </div>
           <div class="form-grid">
@@ -137,6 +168,17 @@
           <div class="inline-row">
             <input id="smtp-test-to" type="email" placeholder="输入收件人邮箱，例如 test@example.com" required />
             <button id="smtp-test-btn" type="submit" class="btn btn-secondary">发送测试邮件</button>
+          </div>
+        </form>
+
+        <form id="ai-test-form" class="card form-stack">
+          <div class="card-header">
+            <h2>测试 AI 模型连通性</h2>
+          </div>
+          <p class="hint">探活接口仅使用<strong>已保存</strong>的数据库或环境变量配置发起一次极简 <code>chat/completions</code> 调用；若刚修改上方参数，请先点击「保存配置」。</p>
+          <div class="inline-row">
+            <button id="ai-test-btn" type="submit" class="btn btn-secondary">测试连通</button>
+            <span id="ai-test-result" class="hint" role="status"></span>
           </div>
         </form>
       </section>
