@@ -68,6 +68,8 @@ import TaskListView from './TaskListView';
 import { fetchMyWorkRole, shouldAutoOpenRoleOnboarding } from '../lib/memberRole';
 import { SHORTCUT_EVENT, isInAppShortcutsEnabled, matchShortcut, shortcutPlatform, isTypingTarget, requestSettingsTab, type ShortcutAction } from '../lib/shortcuts';
 import ShareLinksManager from './ShareLinksManager';
+import ProjectChatRoom from './ProjectChatRoom';
+import type { AgentSeat, MemberOption, ProjectWorkspaceTab } from '../lib/projectChat';
 import { canCreateTaskList, isTaskListDocument, taskListCreatePayload } from '../lib/taskListDocument';
 import { TEST_FEEDBACK_LABEL } from '../lib/testFeedback';
 import {
@@ -156,6 +158,9 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [topView, setTopView] = useState<'files' | 'messages' | 'issues' | 'settings'>('files');
+  const [projectWorkspaceTab, setProjectWorkspaceTab] = useState<ProjectWorkspaceTab>('chat');
+  const [chatFocusMessageId, setChatFocusMessageId] = useState<string | null>(null);
+  const [projectAgentSeats, setProjectAgentSeats] = useState<AgentSeat[]>([]);
   
   const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
   const [projectRequirements, setProjectRequirements] = useState<Record<string, Requirement[]>>({});
@@ -660,18 +665,21 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
     expandNode(node);
     
     if (node.type === 'project') {
+      setProjectWorkspaceTab('chat');
       setCurrentLocation({
         type: 'project',
         projectId: node.projectId,
         projectName: node.projectName
       });
     } else if (node.type === 'global') {
+      setProjectWorkspaceTab('files');
       setCurrentLocation({
         type: 'global',
         projectId: node.projectId,
         projectName: node.projectName
       });
     } else if (node.type === 'requirement') {
+      setProjectWorkspaceTab('files');
       setCurrentLocation({
         type: 'requirement',
         projectId: node.projectId,
@@ -679,6 +687,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         requirement: node.requirementData!
       });
     } else if (node.type === 'stage') {
+      setProjectWorkspaceTab('files');
       setCurrentLocation({
         type: 'stage',
         projectId: node.projectId,
@@ -687,6 +696,7 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
         stageName: node.stageName!
       });
     } else if (node.type === 'folder') {
+      setProjectWorkspaceTab('files');
       setCurrentLocation({
         type: 'folder',
         projectId: node.projectId,
@@ -940,6 +950,15 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
 
   const currentProjectId = currentLocation && 'projectId' in currentLocation ? currentLocation.projectId : null;
   const currentMembers = namesForProject(currentProjectId);
+  const currentProjectName = currentProjectId
+    ? (projects.find((item) => item.id === currentProjectId)?.name || (currentLocation && 'projectName' in currentLocation ? currentLocation.projectName : '项目组'))
+    : '';
+  const chatMemberOptions: MemberOption[] = Object.entries(currentMembers).map(([userId, name]) => ({
+    userId,
+    name
+  }));
+  const onlineAgentCount = projectAgentSeats.filter((seat) => seat.enabled && seat.online).length;
+  const showProjectWorkspace = topView === 'files' && Boolean(currentProjectId) && !shareManagerOpen;
   const teamNameForSync = connection.teamName || '团队';
   const currentSyncRoot = currentProjectId
     ? engineRootForProject(syncState, {
@@ -2453,7 +2472,75 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               connection={connection}
               onClose={() => setShareManagerOpen(false)}
             />
-          ) : (
+          ) : showProjectWorkspace && currentProjectId ? (
+            <div className="project-workspace-column">
+              <div className="project-workspace-tabs-bar">
+                <div className="project-workspace-title-wrap">
+                  <span className="project-workspace-title">{currentProjectName}</span>
+                  <span className="project-workspace-agent-count" title="当前项目群内本机在线的 Agent 席位数">
+                    <span className={`chat-online-dot ${onlineAgentCount > 0 ? 'online' : 'offline'}`} />
+                    {onlineAgentCount} 个 Agent 在线
+                  </span>
+                </div>
+                <div className="project-workspace-tabs" role="tablist" aria-label="项目工作区视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={projectWorkspaceTab === 'chat'}
+                    className={`project-workspace-tab ${projectWorkspaceTab === 'chat' ? 'active' : ''}`}
+                    onClick={() => setProjectWorkspaceTab('chat')}
+                  >
+                    群聊
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={projectWorkspaceTab === 'decisions'}
+                    className={`project-workspace-tab ${projectWorkspaceTab === 'decisions' ? 'active' : ''}`}
+                    onClick={() => setProjectWorkspaceTab('decisions')}
+                  >
+                    待我拍板 / 产出
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={projectWorkspaceTab === 'files'}
+                    className={`project-workspace-tab ${projectWorkspaceTab === 'files' ? 'active' : ''}`}
+                    onClick={() => setProjectWorkspaceTab('files')}
+                  >
+                    群资料
+                  </button>
+                </div>
+              </div>
+
+              {projectWorkspaceTab === 'chat' || projectWorkspaceTab === 'decisions' ? (
+                <ErrorBoundary
+                  title="项目群作战室渲染异常"
+                  resetKey={`${currentProjectId}:${projectWorkspaceTab}`}
+                  compact
+                >
+                  <ProjectChatRoom
+                    connection={connection}
+                    projectId={currentProjectId}
+                    projectName={currentProjectName}
+                    mode={projectWorkspaceTab}
+                    members={chatMemberOptions}
+                    hasLocalSyncRoot={Boolean(currentSyncRoot)}
+                    focusMessageId={chatFocusMessageId}
+                    onFocusMessageHandled={() => setChatFocusMessageId(null)}
+                    onJumpToChatMessage={(messageId) => {
+                      setChatFocusMessageId(messageId);
+                      setProjectWorkspaceTab('chat');
+                    }}
+                    onOpenSettings={() => {
+                      setTopView('settings');
+                      setShareManagerOpen(false);
+                    }}
+                    onSeatsChange={setProjectAgentSeats}
+                  />
+                </ErrorBoundary>
+              ) : (
+                <div className="project-workspace-files-body">
             <FileListPane
               currentLocation={currentLocation}
               loading={loading}
@@ -2492,7 +2579,6 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               onCancelTransfer={(id) => void cancelTransfer(id)}
               onRetryTransfer={(id) => void retryTransfer(id)}
             />
-          )}
 
           <div
             className="resize-handle"
@@ -2540,6 +2626,87 @@ function FileManagerApp({ connection, onAddTeam, needsReconnect }: FileManagerAp
               </div>
             )}
           </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <FileListPane
+                currentLocation={currentLocation}
+                loading={loading}
+                dragOver={dragOver}
+                onDragOverChange={setDragOver}
+                paneView={paneView}
+                onChoosePaneView={choosePaneView}
+                filteredFiles={filteredFiles}
+                selectedFile={selectedFile}
+                selectedIds={selectedIds}
+                selectedFiles={selectedFiles}
+                syncedIds={syncedIds}
+                renaming={renaming}
+                newName={newName}
+                onNewNameChange={setNewName}
+                onCancelRename={() => setRenaming(null)}
+                onSaveRename={(file) => void saveRename(file)}
+                onSelectAll={() => {
+                  applySelection({
+                    selectedIds: filteredFiles.map((file) => file.id),
+                    anchorId: filteredFiles[0]?.id || null
+                  });
+                }}
+                onBatchDelete={(files) => void handleBatchDelete(files)}
+                onBatchDownload={(files) => void handleBatchDownload(files)}
+                onDropUpload={(location, data) => void handleDropUpload(location, data)}
+                onListBackgroundClick={handleListBackgroundClick}
+                onFileClick={handleFileClick}
+                onFileDoubleClick={handleFileDoubleClick}
+                onContextMenu={handleContextMenu}
+                renderBackfillBadge={backfillBadge}
+                transfers={transfers}
+                transfersCollapsed={transfersCollapsed}
+                onToggleTransfersCollapsed={chooseTransfersCollapsed}
+                onClearCompletedTransfers={clearCompletedTransfers}
+                onCancelTransfer={(id) => void cancelTransfer(id)}
+                onRetryTransfer={(id) => void retryTransfer(id)}
+              />
+              <div
+                className="resize-handle"
+                onMouseDown={() => setResizing('preview')}
+              />
+              <div className="file-manager-preview" style={{ width: `${previewWidth}px` }}>
+                {selectedFile && currentLocation && currentLocation.type !== 'settings' ? (
+                  <ErrorBoundary title="文档预览渲染异常" resetKey={selectedFile.id} compact>
+                    <DocumentPreview
+                      file={selectedFile}
+                      folderFiles={filteredFiles}
+                      connection={connection}
+                      todos={todos}
+                      canPublish={selectedFile.itemType === 'draft' && selectedFile.data ? canPublish(selectedFile.data as VersionedDocument) : false}
+                      onCopyAIPrompt={() => copyAIPrompt(selectedFile)}
+                      onReload={() => currentLocation && loadLocation(currentLocation)}
+                      onLibraryTextSaved={(saved) => { void refreshSavedLibraryText(saved); }}
+                      onRename={() => handleRename(selectedFile)}
+                      onDelete={() => void handleDelete(selectedFile)}
+                      onCopyContent={() => copyContent(selectedFile)}
+                      onExtract={() => void handleExtractArchive(selectedFile)}
+                      externalDocHash={externalDocHash?.fileId === selectedFile.id ? externalDocHash.hash : null}
+                      onExternalDocHashApplied={() => setExternalDocHash(null)}
+                      onResolveMarkdownPath={(path, hash, opts) => handleResolveMarkdownPath(path, hash, opts)}
+                      onOpenSiblingFile={(file) => {
+                        setSelectedFile(file);
+                        setSelectedIds([file.id]);
+                        setSelectionAnchor(file.id);
+                      }}
+                    />
+                  </ErrorBoundary>
+                ) : (
+                  <div className="file-manager-preview-empty">
+                    <div>选择一个文件查看预览</div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </>
         )}
       </div>

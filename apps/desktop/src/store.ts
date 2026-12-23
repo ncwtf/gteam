@@ -18,6 +18,7 @@ import { showTrayNotification } from './lib/trayNotifications';
 import { forgetToken } from './lib/session';
 import { isMemberAdminEvent } from './lib/memberAdmin';
 import { parseServerHealthPayload, type ServerHealthInfo } from './lib/serverHealth';
+import { CHAT_WS_EVENT_TYPES, isChatWsEventType, shouldNotifyChatMessage } from './lib/projectChat';
 
 export type TokenRestoreStatus = 'ready' | 'missing';
 
@@ -36,6 +37,8 @@ interface TeamData {
   lastProgressEvent: WSEvent | null;
   /** 最近一次成员管理员身份变更（team:updated 且 reason=member-admin），供「成员」页刷新成员列表 */
   lastMembersEvent: WSEvent | null;
+  /** 最近一次项目群聊天 / Agent 席位在线态 / Runner 任务状态变更事件 */
+  lastChatEvent: WSEvent | null;
   ws: WebSocket | null;
   projectsLoaded: boolean;
   projectsError: string | null;
@@ -101,6 +104,7 @@ const createDefaultTeamData = (): TeamData => ({
   lastContentEvent: null,
   lastProgressEvent: null,
   lastMembersEvent: null,
+  lastChatEvent: null,
   ws: null,
   projectsLoaded: false,
   projectsError: null,
@@ -426,6 +430,25 @@ export const useStore = create<AppState>()(
                     }
                   }
                 }));
+              }
+              return;
+            }
+
+            if (isChatWsEventType(wsEvent.type)) {
+              set((current) => ({
+                teamData: {
+                  ...current.teamData,
+                  [connectionId]: {
+                    ...teamBucket(current, connectionId),
+                    lastChatEvent: wsEvent
+                  }
+                }
+              }));
+              if ((wsEvent.type as unknown) === CHAT_WS_EVENT_TYPES.MESSAGE_CREATED) {
+                const notice = shouldNotifyChatMessage(wsEvent.payload, connection.userId);
+                if (notice.notify) {
+                  void showTrayNotification(notice.title, notice.body);
+                }
               }
               return;
             }
