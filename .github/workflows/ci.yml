@@ -187,25 +187,30 @@ jobs:
             node .github/scripts/set-version.mjs
           fi
       
+      # 正式版：bundle all（和以前完全一致）。
       - name: Build desktop app
-        shell: bash
+        if: >-
+          !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') && matrix.platform != 'macos-latest')
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd apps/desktop
-          # 预发布版本号（0.6.0-beta.1）里的 beta.1 不是纯数字：WiX 的 MSI 不接受，rpm 的版本字段也不接受连字符，
-          # 所以预发布只出 NSIS 安装包（Windows）和 deb + AppImage（Linux）；macOS 的 app/dmg 不受影响。正式版仍然 bundle all。
-          bundles=""
-          if [[ "${GITHUB_REF}" == refs/tags/v*-* ]]; then
-            case "${{ matrix.platform }}" in
-              windows-latest) bundles="--bundles nsis" ;;
-              ubuntu-22.04) bundles="--bundles deb,appimage" ;;
-            esac
-          fi
-          # shellcheck disable=SC2086
-          pnpm tauri build --target ${{ matrix.target }} $bundles
-      
+          pnpm tauri build --target ${{ matrix.target }}
+
+      # 预发布（v0.6.0-beta.1 这类 tag）：版本号里的 beta.1 不是纯数字，WiX 的 MSI 不接受、rpm 的版本字段也不接受连字符，
+      # 所以 Windows 只出 NSIS 安装包，Linux 只出 deb + AppImage；macOS 的 app/dmg 不受影响，走上面的步骤。
+      # 故意不指定 shell：Windows 上要用默认的 pwsh（bundle-mcp-sidecar 靠系统自带 bsdtar 解 zip）。
+      - name: Build desktop app (pre-release bundles)
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') && matrix.platform != 'macos-latest'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          cd apps/desktop
+          pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.platform == 'windows-latest' && 'nsis' || 'deb,appimage' }}
+
       # macOS 包由 Tauri 在打包时 ad-hoc 签名（tauri.conf.json bundle.macOS.signingIdentity = "-"），
       # 更新包 .app.tar.gz 和它的 .sig 都在签名之后生成。这里确认签名真的在、而且进了压缩包，
       # 没有就让构建失败，避免发出没签名的包。不要在产物上再本地重签：压缩包变了 .sig 就失效。
@@ -457,20 +462,25 @@ jobs:
           node-version: '22'
           cache: 'pnpm'
 
+      # 用 pwsh 而不是 bash：bundle-mcp-sidecar 靠 PATH 里的 tar 解 zip，Git Bash 的 GNU tar 解不了 D:\ 路径，要用 Windows 自带的 bsdtar。
       - name: Build Linux gteam-mcp sidecar (Windows)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
           pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install 失败' }
           pnpm --filter @gteam/shared build
+          if ($LASTEXITCODE -ne 0) { throw '@gteam/shared 构建失败' }
           pnpm --filter @gteam/mcp-server build
+          if ($LASTEXITCODE -ne 0) { throw '@gteam/mcp-server 构建失败' }
           node scripts/ensure-wsl-linux-sidecar.mjs
-          mcp=apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu
-          test -f "$mcp"
-          size=$(wc -c < "$mcp")
-          echo "gteam-mcp-x86_64-unknown-linux-gnu: $size bytes"
-          test "$size" -gt 1000000
+          if ($LASTEXITCODE -ne 0) { throw 'Linux gteam-mcp 构建失败' }
+          $mcp = 'apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu'
+          if (-not (Test-Path $mcp)) { throw ('缺少 ' + $mcp) }
+          $size = (Get-Item $mcp).Length
+          Write-Host ('gteam-mcp-x86_64-unknown-linux-gnu: ' + $size + ' bytes')
+          if ($size -le 1000000) { throw 'Linux gteam-mcp 体积异常（占位文件？）' }
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
