@@ -1,0 +1,40 @@
+[package]
+name = "gteam-desktop-cpui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "GTeam v0.6 CPUI native desktop client Phase 1 PoC"
+publish = false
+
+[[bin]]
+name = "gteam-cpui"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+cpui = "0.4.3"
+cpui-render = "0.4.3"
+cpui-icons = "0.4.1"
+
+winc-preview = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
+winc-typeset = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
+winc-syntax = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
+winc-core = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+base64 = "0.22"
+url = "2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+arboard = { version = "3", features = ["wayland-data-control", "image-data"] }
+png = "0.18"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
