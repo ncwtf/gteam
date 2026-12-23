@@ -229,6 +229,28 @@ function installFakeDb() {
       );
     }
 
+    // RunnerTaskAssigned payload 批量取附件
+    if (
+      text.startsWith(
+        'SELECT id, filename, mime_type FROM chat_attachments WHERE project_id = $1 AND id = ANY($2::uuid[])'
+      )
+    ) {
+      const projectId = params[0];
+      const ids: string[] = params[1] || [];
+      return rows(
+        ids
+          .map((id) => state.attachments.get(id))
+          .filter((row) => row && row.project_id === projectId)
+          .map((row) => ({ id: row.id, filename: row.filename, mime_type: row.mime_type }))
+      );
+    }
+
+    // 项目名称（RunnerTaskAssigned contextSummary）
+    if (text.startsWith('SELECT name FROM projects WHERE id = $1')) {
+      const project = state.projects.get(params[0]);
+      return rows(project?.name ? [{ name: project.name }] : []);
+    }
+
     // 团队配额
     if (text.startsWith('SELECT COALESCE(SUM(size_bytes), 0)::bigint AS total FROM chat_attachments WHERE team_id = $1')) {
       const teamId = params[0];
@@ -293,6 +315,25 @@ function installFakeDb() {
         (msg) => String(msg.id) === String(params[0]) && msg.project_id === params[1]
       );
       return rows(found ? [found] : []);
+    }
+
+    // RunnerTaskAssigned 最近的线程消息
+    if (
+      text.startsWith(
+        'SELECT * FROM chat_messages WHERE project_id = $1 AND root_thread_id = $2'
+      )
+    ) {
+      const projectId = params[0];
+      const rootThreadId = params[1];
+      const limit = Number(params[params.length - 1]);
+      const list = state.messages
+        .filter((msg) => msg.project_id === projectId && msg.root_thread_id === rootThreadId)
+        .sort((a, b) => {
+          const diff = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          if (diff !== 0) return diff;
+          return String(b.id).localeCompare(String(a.id));
+        });
+      return rows(list.slice(0, limit));
     }
 
     // GET 消息分页
@@ -966,6 +1007,15 @@ describe('消息发送、@Agent 派发与防循环', () => {
       3000,
       'RunnerTaskAssigned'
     );
+    const assigned = runner.messages.find(
+      (m) => m.type === WSEventType.RunnerTaskAssigned && m.payload?.id === task.id
+    );
+    expect(assigned.payload).toMatchObject({ taskId: task.id, maxRounds: 3 });
+    expect(Array.isArray(assigned.payload.messages)).toBe(true);
+    expect(
+      assigned.payload.messages.some((m: any) => m.content.includes('帮我看下这个接口'))
+    ).toBe(true);
+    expect(typeof assigned.payload.contextSummary).toBe('string');
   });
 
   it('runner 离线时任务入队，runner:hello 后按 FIFO 原子认领派发', async () => {
@@ -1006,6 +1056,24 @@ describe('消息发送、@Agent 派发与防循环', () => {
       .filter((m) => m.type === WSEventType.RunnerTaskAssigned)
       .map((m) => m.payload.id);
     expect(assignedIds).toEqual([task1.id, task2.id]);
+    const assignedPayloads = runner.messages.filter(
+      (m) => m.type === WSEventType.RunnerTaskAssigned
+    );
+    for (const assigned of assignedPayloads) {
+      expect(assigned.payload.taskId).toBe(assigned.payload.id);
+      expect(assigned.payload.maxRounds).toBe(3);
+      expect(Array.isArray(assigned.payload.messages)).toBe(true);
+      expect(assigned.payload.messages.length).toBeGreaterThan(0);
+      expect(typeof assigned.payload.contextSummary).toBe('string');
+    }
+    const payload1 = assignedPayloads.find((m) => m.payload.id === task1.id);
+    const payload2 = assignedPayloads.find((m) => m.payload.id === task2.id);
+    expect(
+      payload1.payload.messages.some((m: any) => m.content.includes('第一个任务'))
+    ).toBe(true);
+    expect(
+      payload2.payload.messages.some((m: any) => m.content.includes('第二个任务'))
+    ).toBe(true);
   });
 
   it('3 轮后自动升级 escalated 并写入系统 decision_needed 消息', async () => {
@@ -1167,6 +1235,7 @@ describe('消息发送、@Agent 派发与防循环', () => {
     expect(forbidden.status).toBe(403);
     expect(task.status).toBe('queued');
 
+    const runner = await connectRunner(OWNER, ownerToken, P1);
     const allowed = await request(
       'POST',
       `/api/projects/${P1}/runner-tasks/${task.id}/cancel`,
@@ -1174,6 +1243,22 @@ describe('消息发送、@Agent 派发与防循环', () => {
     );
     expect(allowed.status).toBe(200);
     expect(allowed.body.data.status).toBe('canceled');
+    await waitFor(
+      () =>
+        runner.messages.some(
+          (m) => m.type === WSEventType.RunnerCancel && m.payload?.taskId === task.id
+        ),
+      3000,
+      'RunnerCancel'
+    );
+    const cancelEvent = runner.messages.find(
+      (m) => m.type === WSEventType.RunnerCancel && m.payload?.taskId === task.id
+    );
+    expect(cancelEvent.payload).toMatchObject({
+      taskId: task.id,
+      projectId: P1,
+      reason: 'canceled_by_user'
+    });
   });
 
   it('GET agent-seats 与 GET runner-tasks?status=active 返回正确数据', async () => {
@@ -1276,6 +1361,29 @@ describe('安全附件（魔数、配额、IDOR、响应头）', () => {
       bytes: Buffer.from('%PDF-1.7\n1 0 obj\n')
     });
     expect(pdf.status).toBe(400);
+  });
+
+  it('拒绝 GIF/HTML 多态载荷，接受带合法尺寸与 trailer 的 GIF89a', async () => {
+    const polyglot = await uploadAttachment(P1, ownerToken, {
+      name: 'polyglot.gif',
+      type: 'image/gif',
+      bytes: Buffer.from('GIF89a<html><script>alert(1)</script></html>')
+    });
+    expect(polyglot.status).toBe(400);
+    expect(polyglot.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+
+    const minimalGif = Buffer.concat([
+      Buffer.from('GIF89a'),
+      Buffer.from([0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00]),
+      Buffer.from([0x3b])
+    ]);
+    const valid = await uploadAttachment(P1, ownerToken, {
+      name: 'tiny.gif',
+      type: 'image/gif',
+      bytes: minimalGif
+    });
+    expect(valid.status).toBe(201);
+    expect(valid.body.data).toMatchObject({ mimeType: 'image/gif', mediaKind: 'image' });
   });
 
   it('团队配额超限返回 413 STORAGE_QUOTA_EXCEEDED', async () => {

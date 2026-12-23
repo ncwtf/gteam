@@ -40,11 +40,22 @@ export function detectChatImageType(buffer: Buffer): DetectedChatImage | null {
     return { mimeType: 'image/jpeg', ext: '.jpg', mediaKind: 'image' };
   }
 
-  // GIF: 'GIF87a' / 'GIF89a'
-  if (buffer.length >= 6) {
+  // GIF: 'GIF87a' / 'GIF89a'，要求合法逻辑屏幕尺寸、结尾 trailer 字节，并拒绝 HTML/SVG 多态载荷。
+  if (buffer.length >= 14) {
     const header = buffer.subarray(0, 6).toString('ascii');
     if (header === 'GIF87a' || header === 'GIF89a') {
-      return { mimeType: 'image/gif', ext: '.gif', mediaKind: 'image' };
+      const width = buffer.readUInt16LE(6);
+      const height = buffer.readUInt16LE(8);
+      const trailingByte = buffer[buffer.length - 1];
+      const lowered = buffer.toString('latin1').toLowerCase();
+      const isPolyglot =
+        lowered.includes('<html') ||
+        lowered.includes('<script') ||
+        lowered.includes('<svg') ||
+        lowered.includes('<!doctype');
+      if (width > 0 && height > 0 && trailingByte === 0x3b && !isPolyglot) {
+        return { mimeType: 'image/gif', ext: '.gif', mediaKind: 'image' };
+      }
     }
   }
 

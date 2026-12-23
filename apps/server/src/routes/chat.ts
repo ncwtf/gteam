@@ -129,6 +129,8 @@ export function mapAgentSeat(row: any, online?: boolean) {
 export function mapRunnerTask(row: any) {
   return {
     id: String(row.id ?? ''),
+    taskId: String(row.id ?? ''),
+    maxRounds: getRunnerMaxRounds(),
     idempotencyKey: String(row.idempotency_key ?? row.idempotencyKey ?? ''),
     projectId: String(row.project_id ?? row.projectId ?? ''),
     teamId: String(row.team_id ?? row.teamId ?? ''),
@@ -143,6 +145,109 @@ export function mapRunnerTask(row: any) {
     createdAt: toIso(row.created_at ?? row.createdAt),
     updatedAt: toIso(row.updated_at ?? row.updatedAt),
     completedAt: toIso(row.completed_at ?? row.completedAt)
+  };
+}
+
+export async function buildRunnerTaskAssignedPayload(
+  taskRow: any,
+  fallbackTriggerMessage?: any
+) {
+  const projectId = String(taskRow.project_id ?? taskRow.projectId ?? '');
+  const rootThreadId = taskRow.root_thread_id ?? taskRow.rootThreadId ?? null;
+  let messages: any[] = [];
+  let contextSummary = '';
+
+  try {
+    if (projectId) {
+      let result: any;
+      if (rootThreadId) {
+        result = await query(
+          `SELECT * FROM chat_messages
+           WHERE project_id = $1 AND root_thread_id = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 15`,
+          [projectId, rootThreadId]
+        );
+      } else {
+        result = await query(
+          `SELECT * FROM chat_messages
+           WHERE project_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT 15`,
+          [projectId]
+        );
+      }
+      const rows = [...((result?.rows as any[]) || [])].reverse();
+
+      const attachmentIds: string[] = [];
+      const seenAttachmentIds = new Set<string>();
+      for (const row of rows) {
+        for (const item of parseJsonArray(row.attachments_json ?? row.attachments)) {
+          const id = typeof item === 'string' ? item : item?.id;
+          if (typeof id === 'string' && id.length > 0 && !seenAttachmentIds.has(id)) {
+            seenAttachmentIds.add(id);
+            attachmentIds.push(id);
+          }
+        }
+      }
+      const attachmentById = new Map<string, any>();
+      if (attachmentIds.length > 0) {
+        const attachments = await query(
+          `SELECT id, filename, mime_type
+           FROM chat_attachments
+           WHERE project_id = $1 AND id = ANY($2::uuid[])`,
+          [projectId, attachmentIds]
+        );
+        for (const attachment of attachments.rows || []) {
+          attachmentById.set(String(attachment.id), attachment);
+        }
+      }
+
+      messages = rows.map((row) => {
+        const ids = parseJsonArray(row.attachments_json ?? row.attachments)
+          .map((item: any) => (typeof item === 'string' ? item : item?.id))
+          .filter((id: any) => typeof id === 'string' && id.length > 0);
+        const attachments = ids
+          .map((id: string) => attachmentById.get(id))
+          .filter(Boolean)
+          .map((attachment: any) => ({
+            id: String(attachment.id ?? ''),
+            filename: String(attachment.filename ?? ''),
+            mimeType: String(attachment.mime_type ?? 'application/octet-stream'),
+            url: attachmentUrl(projectId, String(attachment.id ?? ''))
+          }));
+        return {
+          id: String(row.id ?? ''),
+          senderName: String(row.sender_name ?? row.senderName ?? ''),
+          senderType: String(row.sender_type ?? row.senderType ?? 'user'),
+          content: String(row.content ?? ''),
+          attachments
+        };
+      });
+    }
+  } catch {
+    messages = [];
+  }
+
+  if (messages.length === 0 && fallbackTriggerMessage) {
+    messages = [fallbackTriggerMessage];
+  }
+
+  try {
+    if (projectId) {
+      const projectResult = await query('SELECT name FROM projects WHERE id = $1', [projectId]);
+      contextSummary = String(projectResult.rows?.[0]?.name ?? '');
+    }
+  } catch {
+    contextSummary = '';
+  }
+
+  return {
+    ...mapRunnerTask(taskRow),
+    taskId: String(taskRow.id ?? ''),
+    maxRounds: getRunnerMaxRounds(),
+    messages,
+    contextSummary
   };
 }
 
@@ -321,7 +426,7 @@ function resolveTargetSeats(seats: any[], mentions: any[], content: string): any
   return result;
 }
 
-function maxRounds(): number {
+function getRunnerMaxRounds(): number {
   const raw = Number(process.env.RUNNER_MAX_ROUNDS || 3);
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 3;
 }
@@ -675,7 +780,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
         [projectId]
       );
       const targetSeats = resolveTargetSeats(seatsResult.rows || [], mentions, content);
-      const max = maxRounds();
+      const max = getRunnerMaxRounds();
       for (const targetSeat of targetSeats) {
         const targetSeatId = String(targetSeat.id);
         if (senderAgentSeatId && senderAgentSeatId === targetSeatId) continue;
@@ -790,11 +895,12 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
           );
           if (claim.rows && claim.rows.length > 0) {
             const claimed = claim.rows[0];
+            const assignedPayload = await buildRunnerTaskAssignedPayload(claimed, formatted);
             const sent = pushRunner(
               targetOwnerId,
               projectId,
               WSEventType.RunnerTaskAssigned,
-              mapRunnerTask(claimed)
+              assignedPayload
             );
             if (sent) {
               currentTask = claimed;
@@ -966,7 +1072,11 @@ router.post('/:projectId/runner-tasks/:taskId/cancel', requireProjectAccess, asy
       return res.status(409).json({ success: false, error: '任务已结束或已取消', code: 'TASK_NOT_ACTIVE' });
     }
     const canceled = updated.rows[0];
-    pushRunner(ownerId, projectId, WSEventType.RunnerCancel, mapRunnerTask(canceled));
+    pushRunner(ownerId, projectId, WSEventType.RunnerCancel, {
+      ...mapRunnerTask(canceled),
+      taskId: String(canceled.id ?? ''),
+      reason: 'canceled_by_user'
+    });
     emitTaskUpdated(projectId, access.teamId, canceled);
     res.json({ success: true, data: mapRunnerTask(canceled) });
   } catch (error) {
@@ -1146,11 +1256,33 @@ async function dispatchQueuedTasksForOwner(userId: string, projectIds: string[])
       const task = claim.rows[0];
       const ownerId = String(task.owner_user_id ?? task.ownerUserId ?? userId);
       const projectId = String(task.project_id ?? task.projectId ?? row.project_id);
+      let fallbackMsg: any = undefined;
+      if (task.trigger_message_id) {
+        try {
+          const trigger = await query(
+            'SELECT * FROM chat_messages WHERE id = $1 AND project_id = $2',
+            [task.trigger_message_id, projectId]
+          );
+          const triggerRow = trigger.rows?.[0];
+          if (triggerRow) {
+            fallbackMsg = {
+              id: String(triggerRow.id ?? ''),
+              senderName: String(triggerRow.sender_name ?? triggerRow.senderName ?? ''),
+              senderType: String(triggerRow.sender_type ?? triggerRow.senderType ?? 'user'),
+              content: String(triggerRow.content ?? ''),
+              attachments: []
+            };
+          }
+        } catch {
+          fallbackMsg = undefined;
+        }
+      }
+      const assignedPayload = await buildRunnerTaskAssignedPayload(task, fallbackMsg);
       const sent = pushRunner(
         ownerId,
         projectId,
         WSEventType.RunnerTaskAssigned,
-        mapRunnerTask(task)
+        assignedPayload
       );
       if (!sent) {
         await query(
