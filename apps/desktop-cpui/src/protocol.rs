@@ -139,9 +139,16 @@ impl ChatMention {
 }
 
 /// `data` of `POST /api/projects/:projectId/chat/attachments`.
+///
+/// The M1 server returns a single attachment object directly in `data` (`{ id, filename, ... }`);
+/// `attachment`, `attachments`, and `attachmentIds` are also accepted for forward compatibility.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentUploadResponse {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub attachment: Option<ChatAttachment>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
     #[serde(default)]
@@ -149,7 +156,7 @@ pub struct AttachmentUploadResponse {
 }
 
 impl AttachmentUploadResponse {
-    /// Returns the uploaded attachment ids from either response shape.
+    /// Returns the uploaded attachment ids from single-object or list response shapes.
     pub fn ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .attachment_ids
@@ -164,6 +171,13 @@ impl AttachmentUploadResponse {
                     .map(|attachment| attachment.id.clone())
                     .filter(|id| !id.is_empty()),
             );
+        }
+        if ids.is_empty() {
+            if let Some(id) = self.id.as_deref().filter(|id| !id.is_empty()) {
+                ids.push(id.to_string());
+            } else if let Some(att) = self.attachment.as_ref().filter(|a| !a.id.is_empty()) {
+                ids.push(att.id.clone());
+            }
         }
         ids
     }
@@ -353,12 +367,13 @@ impl RunnerTaskAssignedPayload {
     }
 
     pub fn reply_to_message_id(&self) -> Option<&str> {
-        self.task
-            .reply_to_message_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
+        (!self.task.trigger_message_id.is_empty())
+            .then_some(self.task.trigger_message_id.as_str())
             .or_else(|| {
-                (!self.task.trigger_message_id.is_empty()).then_some(self.task.trigger_message_id.as_str())
+                self.task
+                    .reply_to_message_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
             })
     }
 }
@@ -573,5 +588,52 @@ mod tests {
         let payload: AgentSeatPresencePayload = event.payload_as().unwrap();
         assert_eq!(payload.seat_id.as_deref(), Some("s1"));
         assert!(payload.online);
+    }
+
+    #[test]
+    fn attachment_upload_response_parses_single_object_and_list_shapes() {
+        let single_envelope: ApiEnvelope<AttachmentUploadResponse> = serde_json::from_str(
+            r#"{
+                "success": true,
+                "data": {
+                    "id": "att-single-1",
+                    "filename": "shot.png",
+                    "mimeType": "image/png",
+                    "mediaKind": "image",
+                    "sizeBytes": 1024,
+                    "url": "/api/projects/p1/chat/attachments/att-single-1",
+                    "thumbUrl": "/api/projects/p1/chat/attachments/att-single-1"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(single_envelope.data.unwrap().ids(), vec!["att-single-1"]);
+
+        let list_shape: AttachmentUploadResponse = serde_json::from_str(
+            r#"{"attachments":[{"id":"att-2","filename":"a.png"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list_shape.ids(), vec!["att-2"]);
+
+        let ids_shape: AttachmentUploadResponse = serde_json::from_str(
+            r#"{"attachmentIds":["att-3","att-4"]}"#,
+        )
+        .unwrap();
+        assert_eq!(ids_shape.ids(), vec!["att-3", "att-4"]);
+    }
+
+    #[test]
+    fn runner_reply_prefers_trigger_message_over_quoted_parent() {
+        let payload: RunnerTaskAssignedPayload = serde_json::from_str(
+            r#"{
+                "id": "task-l2",
+                "projectId": "p1",
+                "seatId": "s1",
+                "triggerMessageId": "msg-trigger",
+                "replyToMessageId": "msg-older-quote"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(payload.reply_to_message_id(), Some("msg-trigger"));
     }
 }
