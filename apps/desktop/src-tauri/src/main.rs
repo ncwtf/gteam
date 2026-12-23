@@ -12,6 +12,7 @@ mod mcp_verify;
 mod local_fs_scope;
 mod process_win;
 mod quarantine;
+mod runner_sandbox;
 #[cfg(test)]
 mod capability_scope_tests;
 mod window_guard;
@@ -86,6 +87,10 @@ fn main() {
             local_fs_scope::allow_user_fs_path,
             local_fs_scope::open_user_fs_path,
             quarantine::quarantine_status,
+            runner_sandbox::runner_list_files,
+            runner_sandbox::runner_read_file,
+            runner_sandbox::runner_grep,
+            runner_sandbox::runner_git_log_diff,
         ])
         .on_window_event(|window, event| {
             if window.label() != "main" {

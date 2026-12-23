@@ -1,20 +1,42 @@
 // 发版前把桌面端的版本号写进源码（package.json / tauri.conf.json / Cargo.toml）。
-//   - 手动触发（workflow_dispatch）：版本 = 最新的 vX.Y.Z tag 的下一个补丁号；
-//   - 推 v* tag：版本 = 这个 tag，保证安装包、latest.json、Release 标题三者一致。
+//   - 手动触发（workflow_dispatch）：版本 = 最新的正式版 vX.Y.Z tag 的下一个补丁号（自动忽略 beta/rc 等预发布 tag）；
+//   - 预发布模式（--prerelease 0.6.0 [--channel beta]）：生成 v0.6.0-beta.N 下一个序号；
+//   - 推 v* tag（--tag v0.6.0-beta.1 或 v0.3.8）：版本 = 这个 tag，保证安装包、Release 标题与源码一致。
 // 源码里已经是目标版本时视为通过（不需要改）；只有版本字段真的找不到才失败。
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const TAG_RE = /^v\d+\.\d+\.\d+$/;
+export const STABLE_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)$/;
+export const SEMVER_TAG_RE = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+export const SEMVER_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export function parseSemver(input) {
+  const raw = String(input ?? '').trim();
+  const match = raw.startsWith('v') ? raw.match(SEMVER_TAG_RE) : raw.match(SEMVER_VERSION_RE);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ?? null,
+  };
+}
+
+export function isPrereleaseVersion(input) {
+  const parsed = parseSemver(input);
+  return Boolean(parsed && parsed.prerelease);
+}
 
 export function parseTag(tag) {
-  return tag.slice(1).split('.').map(Number);
+  const parsed = parseSemver(tag);
+  if (!parsed) throw new Error(`无效的版本 tag：${tag}`);
+  return [parsed.major, parsed.minor, parsed.patch];
 }
 
 export function latestTag(tags) {
-  const valid = tags.map((t) => t.trim()).filter((t) => TAG_RE.test(t));
+  const valid = tags.map((t) => t.trim()).filter((t) => STABLE_TAG_RE.test(t));
   if (valid.length === 0) return null;
   valid.sort((a, b) => {
     const pa = parseTag(a);
@@ -32,6 +54,43 @@ export function nextPatchVersion(tags) {
   if (!latest) throw new Error('No vX.Y.Z tag found');
   const [major, minor, patch] = parseTag(latest);
   return { version: `${major}.${minor}.${patch + 1}`, from: latest };
+}
+
+export function latestPrereleaseTag(tags, baseVersion, channel = 'beta') {
+  const base = String(baseVersion ?? '').trim().replace(/^v/, '');
+  if (!/^\d+\.\d+\.\d+$/.test(base)) {
+    throw new Error(`预发布基线版本必须是 X.Y.Z 形式：${baseVersion}`);
+  }
+  const safeChannel = String(channel ?? 'beta').trim();
+  if (!/^[0-9A-Za-z-]+$/.test(safeChannel)) {
+    throw new Error(`预发布通道名无效：${channel}`);
+  }
+  const escapedBase = base.replace(/\./g, '\\.');
+  const re = new RegExp(`^v${escapedBase}-${safeChannel}\\.(\\d+)$`);
+  let maxNum = -1;
+  let best = null;
+  for (const raw of tags) {
+    const t = raw.trim();
+    const m = t.match(re);
+    if (!m) continue;
+    const n = Number(m[1]);
+    if (n > maxNum) {
+      maxNum = n;
+      best = t;
+    }
+  }
+  return best ? { tag: best, number: maxNum } : null;
+}
+
+export function nextPrereleaseVersion(tags, baseVersion, channel = 'beta') {
+  const base = String(baseVersion ?? '').trim().replace(/^v/, '');
+  const safeChannel = String(channel ?? 'beta').trim();
+  const latest = latestPrereleaseTag(tags, base, safeChannel);
+  const nextNum = latest ? latest.number + 1 : 1;
+  return {
+    version: `${base}-${safeChannel}.${nextNum}`,
+    from: latest ? latest.tag : null,
+  };
 }
 
 /** 把文本里的版本字段改成 version。返回 { text, status }：status 为 'changed' | 'unchanged'（本来就是目标版本）；找不到字段抛错。 */
@@ -65,21 +124,28 @@ export function applyVersion(root, version, log = console.log) {
 }
 
 function parseArgs(argv) {
-  const args = { tag: '', root: process.cwd() };
+  const args = { tag: '', prerelease: '', channel: 'beta', root: process.cwd() };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--tag') args.tag = argv[++i] ?? '';
+    else if (argv[i] === '--prerelease') args.prerelease = argv[++i] ?? '';
+    else if (argv[i] === '--channel') args.channel = argv[++i] ?? 'beta';
     else if (argv[i] === '--root') args.root = path.resolve(argv[++i] ?? '.');
   }
   return args;
 }
 
 function main() {
-  const { tag, root } = parseArgs(process.argv.slice(2));
+  const { tag, prerelease, channel, root } = parseArgs(process.argv.slice(2));
   let version;
   if (tag) {
-    if (!TAG_RE.test(tag)) throw new Error(`不是 vX.Y.Z 形式的 tag：${tag}`);
+    if (!SEMVER_TAG_RE.test(tag)) throw new Error(`不是 vX.Y.Z 或 vX.Y.Z-prerelease 形式的 tag：${tag}`);
     version = tag.slice(1);
-    console.log(`Version v${version} (from pushed tag)`);
+    console.log(`Version v${version} (from pushed tag${isPrereleaseVersion(tag) ? ', prerelease' : ''})`);
+  } else if (prerelease) {
+    const tags = execFileSync('git', ['tag', '-l'], { cwd: root, encoding: 'utf8' }).split(/\r?\n/);
+    const next = nextPrereleaseVersion(tags, prerelease, channel);
+    version = next.version;
+    console.log(`Next prerelease version v${version} (${next.from ? `from ${next.from}` : 'initial'})`);
   } else {
     const tags = execFileSync('git', ['tag', '-l'], { cwd: root, encoding: 'utf8' }).split(/\r?\n/);
     const next = nextPatchVersion(tags);
