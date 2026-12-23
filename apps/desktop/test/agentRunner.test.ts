@@ -243,7 +243,7 @@ test('完整只读工具调用链路 + 密钥脱敏 + 图片 base64 多模态转
   assert.equal(dup, 'skipped');
 });
 
-test('轮次硬上限（round >= 3）直接拒绝执行，不调 AI 代理', async () => {
+test('轮次硬上限（round > maxRounds，第 4 轮）直接拒绝执行，不调 AI 代理', async () => {
   const wsSent: Array<RunnerHelloMessage | RunnerTaskStatusMessage> = [];
   let aiCalled = false;
 
@@ -259,7 +259,7 @@ test('轮次硬上限（round >= 3）直接拒绝执行，不调 AI 代理', asy
     },
   });
 
-  const outcome = await manager.executeTask(makeTask({ round: 3, maxRounds: 3 }));
+  const outcome = await manager.executeTask(makeTask({ round: 4, maxRounds: 3 }));
   assert.equal(outcome, 'failed');
   assert.equal(aiCalled, false);
   assert.equal(wsSent[0].type, 'runner:task_status');

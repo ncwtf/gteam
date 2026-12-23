@@ -348,17 +348,19 @@ export class AgentRunnerManager {
   handleWsMessage(event: { type?: string; payload?: unknown } & Record<string, unknown>): boolean {
     const type = event.type;
     if (type === 'runner:task_assigned') {
-      const payload = (event.payload ?? event) as RunnerTaskAssignedPayload;
-      if (payload?.taskId && payload?.projectId && payload?.seatId) {
-        void this.executeTask(payload);
+      const raw = (event.payload ?? event) as RunnerTaskAssignedPayload & { id?: string };
+      const taskId = raw?.taskId || raw?.id;
+      if (taskId && raw?.projectId && raw?.seatId) {
+        void this.executeTask({ ...raw, taskId });
         return true;
       }
       return false;
     }
     if (type === 'runner:cancel') {
-      const payload = (event.payload ?? event) as RunnerCancelPayload;
-      if (payload?.taskId) {
-        this.cancelTask(payload.taskId, payload.reason);
+      const raw = (event.payload ?? event) as RunnerCancelPayload & { id?: string };
+      const taskId = raw?.taskId || raw?.id;
+      if (taskId) {
+        this.cancelTask(taskId, raw.reason);
         return true;
       }
       return false;
@@ -395,7 +397,7 @@ export class AgentRunnerManager {
     }
 
     const maxRounds = task.maxRounds ?? DEFAULT_MAX_ROUNDS;
-    if (typeof task.round === 'number' && task.round >= maxRounds) {
+    if (typeof task.round === 'number' && task.round > maxRounds) {
       this.config.sendWs({
         type: 'runner:task_status',
         taskId: task.taskId,
