@@ -6,6 +6,9 @@ const SECRET_PREFIX = 'enc:v1:';
 const MIN_RESET_TTL_MINUTES = 5;
 const MAX_RESET_TTL_MINUTES = 30;
 const DEFAULT_RESET_TTL_MINUTES = 10;
+const DEFAULT_AI_MAX_TOKENS = 2048;
+const MIN_AI_MAX_TOKENS = 128;
+const MAX_AI_MAX_TOKENS = 16384;
 
 export const SETTING_KEYS = {
   smtpHost: 'smtp.host',
@@ -16,7 +19,11 @@ export const SETTING_KEYS = {
   smtpFrom: 'smtp.from',
   publicBaseUrl: 'general.public_base_url',
   allowPublicRegistration: 'general.allow_public_registration',
-  resetCodeTtlMinutes: 'general.reset_code_ttl_minutes'
+  resetCodeTtlMinutes: 'general.reset_code_ttl_minutes',
+  aiBaseUrl: 'ai.base_url',
+  aiModel: 'ai.model',
+  aiApiKey: 'ai.api_key',
+  aiMaxTokens: 'ai.max_tokens'
 } as const;
 
 export interface SmtpPublicSettings {
@@ -45,9 +52,26 @@ export interface GeneralSettings {
   resetCodeTtlMinutes: number;
 }
 
+export interface AiPublicSettings {
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  maxTokens: number;
+  source: 'db' | 'env' | 'none';
+}
+
+export interface EffectiveAiConfig {
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  maxTokens: number;
+  source: 'db' | 'env';
+}
+
 export interface AdminSettingsResponse {
   smtp: SmtpPublicSettings;
   general: GeneralSettings;
+  ai: AiPublicSettings;
 }
 
 export interface AdminSettingsUpdateInput {
@@ -64,6 +88,13 @@ export interface AdminSettingsUpdateInput {
     publicBaseUrl?: string;
     allowPublicRegistration?: boolean;
     resetCodeTtlMinutes?: number;
+  };
+  ai?: {
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+    maxTokens?: number;
   };
 }
 
@@ -127,6 +158,27 @@ function clampResetTtlMinutes(value: unknown): number {
   return Math.min(MAX_RESET_TTL_MINUTES, Math.max(MIN_RESET_TTL_MINUTES, rounded));
 }
 
+export function clampAiMaxTokens(value: unknown): number {
+  if (value === undefined || value === null || value === '') return DEFAULT_AI_MAX_TOKENS;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_AI_MAX_TOKENS;
+  const rounded = Math.round(num);
+  return Math.min(MAX_AI_MAX_TOKENS, Math.max(MIN_AI_MAX_TOKENS, rounded));
+}
+
+export function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeBaseUrl(value: string): string {
+  return value.trim().replace(/\/+$/, '');
+}
+
 async function loadRawSettingsMap(): Promise<Map<string, string>> {
   const res = await query('SELECT key, value FROM system_settings');
   const map = new Map<string, string>();
@@ -178,6 +230,38 @@ export async function getEffectiveSmtpConfig(
     };
   }
   return readEnvSmtp(env);
+}
+
+function readEnvAi(env: NodeJS.ProcessEnv = process.env): EffectiveAiConfig | null {
+  const baseUrl = normalizeBaseUrl(env.AI_BASE_URL || '');
+  if (!baseUrl) return null;
+  if (!isHttpUrl(baseUrl)) return null;
+  const model = (env.AI_MODEL || '').trim();
+  const apiKey = (env.AI_API_KEY || '').trim();
+  const maxTokens = clampAiMaxTokens(env.AI_MAX_TOKENS);
+  return { baseUrl, model, apiKey, maxTokens, source: 'env' };
+}
+
+export async function getEffectiveAiConfig(
+  env: NodeJS.ProcessEnv = process.env
+): Promise<EffectiveAiConfig | null> {
+  const map = await loadRawSettingsMap();
+  const dbBaseUrl = normalizeBaseUrl(map.get(SETTING_KEYS.aiBaseUrl) || '');
+  if (dbBaseUrl) {
+    if (!isHttpUrl(dbBaseUrl)) return null;
+    const model = (map.get(SETTING_KEYS.aiModel) || '').trim();
+    const rawKey = map.get(SETTING_KEYS.aiApiKey) || '';
+    const apiKey = rawKey ? decryptSecret(rawKey, env) : '';
+    const maxTokens = clampAiMaxTokens(map.get(SETTING_KEYS.aiMaxTokens));
+    return {
+      baseUrl: dbBaseUrl,
+      model,
+      apiKey,
+      maxTokens,
+      source: 'db'
+    };
+  }
+  return readEnvAi(env);
 }
 
 export async function getGeneralSettings(
@@ -263,13 +347,45 @@ export async function getPublicSettings(
     map.get(SETTING_KEYS.resetCodeTtlMinutes) ?? env.RESET_CODE_TTL_MINUTES
   );
 
+  const dbAiBaseUrl = normalizeBaseUrl(map.get(SETTING_KEYS.aiBaseUrl) || '');
+  let ai: AiPublicSettings;
+  if (dbAiBaseUrl) {
+    ai = {
+      baseUrl: dbAiBaseUrl,
+      model: (map.get(SETTING_KEYS.aiModel) || '').trim(),
+      hasApiKey: Boolean((map.get(SETTING_KEYS.aiApiKey) || '').trim()),
+      maxTokens: clampAiMaxTokens(map.get(SETTING_KEYS.aiMaxTokens)),
+      source: 'db'
+    };
+  } else {
+    const envAi = readEnvAi(env);
+    if (envAi) {
+      ai = {
+        baseUrl: envAi.baseUrl,
+        model: envAi.model,
+        hasApiKey: Boolean(envAi.apiKey),
+        maxTokens: envAi.maxTokens,
+        source: 'env'
+      };
+    } else {
+      ai = {
+        baseUrl: '',
+        model: '',
+        hasApiKey: false,
+        maxTokens: DEFAULT_AI_MAX_TOKENS,
+        source: 'none'
+      };
+    }
+  }
+
   return {
     smtp,
     general: {
       publicBaseUrl,
       allowPublicRegistration,
       resetCodeTtlMinutes
-    }
+    },
+    ai
   };
 }
 
@@ -380,6 +496,58 @@ export async function updateAdminSettings(
         key: SETTING_KEYS.resetCodeTtlMinutes,
         value: String(ttl),
         isSecret: false
+      });
+    }
+  }
+
+  if (input.ai && typeof input.ai === 'object') {
+    const { baseUrl, model, apiKey, clearApiKey, maxTokens } = input.ai;
+    if (baseUrl !== undefined) {
+      if (typeof baseUrl !== 'string' || baseUrl.length > 500) {
+        throw new SettingsValidationError('AI Base URL 格式无效');
+      }
+      const trimmed = baseUrl.trim();
+      if (trimmed) {
+        if (/\s/.test(trimmed)) {
+          throw new SettingsValidationError('AI Base URL 不能包含空白字符');
+        }
+        if (!isHttpUrl(trimmed)) {
+          throw new SettingsValidationError('AI Base URL 仅支持 http:// 或 https://');
+        }
+      }
+      entries.push({
+        key: SETTING_KEYS.aiBaseUrl,
+        value: trimmed.replace(/\/+$/, ''),
+        isSecret: false
+      });
+    }
+    if (model !== undefined) {
+      if (typeof model !== 'string' || model.length > 200 || /[\r\n]/.test(model)) {
+        throw new SettingsValidationError('AI 模型名称格式无效');
+      }
+      entries.push({ key: SETTING_KEYS.aiModel, value: model.trim(), isSecret: false });
+    }
+    if (maxTokens !== undefined) {
+      const num = Number(maxTokens);
+      if (!Number.isFinite(num)) {
+        throw new SettingsValidationError('AI 最大 Token 数格式无效');
+      }
+      entries.push({
+        key: SETTING_KEYS.aiMaxTokens,
+        value: String(clampAiMaxTokens(num)),
+        isSecret: false
+      });
+    }
+    if (clearApiKey === true) {
+      keysToDelete.push(SETTING_KEYS.aiApiKey);
+    } else if (typeof apiKey === 'string' && apiKey.length > 0) {
+      if (apiKey.length > 512) {
+        throw new SettingsValidationError('AI API Key 过长');
+      }
+      entries.push({
+        key: SETTING_KEYS.aiApiKey,
+        value: encryptSecret(apiKey.trim(), env),
+        isSecret: true
       });
     }
   }

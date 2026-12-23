@@ -1,0 +1,1519 @@
+import { Router } from 'express';
+import multer from 'multer';
+import { createReadStream, rmSync } from 'fs';
+import { stat as statFile } from 'fs/promises';
+import { randomUUID } from 'crypto';
+import { WSEventType } from '@gteam/shared';
+import { query } from '../db';
+import { authenticateToken } from './auth';
+import { loadProjectAccess, sendAccessError } from '../access';
+import { field, isUuid, sanitizeAdapterName } from '../http';
+export { sanitizeAdapterName };
+import { mentionLabelsFromText } from '../mentions';
+import { toIso } from '../serialize';
+import {
+  broadcastEvent,
+  isRunnerOnline,
+  sendToLatestRunner,
+  setRunnerHandlers
+} from '../websocket';
+import type { RunnerTaskStatusUpdate } from '../websocket';
+import {
+  MAX_CHAT_VIDEO_BYTES,
+  chatAttachmentTmpDir,
+  chatTeamQuotaBytes,
+  inspectChatMediaFile,
+  moveTempAttachmentToStorage,
+  normalizeChatAttachmentFilename,
+  parseSingleByteRange,
+  removeChatAttachmentFile,
+  resolveChatAttachmentPath
+} from '../chatAttachments';
+
+const router = Router();
+
+const MESSAGE_KINDS = new Set(['chat', 'handoff', 'decision_needed', 'artifact']);
+const RUNNER_MODES = new Set(['builtin_readonly', 'cli']);
+const ACTIVE_TASK_STATUSES = ['queued', 'dispatched', 'running'];
+const TASK_STATUSES = new Set([
+  'queued',
+  'dispatched',
+  'running',
+  'completed',
+  'failed',
+  'canceled',
+  'escalated'
+]);
+
+function safeBroadcast(event: any) {
+  if (typeof broadcastEvent === 'function') broadcastEvent(event);
+}
+
+function runnerIsOnline(userId: string, projectId: string): boolean {
+  if (typeof isRunnerOnline !== 'function') return false;
+  try {
+    return isRunnerOnline(userId, projectId);
+  } catch {
+    return false;
+  }
+}
+
+function pushRunner(
+  userId: string,
+  projectId: string,
+  eventType: WSEventType,
+  payload: any
+): boolean {
+  if (typeof sendToLatestRunner !== 'function') return false;
+  try {
+    return sendToLatestRunner(userId, projectId, eventType, payload);
+  } catch {
+    return false;
+  }
+}
+
+function parseJsonArray(value: unknown): any[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function excerptOf(content: unknown): string {
+  const text = String(content ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text;
+}
+
+export function attachmentUrl(projectId: string, attachmentId: string): string {
+  return `/api/projects/${projectId}/chat/attachments/${attachmentId}`;
+}
+
+export function mapChatAttachment(row: any, projectId: string) {
+  const id = String(row.id ?? row.attachment_id ?? '');
+  const url = attachmentUrl(projectId, id);
+  const mediaKind = String(row.media_kind ?? row.mediaKind ?? 'image');
+  return {
+    id,
+    filename: String(row.filename ?? row.file_name ?? ''),
+    mimeType: String(row.mime_type ?? row.mimeType ?? 'application/octet-stream'),
+    mediaKind,
+    sizeBytes: Number(row.size_bytes ?? row.sizeBytes ?? 0),
+    url,
+    thumbUrl: mediaKind === 'image' ? url : null
+  };
+}
+
+export function formatAttachmentMeta(row: any, projectId: string) {
+  return mapChatAttachment(row, projectId);
+}
+
+export function mapAgentSeat(row: any, online?: boolean) {
+  const projectId = String(row.project_id ?? row.projectId ?? '');
+  const ownerUserId = String(row.owner_user_id ?? row.ownerUserId ?? '');
+  return {
+    id: String(row.id ?? ''),
+    projectId,
+    teamId: String(row.team_id ?? row.teamId ?? ''),
+    ownerUserId,
+    displayName: String(row.display_name ?? row.displayName ?? ''),
+    roleLabel: String(row.role_label ?? row.roleLabel ?? ''),
+    runnerMode: String(row.runner_mode ?? row.runnerMode ?? 'builtin_readonly'),
+    adapterName: row.adapter_name ?? row.adapterName ?? null,
+    enabled: row.enabled === undefined ? true : Boolean(row.enabled),
+    lastSeenAt: toIso(row.last_seen_at ?? row.lastSeenAt),
+    online: online !== undefined ? online : runnerIsOnline(ownerUserId, projectId),
+    ownerName: row.owner_name ?? row.ownerName ?? null,
+    ownerEmail: row.owner_email ?? row.ownerEmail ?? null,
+    createdAt: toIso(row.created_at ?? row.createdAt),
+    updatedAt: toIso(row.updated_at ?? row.updatedAt)
+  };
+}
+
+export function mapRunnerTask(row: any) {
+  return {
+    id: String(row.id ?? ''),
+    taskId: String(row.id ?? ''),
+    maxRounds: getRunnerMaxRounds(),
+    idempotencyKey: String(row.idempotency_key ?? row.idempotencyKey ?? ''),
+    projectId: String(row.project_id ?? row.projectId ?? ''),
+    teamId: String(row.team_id ?? row.teamId ?? ''),
+    seatId: String(row.seat_id ?? row.seatId ?? ''),
+    ownerUserId: String(row.owner_user_id ?? row.ownerUserId ?? ''),
+    triggerMessageId: String(row.trigger_message_id ?? row.triggerMessageId ?? ''),
+    replyToMessageId: row.reply_to_message_id ?? row.replyToMessageId ?? null,
+    rootThreadId: row.root_thread_id ?? row.rootThreadId ?? null,
+    round: Number(row.round ?? 1),
+    status: String(row.status ?? 'queued'),
+    errorMessage: row.error_message ?? row.errorMessage ?? null,
+    createdAt: toIso(row.created_at ?? row.createdAt),
+    updatedAt: toIso(row.updated_at ?? row.updatedAt),
+    completedAt: toIso(row.completed_at ?? row.completedAt)
+  };
+}
+
+export async function buildRunnerTaskAssignedPayload(
+  taskRow: any,
+  fallbackTriggerMessage?: any
+) {
+  const projectId = String(taskRow.project_id ?? taskRow.projectId ?? '');
+  const rootThreadId = taskRow.root_thread_id ?? taskRow.rootThreadId ?? null;
+  let messages: any[] = [];
+  let contextSummary = '';
+
+  try {
+    if (projectId) {
+      let result: any;
+      if (rootThreadId) {
+        result = await query(
+          `SELECT * FROM chat_messages
+           WHERE project_id = $1 AND root_thread_id = $2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 15`,
+          [projectId, rootThreadId]
+        );
+      } else {
+        result = await query(
+          `SELECT * FROM chat_messages
+           WHERE project_id = $1
+           ORDER BY created_at DESC, id DESC
+           LIMIT 15`,
+          [projectId]
+        );
+      }
+      const rows = [...((result?.rows as any[]) || [])].reverse();
+
+      const attachmentIds: string[] = [];
+      const seenAttachmentIds = new Set<string>();
+      for (const row of rows) {
+        for (const item of parseJsonArray(row.attachments_json ?? row.attachments)) {
+          const id = typeof item === 'string' ? item : item?.id;
+          if (typeof id === 'string' && id.length > 0 && !seenAttachmentIds.has(id)) {
+            seenAttachmentIds.add(id);
+            attachmentIds.push(id);
+          }
+        }
+      }
+      const attachmentById = new Map<string, any>();
+      if (attachmentIds.length > 0) {
+        const attachments = await query(
+          `SELECT id, filename, mime_type
+           FROM chat_attachments
+           WHERE project_id = $1 AND id = ANY($2::uuid[])`,
+          [projectId, attachmentIds]
+        );
+        for (const attachment of attachments.rows || []) {
+          attachmentById.set(String(attachment.id), attachment);
+        }
+      }
+
+      messages = rows.map((row) => {
+        const ids = parseJsonArray(row.attachments_json ?? row.attachments)
+          .map((item: any) => (typeof item === 'string' ? item : item?.id))
+          .filter((id: any) => typeof id === 'string' && id.length > 0);
+        const attachments = ids
+          .map((id: string) => attachmentById.get(id))
+          .filter(Boolean)
+          .map((attachment: any) => ({
+            id: String(attachment.id ?? ''),
+            filename: String(attachment.filename ?? ''),
+            mimeType: String(attachment.mime_type ?? 'application/octet-stream'),
+            url: attachmentUrl(projectId, String(attachment.id ?? ''))
+          }));
+        return {
+          id: String(row.id ?? ''),
+          senderName: String(row.sender_name ?? row.senderName ?? ''),
+          senderType: String(row.sender_type ?? row.senderType ?? 'user'),
+          content: String(row.content ?? ''),
+          attachments
+        };
+      });
+    }
+  } catch {
+    messages = [];
+  }
+
+  if (messages.length === 0 && fallbackTriggerMessage) {
+    messages = [fallbackTriggerMessage];
+  }
+
+  try {
+    if (projectId) {
+      const projectResult = await query('SELECT name FROM projects WHERE id = $1', [projectId]);
+      contextSummary = String(projectResult.rows?.[0]?.name ?? '');
+    }
+  } catch {
+    contextSummary = '';
+  }
+
+  return {
+    ...mapRunnerTask(taskRow),
+    taskId: String(taskRow.id ?? ''),
+    maxRounds: getRunnerMaxRounds(),
+    messages,
+    contextSummary
+  };
+}
+
+function formatChatMessage(
+  row: any,
+  projectId: string,
+  parentById: Map<string, any>,
+  attachmentById: Map<string, any>
+) {
+  const attachmentIds = parseJsonArray(row.attachments_json ?? row.attachments)
+    .map((item: any) => (typeof item === 'string' ? item : item?.id))
+    .filter((id: any) => typeof id === 'string' && id.length > 0);
+  const attachments = attachmentIds
+    .map((id: string) => attachmentById.get(id))
+    .filter(Boolean)
+    .map((attachment: any) => mapChatAttachment(attachment, projectId));
+
+  const replyToId = row.reply_to_message_id ?? row.replyToMessageId ?? null;
+  const parent = replyToId ? parentById.get(String(replyToId)) : null;
+  const replyTo = parent
+    ? {
+        id: String(parent.id),
+        senderName: String(parent.sender_name ?? parent.senderName ?? ''),
+        senderType: String(parent.sender_type ?? parent.senderType ?? 'user'),
+        excerpt: excerptOf(parent.content),
+        hasAttachments: parseJsonArray(parent.attachments_json ?? parent.attachments).length > 0
+      }
+    : null;
+
+  return {
+    id: String(row.id),
+    projectId,
+    senderUserId: row.sender_user_id ?? row.senderUserId ?? null,
+    senderType: String(row.sender_type ?? row.senderType ?? 'user'),
+    senderAgentSeatId: row.sender_agent_seat_id ?? row.senderAgentSeatId ?? null,
+    senderName: String(row.sender_name ?? row.senderName ?? ''),
+    content: String(row.content ?? ''),
+    messageKind: String(row.message_kind ?? row.messageKind ?? 'chat'),
+    replyTo,
+    mentions: parseJsonArray(row.mentions_json ?? row.mentions),
+    attachments,
+    rootThreadId: row.root_thread_id ?? row.rootThreadId ?? null,
+    round: Number(row.round ?? 0),
+    createdAt: toIso(row.created_at ?? row.createdAt)
+  };
+}
+
+async function presentMessages(rows: any[], projectId: string) {
+  const parentIds = Array.from(
+    new Set(
+      rows
+        .map((row) => row.reply_to_message_id ?? row.replyToMessageId)
+        .filter((id: any) => typeof id === 'string' && isUuid(id))
+    )
+  ) as string[];
+  const parentById = new Map<string, any>();
+  if (parentIds.length > 0) {
+    const parents = await query(
+      `SELECT id, sender_name, sender_type, content, attachments_json
+       FROM chat_messages
+       WHERE id = ANY($1::uuid[]) AND project_id = $2`,
+      [parentIds, projectId]
+    );
+    for (const row of parents.rows || []) {
+      parentById.set(String(row.id), row);
+    }
+  }
+
+  const attachmentIds: string[] = [];
+  const seenAttachmentIds = new Set<string>();
+  for (const row of rows) {
+    for (const item of parseJsonArray(row.attachments_json ?? row.attachments)) {
+      const id = typeof item === 'string' ? item : item?.id;
+      if (typeof id === 'string' && id.length > 0 && !seenAttachmentIds.has(id)) {
+        seenAttachmentIds.add(id);
+        attachmentIds.push(id);
+      }
+    }
+  }
+  const attachmentById = new Map<string, any>();
+  if (attachmentIds.length > 0) {
+    const attachments = await query(
+      `SELECT id, filename, mime_type, media_kind, size_bytes
+       FROM chat_attachments
+       WHERE project_id = $1 AND id = ANY($2::uuid[])`,
+      [projectId, attachmentIds]
+    );
+    for (const row of attachments.rows || []) {
+      attachmentById.set(String(row.id), row);
+    }
+  }
+
+  return rows.map((row) => formatChatMessage(row, projectId, parentById, attachmentById));
+}
+
+function mentionKind(mention: any): string | null {
+  if (!mention || typeof mention !== 'object') return null;
+  const raw = mention.kind ?? mention.type;
+  if (raw === undefined || raw === null || raw === '') return null;
+  return String(raw).toLowerCase();
+}
+
+function isNonAgentMention(mention: any): boolean {
+  const kind = mentionKind(mention);
+  return kind !== null && kind !== 'agent';
+}
+
+function mentionTokens(mentions: any[], content: string): string[] {
+  const tokens: string[] = [];
+  const push = (value: unknown) => {
+    if (value === undefined || value === null) return;
+    const text = String(value).trim();
+    if (!text) return;
+    tokens.push(text);
+    if (text.startsWith('@')) tokens.push(text.slice(1));
+  };
+  for (const mention of mentions) {
+    if (isNonAgentMention(mention)) continue;
+    if (mention && typeof mention === 'object') {
+      for (const key of [
+        'seatId',
+        'seat_id',
+        'id',
+        'userId',
+        'user_id',
+        'ownerUserId',
+        'owner_user_id',
+        'name',
+        'displayName',
+        'display_name',
+        'label',
+        'mention'
+      ]) {
+        if ((mention as any)[key] !== undefined) push((mention as any)[key]);
+      }
+    } else {
+      push(mention);
+    }
+  }
+  for (const label of mentionLabelsFromText(content)) push(label);
+  return tokens;
+}
+
+function normalizeMentionLabel(value: string): string {
+  return value.replace(/^@+/, '').replace(/\s+/g, '').toLowerCase();
+}
+
+function resolveTargetSeats(seats: any[], mentions: any[], content: string): any[] {
+  const tokens = mentionTokens(mentions, content);
+  if (tokens.length === 0) return [];
+  const allowed = new Set<string>();
+  for (const token of tokens) {
+    const raw = token.trim();
+    const normalized = normalizeMentionLabel(raw);
+    for (const seat of seats) {
+      const seatId = String(seat.id ?? '').toLowerCase();
+      const ownerId = String(seat.owner_user_id ?? seat.ownerUserId ?? '').toLowerCase();
+      const displayName = normalizeMentionLabel(String(seat.display_name ?? seat.displayName ?? ''));
+      if (
+        (isUuid(raw) && (raw.toLowerCase() === seatId || raw.toLowerCase() === ownerId)) ||
+        (displayName && normalized === displayName)
+      ) {
+        allowed.add(String(seat.id));
+      }
+    }
+  }
+  const seen = new Set<string>();
+  const result: any[] = [];
+  for (const seat of seats) {
+    const id = String(seat.id);
+    if (allowed.has(id) && !seen.has(id)) {
+      seen.add(id);
+      result.push(seat);
+    }
+  }
+  return result;
+}
+
+function getRunnerMaxRounds(): number {
+  const raw = Number(process.env.RUNNER_MAX_ROUNDS || 3);
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 3;
+}
+
+function emitTaskUpdated(projectId: string, teamId: string, row: any) {
+  safeBroadcast({
+    type: WSEventType.RunnerTaskUpdated,
+    teamId: String(row.team_id ?? teamId ?? ''),
+    projectId,
+    payload: mapRunnerTask(row),
+    timestamp: new Date()
+  });
+}
+
+router.use(authenticateToken);
+
+async function requireProjectAccess(req: any, res: any, next: any) {
+  try {
+    const userId = req.user?.userId;
+    const access = await loadProjectAccess(userId, req.params.projectId);
+    if (!access.ok) return sendAccessError(res, access);
+    req.projectAccess = access.access;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+// GET /api/projects/:projectId/chat/messages
+router.get('/:projectId/chat/messages', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const filterRaw = typeof req.query.filter === 'string' ? req.query.filter : 'all';
+    if (!['all', 'decisions', 'artifacts'].includes(filterRaw)) {
+      return res.status(400).json({ success: false, error: 'filter 参数无效' });
+    }
+    const limitRaw = Number(req.query.limit);
+    const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.floor(limitRaw))) : 50;
+
+    const params: any[] = [projectId];
+    let where = 'project_id = $1';
+    if (filterRaw === 'decisions') where += ` AND message_kind = 'decision_needed'`;
+    if (filterRaw === 'artifacts') where += ` AND message_kind = 'artifact'`;
+
+    if (req.query.before !== undefined && req.query.before !== '') {
+      const before = String(req.query.before);
+      if (isUuid(before)) {
+        params.push(before);
+        where += ` AND (created_at, id) < (
+          SELECT created_at, id FROM chat_messages
+          WHERE id = $${params.length} AND project_id = $1
+        )`;
+      } else {
+        const date = new Date(before);
+        if (Number.isNaN(date.getTime())) {
+          return res.status(400).json({ success: false, error: 'before 参数无效' });
+        }
+        params.push(date.toISOString());
+        where += ` AND created_at < $${params.length}::timestamptz`;
+      }
+    }
+
+    params.push(limit + 1);
+    const result = await query(
+      `SELECT * FROM chat_messages
+       WHERE ${where}
+       ORDER BY created_at DESC, id DESC
+       LIMIT $${params.length}`,
+      params
+    );
+    const rows = result.rows || [];
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    pageRows.reverse();
+    const messages = await presentMessages(pageRows, projectId);
+    res.json({ success: true, data: { messages, hasMore } });
+  } catch (error) {
+    console.error('获取聊天消息错误:', error);
+    res.status(500).json({ success: false, error: '获取聊天消息失败' });
+  }
+});
+
+// POST /api/projects/:projectId/chat/messages
+router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const userId = String(req.user.userId);
+    const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
+    const broad = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
+    const contentRaw = broad.content;
+    if (contentRaw !== undefined && contentRaw !== null && typeof contentRaw !== 'string') {
+      return res.status(400).json({ success: false, error: '消息内容格式无效' });
+    }
+    const content = typeof contentRaw === 'string' ? contentRaw : '';
+
+    const attachmentIdsRaw = field(broad, 'attachmentIds', 'attachment_ids');
+    const attachmentIds: string[] = [];
+    if (attachmentIdsRaw !== undefined && attachmentIdsRaw !== null) {
+      if (!Array.isArray(attachmentIdsRaw)) {
+        return res.status(400).json({ success: false, error: 'attachmentIds 格式无效' });
+      }
+      const seen = new Set<string>();
+      for (const item of attachmentIdsRaw) {
+        if (typeof item !== 'string' || !isUuid(item)) {
+          return res.status(400).json({ success: false, error: '附件 ID 无效' });
+        }
+        if (!seen.has(item)) {
+          seen.add(item);
+          attachmentIds.push(item);
+        }
+      }
+    }
+    if (!content.trim() && attachmentIds.length === 0) {
+      return res.status(400).json({ success: false, error: '消息内容或附件不能为空' });
+    }
+
+    const messageKindRaw = field(broad, 'messageKind', 'message_kind');
+    const messageKind = messageKindRaw === undefined || messageKindRaw === null || messageKindRaw === ''
+      ? 'chat'
+      : String(messageKindRaw);
+    if (!MESSAGE_KINDS.has(messageKind)) {
+      return res.status(400).json({ success: false, error: 'messageKind 无效' });
+    }
+
+    const replyRaw = field(broad, 'replyToMessageId', 'reply_to_message_id');
+    let replyToMessageId: string | null = null;
+    if (replyRaw !== undefined && replyRaw !== null && replyRaw !== '') {
+      if (typeof replyRaw !== 'string' || !isUuid(replyRaw)) {
+        return res.status(400).json({ success: false, error: 'replyToMessageId 无效' });
+      }
+      replyToMessageId = replyRaw;
+    }
+
+    const asAgentSeatRaw = field(broad, 'asAgentSeatId', 'as_agent_seat_id');
+    let asAgentSeatId: string | null = null;
+    if (asAgentSeatRaw !== undefined && asAgentSeatRaw !== null && asAgentSeatRaw !== '') {
+      if (typeof asAgentSeatRaw !== 'string' || !isUuid(asAgentSeatRaw)) {
+        return res.status(400).json({ success: false, error: 'asAgentSeatId 无效' });
+      }
+      asAgentSeatId = asAgentSeatRaw;
+    }
+    const runnerTaskIdRaw = field(broad, 'runnerTaskId', 'runner_task_id');
+    let runnerTaskId: string | null = null;
+    if (runnerTaskIdRaw !== undefined && runnerTaskIdRaw !== null && runnerTaskIdRaw !== '') {
+      if (typeof runnerTaskIdRaw !== 'string' || !isUuid(runnerTaskIdRaw)) {
+        return res.status(400).json({ success: false, error: 'runnerTaskId 无效' });
+      }
+      runnerTaskId = runnerTaskIdRaw;
+    }
+
+    let mentions: any[] = [];
+    if (broad.mentions !== undefined && broad.mentions !== null) {
+      if (!Array.isArray(broad.mentions)) {
+        return res.status(400).json({ success: false, error: 'mentions 格式无效' });
+      }
+      mentions = broad.mentions;
+    }
+
+    // SECURITY REDLINE 1: 附件必须全部属于当前项目组，防止跨项目 IDOR。
+    const attachmentById = new Map<string, any>();
+    if (attachmentIds.length > 0) {
+      const found = await query(
+        `SELECT id, filename, mime_type, media_kind, size_bytes
+         FROM chat_attachments
+         WHERE id = ANY($1::uuid[]) AND project_id = $2`,
+        [attachmentIds, projectId]
+      );
+      const foundIds = new Set((found.rows || []).map((row: any) => String(row.id)));
+      if (foundIds.size !== attachmentIds.length || attachmentIds.some((id) => !foundIds.has(id))) {
+        return res.status(403).json({
+          success: false,
+          error: '附件不存在或不属于当前项目组',
+          code: 'ATTACHMENT_ACCESS_DENIED'
+        });
+      }
+      for (const row of found.rows || []) attachmentById.set(String(row.id), row);
+    }
+
+    let parentRow: any = null;
+    if (replyToMessageId) {
+      const parent = await query(
+        'SELECT * FROM chat_messages WHERE id = $1 AND project_id = $2',
+        [replyToMessageId, projectId]
+      );
+      if (!parent.rows || parent.rows.length === 0) {
+        return res.status(404).json({ success: false, error: '引用的消息不存在' });
+      }
+      parentRow = parent.rows[0];
+    }
+
+    const newMsgId = randomUUID();
+    let senderType = 'user';
+    let senderName = '';
+    let senderAgentSeatId: string | null = null;
+    let seatRow: any = null;
+    let taskRow: any = null;
+    let rootThreadId: string;
+    let round: number;
+
+    if (asAgentSeatId || runnerTaskId) {
+      let seatId = asAgentSeatId;
+      if (!seatId && runnerTaskId) {
+        const taskLookup = await query(
+          'SELECT * FROM agent_runner_tasks WHERE id = $1 AND project_id = $2',
+          [runnerTaskId, projectId]
+        );
+        if (!taskLookup.rows || taskLookup.rows.length === 0) {
+          return res.status(409).json({
+            success: false,
+            error: '任务已结束或已取消，无法回写',
+            code: 'TASK_NOT_ACTIVE'
+          });
+        }
+        seatId = String(taskLookup.rows[0].seat_id ?? '');
+      }
+      if (!seatId || !isUuid(seatId)) {
+        return res.status(400).json({ success: false, error: 'asAgentSeatId 无效' });
+      }
+
+      const seatResult = await query(
+        'SELECT * FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+        [seatId, projectId]
+      );
+      seatRow = seatResult.rows?.[0] || null;
+      if (!seatRow) {
+        return res.status(404).json({ success: false, error: 'Agent 席位不存在' });
+      }
+      if (String(seatRow.owner_user_id ?? seatRow.ownerUserId ?? '') !== userId) {
+        return res.status(403).json({ success: false, error: '无权以该 Agent 席位发言' });
+      }
+
+      // SECURITY REDLINE 3: 只有仍处于 dispatched/running 的任务才能回写完成。
+      if (runnerTaskId) {
+        const completed = await query(
+          `UPDATE agent_runner_tasks
+           SET status = 'completed', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND project_id = $2 AND owner_user_id = $3 AND seat_id = $4
+             AND status IN ('dispatched', 'running')
+           RETURNING *`,
+          [runnerTaskId, projectId, userId, seatRow.id]
+        );
+        if (!completed.rows || completed.rows.length === 0) {
+          return res.status(409).json({
+            success: false,
+            error: '任务已结束或已取消，无法回写',
+            code: 'TASK_NOT_ACTIVE'
+          });
+        }
+        taskRow = completed.rows[0];
+      }
+
+      senderType = 'agent';
+      senderName = String(seatRow.display_name ?? seatRow.displayName ?? '');
+      senderAgentSeatId = String(seatRow.id);
+      rootThreadId = String(
+        (taskRow?.root_thread_id ?? taskRow?.rootThreadId) ||
+          (parentRow?.root_thread_id ?? parentRow?.rootThreadId) ||
+          parentRow?.id ||
+          newMsgId
+      );
+      round = taskRow
+        ? Number(taskRow.round ?? 1)
+        : Number(parentRow?.round ?? 0);
+    } else {
+      const userResult = await query('SELECT id, name, email FROM users WHERE id = $1', [userId]);
+      const userRow = userResult.rows?.[0] || {};
+      const jwtUser = req.user || {};
+      senderType = 'user';
+      senderName = String(
+        userRow.name || userRow.email || jwtUser.name || jwtUser.email || ''
+      );
+      rootThreadId = String(
+        (parentRow?.root_thread_id ?? parentRow?.rootThreadId) ||
+          parentRow?.id ||
+          newMsgId
+      );
+      round = 0;
+    }
+
+    const inserted = await query(
+      `INSERT INTO chat_messages (
+         id, project_id, team_id, sender_user_id, sender_type, sender_agent_seat_id,
+         sender_name, content, message_kind, reply_to_message_id, mentions_json,
+         attachments_json, root_thread_id, round
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb, $13, $14
+       )
+       RETURNING *`,
+      [
+        newMsgId,
+        projectId,
+        access.teamId,
+        userId,
+        senderType,
+        senderAgentSeatId,
+        senderName,
+        content,
+        messageKind,
+        parentRow ? parentRow.id : null,
+        JSON.stringify(mentions),
+        JSON.stringify(attachmentIds),
+        rootThreadId,
+        round
+      ]
+    );
+    const newRow = inserted.rows?.[0] || {
+      id: newMsgId,
+      project_id: projectId,
+      team_id: access.teamId,
+      sender_user_id: userId,
+      sender_type: senderType,
+      sender_agent_seat_id: senderAgentSeatId,
+      sender_name: senderName,
+      content,
+      message_kind: messageKind,
+      reply_to_message_id: parentRow ? parentRow.id : null,
+      mentions_json: mentions,
+      attachments_json: attachmentIds,
+      root_thread_id: rootThreadId,
+      round,
+      created_at: new Date().toISOString()
+    };
+
+    const parentById = new Map<string, any>();
+    if (parentRow) parentById.set(String(parentRow.id), parentRow);
+    parentById.set(String(newRow.id), newRow);
+    const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById);
+
+    safeBroadcast({
+      type: WSEventType.ChatMessageCreated,
+      teamId: access.teamId,
+      projectId,
+      payload: formatted,
+      timestamp: new Date(),
+      userId
+    });
+
+    // Agent 回复完成回写任务后，同步广播任务状态变更。
+    if (taskRow) {
+      emitTaskUpdated(projectId, access.teamId, taskRow);
+    }
+
+    // 任务派发与防循环：只有显式 @Agent（kind=agent 的提及或正文 @标签）
+    // 或 handoff 才创建任务；普通闲聊/仅提及成员不产生任何任务。
+    const hasAgentMention = mentions.some((mention) => !isNonAgentMention(mention));
+    const needsSeatLookup =
+      messageKind === 'handoff' ||
+      hasAgentMention ||
+      content.includes('@');
+    if (needsSeatLookup) {
+      const seatsResult = await query(
+        `SELECT * FROM project_agent_seats
+         WHERE project_id = $1 AND enabled = TRUE
+         ORDER BY created_at ASC`,
+        [projectId]
+      );
+      const targetSeats = resolveTargetSeats(seatsResult.rows || [], mentions, content);
+      const max = getRunnerMaxRounds();
+      for (const targetSeat of targetSeats) {
+        const targetSeatId = String(targetSeat.id);
+        if (senderAgentSeatId && senderAgentSeatId === targetSeatId) continue;
+        const nextRound = senderType === 'agent' ? round + 1 : 1;
+        const idempotencyKey = `${newMsgId}:${targetSeatId}`;
+        const targetOwnerId = String(targetSeat.owner_user_id ?? targetSeat.ownerUserId);
+
+        if (nextRound > max) {
+          const escalated = await query(
+            `INSERT INTO agent_runner_tasks (
+               idempotency_key, project_id, team_id, seat_id, owner_user_id,
+               trigger_message_id, reply_to_message_id, root_thread_id, round, status
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'escalated')
+             ON CONFLICT (idempotency_key) DO NOTHING
+             RETURNING *`,
+            [
+              idempotencyKey,
+              projectId,
+              access.teamId,
+              targetSeatId,
+              targetOwnerId,
+              newMsgId,
+              parentRow ? parentRow.id : null,
+              rootThreadId,
+              nextRound
+            ]
+          );
+
+          const systemMessageId = randomUUID();
+          const systemText = `自动协作已达到 ${max} 轮上限，请人工拍板确认下一步。`;
+          const systemInsert = await query(
+            `INSERT INTO chat_messages (
+               id, project_id, team_id, sender_user_id, sender_type, sender_agent_seat_id,
+               sender_name, content, message_kind, reply_to_message_id, mentions_json,
+               attachments_json, root_thread_id, round
+             ) VALUES (
+               $1, $2, $3, NULL, 'agent', NULL, 'GTeam', $4, 'decision_needed', $5,
+               '[]'::jsonb, '[]'::jsonb, $6, $7
+             )
+             RETURNING *`,
+            [
+              systemMessageId,
+              projectId,
+              access.teamId,
+              systemText,
+              newRow.id,
+              rootThreadId,
+              nextRound
+            ]
+          );
+          const systemRow = systemInsert.rows?.[0] || {
+            id: systemMessageId,
+            project_id: projectId,
+            team_id: access.teamId,
+            sender_user_id: null,
+            sender_type: 'agent',
+            sender_agent_seat_id: null,
+            sender_name: 'GTeam',
+            content: systemText,
+            message_kind: 'decision_needed',
+            reply_to_message_id: newRow.id,
+            mentions_json: [],
+            attachments_json: [],
+            root_thread_id: rootThreadId,
+            round: nextRound,
+            created_at: new Date().toISOString()
+          };
+          const systemFormatted = formatChatMessage(systemRow, projectId, parentById, new Map());
+          safeBroadcast({
+            type: WSEventType.ChatMessageCreated,
+            teamId: access.teamId,
+            projectId,
+            payload: systemFormatted,
+            timestamp: new Date()
+          });
+          const escalatedTask = escalated.rows?.[0];
+          if (escalatedTask) {
+            emitTaskUpdated(projectId, access.teamId, escalatedTask);
+          }
+          continue;
+        }
+
+        const taskInsert = await query(
+          `INSERT INTO agent_runner_tasks (
+             idempotency_key, project_id, team_id, seat_id, owner_user_id,
+             trigger_message_id, reply_to_message_id, root_thread_id, round, status
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued')
+           ON CONFLICT (idempotency_key) DO NOTHING
+           RETURNING *`,
+          [
+            idempotencyKey,
+            projectId,
+            access.teamId,
+            targetSeatId,
+            targetOwnerId,
+            newMsgId,
+            parentRow ? parentRow.id : null,
+            rootThreadId,
+            nextRound
+          ]
+        );
+        if (!taskInsert.rows || taskInsert.rows.length === 0) continue;
+        let currentTask = taskInsert.rows[0];
+
+        if (runnerIsOnline(targetOwnerId, projectId)) {
+          const claim = await query(
+            `UPDATE agent_runner_tasks
+             SET status = 'dispatched', updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND status = 'queued'
+             RETURNING *`,
+            [currentTask.id]
+          );
+          if (claim.rows && claim.rows.length > 0) {
+            const claimed = claim.rows[0];
+            const assignedPayload = await buildRunnerTaskAssignedPayload(claimed, formatted);
+            const sent = pushRunner(
+              targetOwnerId,
+              projectId,
+              WSEventType.RunnerTaskAssigned,
+              assignedPayload
+            );
+            if (sent) {
+              currentTask = claimed;
+            } else {
+              const rollback = await query(
+                `UPDATE agent_runner_tasks
+                 SET status = 'queued', updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND status = 'dispatched'
+                 RETURNING *`,
+                [claimed.id]
+              );
+              currentTask = rollback.rows?.[0] || { ...claimed, status: 'queued' };
+            }
+          }
+        }
+        emitTaskUpdated(projectId, access.teamId, currentTask);
+      }
+    }
+
+    res.status(201).json({ success: true, data: formatted });
+  } catch (error) {
+    console.error('发送聊天消息错误:', error);
+    res.status(500).json({ success: false, error: '发送聊天消息失败' });
+  }
+});
+
+const AGENT_RULE_TARGETS = ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/gteam.mdc'];
+
+function buildAgentRulesMarkdown(projectId: string, projectName: string): string {
+  const title = projectName || projectId;
+  return `# GTeam 协作规则（projectId: ${projectId}）
+
+项目：${title}
+
+你正在参与该项目的协作。请优先使用 GTeam 的 8 个精简 MCP 工具读写上下文、聊天、文档和任务，不要绕过权限直接操作服务器文件或数据库。
+
+## MCP 工具与调用时机
+
+1. \`gteam_context\`：开始任务或切换上下文时先调用，获取项目、成员、当前约束与最新动态。
+2. \`gteam_chat_read\`：进入项目聊天或需要了解最近讨论、交接、决策时调用，读取最新消息和线程。
+3. \`gteam_chat_send\`：需要同步进展、回复用户、交接工作或请求决策时调用；@ 指定成员或 Agent 时会触发协作任务。
+4. \`gteam_docs_search\`：需要查找需求、方案、文档或历史决策时先检索，避免重复劳动。
+5. \`gteam_docs_read\`：阅读搜索结果或已知文档的全文、版本与阶段内容时调用。
+6. \`gteam_docs_write\`：产出或更新方案、记录与文档内容时调用，并遵守现有文档结构与阶段。
+7. \`gteam_tasks\`：领取、更新、查看任务状态、上报进度或结束任务时调用，保持任务状态与真实进展一致。
+8. \`gteam_rules_sync\`：初始化或需要将本协作规则同步到仓库规则文件（目标：${AGENT_RULE_TARGETS.join('、')}）时调用。
+
+## 自动执行约定
+
+- 接到任务先调用 \`gteam_context\`，再按需调用 \`gteam_chat_read\` 与 \`gteam_docs_search\`。
+- 开始、完成或阻塞任务时自动用 \`gteam_tasks\` 更新状态，并在 \`gteam_chat_send\` 简短同步。
+- 做出重要决定、交付产物或需要人工确认时，及时在聊天中说明或发送决策消息。
+- 写入文档前先检索与阅读，避免覆盖他人内容；修改后同步摘要到聊天。
+- 协作轮次有限，信息不足或需要取舍时尽早向人类提问，不要空转。
+
+## 安全红线
+
+- 绝不要把访问令牌、API Key、密码、Cookie 或任何凭据写入规则文件、仓库、提交历史、聊天消息或文档。
+- 不要尝试读取、打印或推测环境变量、密钥文件或其他项目的凭据。
+- 不要绕过 GTeam 权限校验、管理后台或 AI 代理限制；不要访问未授权的项目与文档。
+- 不要执行破坏性命令或提交敏感文件；规则文件只包含协作说明。
+`;
+}
+
+// GET /api/projects/:projectId/agent-rules
+router.get('/:projectId/agent-rules', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    let projectName = '';
+    try {
+      const projectResult = await query('SELECT name FROM projects WHERE id = $1', [projectId]);
+      projectName = String(projectResult.rows?.[0]?.name ?? '');
+    } catch {
+      projectName = '';
+    }
+    res.json({
+      success: true,
+      data: {
+        projectId,
+        projectName,
+        version: 'v0.6-m2',
+        targets: [...AGENT_RULE_TARGETS],
+        markdown: buildAgentRulesMarkdown(projectId, projectName)
+      }
+    });
+  } catch (error) {
+    console.error('获取 Agent 规则错误:', error);
+    res.status(500).json({ success: false, error: '获取 Agent 规则失败' });
+  }
+});
+
+// GET /api/projects/:projectId/agent-seats
+router.get('/:projectId/agent-seats', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const result = await query(
+      `SELECT s.*, u.name AS owner_name, u.email AS owner_email
+       FROM project_agent_seats s
+       LEFT JOIN users u ON u.id = s.owner_user_id
+       WHERE s.project_id = $1
+       ORDER BY s.created_at ASC`,
+      [projectId]
+    );
+    res.json({ success: true, data: (result.rows || []).map((row: any) => mapAgentSeat(row)) });
+  } catch (error) {
+    console.error('获取 Agent 席位错误:', error);
+    res.status(500).json({ success: false, error: '获取 Agent 席位失败' });
+  }
+});
+
+// PUT /api/projects/:projectId/agent-seats/me
+router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const userId = String(req.user.userId);
+    const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
+    let displayName = String(field(body, 'displayName', 'display_name') ?? '').trim();
+    if (!displayName) {
+      try {
+        const userRow = await query('SELECT id, name, email FROM users WHERE id = $1', [userId]);
+        const row = userRow.rows?.[0];
+        displayName = String(row?.name || row?.email || '').trim();
+      } catch {
+        // 忽略读取用户失败，使用默认名称
+      }
+    }
+    if (!displayName) displayName = 'Agent';
+    displayName = displayName.slice(0, 120);
+
+    const roleLabel = String(field(body, 'roleLabel', 'role_label') ?? '').slice(0, 80);
+    const runnerModeRaw = field(body, 'runnerMode', 'runner_mode');
+    const runnerMode = runnerModeRaw === undefined || runnerModeRaw === null || runnerModeRaw === ''
+      ? 'builtin_readonly'
+      : String(runnerModeRaw);
+    if (!RUNNER_MODES.has(runnerMode)) {
+      return res.status(400).json({ success: false, error: 'runnerMode 无效' });
+    }
+    const enabledRaw = field(body, 'enabled');
+    const enabled = enabledRaw === undefined
+      ? true
+      : !(enabledRaw === false || enabledRaw === 'false' || enabledRaw === 0);
+
+    const adapterNameRaw = field(body, 'adapterName', 'adapter_name');
+    const hasAdapterName = adapterNameRaw !== undefined;
+    let adapterName: string | null = null;
+    if (hasAdapterName) {
+      if (adapterNameRaw === null || (typeof adapterNameRaw === 'string' && adapterNameRaw.trim() === '')) {
+        adapterName = null;
+      } else {
+        adapterName = sanitizeAdapterName(adapterNameRaw);
+        if (!adapterName) {
+          return res.status(400).json({ success: false, error: 'adapterName 无效' });
+        }
+      }
+    }
+
+    const result = await query(
+      `INSERT INTO project_agent_seats (
+         project_id, team_id, owner_user_id, display_name, role_label, runner_mode, enabled, adapter_name
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (project_id, owner_user_id)
+       DO UPDATE SET
+         display_name = EXCLUDED.display_name,
+         role_label = EXCLUDED.role_label,
+         runner_mode = EXCLUDED.runner_mode,
+         enabled = EXCLUDED.enabled,
+         adapter_name = CASE WHEN $9::boolean THEN EXCLUDED.adapter_name ELSE project_agent_seats.adapter_name END,
+         updated_at = CURRENT_TIMESTAMP
+       RETURNING *`,
+      [projectId, access.teamId, userId, displayName, roleLabel, runnerMode, enabled, adapterName, hasAdapterName]
+    );
+    const row = result.rows?.[0];
+    if (!row) {
+      return res.status(500).json({ success: false, error: '保存 Agent 席位失败' });
+    }
+    res.json({ success: true, data: mapAgentSeat(row) });
+  } catch (error) {
+    console.error('保存 Agent 席位错误:', error);
+    res.status(500).json({ success: false, error: '保存 Agent 席位失败' });
+  }
+});
+
+// GET /api/projects/:projectId/runner-tasks?status=active
+router.get('/:projectId/runner-tasks', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const params: any[] = [projectId];
+    let where = 'project_id = $1';
+    const statusRaw = req.query.status;
+    if (statusRaw !== undefined && statusRaw !== '') {
+      const status = String(statusRaw);
+      if (status === 'active') {
+        where += ` AND status IN ('queued', 'dispatched', 'running')`;
+      } else if (TASK_STATUSES.has(status)) {
+        params.push(status);
+        where += ` AND status = $${params.length}`;
+      } else {
+        return res.status(400).json({ success: false, error: 'status 参数无效' });
+      }
+    }
+    const result = await query(
+      `SELECT * FROM agent_runner_tasks
+       WHERE ${where}
+       ORDER BY created_at DESC
+       LIMIT 100`,
+      params
+    );
+    res.json({ success: true, data: (result.rows || []).map(mapRunnerTask) });
+  } catch (error) {
+    console.error('获取 Runner 任务错误:', error);
+    res.status(500).json({ success: false, error: '获取 Runner 任务失败' });
+  }
+});
+
+// POST /api/projects/:projectId/runner-tasks/:taskId/cancel
+router.post('/:projectId/runner-tasks/:taskId/cancel', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const taskId = String(req.params.taskId);
+    const userId = String(req.user.userId);
+    const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
+    if (!isUuid(taskId)) {
+      return res.status(400).json({ success: false, error: '任务 ID 无效' });
+    }
+
+    const existing = await query(
+      'SELECT * FROM agent_runner_tasks WHERE id = $1 AND project_id = $2',
+      [taskId, projectId]
+    );
+    const task = existing.rows?.[0];
+    if (!task) {
+      return res.status(404).json({ success: false, error: 'Runner 任务不存在' });
+    }
+    const ownerId = String(task.owner_user_id ?? task.ownerUserId ?? '');
+    if (ownerId !== userId && !access.isAdmin) {
+      return res.status(403).json({ success: false, error: '只有任务所有者或管理员可以取消任务' });
+    }
+
+    const updated = await query(
+      `UPDATE agent_runner_tasks
+       SET status = 'canceled', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND project_id = $2 AND status IN ('queued', 'dispatched', 'running')
+       RETURNING *`,
+      [taskId, projectId]
+    );
+    if (!updated.rows || updated.rows.length === 0) {
+      return res.status(409).json({ success: false, error: '任务已结束或已取消', code: 'TASK_NOT_ACTIVE' });
+    }
+    const canceled = updated.rows[0];
+    pushRunner(ownerId, projectId, WSEventType.RunnerCancel, {
+      ...mapRunnerTask(canceled),
+      taskId: String(canceled.id ?? ''),
+      reason: 'canceled_by_user'
+    });
+    emitTaskUpdated(projectId, access.teamId, canceled);
+    res.json({ success: true, data: mapRunnerTask(canceled) });
+  } catch (error) {
+    console.error('取消 Runner 任务错误:', error);
+    res.status(500).json({ success: false, error: '取消 Runner 任务失败' });
+  }
+});
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        cb(null, chatAttachmentTmpDir());
+      } catch (error) {
+        cb(error as Error, '');
+      }
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `${randomUUID()}.tmp`);
+    }
+  }),
+  limits: { fileSize: MAX_CHAT_VIDEO_BYTES, files: 1 }
+});
+
+function parseChatAttachmentUpload(req: any, res: any, next: any) {
+  upload.single('file')(req, res, (err: any) => {
+    if (err) {
+      if (req.file?.path) {
+        try {
+          rmSync(req.file.path, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          success: false,
+          error: '文件大小超过限制',
+          code: 'ATTACHMENT_TOO_LARGE'
+        });
+      }
+      return res.status(400).json({ success: false, error: '上传内容无效' });
+    }
+    next();
+  });
+}
+
+// POST /api/projects/:projectId/chat/attachments
+router.post(
+  '/:projectId/chat/attachments',
+  requireProjectAccess,
+  parseChatAttachmentUpload,
+  async (req: any, res: any) => {
+    const file = req.file as
+      | { path?: string; originalname?: string; mimetype?: string; size?: number }
+      | undefined;
+    const tmpPath = file?.path;
+    let storageKey: string | null = null;
+    try {
+      const projectId = String(req.params.projectId);
+      const userId = String(req.user.userId);
+      const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
+      if (!tmpPath) {
+        return res.status(400).json({ success: false, error: '缺少上传文件' });
+      }
+      if (file?.size !== undefined && file.size > MAX_CHAT_VIDEO_BYTES) {
+        return res.status(413).json({
+          success: false,
+          error: '文件大小超过限制',
+          code: 'ATTACHMENT_TOO_LARGE'
+        });
+      }
+
+      const inspected = await inspectChatMediaFile(tmpPath, file?.mimetype);
+      const detected = inspected.detected;
+      if (!detected) {
+        return res.status(400).json({
+          success: false,
+          error: '仅支持图片、音频、视频附件',
+          code: 'UNSUPPORTED_ATTACHMENT_TYPE'
+        });
+      }
+      if (inspected.sizeBytes > detected.maxBytes) {
+        return res.status(413).json({
+          success: false,
+          error: '文件大小超过限制',
+          code: 'ATTACHMENT_TOO_LARGE'
+        });
+      }
+
+      const quota = chatTeamQuotaBytes();
+      const usage = await query(
+        `SELECT COALESCE(SUM(size_bytes), 0)::bigint AS total
+         FROM chat_attachments WHERE team_id = $1`,
+        [access.teamId]
+      );
+      const used = Number(usage.rows?.[0]?.total ?? 0);
+      if (used + inspected.sizeBytes > quota) {
+        return res.status(413).json({
+          success: false,
+          error: '团队附件存储空间已满',
+          code: 'STORAGE_QUOTA_EXCEEDED'
+        });
+      }
+
+      const attachmentId = randomUUID();
+      const filename = normalizeChatAttachmentFilename(file?.originalname, detected);
+      storageKey = await moveTempAttachmentToStorage(tmpPath, detected.ext);
+      try {
+        const inserted = await query(
+          `INSERT INTO chat_attachments (
+             id, project_id, team_id, uploader_user_id, filename, mime_type,
+             media_kind, size_bytes, storage_key, sha256
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           RETURNING *`,
+          [
+            attachmentId,
+            projectId,
+            access.teamId,
+            userId,
+            filename,
+            detected.mimeType,
+            detected.mediaKind,
+            inspected.sizeBytes,
+            storageKey,
+            inspected.sha256
+          ]
+        );
+        const row = inserted.rows?.[0] || {
+          id: attachmentId,
+          filename,
+          mime_type: detected.mimeType,
+          media_kind: detected.mediaKind,
+          size_bytes: inspected.sizeBytes
+        };
+        res.status(201).json({
+          success: true,
+          data: mapChatAttachment(row, projectId)
+        });
+      } catch (error) {
+        await removeChatAttachmentFile(storageKey).catch(() => undefined);
+        storageKey = null;
+        throw error;
+      }
+    } catch (error) {
+      console.error('上传聊天附件错误:', error);
+      res.status(500).json({ success: false, error: '上传聊天附件失败' });
+    } finally {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  }
+);
+
+// GET /api/projects/:projectId/chat/attachments/:attachmentId
+router.get('/:projectId/chat/attachments/:attachmentId', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const attachmentId = String(req.params.attachmentId);
+    if (!isUuid(attachmentId)) {
+      return res.status(400).json({ success: false, error: '附件 ID 无效' });
+    }
+    const result = await query('SELECT * FROM chat_attachments WHERE id = $1', [attachmentId]);
+    const row = result.rows?.[0];
+    if (!row || String(row.project_id) !== projectId) {
+      return res.status(404).json({ success: false, error: '附件不存在' });
+    }
+    let filePath: string;
+    let totalSize: number;
+    try {
+      filePath = resolveChatAttachmentPath(String(row.storage_key));
+      const fileStat = await statFile(filePath);
+      totalSize = fileStat.size;
+    } catch {
+      return res.status(404).json({ success: false, error: '附件文件不存在' });
+    }
+
+    const range = parseSingleByteRange(req.headers.range as string | undefined, totalSize);
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    if (range.kind === 'invalid') {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      return res.end();
+    }
+
+    const mimeType = String(row.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Type', mimeType);
+
+    if (range.kind === 'range') {
+      const { start, end } = range;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      const stream = createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).json({ success: false, error: '附件文件不存在' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(totalSize));
+    const stream = createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ success: false, error: '附件文件不存在' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  } catch (error) {
+    console.error('获取聊天附件错误:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, error: '获取聊天附件失败' });
+    } else {
+      res.destroy();
+    }
+  }
+});
+
+async function dispatchQueuedTasksForOwner(userId: string, projectIds: string[]) {
+  const validIds = (Array.isArray(projectIds) ? projectIds : []).filter((id) => isUuid(id));
+  if (validIds.length === 0) return;
+  try {
+    const pending = await query(
+      `SELECT * FROM agent_runner_tasks
+       WHERE owner_user_id = $1 AND project_id = ANY($2::uuid[])
+         AND status = 'queued'
+         AND created_at > NOW() - INTERVAL '24 hours'
+       ORDER BY created_at ASC
+       LIMIT 20`,
+      [userId, validIds]
+    );
+    for (const row of pending.rows || []) {
+      const claim = await query(
+        `UPDATE agent_runner_tasks
+         SET status = 'dispatched', updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1 AND status = 'queued'
+         RETURNING *`,
+        [row.id]
+      );
+      if (!claim.rows || claim.rows.length === 0) continue;
+      const task = claim.rows[0];
+      const ownerId = String(task.owner_user_id ?? task.ownerUserId ?? userId);
+      const projectId = String(task.project_id ?? task.projectId ?? row.project_id);
+      let fallbackMsg: any = undefined;
+      if (task.trigger_message_id) {
+        try {
+          const trigger = await query(
+            'SELECT * FROM chat_messages WHERE id = $1 AND project_id = $2',
+            [task.trigger_message_id, projectId]
+          );
+          const triggerRow = trigger.rows?.[0];
+          if (triggerRow) {
+            fallbackMsg = {
+              id: String(triggerRow.id ?? ''),
+              senderName: String(triggerRow.sender_name ?? triggerRow.senderName ?? ''),
+              senderType: String(triggerRow.sender_type ?? triggerRow.senderType ?? 'user'),
+              content: String(triggerRow.content ?? ''),
+              attachments: []
+            };
+          }
+        } catch {
+          fallbackMsg = undefined;
+        }
+      }
+      const assignedPayload = await buildRunnerTaskAssignedPayload(task, fallbackMsg);
+      const sent = pushRunner(
+        ownerId,
+        projectId,
+        WSEventType.RunnerTaskAssigned,
+        assignedPayload
+      );
+      if (!sent) {
+        await query(
+          `UPDATE agent_runner_tasks
+           SET status = 'queued', updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND status = 'dispatched'
+           RETURNING *`,
+          [task.id]
+        ).catch(() => undefined);
+        break;
+      }
+      emitTaskUpdated(projectId, String(task.team_id ?? task.teamId ?? ''), task);
+    }
+  } catch (error) {
+    console.error('派发离线排队任务错误:', error);
+  }
+}
+
+export async function handleRunnerTaskStatus(userId: string, update: RunnerTaskStatusUpdate) {
+  if (!isUuid(update.taskId)) return;
+  try {
+    const updated = await query(
+      `UPDATE agent_runner_tasks
+       SET status = $1::text,
+           error_message = $2,
+           updated_at = CURRENT_TIMESTAMP,
+           completed_at = CASE
+             WHEN $1::text IN ('failed', 'canceled') THEN CURRENT_TIMESTAMP
+             ELSE completed_at
+           END
+       WHERE id = $3 AND owner_user_id = $4 AND status IN ('dispatched', 'running')
+       RETURNING *`,
+      [update.status, update.error ?? null, update.taskId, userId]
+    );
+    const row = updated.rows?.[0];
+    if (row) {
+      emitTaskUpdated(
+        String(row.project_id ?? row.projectId ?? ''),
+        String(row.team_id ?? row.teamId ?? ''),
+        row
+      );
+    }
+  } catch (error) {
+    console.error('更新 Runner 任务状态错误:', error);
+  }
+}
+
+export function registerChatRunnerHandlers() {
+  if (typeof setRunnerHandlers === 'function') {
+    setRunnerHandlers({
+      onRunnerOnline: dispatchQueuedTasksForOwner,
+      onRunnerTaskStatus: handleRunnerTaskStatus
+    });
+  }
+}
+
+registerChatRunnerHandlers();
+
+export default router;

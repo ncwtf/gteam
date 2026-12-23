@@ -17,6 +17,8 @@ import workRolesRoutes from './workRoles';
 import progressRoutes from './progress';
 import teamMembersRoutes from './teamMembers';
 import adminRoutes from './admin';
+import aiProxyRoutes from './aiProxy';
+import chatRoutes from './chat';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
@@ -24,6 +26,7 @@ export function setupRoutes(app: Express) {
   app.use('/api/projects', projectContentRoutes);
   app.use('/api/projects', folderRoutes);
   app.use('/api/projects', inboxProjectRouter);
+  app.use('/api/projects', chatRoutes);
   app.use('/api/subscriptions', subscriptionRouter);
   app.use('/api/notifications', notificationRouter);
   app.use('/api/documents', documentRoutes);
@@ -40,5 +43,6 @@ export function setupRoutes(app: Express) {
   app.use('/api/task-lists', taskListRoutes);
   app.use('/api/shares', shareRoutes);
   app.use('/api/progress', progressRoutes);
+  app.use('/api/ai', aiProxyRoutes);
   app.use('/api/admin', adminRoutes);
 }

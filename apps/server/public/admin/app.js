@@ -49,6 +49,16 @@
     smtpTestForm: document.getElementById('smtp-test-form'),
     smtpTestTo: document.getElementById('smtp-test-to'),
     smtpTestBtn: document.getElementById('smtp-test-btn'),
+    aiSourceBadge: document.getElementById('ai-source-badge'),
+    aiBaseUrl: document.getElementById('ai-base-url'),
+    aiModel: document.getElementById('ai-model'),
+    aiMaxTokens: document.getElementById('ai-max-tokens'),
+    aiApiKey: document.getElementById('ai-api-key'),
+    aiClearKeyWrap: document.getElementById('ai-clear-key-wrap'),
+    aiClearKey: document.getElementById('ai-clear-key'),
+    aiTestForm: document.getElementById('ai-test-form'),
+    aiTestBtn: document.getElementById('ai-test-btn'),
+    aiTestResult: document.getElementById('ai-test-result'),
     usersTotalBadge: document.getElementById('users-total-badge'),
     userSearchForm: document.getElementById('user-search-form'),
     userSearchInput: document.getElementById('user-search-input'),
@@ -238,6 +248,7 @@
   function renderSettings(data) {
     const smtp = data.smtp || {};
     const general = data.general || {};
+    const ai = data.ai || {};
     els.smtpHost.value = smtp.host || '';
     els.smtpPort.value = smtp.port ? String(smtp.port) : '';
     els.smtpUser.value = smtp.user || '';
@@ -258,6 +269,20 @@
     els.generalPublicUrl.value = general.publicBaseUrl || '';
     els.generalResetTtl.value = String(general.resetCodeTtlMinutes ?? 10);
     els.generalAllowReg.checked = Boolean(general.allowPublicRegistration);
+
+    els.aiBaseUrl.value = ai.baseUrl || '';
+    els.aiModel.value = ai.model || '';
+    els.aiMaxTokens.value = ai.maxTokens ? String(ai.maxTokens) : '4096';
+    els.aiApiKey.value = '';
+    els.aiApiKey.placeholder = ai.hasApiKey ? '已配置（留空保留原密钥）' : '未配置，输入 OpenAI 兼容 API Key';
+    els.aiClearKey.checked = false;
+    if (ai.hasApiKey) {
+      els.aiClearKeyWrap.classList.remove('hidden');
+    } else {
+      els.aiClearKeyWrap.classList.add('hidden');
+    }
+    els.aiSourceBadge.textContent = smtpSourceLabel(ai.source);
+    els.aiSourceBadge.className = 'badge ' + (!ai.source || ai.source === 'none' ? 'badge-warn' : 'badge-ok');
   }
 
   function renderUsers(data) {
@@ -491,9 +516,20 @@
         allowPublicRegistration: els.generalAllowReg.checked,
         resetCodeTtlMinutes: Number(els.generalResetTtl.value)
       };
+      const maxTokensRaw = els.aiMaxTokens.value.trim();
+      const aiPayload = {
+        baseUrl: els.aiBaseUrl.value.trim(),
+        model: els.aiModel.value.trim(),
+        maxTokens: maxTokensRaw ? Number(maxTokensRaw) : undefined
+      };
+      if (els.aiClearKey.checked) {
+        aiPayload.clearApiKey = true;
+      } else if (els.aiApiKey.value) {
+        aiPayload.apiKey = els.aiApiKey.value;
+      }
       const updated = await apiRequest('/api/admin/settings', {
         method: 'PUT',
-        body: { smtp: smtpPayload, general: generalPayload }
+        body: { smtp: smtpPayload, general: generalPayload, ai: aiPayload }
       });
       renderSettings(updated);
       showGlobalAlert('系统参数已保存并立即生效。', 'success');
@@ -525,6 +561,33 @@
     } finally {
       els.smtpTestBtn.disabled = false;
       els.smtpTestBtn.textContent = '发送测试邮件';
+    }
+  });
+
+
+  els.aiTestForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showGlobalAlert('', 'success');
+    els.aiTestResult.textContent = '';
+    els.aiTestBtn.disabled = true;
+    els.aiTestBtn.textContent = '探测中...';
+    try {
+      const data = await apiRequest('/api/admin/settings/ai/test', {
+        method: 'POST',
+        body: {}
+      });
+      const detail = (data && data.message) ||
+        (data && data.model ? ('连通成功（模型：' + data.model + (data.latencyMs ? '，耗时 ' + data.latencyMs + 'ms' : '') + '）') : 'AI 模型代理连通测试通过。');
+      els.aiTestResult.textContent = detail;
+      showGlobalAlert(detail, 'success');
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) return;
+      const msg = err.message || 'AI 模型连通测试失败';
+      els.aiTestResult.textContent = msg;
+      showGlobalAlert(msg, 'error');
+    } finally {
+      els.aiTestBtn.disabled = false;
+      els.aiTestBtn.textContent = '测试连通';
     }
   });
 

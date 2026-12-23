@@ -79,6 +79,14 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261222_002_password_reset_and_admin',
     description: 'Add users.token_valid_after, team_members.is_owner, password_reset_codes and system_settings'
+  },
+  {
+    version: '20261223_003_agent_seats_chat_runner',
+    description: 'Add project_agent_seats, chat_messages, chat_attachments and agent_runner_tasks'
+  },
+  {
+    version: '20261223_004_m2_seat_adapter_name',
+    description: 'Add project_agent_seats.adapter_name'
   }
 ];
 
@@ -685,6 +693,108 @@ export const initDatabase = async () => {
         updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
         updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+    `);
+
+    // 项目 Agent 席位、聊天消息、附件与 Runner 任务（幂等迁移，兼容已有老库）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS project_agent_seats (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        display_name VARCHAR(120) NOT NULL,
+        role_label VARCHAR(80) NOT NULL DEFAULT '',
+        runner_mode VARCHAR(32) NOT NULL DEFAULT 'builtin_readonly',
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        last_seen_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(project_id, owner_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_agent_seats_project_id
+        ON project_agent_seats(project_id);
+      CREATE INDEX IF NOT EXISTS idx_project_agent_seats_team_id
+        ON project_agent_seats(team_id);
+      CREATE INDEX IF NOT EXISTS idx_project_agent_seats_owner_user_id
+        ON project_agent_seats(owner_user_id);
+    `);
+
+    await client.query(`
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS adapter_name VARCHAR(64);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        sender_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        sender_type VARCHAR(16) NOT NULL DEFAULT 'user',
+        sender_agent_seat_id UUID REFERENCES project_agent_seats(id) ON DELETE SET NULL,
+        sender_name VARCHAR(120) NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        message_kind VARCHAR(32) NOT NULL DEFAULT 'chat',
+        reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+        mentions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        root_thread_id UUID,
+        round INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_project_created
+        ON chat_messages(project_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_team_id
+        ON chat_messages(team_id);
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_sender_user_id
+        ON chat_messages(sender_user_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS chat_attachments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        uploader_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        filename VARCHAR(255) NOT NULL,
+        mime_type VARCHAR(120) NOT NULL,
+        media_kind VARCHAR(16) NOT NULL DEFAULT 'image',
+        size_bytes BIGINT NOT NULL,
+        storage_key VARCHAR(128) NOT NULL UNIQUE,
+        sha256 VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_attachments_project_created
+        ON chat_attachments(project_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_chat_attachments_team_id
+        ON chat_attachments(team_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS agent_runner_tasks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        idempotency_key VARCHAR(180) NOT NULL UNIQUE,
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        seat_id UUID NOT NULL REFERENCES project_agent_seats(id) ON DELETE CASCADE,
+        owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        trigger_message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+        root_thread_id UUID,
+        round INTEGER NOT NULL DEFAULT 1,
+        status VARCHAR(24) NOT NULL DEFAULT 'queued',
+        error_message TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        completed_at TIMESTAMP WITH TIME ZONE
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_runner_tasks_project_created
+        ON agent_runner_tasks(project_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_agent_runner_tasks_owner_status
+        ON agent_runner_tasks(owner_user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_agent_runner_tasks_team_id
+        ON agent_runner_tasks(team_id);
+      CREATE INDEX IF NOT EXISTS idx_agent_runner_tasks_seat_id
+        ON agent_runner_tasks(seat_id);
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
