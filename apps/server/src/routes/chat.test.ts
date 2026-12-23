@@ -1,6 +1,6 @@
 import http from 'http';
 import { randomUUID } from 'crypto';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import jwt from 'jsonwebtoken';
@@ -33,6 +33,16 @@ const SEAT_B = '55555555-5555-4555-8555-555555555555';
 
 const ownerToken = jwt.sign({ userId: OWNER, email: 'owner@example.com' }, SECRET);
 const otherToken = jwt.sign({ userId: OTHER, email: 'other@example.com' }, SECRET);
+const agentToken = jwt.sign(
+  {
+    userId: OWNER,
+    email: 'owner@example.com',
+    kind: 'agent',
+    tokenType: 'agent_mcp',
+    scopes: ['docs']
+  },
+  SECRET
+);
 
 const PNG_BYTES = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -181,21 +191,26 @@ function installFakeDb() {
       return rows(user ? [{ id: user.id, name: user.name, email: user.email }] : []);
     }
 
-    // Runner hello: 更新席位 last_seen_at
+    // Runner hello: 更新席位 last_seen_at（可选 adapter_name）
     if (text.startsWith('UPDATE project_agent_seats SET last_seen_at')) {
       const userId = params[0];
       const projectIds: string[] = params[1] || [];
+      const adapterName = typeof params[2] === 'string' ? params[2] : undefined;
       const matched = Array.from(state.seats.values()).filter(
         (seat) =>
           seat.owner_user_id === userId &&
           projectIds.includes(seat.project_id) &&
           seat.enabled === true
       );
-      for (const seat of matched) seat.last_seen_at = new Date();
+      for (const seat of matched) {
+        seat.last_seen_at = new Date();
+        if (adapterName !== undefined) seat.adapter_name = adapterName;
+      }
       return rows(matched.map((seat) => ({
         id: seat.id,
         project_id: seat.project_id,
-        team_id: seat.team_id
+        team_id: seat.team_id,
+        adapter_name: seat.adapter_name ?? null
       })));
     }
 
@@ -446,7 +461,17 @@ function installFakeDb() {
 
     // PUT agent-seats/me upsert
     if (text.startsWith('INSERT INTO project_agent_seats')) {
-      const [projectId, teamId, ownerUserId, displayName, roleLabel, runnerMode, enabled] = params;
+      const [
+        projectId,
+        teamId,
+        ownerUserId,
+        displayName,
+        roleLabel,
+        runnerMode,
+        enabled,
+        adapterName,
+        hasAdapterName
+      ] = params;
       let row = Array.from(state.seats.values()).find(
         (seat) => seat.project_id === projectId && seat.owner_user_id === ownerUserId
       );
@@ -455,6 +480,7 @@ function installFakeDb() {
         row.role_label = roleLabel;
         row.runner_mode = runnerMode;
         row.enabled = Boolean(enabled);
+        if (hasAdapterName) row.adapter_name = adapterName ?? null;
         row.updated_at = nextDate();
       } else {
         row = {
@@ -465,6 +491,7 @@ function installFakeDb() {
           display_name: displayName,
           role_label: roleLabel,
           runner_mode: runnerMode,
+          adapter_name: hasAdapterName ? adapterName ?? null : null,
           enabled: Boolean(enabled),
           last_seen_at: null,
           created_at: nextDate(),
@@ -664,9 +691,15 @@ const openSockets: WebSocket[] = [];
 async function request(
   method: string,
   pathname: string,
-  opts: { token?: string; body?: unknown; rawBody?: Buffer; contentType?: string } = {}
+  opts: {
+    token?: string;
+    body?: unknown;
+    rawBody?: Buffer;
+    contentType?: string;
+    headers?: Record<string, string>;
+  } = {}
 ) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(opts.headers || {}) };
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
   let fetchBody: any;
   if (opts.rawBody) {
@@ -1558,5 +1591,276 @@ describe('安全附件（魔数、配额、IDOR、响应头）', () => {
     expect(res.headers.get('cache-control')).toBe('private, max-age=3600');
     expect(res.headers.get('content-type')).toBe('image/png');
     expect(res.buffer.equals(PNG_BYTES)).toBe(true);
+  });
+});
+
+describe('M2-1 音视频附件、单区间 Range 与临时文件清理', () => {
+  const WAV_BYTES = Buffer.concat([
+    Buffer.from('RIFF'),
+    Buffer.from([0x24, 0x00, 0x00, 0x00]),
+    Buffer.from('WAVE'),
+    Buffer.from('fmt ')
+  ]);
+  const MP3_ID3_BYTES = Buffer.concat([
+    Buffer.from('ID3'),
+    Buffer.from([0x03, 0x00, 0x00, 0x00, 0x00, 0x00])
+  ]);
+  const MP3_FRAME_BYTES = Buffer.from([0xff, 0xfb, 0x90, 0x64, 0x00, 0x00]);
+  const OGG_BYTES = Buffer.concat([Buffer.from('OggS'), Buffer.from([0x00, 0x02, 0x00, 0x00])]);
+  const M4A_BYTES = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18]),
+    Buffer.from('ftyp'),
+    Buffer.from('M4A '),
+    Buffer.from('isomM4A ')
+  ]);
+  const MP4_BYTES = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x18]),
+    Buffer.from('ftyp'),
+    Buffer.from('isom'),
+    Buffer.from([0x00, 0x00, 0x00, 0x00])
+  ]);
+  const WEBM_BYTES = Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3]),
+    Buffer.from('webm-data')
+  ]);
+
+  function tmpEntries(): string[] {
+    const dir = path.join(attachmentDir, '.tmp');
+    return existsSync(dir) ? readdirSync(dir) : [];
+  }
+
+  it('音频魔数识别：WAV/MP3/OGG/M4A 返回 mediaKind=audio 且 thumbUrl=null', async () => {
+    const cases: Array<{
+      name: string;
+      type: string;
+      bytes: Buffer;
+      mimeType: string;
+      ext: string;
+    }> = [
+      { name: 'voice.wav', type: 'audio/wav', bytes: WAV_BYTES, mimeType: 'audio/wav', ext: '.wav' },
+      { name: 'voice.mp3', type: 'audio/mpeg', bytes: MP3_ID3_BYTES, mimeType: 'audio/mpeg', ext: '.mp3' },
+      { name: 'frame.mp3', type: 'audio/mpeg', bytes: MP3_FRAME_BYTES, mimeType: 'audio/mpeg', ext: '.mp3' },
+      { name: 'voice.ogg', type: 'audio/ogg', bytes: OGG_BYTES, mimeType: 'audio/ogg', ext: '.ogg' },
+      { name: 'voice.m4a', type: 'audio/mp4', bytes: M4A_BYTES, mimeType: 'audio/mp4', ext: '.m4a' }
+    ];
+    for (const item of cases) {
+      const res = await uploadAttachment(P1, ownerToken, item);
+      expect(res.status).toBe(201);
+      expect(res.body.data).toMatchObject({
+        filename: item.name,
+        mimeType: item.mimeType,
+        mediaKind: 'audio',
+        sizeBytes: item.bytes.length,
+        thumbUrl: null
+      });
+      expect(state.attachments.get(res.body.data.id).storage_key).toMatch(
+        new RegExp(`^[0-9a-f-]{36}\\${item.ext}$`)
+      );
+    }
+  });
+
+  it('WebM 音频按 mediaKind=audio，视频 MP4/WebM 返回 mediaKind=video 且 thumbUrl=null', async () => {
+    const audioWebm = await uploadAttachment(P1, ownerToken, {
+      name: 'voice.webm',
+      type: 'audio/webm',
+      bytes: WEBM_BYTES
+    });
+    expect(audioWebm.status).toBe(201);
+    expect(audioWebm.body.data).toMatchObject({
+      mimeType: 'audio/webm',
+      mediaKind: 'audio',
+      thumbUrl: null
+    });
+
+    const mp4 = await uploadAttachment(P1, ownerToken, {
+      name: 'clip.mp4',
+      type: 'application/octet-stream',
+      bytes: MP4_BYTES
+    });
+    expect(mp4.status).toBe(201);
+    expect(mp4.body.data).toMatchObject({
+      mimeType: 'video/mp4',
+      mediaKind: 'video',
+      thumbUrl: null
+    });
+    expect(state.attachments.get(mp4.body.data.id).storage_key).toMatch(/^[0-9a-f-]{36}\.mp4$/);
+
+    const webm = await uploadAttachment(P1, ownerToken, {
+      name: 'clip.webm',
+      type: 'video/webm',
+      bytes: WEBM_BYTES
+    });
+    expect(webm.status).toBe(201);
+    expect(webm.body.data).toMatchObject({
+      mimeType: 'video/webm',
+      mediaKind: 'video',
+      thumbUrl: null
+    });
+  });
+
+  it('伪装成 .mp4/.mp3 的 HTML/SVG/未知字节返回 400 且清理临时文件', async () => {
+    const rejected = [
+      {
+        name: 'fake.mp4',
+        type: 'video/mp4',
+        bytes: Buffer.from('<html><body><script>alert(1)</script></body></html>')
+      },
+      {
+        name: 'fake.mp3',
+        type: 'audio/mpeg',
+        bytes: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+      },
+      {
+        name: 'unknown.mp4',
+        type: 'video/mp4',
+        bytes: Buffer.from('not a media file at all')
+      }
+    ];
+    for (const file of rejected) {
+      const res = await uploadAttachment(P1, ownerToken, file);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+      expect(tmpEntries()).toEqual([]);
+    }
+    expect(tmpEntries()).toEqual([]);
+  });
+
+  it('单区间 Range 返回 206 精确切片与安全头；多区间/越界返回 416', async () => {
+    const uploaded = await uploadAttachment(P1, ownerToken, {
+      name: 'range.png',
+      type: 'image/png',
+      bytes: PNG_BYTES
+    });
+    expect(uploaded.status).toBe(201);
+    expect(tmpEntries()).toEqual([]);
+    const url = `/api/projects/${P1}/chat/attachments/${uploaded.body.data.id}`;
+
+    const partial = await request('GET', url, {
+      token: ownerToken,
+      headers: { range: 'bytes=0-3' }
+    });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get('accept-ranges')).toBe('bytes');
+    expect(partial.headers.get('content-range')).toBe(`bytes 0-3/${PNG_BYTES.length}`);
+    expect(partial.headers.get('content-length')).toBe('4');
+    expect(partial.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(partial.headers.get('content-security-policy')).toBe('sandbox');
+    expect(partial.headers.get('content-type')).toBe('image/png');
+    expect(partial.buffer.equals(PNG_BYTES.subarray(0, 4))).toBe(true);
+
+    const openEnded = await request('GET', url, {
+      token: ownerToken,
+      headers: { range: 'bytes=8-' }
+    });
+    expect(openEnded.status).toBe(206);
+    expect(openEnded.headers.get('content-range')).toBe(
+      `bytes 8-${PNG_BYTES.length - 1}/${PNG_BYTES.length}`
+    );
+    expect(openEnded.buffer.equals(PNG_BYTES.subarray(8))).toBe(true);
+
+    const suffix = await request('GET', url, {
+      token: ownerToken,
+      headers: { range: 'bytes=-4' }
+    });
+    expect(suffix.status).toBe(206);
+    expect(suffix.buffer.equals(PNG_BYTES.subarray(PNG_BYTES.length - 4))).toBe(true);
+
+    for (const range of ['bytes=0-1,4-5', 'bytes=999-1000', 'bytes=5-2', 'bytes=abc']) {
+      const invalid = await request('GET', url, {
+        token: ownerToken,
+        headers: { range }
+      });
+      expect(invalid.status).toBe(416);
+      expect(invalid.headers.get('content-range')).toBe(`bytes */${PNG_BYTES.length}`);
+    }
+  });
+});
+
+describe('M2-2 agent-rules 与 adapterName', () => {
+  it('GET agent-rules 返回 targets 与安全 markdown；非成员 403', async () => {
+    state.projects.get(P1)!.name = 'Demo Project';
+    const res = await request('GET', `/api/projects/${P1}/agent-rules`, {
+      token: ownerToken
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      success: true,
+      data: {
+        projectId: P1,
+        projectName: 'Demo Project',
+        version: 'v0.6-m2'
+      }
+    });
+    expect(res.body.data.targets).toEqual([
+      'AGENTS.md',
+      'CLAUDE.md',
+      '.cursor/rules/gteam.mdc'
+    ]);
+    const markdown = String(res.body.data.markdown);
+    for (const tool of [
+      'gteam_context',
+      'gteam_chat_read',
+      'gteam_chat_send',
+      'gteam_docs_search',
+      'gteam_docs_read',
+      'gteam_docs_write',
+      'gteam_tasks',
+      'gteam_rules_sync'
+    ]) {
+      expect(markdown).toContain(tool);
+    }
+    expect(markdown).toMatch(/安全红线/);
+    expect(markdown).not.toContain(ownerToken);
+    expect(markdown).not.toContain(otherToken);
+    expect(markdown).not.toContain(SECRET);
+    expect(markdown).not.toMatch(/sk-[A-Za-z0-9]{8,}/);
+
+    state.teamMembers.delete(`${TEAM}:${OTHER}`);
+    const forbidden = await request('GET', `/api/projects/${P1}/agent-rules`, {
+      token: otherToken
+    });
+    expect(forbidden.status).toBe(403);
+  });
+
+  it('PUT agent-seats/me 持久化 adapterName，非法值 400，null 可清空', async () => {
+    const put = await request('PUT', `/api/projects/${P1}/agent-seats/me`, {
+      token: ownerToken,
+      body: { displayName: 'Bot', adapterName: 'claude-code' }
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.data.adapterName).toBe('claude-code');
+    const seat = Array.from(state.seats.values()).find(
+      (row) => row.project_id === P1 && row.owner_user_id === OWNER
+    );
+    expect(seat?.adapter_name).toBe('claude-code');
+
+    const list = await request('GET', `/api/projects/${P1}/agent-seats`, {
+      token: ownerToken
+    });
+    expect(list.body.data[0].adapterName).toBe('claude-code');
+
+    const invalid = await request('PUT', `/api/projects/${P1}/agent-seats/me`, {
+      token: ownerToken,
+      body: { displayName: 'Bot', adapterName: 'claude; rm -rf /' }
+    });
+    expect(invalid.status).toBe(400);
+    expect(seat?.adapter_name).toBe('claude-code');
+
+    const cleared = await request('PUT', `/api/projects/${P1}/agent-seats/me`, {
+      token: ownerToken,
+      body: { displayName: 'Bot', adapterName: null }
+    });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data.adapterName).toBeNull();
+  });
+
+  it('AI Agent 令牌访问管理后台与 AI 代理仍返回 403', async () => {
+    const admin = await request('GET', '/api/admin/settings', { token: agentToken });
+    expect(admin.status).toBe(403);
+    const ai = await request('POST', '/api/ai/chat/completions', {
+      token: agentToken,
+      body: { model: 'x', messages: [] }
+    });
+    expect(ai.status).toBe(403);
   });
 });

@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { WSEvent, WSEventType } from '@gteam/shared';
 import { getJwtSecret } from './config';
 import { isAgentScopedToken } from './routes/auth';
-import { isUuid } from './http';
+import { isUuid, sanitizeAdapterName } from './http';
 
 const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -54,6 +54,7 @@ interface RunnerRegistration {
   projectId: string;
   teamId: string | null;
   seatId: string | null;
+  adapterName: string | null;
   runnerMode: string;
   seq: number;
 }
@@ -96,14 +97,17 @@ function broadcastSeatPresence(
   teamId: string | null,
   projectId: string,
   seatId: string | null,
-  online: boolean
+  online: boolean,
+  adapterName?: string | null
 ) {
   if (!teamId) return;
+  const payload: any = { projectId, seatId, online };
+  if (adapterName) payload.adapterName = adapterName;
   broadcastEvent({
     type: WSEventType.AgentSeatPresence,
     teamId,
     projectId,
-    payload: { projectId, seatId, online },
+    payload,
     timestamp: new Date()
   });
 }
@@ -116,7 +120,13 @@ function removeRunnerRegistrationSilently(socketId: number) {
 }
 
 function cleanupRunnerForSocket(entry: LiveSocket) {
-  const offline: Array<{ userId: string; projectId: string; teamId: string | null; seatId: string | null }> = [];
+  const offline: Array<{
+    userId: string;
+    projectId: string;
+    teamId: string | null;
+    seatId: string | null;
+    adapterName: string | null;
+  }> = [];
   for (const [key, map] of runnerRegistrations) {
     const registration = map.get(entry.id);
     if (!registration) continue;
@@ -127,12 +137,13 @@ function cleanupRunnerForSocket(entry: LiveSocket) {
         userId: registration.userId,
         projectId: registration.projectId,
         teamId: registration.teamId,
-        seatId: registration.seatId
+        seatId: registration.seatId,
+        adapterName: registration.adapterName
       });
     }
   }
   for (const item of offline) {
-    broadcastSeatPresence(item.teamId, item.projectId, item.seatId, false);
+    broadcastSeatPresence(item.teamId, item.projectId, item.seatId, false, item.adapterName);
   }
 }
 
@@ -191,6 +202,7 @@ async function handleRunnerHello(entry: LiveSocket, message: any) {
   if (candidates.length === 0) return;
 
   const runnerMode = message?.runnerMode === 'cli' ? 'cli' : 'builtin_readonly';
+  const adapterName = sanitizeAdapterName(message?.adapterName);
 
   // 校验项目属于用户所在团队；测试环境 DB 为 mock 且返回空时，退回为语法合法的 UUID 列表。
   const projectTeams = new Map<string, string | null>();
@@ -220,22 +232,37 @@ async function handleRunnerHello(entry: LiveSocket, message: any) {
   if (projectIds.length === 0) return;
 
   // 更新该用户在这些项目里启用席位的 last_seen_at；测试未模拟时忽略错误。
-  const seatsByProject = new Map<string, { seatId: string; teamId: string | null }>();
+  const seatsByProject = new Map<
+    string,
+    { seatId: string; teamId: string | null; adapterName: string | null }
+  >();
   try {
     const { query } = await import('./db');
-    const seats = await query(
-      `UPDATE project_agent_seats
-       SET last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-       WHERE owner_user_id = $1 AND project_id = ANY($2::uuid[]) AND enabled = TRUE
-       RETURNING id, project_id, team_id`,
-      [userId, projectIds]
-    );
+    const seats = adapterName
+      ? await query(
+          `UPDATE project_agent_seats
+           SET last_seen_at = CURRENT_TIMESTAMP, adapter_name = $3, updated_at = CURRENT_TIMESTAMP
+           WHERE owner_user_id = $1 AND project_id = ANY($2::uuid[]) AND enabled = TRUE
+           RETURNING id, project_id, team_id, adapter_name`,
+          [userId, projectIds, adapterName]
+        )
+      : await query(
+          `UPDATE project_agent_seats
+           SET last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+           WHERE owner_user_id = $1 AND project_id = ANY($2::uuid[]) AND enabled = TRUE
+           RETURNING id, project_id, team_id, adapter_name`,
+          [userId, projectIds]
+        );
     for (const row of seats.rows || []) {
       const projectId = String(row.project_id ?? row.projectId ?? '');
       const seatId = String(row.id ?? row.seat_id ?? '');
       if (!projectId || !seatId) continue;
       const teamId = row.team_id != null ? String(row.team_id) : projectTeams.get(projectId) ?? null;
-      seatsByProject.set(projectId, { seatId, teamId });
+      const storedAdapter =
+        typeof row.adapter_name === 'string' && row.adapter_name
+          ? row.adapter_name
+          : adapterName ?? null;
+      seatsByProject.set(projectId, { seatId, teamId, adapterName: storedAdapter });
       if (!projectTeams.get(projectId) && teamId) projectTeams.set(projectId, teamId);
     }
   } catch {
@@ -252,6 +279,7 @@ async function handleRunnerHello(entry: LiveSocket, message: any) {
       projectId,
       teamId: projectTeams.get(projectId) ?? seat?.teamId ?? null,
       seatId: seat?.seatId ?? null,
+      adapterName: seat?.adapterName ?? adapterName ?? null,
       runnerMode,
       seq
     });
@@ -261,7 +289,7 @@ async function handleRunnerHello(entry: LiveSocket, message: any) {
     const seat = seatsByProject.get(projectId);
     const teamId = projectTeams.get(projectId) ?? seat?.teamId ?? null;
     if (seat?.seatId) {
-      broadcastSeatPresence(teamId, projectId, seat.seatId, true);
+      broadcastSeatPresence(teamId, projectId, seat.seatId, true, seat.adapterName ?? adapterName);
     }
   }
 

@@ -69,6 +69,15 @@ import {
   withBackfillRule,
   type ReportProgressArgs
 } from './progressTools.js';
+import {
+  buildToolsForProfile,
+  gteamChatRead,
+  gteamChatSend,
+  gteamContext,
+  gteamRulesSync,
+  resolveMcpProfile,
+  type McpProfile
+} from './compactTools.js';
 
 /**
  * GTeam MCP Server - 多团队支持版本
@@ -309,7 +318,10 @@ export class GteamMCPServer {
     this.installInstructions();
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
-        tools: this.getTools().map((tool) => ({ ...tool, description: withBackfillRule(tool.description ?? '') }))
+        tools: this.toolsForProfile(resolveMcpProfile()).map((tool) => ({
+          ...tool,
+          description: withBackfillRule(tool.description ?? '')
+        }))
       };
     });
 
@@ -419,6 +431,57 @@ export class GteamMCPServer {
           case 'apply_repo_rules':
             return await this.applyRepoRulesTool(args as any);
 
+          case 'gteam_context': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            const configuredTeams = this.config.teams.map((t) => ({
+              serverUrl: t.serverUrl,
+              teamName: t.teamName || 'Unknown',
+              isDefault: t.serverUrl === this.config.defaultTeam || t.teamName === this.config.defaultTeam
+            }));
+            return this.textResult(await gteamContext(api, a, configuredTeams));
+          }
+
+          case 'gteam_chat_read': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamChatRead(api, a));
+          }
+
+          case 'gteam_chat_send': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamChatSend(api, a));
+          }
+
+          case 'gteam_docs_search': {
+            const a = (args ?? {}) as any;
+            if (a.scope === 'global' || a.global === true) {
+              return await this.listGlobalDocs({ projectId: a.projectId, team: a.team });
+            }
+            return await this.searchDocs(a);
+          }
+
+          case 'gteam_docs_read':
+            return await this.readDoc((args ?? {}) as any);
+
+          case 'gteam_docs_write': {
+            const a = (args ?? {}) as any;
+            if (typeof a.filePath === 'string' && a.filePath.trim()) {
+              return await this.uploadFile(a);
+            }
+            return await this.writeDoc(a);
+          }
+
+          case 'gteam_tasks':
+            return await this.gteamTasks((args ?? {}) as any);
+
+          case 'gteam_rules_sync': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamRulesSync(api, a));
+          }
+
           default:
             throw new Error(`未知工具: ${name}`);
         }
@@ -434,6 +497,27 @@ export class GteamMCPServer {
         };
       }
     });
+  }
+
+  /** 按 profile 组装工具列表（测试与 ListTools 处理器共用）。 */
+  toolsForProfile(profile: McpProfile = resolveMcpProfile()): Tool[] {
+    return buildToolsForProfile(this.getTools(), profile);
+  }
+
+  private async gteamTasks(args: Record<string, unknown>) {
+    const action = args.action;
+    const rest = { ...args };
+    delete rest.action;
+    switch (action) {
+      case 'list':
+        return await this.getSharedTaskList(rest as any);
+      case 'set':
+        return await this.setSharedTaskItem(rest as any);
+      case 'report_progress':
+        return await this.reportProgressTool(rest as any);
+      default:
+        throw new Error('gteam_tasks 的 action 必须是 list / set / report_progress');
+    }
   }
 
   private getTools(): Tool[] {

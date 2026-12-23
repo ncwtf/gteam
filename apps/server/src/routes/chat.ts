@@ -1,11 +1,14 @@
 import { Router } from 'express';
 import multer from 'multer';
+import { createReadStream, rmSync } from 'fs';
+import { stat as statFile } from 'fs/promises';
 import { randomUUID } from 'crypto';
 import { WSEventType } from '@gteam/shared';
 import { query } from '../db';
 import { authenticateToken } from './auth';
 import { loadProjectAccess, sendAccessError } from '../access';
-import { field, isUuid } from '../http';
+import { field, isUuid, sanitizeAdapterName } from '../http';
+export { sanitizeAdapterName };
 import { mentionLabelsFromText } from '../mentions';
 import { toIso } from '../serialize';
 import {
@@ -16,15 +19,15 @@ import {
 } from '../websocket';
 import type { RunnerTaskStatusUpdate } from '../websocket';
 import {
-  MAX_CHAT_ATTACHMENT_BYTES,
-  buildChatAttachmentStorageKey,
+  MAX_CHAT_VIDEO_BYTES,
+  chatAttachmentTmpDir,
   chatTeamQuotaBytes,
-  detectChatImageType,
+  inspectChatMediaFile,
+  moveTempAttachmentToStorage,
   normalizeChatAttachmentFilename,
-  readChatAttachmentFile,
+  parseSingleByteRange,
   removeChatAttachmentFile,
-  saveChatAttachmentFile,
-  sha256Hex
+  resolveChatAttachmentPath
 } from '../chatAttachments';
 
 const router = Router();
@@ -94,15 +97,20 @@ export function attachmentUrl(projectId: string, attachmentId: string): string {
 export function mapChatAttachment(row: any, projectId: string) {
   const id = String(row.id ?? row.attachment_id ?? '');
   const url = attachmentUrl(projectId, id);
+  const mediaKind = String(row.media_kind ?? row.mediaKind ?? 'image');
   return {
     id,
     filename: String(row.filename ?? row.file_name ?? ''),
     mimeType: String(row.mime_type ?? row.mimeType ?? 'application/octet-stream'),
-    mediaKind: String(row.media_kind ?? row.mediaKind ?? 'image'),
+    mediaKind,
     sizeBytes: Number(row.size_bytes ?? row.sizeBytes ?? 0),
     url,
-    thumbUrl: url
+    thumbUrl: mediaKind === 'image' ? url : null
   };
+}
+
+export function formatAttachmentMeta(row: any, projectId: string) {
+  return mapChatAttachment(row, projectId);
 }
 
 export function mapAgentSeat(row: any, online?: boolean) {
@@ -116,6 +124,7 @@ export function mapAgentSeat(row: any, online?: boolean) {
     displayName: String(row.display_name ?? row.displayName ?? ''),
     roleLabel: String(row.role_label ?? row.roleLabel ?? ''),
     runnerMode: String(row.runner_mode ?? row.runnerMode ?? 'builtin_readonly'),
+    adapterName: row.adapter_name ?? row.adapterName ?? null,
     enabled: row.enabled === undefined ? true : Boolean(row.enabled),
     lastSeenAt: toIso(row.last_seen_at ?? row.lastSeenAt),
     online: online !== undefined ? online : runnerIsOnline(ownerUserId, projectId),
@@ -932,6 +941,71 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
   }
 });
 
+const AGENT_RULE_TARGETS = ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/gteam.mdc'];
+
+function buildAgentRulesMarkdown(projectId: string, projectName: string): string {
+  const title = projectName || projectId;
+  return `# GTeam 协作规则（projectId: ${projectId}）
+
+项目：${title}
+
+你正在参与该项目的协作。请优先使用 GTeam 的 8 个精简 MCP 工具读写上下文、聊天、文档和任务，不要绕过权限直接操作服务器文件或数据库。
+
+## MCP 工具与调用时机
+
+1. \`gteam_context\`：开始任务或切换上下文时先调用，获取项目、成员、当前约束与最新动态。
+2. \`gteam_chat_read\`：进入项目聊天或需要了解最近讨论、交接、决策时调用，读取最新消息和线程。
+3. \`gteam_chat_send\`：需要同步进展、回复用户、交接工作或请求决策时调用；@ 指定成员或 Agent 时会触发协作任务。
+4. \`gteam_docs_search\`：需要查找需求、方案、文档或历史决策时先检索，避免重复劳动。
+5. \`gteam_docs_read\`：阅读搜索结果或已知文档的全文、版本与阶段内容时调用。
+6. \`gteam_docs_write\`：产出或更新方案、记录与文档内容时调用，并遵守现有文档结构与阶段。
+7. \`gteam_tasks\`：领取、更新、查看任务状态、上报进度或结束任务时调用，保持任务状态与真实进展一致。
+8. \`gteam_rules_sync\`：初始化或需要将本协作规则同步到仓库规则文件（目标：${AGENT_RULE_TARGETS.join('、')}）时调用。
+
+## 自动执行约定
+
+- 接到任务先调用 \`gteam_context\`，再按需调用 \`gteam_chat_read\` 与 \`gteam_docs_search\`。
+- 开始、完成或阻塞任务时自动用 \`gteam_tasks\` 更新状态，并在 \`gteam_chat_send\` 简短同步。
+- 做出重要决定、交付产物或需要人工确认时，及时在聊天中说明或发送决策消息。
+- 写入文档前先检索与阅读，避免覆盖他人内容；修改后同步摘要到聊天。
+- 协作轮次有限，信息不足或需要取舍时尽早向人类提问，不要空转。
+
+## 安全红线
+
+- 绝不要把访问令牌、API Key、密码、Cookie 或任何凭据写入规则文件、仓库、提交历史、聊天消息或文档。
+- 不要尝试读取、打印或推测环境变量、密钥文件或其他项目的凭据。
+- 不要绕过 GTeam 权限校验、管理后台或 AI 代理限制；不要访问未授权的项目与文档。
+- 不要执行破坏性命令或提交敏感文件；规则文件只包含协作说明。
+`;
+}
+
+// GET /api/projects/:projectId/agent-rules
+router.get('/:projectId/agent-rules', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    let projectName = '';
+    try {
+      const projectResult = await query('SELECT name FROM projects WHERE id = $1', [projectId]);
+      projectName = String(projectResult.rows?.[0]?.name ?? '');
+    } catch {
+      projectName = '';
+    }
+    res.json({
+      success: true,
+      data: {
+        projectId,
+        projectName,
+        version: 'v0.6-m2',
+        targets: [...AGENT_RULE_TARGETS],
+        markdown: buildAgentRulesMarkdown(projectId, projectName)
+      }
+    });
+  } catch (error) {
+    console.error('获取 Agent 规则错误:', error);
+    res.status(500).json({ success: false, error: '获取 Agent 规则失败' });
+  }
+});
+
 // GET /api/projects/:projectId/agent-seats
 router.get('/:projectId/agent-seats', requireProjectAccess, async (req: any, res: any) => {
   try {
@@ -985,19 +1059,34 @@ router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, 
       ? true
       : !(enabledRaw === false || enabledRaw === 'false' || enabledRaw === 0);
 
+    const adapterNameRaw = field(body, 'adapterName', 'adapter_name');
+    const hasAdapterName = adapterNameRaw !== undefined;
+    let adapterName: string | null = null;
+    if (hasAdapterName) {
+      if (adapterNameRaw === null || (typeof adapterNameRaw === 'string' && adapterNameRaw.trim() === '')) {
+        adapterName = null;
+      } else {
+        adapterName = sanitizeAdapterName(adapterNameRaw);
+        if (!adapterName) {
+          return res.status(400).json({ success: false, error: 'adapterName 无效' });
+        }
+      }
+    }
+
     const result = await query(
       `INSERT INTO project_agent_seats (
-         project_id, team_id, owner_user_id, display_name, role_label, runner_mode, enabled
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         project_id, team_id, owner_user_id, display_name, role_label, runner_mode, enabled, adapter_name
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (project_id, owner_user_id)
        DO UPDATE SET
          display_name = EXCLUDED.display_name,
          role_label = EXCLUDED.role_label,
          runner_mode = EXCLUDED.runner_mode,
          enabled = EXCLUDED.enabled,
+         adapter_name = CASE WHEN $9::boolean THEN EXCLUDED.adapter_name ELSE project_agent_seats.adapter_name END,
          updated_at = CURRENT_TIMESTAMP
        RETURNING *`,
-      [projectId, access.teamId, userId, displayName, roleLabel, runnerMode, enabled]
+      [projectId, access.teamId, userId, displayName, roleLabel, runnerMode, enabled, adapterName, hasAdapterName]
     );
     const row = result.rows?.[0];
     if (!row) {
@@ -1091,17 +1180,35 @@ router.post('/:projectId/runner-tasks/:taskId/cancel', requireProjectAccess, asy
 });
 
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_CHAT_ATTACHMENT_BYTES, files: 1 }
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      try {
+        cb(null, chatAttachmentTmpDir());
+      } catch (error) {
+        cb(error as Error, '');
+      }
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `${randomUUID()}.tmp`);
+    }
+  }),
+  limits: { fileSize: MAX_CHAT_VIDEO_BYTES, files: 1 }
 });
 
 function parseChatAttachmentUpload(req: any, res: any, next: any) {
   upload.single('file')(req, res, (err: any) => {
     if (err) {
+      if (req.file?.path) {
+        try {
+          rmSync(req.file.path, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({
           success: false,
-          error: '图片大小超过限制（最大 10MB）',
+          error: '文件大小超过限制',
           code: 'ATTACHMENT_TOO_LARGE'
         });
       }
@@ -1117,29 +1224,40 @@ router.post(
   requireProjectAccess,
   parseChatAttachmentUpload,
   async (req: any, res: any) => {
+    const file = req.file as
+      | { path?: string; originalname?: string; mimetype?: string; size?: number }
+      | undefined;
+    const tmpPath = file?.path;
+    let storageKey: string | null = null;
     try {
       const projectId = String(req.params.projectId);
       const userId = String(req.user.userId);
       const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
-      const file = req.file as
-        | { buffer?: Buffer; originalname?: string; mimetype?: string; size?: number }
-        | undefined;
-      if (!file?.buffer) {
+      if (!tmpPath) {
         return res.status(400).json({ success: false, error: '缺少上传文件' });
       }
-      if (file.buffer.length > MAX_CHAT_ATTACHMENT_BYTES) {
+      if (file?.size !== undefined && file.size > MAX_CHAT_VIDEO_BYTES) {
         return res.status(413).json({
           success: false,
-          error: '图片大小超过限制（最大 10MB）',
+          error: '文件大小超过限制',
           code: 'ATTACHMENT_TOO_LARGE'
         });
       }
-      const detected = detectChatImageType(file.buffer);
+
+      const inspected = await inspectChatMediaFile(tmpPath, file?.mimetype);
+      const detected = inspected.detected;
       if (!detected) {
         return res.status(400).json({
           success: false,
-          error: '仅支持 PNG、JPEG、GIF、WebP 图片',
+          error: '仅支持图片、音频、视频附件',
           code: 'UNSUPPORTED_ATTACHMENT_TYPE'
+        });
+      }
+      if (inspected.sizeBytes > detected.maxBytes) {
+        return res.status(413).json({
+          success: false,
+          error: '文件大小超过限制',
+          code: 'ATTACHMENT_TOO_LARGE'
         });
       }
 
@@ -1150,7 +1268,7 @@ router.post(
         [access.teamId]
       );
       const used = Number(usage.rows?.[0]?.total ?? 0);
-      if (used + file.buffer.length > quota) {
+      if (used + inspected.sizeBytes > quota) {
         return res.status(413).json({
           success: false,
           error: '团队附件存储空间已满',
@@ -1159,10 +1277,8 @@ router.post(
       }
 
       const attachmentId = randomUUID();
-      const storageKey = buildChatAttachmentStorageKey(detected);
-      const filename = normalizeChatAttachmentFilename(file.originalname, detected);
-      const hash = sha256Hex(file.buffer);
-      await saveChatAttachmentFile(storageKey, file.buffer);
+      const filename = normalizeChatAttachmentFilename(file?.originalname, detected);
+      storageKey = await moveTempAttachmentToStorage(tmpPath, detected.ext);
       try {
         const inserted = await query(
           `INSERT INTO chat_attachments (
@@ -1178,9 +1294,9 @@ router.post(
             filename,
             detected.mimeType,
             detected.mediaKind,
-            file.buffer.length,
+            inspected.sizeBytes,
             storageKey,
-            hash
+            inspected.sha256
           ]
         );
         const row = inserted.rows?.[0] || {
@@ -1188,7 +1304,7 @@ router.post(
           filename,
           mime_type: detected.mimeType,
           media_kind: detected.mediaKind,
-          size_bytes: file.buffer.length
+          size_bytes: inspected.sizeBytes
         };
         res.status(201).json({
           success: true,
@@ -1196,11 +1312,20 @@ router.post(
         });
       } catch (error) {
         await removeChatAttachmentFile(storageKey).catch(() => undefined);
+        storageKey = null;
         throw error;
       }
     } catch (error) {
       console.error('上传聊天附件错误:', error);
       res.status(500).json({ success: false, error: '上传聊天附件失败' });
+    } finally {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
     }
   }
 );
@@ -1218,21 +1343,66 @@ router.get('/:projectId/chat/attachments/:attachmentId', requireProjectAccess, a
     if (!row || String(row.project_id) !== projectId) {
       return res.status(404).json({ success: false, error: '附件不存在' });
     }
-    let buffer: Buffer;
+    let filePath: string;
+    let totalSize: number;
     try {
-      buffer = await readChatAttachmentFile(String(row.storage_key));
+      filePath = resolveChatAttachmentPath(String(row.storage_key));
+      const fileStat = await statFile(filePath);
+      totalSize = fileStat.size;
     } catch {
       return res.status(404).json({ success: false, error: '附件文件不存在' });
     }
+
+    const range = parseSingleByteRange(req.headers.range as string | undefined, totalSize);
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.setHeader('Content-Type', String(row.mime_type || 'application/octet-stream'));
-    res.setHeader('Content-Length', String(buffer.length));
-    res.send(buffer);
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    if (range.kind === 'invalid') {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`);
+      return res.end();
+    }
+
+    const mimeType = String(row.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Type', mimeType);
+
+    if (range.kind === 'range') {
+      const { start, end } = range;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      const stream = createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(404).json({ success: false, error: '附件文件不存在' });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(totalSize));
+    const stream = createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ success: false, error: '附件文件不存在' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   } catch (error) {
     console.error('获取聊天附件错误:', error);
-    res.status(500).json({ success: false, error: '获取聊天附件失败' });
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, error: '获取聊天附件失败' });
+    } else {
+      res.destroy();
+    }
   }
 });
 

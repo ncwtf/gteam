@@ -13,6 +13,16 @@ export function asString(value: unknown): string | undefined {
   return undefined;
 }
 
+const ADAPTER_NAME_RE = /^[a-zA-Z0-9._\-\s]{1,64}$/;
+
+/** Agent 适配器名称白名单：1-64 位字母/数字/点/下划线/连字符/空白，其余返回 null。 */
+export function sanitizeAdapterName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !ADAPTER_NAME_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function field(body: any, ...keys: string[]): unknown {
   if (!body || typeof body !== 'object') return undefined;
   for (const key of keys) {

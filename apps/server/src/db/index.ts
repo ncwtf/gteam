@@ -83,6 +83,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261223_003_agent_seats_chat_runner',
     description: 'Add project_agent_seats, chat_messages, chat_attachments and agent_runner_tasks'
+  },
+  {
+    version: '20261223_004_m2_seat_adapter_name',
+    description: 'Add project_agent_seats.adapter_name'
   }
 ];
 
@@ -713,6 +717,10 @@ export const initDatabase = async () => {
         ON project_agent_seats(team_id);
       CREATE INDEX IF NOT EXISTS idx_project_agent_seats_owner_user_id
         ON project_agent_seats(owner_user_id);
+    `);
+
+    await client.query(`
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS adapter_name VARCHAR(64);
     `);
 
     await client.query(`

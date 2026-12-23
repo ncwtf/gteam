@@ -1,0 +1,636 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AxiosInstance } from 'axios';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+
+export type McpProfile = 'compact' | 'full';
+
+export const COMPACT_PROFILE_DEFAULT: McpProfile = 'compact';
+
+export function resolveMcpProfile(env: NodeJS.ProcessEnv = process.env): McpProfile {
+  const raw = String(env.GTEAM_MCP_PROFILE ?? '').trim().toLowerCase();
+  return raw === 'full' ? 'full' : COMPACT_PROFILE_DEFAULT;
+}
+
+export const COMPACT_TOOL_NAMES = [
+  'gteam_context',
+  'gteam_chat_read',
+  'gteam_chat_send',
+  'gteam_docs_search',
+  'gteam_docs_read',
+  'gteam_docs_write',
+  'gteam_tasks',
+  'gteam_rules_sync'
+] as const;
+
+export function isCompactToolName(name: string): boolean {
+  return (COMPACT_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+const teamProperty = {
+  type: 'string',
+  description: '团队标识（serverUrl 或 teamName），不提供则使用默认团队'
+};
+
+export const compactTools: Tool[] = [
+  {
+    name: 'gteam_context',
+    description:
+      '自动调用：开始任何任务、切换项目或需要了解当前上下文时先调用。不带 projectId 时列出可用团队与项目；带 projectId 时返回项目上下文、当前用户角色、Agent 席位和 Agent 规则摘要。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID；省略则列出团队与项目' },
+        team: teamProperty
+      },
+      required: []
+    }
+  },
+  {
+    name: 'gteam_chat_read',
+    description:
+      '自动调用：进入项目聊天或需要了解最近讨论、交接、决策时调用，读取项目聊天消息与线程。可用 filter=decisions/artifacts 只看决策或产物消息。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        filter: {
+          type: 'string',
+          enum: ['all', 'decisions', 'artifacts'],
+          description: '消息过滤：all=全部，decisions=需要决策，artifacts=产物/交付'
+        },
+        limit: { type: 'number', description: '返回条数上限（1-100，默认 50）' },
+        before: { type: 'string', description: '分页游标：消息 ID 或 ISO 时间，返回该位置之前的消息' },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_chat_send',
+    description:
+      '自动调用：需要同步进展、回复用户、交接工作、发布产物或请求决策时调用。支持回复、@ 提及、附件、消息类型；以 Agent 身份发送时传 asAgentSeatId 或 runnerTaskId。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        content: { type: 'string', description: '消息正文（有附件时可为空）' },
+        replyToMessageId: { type: 'string', description: '引用回复的消息 ID' },
+        mentions: { type: 'array', description: '提及的用户或 Agent 席位' },
+        attachmentIds: { type: 'array', items: { type: 'string' }, description: '已上传附件 ID 列表' },
+        messageKind: {
+          type: 'string',
+          enum: ['chat', 'handoff', 'decision_needed', 'artifact'],
+          description: '消息类型：chat=普通聊天，handoff=交接，decision_needed=待决策，artifact=产物'
+        },
+        asAgentSeatId: { type: 'string', description: '以指定 Agent 席位身份发送' },
+        runnerTaskId: { type: 'string', description: '由 Runner 任务回写时传入任务 ID' },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_docs_search',
+    description:
+      '自动调用：需要查找需求、方案、文档、历史决策或项目资料时先调用，检索版本文档与图书馆文档；传 scope=global 时列出全局文档。避免重复劳动或覆盖已有内容。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目组 ID' },
+        query: { type: 'string', description: '搜索关键词；省略或空则列出可见文档' },
+        partition: {
+          type: 'string',
+          enum: ['personal', 'shared', 'collaborative'],
+          description: '仅搜索图书馆指定分区'
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'global'],
+          description: 'all=全部可见文档（默认），global=只列全局文档'
+        },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_docs_read',
+    description:
+      '自动调用：阅读搜索结果或已知文档的全文、版本与阶段内容时调用；优先读版本文档，不存在时读图书馆文档。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        documentId: { type: 'string', description: '文档 ID' },
+        version: { type: 'number', description: '版本号（仅版本文档）' },
+        projectId: { type: 'string', description: '项目组 ID（用于区分文件夹与文档）' },
+        team: teamProperty
+      },
+      required: ['documentId']
+    }
+  },
+  {
+    name: 'gteam_docs_write',
+    description:
+      '自动调用：产出或更新方案、记录与文档内容时调用；写 Markdown 正文用 write_doc 逻辑，传 filePath 时走 upload_file 上传本地文件。写入前请先检索与阅读，避免覆盖他人内容。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目组 ID' },
+        title: { type: 'string', description: '文档标题' },
+        content: { type: 'string', description: 'Markdown 正文' },
+        documentId: { type: 'string', description: '更新已有文档时传入' },
+        partition: {
+          type: 'string',
+          enum: ['personal', 'shared', 'collaborative'],
+          description: '图书馆分区；省略则写版本草稿'
+        },
+        summary: { type: 'string', description: '版本草稿摘要' },
+        requirementId: { type: 'string', description: '需求 ID' },
+        stage: { type: 'string', description: '阶段名称' },
+        parentType: {
+          type: 'string',
+          enum: ['project', 'global', 'requirement', 'stage', 'folder'],
+          description: '图书馆文档父级类型'
+        },
+        parentId: { type: 'string', description: '父级 ID' },
+        metadata: { type: 'object', description: '图书馆文档元数据' },
+        useRoleFolder: { type: 'boolean', description: '未指定位置时是否使用角色同名目录' },
+        filePath: { type: 'string', description: '传此字段时改为上传本地文件（upload_file）' },
+        fileName: { type: 'string', description: '上传文件名' },
+        mimeType: { type: 'string', description: '上传 MIME 类型' },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_tasks',
+    description:
+      '自动调用：查看任务清单、勾选任务项、上报领取/进行中/完成/受阻进度时调用。action=list 读取分享任务清单，action=set 更新任务项，action=report_progress 回填进度。任务状态变化后请及时在聊天中同步。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'set', 'report_progress'],
+          description: 'list=读取分享任务清单，set=设置任务项，report_progress=回填进度'
+        },
+        projectId: { type: 'string', description: '项目组 ID（可选，用于上下文）' },
+        token: { type: 'string', description: '分享令牌或完整分享 URL（list/set）' },
+        url: { type: 'string', description: '完整分享 URL（list/set）' },
+        line: { type: 'number', description: '任务行号（set）' },
+        checked: { type: 'boolean', description: '勾选/取消（set）' },
+        status: {
+          type: 'string',
+          description: 'set 时为待办行状态；report_progress 时为 claimed/in_progress/done/blocked/reference'
+        },
+        itemId: { type: 'string', description: '回填条目 ID（report_progress）' },
+        itemType: { type: 'string', description: '回填条目类型（report_progress）' },
+        note: { type: 'string', description: '进度说明（report_progress）' },
+        lineText: { type: 'string', description: '任务行文字（report_progress）' },
+        team: teamProperty
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'gteam_rules_sync',
+    description:
+      '自动调用：初始化仓库或需要把项目 Agent 协作规则同步到仓库时调用。从项目获取规则并安全写入 AGENTS.md、CLAUDE.md、.cursor/rules/gteam.mdc（仅允许这三个白名单目标），用 GTEAM 标记包裹并保留用户原有内容；拒绝符号链接与路径越界。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        repoPath: { type: 'string', description: '当前本地仓库根目录' },
+        targets: {
+          type: 'array',
+          items: { type: 'string', enum: ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/gteam.mdc'] },
+          description: '要同步的目标文件，省略则使用服务端返回的 targets'
+        },
+        addGitExclude: {
+          type: 'boolean',
+          description: '是否把目标路径追加到 .git/info/exclude（默认 true，仅仓库有 .git 目录时）'
+        },
+        team: teamProperty
+      },
+      required: ['projectId', 'repoPath']
+    }
+  }
+];
+
+/** compact 配置只暴露 8 个核心工具；full 配置额外暴露全部旧工具；调用时旧工具名始终可用。 */
+export function buildToolsForProfile(legacyTools: Tool[], profile: McpProfile): Tool[] {
+  if (profile === 'full') {
+    const seen = new Set(compactTools.map((tool) => tool.name));
+    return [...compactTools, ...legacyTools.filter((tool) => !seen.has(tool.name))];
+  }
+  return [...compactTools];
+}
+
+// ========== API handlers ==========
+
+export interface CompactTeamArgs {
+  team?: string;
+}
+
+export interface GteamContextArgs extends CompactTeamArgs {
+  projectId?: string;
+}
+
+export async function gteamContext(
+  api: AxiosInstance,
+  args: GteamContextArgs = {},
+  configuredTeams?: Array<{ serverUrl: string; teamName: string; isDefault: boolean }>
+) {
+  if (!args.projectId) {
+    const projects = await api.get('/api/projects');
+    return {
+      teams: configuredTeams ?? [],
+      projects: projects.data?.data ?? projects.data ?? []
+    };
+  }
+  const projectId = encodeURIComponent(args.projectId);
+  const [project, role, seats, rules] = await Promise.all([
+    api.get(`/api/projects/${projectId}`),
+    api.get('/api/auth/member-role'),
+    api.get(`/api/projects/${projectId}/agent-seats`),
+    api.get(`/api/projects/${projectId}/agent-rules`)
+  ]);
+  const rulesData = rules.data?.data ?? rules.data ?? {};
+  const markdown = typeof rulesData.markdown === 'string' ? rulesData.markdown : '';
+  return {
+    projectId: args.projectId,
+    project: project.data?.data ?? project.data ?? null,
+    role: role.data?.data ?? role.data ?? null,
+    agentSeats: seats.data?.data ?? seats.data ?? [],
+    rules: {
+      version: rulesData.version ?? null,
+      targets: Array.isArray(rulesData.targets) ? rulesData.targets : [...ALLOWED_RULE_TARGETS],
+      markdownPreview: markdown.length > 800 ? `${markdown.slice(0, 800)}…` : markdown,
+      markdownLength: markdown.length
+    }
+  };
+}
+
+export interface GteamChatReadArgs extends CompactTeamArgs {
+  projectId: string;
+  filter?: 'all' | 'decisions' | 'artifacts';
+  limit?: number;
+  before?: string;
+}
+
+export async function gteamChatRead(api: AxiosInstance, args: GteamChatReadArgs) {
+  if (!args?.projectId) throw new Error('缺少项目 ID');
+  const params = new URLSearchParams();
+  if (args.filter) params.set('filter', args.filter);
+  if (args.limit !== undefined && args.limit !== null) params.set('limit', String(args.limit));
+  if (args.before) params.set('before', args.before);
+  const query = params.toString();
+  const response = await api.get(
+    `/api/projects/${encodeURIComponent(args.projectId)}/chat/messages${query ? `?${query}` : ''}`
+  );
+  return response.data?.data ?? response.data;
+}
+
+export interface GteamChatSendArgs extends CompactTeamArgs {
+  projectId: string;
+  content?: string;
+  replyToMessageId?: string;
+  mentions?: unknown[];
+  attachmentIds?: string[];
+  messageKind?: 'chat' | 'handoff' | 'decision_needed' | 'artifact';
+  asAgentSeatId?: string;
+  runnerTaskId?: string;
+}
+
+export async function gteamChatSend(api: AxiosInstance, args: GteamChatSendArgs) {
+  if (!args?.projectId) throw new Error('缺少项目 ID');
+  const content = typeof args.content === 'string' ? args.content : '';
+  const hasAttachments = Array.isArray(args.attachmentIds) && args.attachmentIds.length > 0;
+  if (!content.trim() && !hasAttachments) {
+    throw new Error('消息内容或附件不能为空');
+  }
+  const body: Record<string, unknown> = { content };
+  if (args.replyToMessageId) body.replyToMessageId = args.replyToMessageId;
+  if (args.mentions !== undefined) body.mentions = args.mentions;
+  if (args.attachmentIds !== undefined) body.attachmentIds = args.attachmentIds;
+  if (args.messageKind !== undefined) body.messageKind = args.messageKind;
+  if (args.asAgentSeatId) body.asAgentSeatId = args.asAgentSeatId;
+  if (args.runnerTaskId) body.runnerTaskId = args.runnerTaskId;
+  const response = await api.post(
+    `/api/projects/${encodeURIComponent(args.projectId)}/chat/messages`,
+    body
+  );
+  return response.data?.data ?? response.data;
+}
+
+// ========== Rule sync ==========
+
+export const ALLOWED_RULE_TARGETS = ['AGENTS.md', 'CLAUDE.md', '.cursor/rules/gteam.mdc'] as const;
+export type AllowedRuleTarget = (typeof ALLOWED_RULE_TARGETS)[number];
+
+export const GTEAM_BLOCK_BEGIN = '<!-- GTEAM:BEGIN -->';
+export const GTEAM_BLOCK_END = '<!-- GTEAM:END -->';
+
+const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
+  { name: 'Bearer token', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i },
+  { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/ },
+  { name: 'sk- token', re: /\bsk-[A-Za-z0-9_-]{8,}\b/ },
+  { name: 'ghp_ token', re: /\bghp_[A-Za-z0-9]{8,}\b/ },
+  { name: 'encrypted value', re: /enc:v1:[^\s]*/i }
+];
+
+/** 返回命中的敏感模式名称；未命中返回 null。 */
+export function detectSecretLikeContent(markdown: string): string | null {
+  const text = String(markdown ?? '');
+  for (const pattern of SECRET_PATTERNS) {
+    if (pattern.re.test(text)) return pattern.name;
+  }
+  return null;
+}
+
+export function assertNoSecretsInRules(markdown: string): void {
+  const hit = detectSecretLikeContent(markdown);
+  if (hit) {
+    throw new Error(`拒绝写入：规则内容疑似包含敏感凭据（${hit}）`);
+  }
+}
+
+/** 只允许白名单内的相对路径；拒绝绝对路径、反斜杠、空段、. / .. 段和任何其他目标。 */
+export function validateRuleTarget(target: unknown): AllowedRuleTarget {
+  if (typeof target !== 'string' || target.length === 0) {
+    throw new Error('规则目标路径无效');
+  }
+  if (target.includes('\0') || target.includes('\\')) {
+    throw new Error(`拒绝非法规则目标路径: ${target}`);
+  }
+  if (path.isAbsolute(target) || /^[A-Za-z]:/.test(target)) {
+    throw new Error(`拒绝绝对规则目标路径: ${target}`);
+  }
+  const segments = target.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`拒绝路径穿越或非法规则目标: ${target}`);
+  }
+  if (!(ALLOWED_RULE_TARGETS as readonly string[]).includes(target)) {
+    throw new Error(`规则目标不在白名单内: ${target}（仅允许 ${ALLOWED_RULE_TARGETS.join(', ')}）`);
+  }
+  return target as AllowedRuleTarget;
+}
+
+function lstatOrNull(filePath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function assertInsideRepo(repoRoot: string, resolved: string, label: string): void {
+  if (resolved !== repoRoot && !resolved.startsWith(repoRoot + path.sep)) {
+    throw new Error(`拒绝写入仓库外部路径: ${label}`);
+  }
+}
+
+/** 逐段检查目标路径：任何一段是符号链接都立即拒绝；父目录 realpath 必须留在仓库根内。 */
+function resolveSafeTargetPath(repoRoot: string, target: AllowedRuleTarget): {
+  filePath: string;
+  exists: boolean;
+} {
+  const segments = target.split('/');
+  let current = repoRoot;
+  let exists = false;
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    const isLast = index === segments.length - 1;
+    const next = path.join(current, segment);
+    let stat = lstatOrNull(next);
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        throw new Error(`拒绝写入符号链接路径: ${target}`);
+      }
+      if (isLast) {
+        if (!stat.isFile()) {
+          throw new Error(`规则目标不是普通文件: ${target}`);
+        }
+        exists = true;
+      } else if (!stat.isDirectory()) {
+        throw new Error(`规则目标父路径不是目录: ${target}`);
+      }
+    } else if (!isLast) {
+      fs.mkdirSync(next);
+      stat = lstatOrNull(next);
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`拒绝写入符号链接或非法目录: ${target}`);
+      }
+    }
+    if (stat) {
+      const real = fs.realpathSync(next);
+      assertInsideRepo(repoRoot, real, target);
+    }
+    current = next;
+  }
+
+  // 最后再核对一次父目录真实路径，防止任何链接把文件带出仓库
+  const parentDir = path.dirname(current);
+  const parentReal = fs.realpathSync(parentDir);
+  assertInsideRepo(repoRoot, parentReal, target);
+  const parentStat = lstatOrNull(parentDir);
+  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error(`拒绝写入符号链接路径: ${target}`);
+  }
+  if (exists) {
+    const fileReal = fs.realpathSync(current);
+    assertInsideRepo(repoRoot, fileReal, target);
+  }
+  return { filePath: current, exists };
+}
+
+function writeFileNoFollow(filePath: string, content: string): void {
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_TRUNC |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filePath, flags, 0o644);
+  try {
+    fs.writeFileSync(fd, content, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function buildControlledBlock(markdown: string): string {
+  const body = String(markdown).replace(/\r\n/g, '\n').replace(/\s+$/u, '');
+  return `${GTEAM_BLOCK_BEGIN}\n${body}\n${GTEAM_BLOCK_END}`;
+}
+
+/** 把受控块写入已有/新文件内容：只替换标记之间，完整保留用户在标记外的内容。 */
+export function applyControlledBlock(existing: string | null, markdown: string): string {
+  const block = buildControlledBlock(markdown);
+  const content = existing ?? '';
+  const beginIdx = content.indexOf(GTEAM_BLOCK_BEGIN);
+  const endIdx = content.indexOf(GTEAM_BLOCK_END);
+  if (beginIdx === -1 && endIdx === -1) {
+    if (content.length === 0) return `${block}\n`;
+    const separator = content.endsWith('\n') ? '\n' : '\n\n';
+    return `${content}${separator}${block}\n`;
+  }
+  if (beginIdx === -1 || endIdx === -1 || endIdx < beginIdx) {
+    throw new Error('检测到不完整或损坏的 GTEAM 标记，拒绝修改文件');
+  }
+  const closingEnd = endIdx + GTEAM_BLOCK_END.length;
+  if (content.indexOf(GTEAM_BLOCK_BEGIN, beginIdx + GTEAM_BLOCK_BEGIN.length) !== -1) {
+    throw new Error('检测到多个 GTEAM 标记块，拒绝修改文件');
+  }
+  return `${content.slice(0, beginIdx)}${block}${content.slice(closingEnd)}`;
+}
+
+function updateGitExclude(repoRoot: string, targets: string[]): { path: string; added: string[] } | null {
+  const gitPath = path.join(repoRoot, '.git');
+  const gitStat = lstatOrNull(gitPath);
+  // 不跟随符号链接；只接受真实 .git 目录
+  if (!gitStat || gitStat.isSymbolicLink() || !gitStat.isDirectory()) return null;
+  const infoPath = path.join(gitPath, 'info');
+  let infoStat = lstatOrNull(infoPath);
+  if (infoStat) {
+    if (infoStat.isSymbolicLink() || !infoStat.isDirectory()) return null;
+  } else {
+    fs.mkdirSync(infoPath);
+    infoStat = lstatOrNull(infoPath);
+    if (!infoStat || infoStat.isSymbolicLink() || !infoStat.isDirectory()) return null;
+  }
+  const infoReal = fs.realpathSync(infoPath);
+  const gitReal = fs.realpathSync(gitPath);
+  if (!infoReal.startsWith(gitReal + path.sep)) return null;
+
+  const excludePath = path.join(infoPath, 'exclude');
+  const excludeStat = lstatOrNull(excludePath);
+  if (excludeStat && (excludeStat.isSymbolicLink() || !excludeStat.isFile())) return null;
+  let existing = '';
+  if (excludeStat) {
+    existing = fs.readFileSync(excludePath, 'utf8');
+    const excludeReal = fs.realpathSync(excludePath);
+    const gitRealAgain = fs.realpathSync(gitPath);
+    if (!excludeReal.startsWith(gitRealAgain + path.sep)) return null;
+  }
+  const present = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+  const added = targets.filter((target) => !present.has(target));
+  if (added.length === 0) return { path: excludePath, added: [] };
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? `${existing}\n` : existing;
+  writeFileNoFollow(excludePath, `${prefix}${added.join('\n')}\n`);
+  return { path: excludePath, added };
+}
+
+export interface SyncAgentRulesOptions {
+  repoPath: string;
+  markdown: string;
+  targets?: string[];
+  addGitExclude?: boolean;
+}
+
+export interface SyncAgentRulesResult {
+  repoRoot: string;
+  targets: AllowedRuleTarget[];
+  written: AllowedRuleTarget[];
+  unchanged: AllowedRuleTarget[];
+  files: Array<{ target: AllowedRuleTarget; path: string; changed: boolean }>;
+  gitExclude: { path: string; added: string[] } | null;
+}
+
+export function syncAgentRules(options: SyncAgentRulesOptions): SyncAgentRulesResult {
+  const requestedRepo = typeof options?.repoPath === 'string' ? options.repoPath.trim() : '';
+  if (!requestedRepo) throw new Error('缺少 repoPath（当前仓库根目录）');
+  let repoRoot: string;
+  try {
+    repoRoot = fs.realpathSync(requestedRepo);
+  } catch {
+    throw new Error(`仓库路径不存在: ${requestedRepo}`);
+  }
+  const rootStat = fs.statSync(repoRoot);
+  if (!rootStat.isDirectory()) {
+    throw new Error(`仓库路径不是目录: ${requestedRepo}`);
+  }
+
+  const markdown = String(options.markdown ?? '');
+  if (!markdown.trim()) throw new Error('规则内容为空，拒绝写入');
+  assertNoSecretsInRules(markdown);
+
+  const rawTargets =
+    Array.isArray(options.targets) && options.targets.length > 0
+      ? options.targets
+      : [...ALLOWED_RULE_TARGETS];
+  const targets = rawTargets.map((target) => validateRuleTarget(target));
+  const uniqueTargets = [...new Set(targets)];
+
+  const written: AllowedRuleTarget[] = [];
+  const unchanged: AllowedRuleTarget[] = [];
+  const files: SyncAgentRulesResult['files'] = [];
+
+  for (const target of uniqueTargets) {
+    const { filePath, exists } = resolveSafeTargetPath(repoRoot, target);
+    const existing = exists ? fs.readFileSync(filePath, 'utf8') : null;
+    const nextContent = applyControlledBlock(existing, markdown);
+    const changed = existing === null || existing !== nextContent;
+    if (changed) {
+      writeFileNoFollow(filePath, nextContent);
+      written.push(target);
+    } else {
+      unchanged.push(target);
+    }
+    files.push({ target, path: filePath, changed });
+  }
+
+  let gitExclude: { path: string; added: string[] } | null = null;
+  if (options.addGitExclude !== false) {
+    gitExclude = updateGitExclude(repoRoot, uniqueTargets);
+  }
+
+  return {
+    repoRoot,
+    targets: uniqueTargets,
+    written,
+    unchanged,
+    files,
+    gitExclude
+  };
+}
+
+export interface GteamRulesSyncArgs extends CompactTeamArgs {
+  projectId: string;
+  repoPath: string;
+  targets?: string[];
+  addGitExclude?: boolean;
+}
+
+export async function gteamRulesSync(api: AxiosInstance, args: GteamRulesSyncArgs) {
+  if (!args?.projectId) throw new Error('缺少项目 ID');
+  if (!args?.repoPath) throw new Error('缺少 repoPath（当前仓库根目录）');
+  const response = await api.get(
+    `/api/projects/${encodeURIComponent(args.projectId)}/agent-rules`
+  );
+  const data = response.data?.data ?? response.data ?? {};
+  const markdown = typeof data.markdown === 'string' ? data.markdown : '';
+  if (!markdown.trim()) throw new Error('服务端未返回 Agent 规则内容');
+  const targets =
+    Array.isArray(args.targets) && args.targets.length > 0
+      ? args.targets
+      : Array.isArray(data.targets) && data.targets.length > 0
+        ? data.targets
+        : [...ALLOWED_RULE_TARGETS];
+  // 先校验所有请求目标，再落盘
+  targets.forEach((target: unknown) => validateRuleTarget(target));
+  const result = syncAgentRules({
+    repoPath: args.repoPath,
+    markdown,
+    targets,
+    addGitExclude: args.addGitExclude
+  });
+  return {
+    projectId: args.projectId,
+    projectName: data.projectName ?? null,
+    version: data.version ?? null,
+    ...result
+  };
+}
