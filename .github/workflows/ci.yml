@@ -188,12 +188,23 @@ jobs:
           fi
       
       - name: Build desktop app
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd apps/desktop
-          pnpm tauri build --target ${{ matrix.target }}
+          # 预发布版本号（0.6.0-beta.1）里的 beta.1 不是纯数字：WiX 的 MSI 不接受，rpm 的版本字段也不接受连字符，
+          # 所以预发布只出 NSIS 安装包（Windows）和 deb + AppImage（Linux）；macOS 的 app/dmg 不受影响。正式版仍然 bundle all。
+          bundles=""
+          if [[ "${GITHUB_REF}" == refs/tags/v*-* ]]; then
+            case "${{ matrix.platform }}" in
+              windows-latest) bundles="--bundles nsis" ;;
+              ubuntu-22.04) bundles="--bundles deb,appimage" ;;
+            esac
+          fi
+          # shellcheck disable=SC2086
+          pnpm tauri build --target ${{ matrix.target }} $bundles
       
       # macOS 包由 Tauri 在打包时 ad-hoc 签名（tauri.conf.json bundle.macOS.signingIdentity = "-"），
       # 更新包 .app.tar.gz 和它的 .sig 都在签名之后生成。这里确认签名真的在、而且进了压缩包，
@@ -298,6 +309,248 @@ jobs:
       - name: cargo check
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target ${{ matrix.target }}
 
+  # ---------------------------------------------------------------------------
+  # v0.6 CPUI 原生客户端（apps/desktop-cpui，独立 Cargo workspace，GPL-3.0-or-later）
+  # ---------------------------------------------------------------------------
+  cpui-test:
+    name: CPUI tests (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-test-linux
+
+      # cpui / winit / arboard / rfd 在 Linux 上依赖 fontconfig、xkbcommon、wayland、xcb、x11 的开发包（多数是运行期 dlopen，编译期有些 -sys crate 需要 pkg-config）。
+      - name: Install system dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-dev
+
+      - name: cargo test
+        run: cargo test --locked --manifest-path apps/desktop-cpui/Cargo.toml
+
+  # Windows / macOS 的条件编译代码（#[cfg(windows)] / #[cfg(target_os = "macos")]）原本要到发版才首次编译，这里提前 cargo check。
+  cpui-check-platforms:
+    name: CPUI check (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-check-${{ matrix.target }}
+
+      - name: cargo check
+        run: cargo check --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
+
+  # CPUI 三端打包（Linux x86_64 / Windows x86_64 / macOS x86_64 + aarch64）。只在手动触发和推 v* tag 时跑。
+  # 产物文件名统一 gteam-cpui-<版本>-<系统>-<架构>.(tar.gz|zip)，随 Publish Release 作为附件上传。
+  #   - Windows 压缩包必带 Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）。
+  #   - macOS 打成 GTeam-CPUI.app，对整个 .app 做 ad-hoc 签名并 codesign --verify --deep --strict 通过后才打 zip。
+  build-cpui:
+    name: Build CPUI (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-x86_64
+            platform: macos-latest
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-build-${{ matrix.target }}
+
+      - name: Install system dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-dev
+
+      # 版本号规则与旧桌面端一致：推 v* tag 用 tag 本身，手动触发用最新正式版 +1。同时改 apps/desktop-cpui/Cargo.toml 和 Cargo.lock。
+      - name: Set release version
+        shell: bash
+        run: |
+          git fetch --tags --force
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node .github/scripts/set-version.mjs --tag "${GITHUB_REF_NAME}"
+          else
+            node .github/scripts/set-version.mjs
+          fi
+          cpui_version="$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop-cpui/Cargo.toml | head -n 1)"
+          test -n "$cpui_version"
+          echo "CPUI_VERSION=$cpui_version" >> "$GITHUB_ENV"
+          echo "CPUI version: $cpui_version"
+
+      - name: Build CPUI (release)
+        run: cargo build --release --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="gteam-cpui-${CPUI_VERSION}-${{ matrix.name }}"
+          mkdir -p "cpui-dist/$name"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui" "cpui-dist/$name/"
+          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "cpui-dist/$name/"
+          tar -C cpui-dist -czf "cpui-dist/$name.tar.gz" "$name"
+          rm -rf "cpui-dist/$name"
+          ls -l cpui-dist
+
+      # Windows 硬性要求：压缩包里必须带 Linux 版 gteam-mcp（WSL 里的 Agent 用）。
+      # 构建方式与旧桌面端 beforeBuildCommand 相同：scripts/ensure-wsl-linux-sidecar.mjs（内部用 TAURI_ENV_TARGET_TRIPLE=x86_64-unknown-linux-gnu 调 bundle-mcp-sidecar.mjs）。
+      - name: Setup pnpm (Windows)
+        if: runner.os == 'Windows'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8.15.0
+
+      - name: Setup Node.js (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Build Linux gteam-mcp sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @gteam/shared build
+          pnpm --filter @gteam/mcp-server build
+          node scripts/ensure-wsl-linux-sidecar.mjs
+          mcp=apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu
+          test -f "$mcp"
+          size=$(wc -c < "$mcp")
+          echo "gteam-mcp-x86_64-unknown-linux-gnu: $size bytes"
+          test "$size" -gt 1000000
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "gteam-cpui-${env:CPUI_VERSION}-${{ matrix.name }}"
+          $stage = "cpui-dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui.exe" $stage
+          Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $stage
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" $stage
+          $zip = "cpui-dist/$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Remove-Item -Recurse -Force $stage
+          # 校验：压缩包里必须有 gteam-cpui.exe 和 Linux gteam-mcp
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          $entries = $archive.Entries | ForEach-Object { $_.FullName }
+          $archive.Dispose()
+          $entries
+          if (-not ($entries | Where-Object { $_ -like '*gteam-cpui.exe' })) { throw 'zip 里缺少 gteam-cpui.exe' }
+          if (-not ($entries | Where-Object { $_ -like '*gteam-mcp-x86_64-unknown-linux-gnu' })) { throw 'zip 里缺少 Linux 版 gteam-mcp' }
+
+      - name: Package and ad-hoc sign (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="gteam-cpui-${CPUI_VERSION}-${{ matrix.name }}"
+          app="GTeam-CPUI.app"
+          rm -rf "$app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui" "$app/Contents/MacOS/gteam-cpui"
+          chmod +x "$app/Contents/MacOS/gteam-cpui"
+          cp apps/desktop/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cp apps/desktop-cpui/LICENSE "$app/Contents/Resources/LICENSE"
+          # CFBundleVersion 需要是纯数字点分格式，预发布后缀只放进 CFBundleShortVersionString
+          base_version="${CPUI_VERSION%%-*}"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>GTeam-CPUI</string>
+            <key>CFBundleDisplayName</key><string>GTeam CPUI</string>
+            <key>CFBundleIdentifier</key><string>com.gteam.cpui</string>
+            <key>CFBundleExecutable</key><string>gteam-cpui</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${CPUI_VERSION}</string>
+            <key>CFBundleVersion</key><string>$base_version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+
+          # ad-hoc 签名整个 .app，然后严格校验；任何一步失败都让构建失败，避免发出没签名的包。
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test -d "$app/Contents/_CodeSignature"
+
+          mkdir -p cpui-dist
+          ditto -c -k --keepParent "$app" "cpui-dist/$name.zip"
+          # 校验 zip 解开后签名仍然完好（ditto 保留扩展属性和符号链接）
+          rm -rf verify-unzip && mkdir verify-unzip
+          ditto -x -k "cpui-dist/$name.zip" verify-unzip
+          codesign --verify --deep --strict --verbose=2 "verify-unzip/$app"
+          rm -rf verify-unzip
+          ls -l cpui-dist
+
+      - name: Upload CPUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gteam-cpui-${{ matrix.name }}
+          path: cpui-dist/gteam-cpui-*
+          if-no-files-found: error
+
   docker-server:
     name: Docker server image
     needs: [changes]
@@ -325,8 +578,10 @@ jobs:
       !cancelled() &&
       needs.test.result == 'success' &&
       needs.build-desktop.result == 'success' &&
+      needs.cpui-test.result == 'success' &&
+      needs.build-cpui.result == 'success' &&
       (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [test, build-desktop]
+    needs: [test, build-desktop, cpui-test, build-cpui]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -370,8 +625,18 @@ jobs:
             echo "Creating ${tag} from ${latest}"
           fi
 
-          # 上一个正式版。新建的 tag 还不在列表里，已有 tag 的重跑则排除自己。
-          previous=$(git tag -l | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | grep -Fxv "$tag" | tail -n 1 || true)
+          # 发布通道（.github/scripts/release-channel.mjs）：
+          #   稳定版 vX.Y.Z：生成并上传 latest.json，常规 Release；
+          #   预发布（vX.Y.Z-beta.N 等）：绝不生成、不上传 latest.json，Release 标记 --prerelease，
+          #   这样稳定版客户端（读 releases/latest/download/latest.json）不会被推到 beta。
+          git tag -l > /tmp/all-tags.txt
+          node .github/scripts/release-channel.mjs --tag "$tag" --tags-file /tmp/all-tags.txt --github-output /tmp/relplan.env
+          # shellcheck disable=SC1091
+          source /tmp/relplan.env
+          echo "channel=${channel} is_prerelease=${is_prerelease} include_latest_json=${include_latest_json} previous=${previous_tag}"
+
+          # 上一个对比基线：稳定版是上一个正式版；首个 beta 对比最新正式版，之后 beta 对比上一个同通道 beta。新建的 tag 还不在列表里，已有 tag 的重跑则排除自己。
+          previous="${previous_tag}"
           node .github/scripts/release-notes.mjs \
             --previous "$previous" \
             --tag "$tag" \
@@ -390,28 +655,61 @@ jobs:
             exit 1
           fi
 
-          # latest.json 必须在发布之前生成并验过签名：客户端读的是「最新 Release」里的 latest.json，
-          # 先发布、后补 latest.json，中间失败就会留下一个没有 latest.json 的最新版（所有客户端都「无法检查更新」）。
-          node .github/scripts/release-updater.mjs latest \
-            --manifest updater-platforms.json \
-            --version "${tag#v}" \
-            --notes-file release-notes.txt \
-            --tag "$tag" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --out latest.json
-          node .github/scripts/verify-updater.mjs \
-            --latest latest.json \
-            --assets release-assets \
-            --config apps/desktop/src-tauri/tauri.conf.json \
-            --version "${tag#v}"
-          files+=(latest.json)
+          # CPUI 三端包：gteam-cpui-<版本>-<系统>-<架构>.(tar.gz|zip)，缺任何一个都不发布。
+          for suffix in linux-x86_64.tar.gz windows-x86_64.zip macos-x86_64.zip macos-aarch64.zip; do
+            matches=(dist/gteam-cpui-*/gteam-cpui-*-$suffix)
+            if [ ${#matches[@]} -ne 1 ]; then
+              echo "expected exactly one CPUI asset for $suffix, found ${#matches[@]}" >&2
+              exit 1
+            fi
+            files+=("${matches[0]}")
+          done
+
+          if [ "${include_latest_json}" = "true" ]; then
+            # latest.json 必须在发布之前生成并验过签名：客户端读的是「最新 Release」里的 latest.json，
+            # 先发布、后补 latest.json，中间失败就会留下一个没有 latest.json 的最新版（所有客户端都「无法检查更新」）。
+            node .github/scripts/release-updater.mjs latest \
+              --manifest updater-platforms.json \
+              --version "${tag#v}" \
+              --notes-file release-notes.txt \
+              --tag "$tag" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --out latest.json
+            node .github/scripts/verify-updater.mjs \
+              --latest latest.json \
+              --assets release-assets \
+              --config apps/desktop/src-tauri/tauri.conf.json \
+              --version "${tag#v}"
+            files+=(latest.json)
+          else
+            echo "Pre-release $tag: skipping latest.json (stable update channel stays untouched)"
+            rm -f latest.json
+          fi
+
+          # 最后一道防线：预发布的附件里绝不能出现 latest.json。
+          if [ "${is_prerelease}" = "true" ]; then
+            for f in "${files[@]}"; do
+              if [ "$(basename "$f")" = "latest.json" ]; then
+                echo "pre-release must not ship latest.json" >&2
+                exit 1
+              fi
+            done
+          fi
 
           if gh release view "$tag" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" -R "${GITHUB_REPOSITORY}" --clobber
+            if [ "${is_prerelease}" = "true" ]; then
+              gh release edit "$tag" -R "${GITHUB_REPOSITORY}" --prerelease
+              # 以前误传过的 latest.json 也一并删掉
+              gh release delete-asset "$tag" latest.json -R "${GITHUB_REPOSITORY}" -y 2>/dev/null || true
+            fi
           else
+            # gh_release_flags：预发布为 --prerelease，稳定版为空（故意不加引号，让它在为空时消失）
+            # shellcheck disable=SC2086
             gh release create "$tag" "${files[@]}" \
               -R "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "GTeam ${tag}" \
-              --notes-file release-notes.txt
+              --notes-file release-notes.txt \
+              ${gh_release_flags}
           fi

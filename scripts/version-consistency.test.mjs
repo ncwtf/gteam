@@ -16,6 +16,13 @@ test('桌面端版本号：package.json / tauri.conf.json / Cargo.toml / Cargo.l
   assert.deepEqual({ pkg, conf, cargo, lock }, { pkg, conf: pkg, cargo: pkg, lock: pkg });
 });
 
+test('CPUI 版本号：Cargo.toml / Cargo.lock 与桌面端 package.json 一致', () => {
+  const pkg = JSON.parse(read('apps/desktop/package.json')).version;
+  const cargo = read('apps/desktop-cpui/Cargo.toml').match(/^version = "([^"]+)"/m)?.[1];
+  const lock = read('apps/desktop-cpui/Cargo.lock').match(/name = "gteam-desktop-cpui"\nversion = "([^"]+)"/)?.[1];
+  assert.deepEqual({ cargo, lock }, { cargo: pkg, lock: pkg });
+});
+
 test('有对应版本的发布说明草稿时，标题里的版本和源码一致', () => {
   const version = JSON.parse(read('apps/desktop/package.json')).version;
   const file = path.join(root, 'docs/release-notes', `${version}.md`);

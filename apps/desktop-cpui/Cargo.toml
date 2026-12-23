@@ -1,6 +1,6 @@
 [package]
 name = "gteam-desktop-cpui"
-version = "0.1.0"
+version = "0.3.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "GTeam v0.6 CPUI native desktop client Phase 1 PoC"

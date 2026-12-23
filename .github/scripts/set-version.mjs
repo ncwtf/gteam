@@ -107,6 +107,8 @@ export const VERSION_FILES = [
   ['apps/desktop/package.json', 'json'],
   ['apps/desktop/src-tauri/tauri.conf.json', 'json'],
   ['apps/desktop/src-tauri/Cargo.toml', 'toml'],
+  // v0.6 CPUI 原生客户端（独立 Cargo workspace，GPL-3.0-or-later）：版本号与桌面端保持一致。
+  ['apps/desktop-cpui/Cargo.toml', 'toml'],
 ];
 
 export function applyVersion(root, version, log = console.log) {
@@ -120,6 +122,32 @@ export function applyVersion(root, version, log = console.log) {
       fs.writeFileSync(file, result.text);
       log(`${rel}: ${result.from} -> ${version}`);
     }
+  }
+  applyCpuiLock(root, version, log);
+}
+
+// CPUI 的 Cargo.lock 里记录了自身包版本；CI 用 --locked 构建，所以这里要同步改，否则会报 lock 文件需要更新。
+export const CPUI_LOCK_FILE = 'apps/desktop-cpui/Cargo.lock';
+export const CPUI_PACKAGE_NAME = 'gteam-desktop-cpui';
+
+/** 改 Cargo.lock 里指定包自身的版本。返回 { text, status, from }；找不到该包抛错。 */
+export function setCargoLockPackageVersion(text, packageName, version, label = 'Cargo.lock') {
+  const re = new RegExp('(\\[\\[package\\]\\]\\r?\\nname = "' + packageName + '"\\r?\\nversion = ")([^"]+)(")');
+  const match = text.match(re);
+  if (!match) throw new Error('package ' + packageName + ' not found in ' + label);
+  if (match[2] === version) return { text, status: 'unchanged', from: match[2] };
+  return { text: text.replace(re, (_m, a, _old, c) => a + version + c), status: 'changed', from: match[2] };
+}
+
+export function applyCpuiLock(root, version, log = console.log) {
+  const file = path.join(root, CPUI_LOCK_FILE);
+  if (!fs.existsSync(file)) return;
+  const result = setCargoLockPackageVersion(fs.readFileSync(file, 'utf8'), CPUI_PACKAGE_NAME, version, CPUI_LOCK_FILE);
+  if (result.status === 'unchanged') {
+    log(CPUI_LOCK_FILE + ': 已经是 ' + version + '，无需改动');
+  } else {
+    fs.writeFileSync(file, result.text);
+    log(CPUI_LOCK_FILE + ': ' + result.from + ' -> ' + version);
   }
 }
 
