@@ -43,7 +43,12 @@ function FloatingWindow() {
       [WSEventType.UserLeft]: '👋 成员离开',
       [WSEventType.DocumentPublished]: '📄 文档已发布',
       [WSEventType.NotificationCreated]: '🔔 新提醒',
-      [WSEventType.ProgressUpdated]: '📝 AI 进度回填'
+      [WSEventType.ProgressUpdated]: '📝 AI 进度回填',
+      [WSEventType.ChatMessageCreated]: '💬 群聊新消息',
+      [WSEventType.AgentSeatPresence]: '🤖 AI 席位在线状态',
+      [WSEventType.RunnerTaskUpdated]: '⚙️ Runner 任务更新',
+      [WSEventType.RunnerTaskAssigned]: '⚙️ Runner 任务分配',
+      [WSEventType.RunnerCancel]: '⛔ Runner 任务取消'
     };
     return labels[type] || type;
   };
