@@ -1,0 +1,524 @@
+//! Independent Rust DTOs matching the GTeam M1-0 server REST and WebSocket contracts.
+//!
+//! These types intentionally do not depend on any TypeScript or shared package code; they are
+//! the native client side of the wire contracts defined by the server's chat/runner routes and
+//! WebSocket gateway.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+// WebSocket event type strings.
+pub const WS_AUTH: &str = "auth";
+pub const WS_AUTH_SUCCESS: &str = "auth_success";
+pub const WS_AUTH_ERROR: &str = "auth_error";
+pub const WS_RUNNER_HELLO: &str = "runner:hello";
+pub const WS_RUNNER_TASK_STATUS: &str = "runner:task_status";
+pub const WS_RUNNER_TASK_ASSIGNED: &str = "runner:task_assigned";
+pub const WS_RUNNER_TASK_UPDATED: &str = "runner:task_updated";
+pub const WS_RUNNER_CANCEL: &str = "runner:cancel";
+pub const WS_CHAT_MESSAGE_CREATED: &str = "chat:message_created";
+pub const WS_AGENT_SEAT_PRESENCE: &str = "agent_seat:presence";
+
+/// The common `{ success, data?, error?, message? }` response envelope.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ApiEnvelope<T> {
+    #[serde(default)]
+    pub success: bool,
+    pub data: Option<T>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct User {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+/// `data` of `POST /api/auth/login`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginResponse {
+    pub user: User,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub git_repo_url: Option<String>,
+    #[serde(default)]
+    pub linked_project_ids: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub media_kind: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub thumb_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReplyPreview {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_type: String,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub has_attachments: bool,
+}
+
+fn default_message_kind() -> String {
+    "chat".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub sender_user_id: Option<String>,
+    #[serde(default)]
+    pub sender_type: String,
+    #[serde(default)]
+    pub sender_agent_seat_id: Option<String>,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default = "default_message_kind")]
+    pub message_kind: String,
+    #[serde(default)]
+    pub reply_to: Option<ChatReplyPreview>,
+    #[serde(default)]
+    pub mentions: Vec<Value>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    pub root_thread_id: Option<String>,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn is_agent(&self) -> bool {
+        self.sender_type == "agent"
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagesData {
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSeat {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub role_label: String,
+    #[serde(default)]
+    pub runner_mode: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    #[serde(default)]
+    pub owner_email: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSeatRequest {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub role_label: String,
+    #[serde(default = "default_runner_mode")]
+    pub runner_mode: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_runner_mode() -> String {
+    "builtin_readonly".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerTask {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub seat_id: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub trigger_message_id: String,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub root_thread_id: Option<String>,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+impl RunnerTask {
+    pub fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "dispatched" | "running")
+    }
+}
+
+/// Payload of the server's `runner:task_assigned` event.
+///
+/// The server task mapping may expose the id as either `id` (from `mapRunnerTask`) or `taskId`
+/// (the runner-facing alias); both are accepted. `messages`, `contextSummary` and `maxRounds`
+/// are optional context attached by newer server builds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerTaskAssignedPayload {
+    #[serde(flatten)]
+    pub task: RunnerTask,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub context_summary: Option<String>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+}
+
+impl RunnerTaskAssignedPayload {
+    pub fn task_id(&self) -> &str {
+        self.task_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.task.id)
+    }
+
+    pub fn project_id(&self) -> &str {
+        &self.task.project_id
+    }
+
+    pub fn seat_id(&self) -> &str {
+        &self.task.seat_id
+    }
+
+    pub fn reply_to_message_id(&self) -> Option<&str> {
+        self.task
+            .reply_to_message_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                (!self.task.trigger_message_id.is_empty()).then_some(self.task.trigger_message_id.as_str())
+            })
+    }
+}
+
+/// Payload of the server's `runner:cancel` event.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerCancelPayload {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl RunnerCancelPayload {
+    pub fn task_id(&self) -> &str {
+        if !self.task_id.is_empty() {
+            &self.task_id
+        } else {
+            &self.id
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSeatPresencePayload {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub seat_id: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageRequest {
+    pub content: String,
+    #[serde(default = "default_message_kind")]
+    pub message_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_agent_seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+}
+
+/// A server-to-client WebSocket envelope.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct WsServerEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub timestamp: Option<Value>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl WsServerEvent {
+    pub fn payload_as<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_value(self.payload.clone())
+    }
+}
+
+/// Client-to-server WebSocket: `{ "type": "auth", "token": ... }`.
+pub fn auth_message(token: &str) -> String {
+    serde_json::json!({ "type": WS_AUTH, "token": token }).to_string()
+}
+
+/// Client-to-server WebSocket: declare the local repos the runner is online for.
+pub fn runner_hello_message(project_ids: &[String]) -> String {
+    serde_json::json!({
+        "type": WS_RUNNER_HELLO,
+        "projectIds": project_ids,
+        "runnerMode": "builtin_readonly",
+    })
+    .to_string()
+}
+
+/// Client-to-server WebSocket: report a runner task state transition.
+pub fn runner_task_status_message(task_id: &str, status: &str, error: Option<&str>) -> String {
+    let mut value = serde_json::json!({
+        "type": WS_RUNNER_TASK_STATUS,
+        "taskId": task_id,
+        "status": status,
+    });
+    if let Some(error) = error {
+        value["error"] = Value::String(error.to_string());
+    }
+    value.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_envelope_parses_server_shape() {
+        let raw = r#"{
+            "success": true,
+            "data": {
+                "user": { "id": "u1", "email": "a@b.c", "name": "Ada", "createdAt": "2026-01-01T00:00:00.000Z" },
+                "token": "tok"
+            }
+        }"#;
+        let env: ApiEnvelope<LoginResponse> = serde_json::from_str(raw).unwrap();
+        assert!(env.success);
+        let login = env.data.unwrap();
+        assert_eq!(login.token, "tok");
+        assert_eq!(login.user.name, "Ada");
+    }
+
+    #[test]
+    fn chat_message_parses_camel_case_and_defaults() {
+        let raw = r#"{
+            "id": "m1",
+            "projectId": "p1",
+            "senderType": "agent",
+            "senderName": "Agent",
+            "content": "hello",
+            "messageKind": "chat",
+            "replyTo": { "id": "m0", "senderName": "Ada", "senderType": "user", "excerpt": "hi", "hasAttachments": true },
+            "mentions": [],
+            "attachments": [{
+                "id": "a1", "filename": "shot.png", "mimeType": "image/png",
+                "mediaKind": "image", "sizeBytes": 42, "url": "/x", "thumbUrl": "/x"
+            }],
+            "rootThreadId": null,
+            "round": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        }"#;
+        let msg: ChatMessage = serde_json::from_str(raw).unwrap();
+        assert_eq!(msg.id, "m1");
+        assert!(msg.is_agent());
+        assert_eq!(msg.attachments[0].filename, "shot.png");
+        assert_eq!(msg.reply_to.unwrap().excerpt, "hi");
+    }
+
+    #[test]
+    fn runner_task_assigned_accepts_id_or_task_id() {
+        let with_id = r#"{
+            "id": "t1", "projectId": "p1", "seatId": "s1", "round": 2, "status": "dispatched",
+            "triggerMessageId": "m1", "idempotencyKey": "k1",
+            "messages": [{ "id": "m1", "content": "please inspect", "senderName": "Ada", "senderType": "user" }],
+            "contextSummary": "ctx",
+            "maxRounds": 3
+        }"#;
+        let payload: RunnerTaskAssignedPayload = serde_json::from_str(with_id).unwrap();
+        assert_eq!(payload.task_id(), "t1");
+        assert_eq!(payload.project_id(), "p1");
+        assert_eq!(payload.seat_id(), "s1");
+        assert_eq!(payload.messages.len(), 1);
+        assert_eq!(payload.context_summary.as_deref(), Some("ctx"));
+        assert_eq!(payload.max_rounds, Some(3));
+
+        let with_task_id = r#"{ "taskId": "t2", "projectId": "p2", "seatId": "s2" }"#;
+        let payload: RunnerTaskAssignedPayload = serde_json::from_str(with_task_id).unwrap();
+        assert_eq!(payload.task_id(), "t2");
+    }
+
+    #[test]
+    fn cancel_payload_accepts_task_object_shapes() {
+        let a: RunnerCancelPayload = serde_json::from_str(r#"{"taskId":"t1","reason":"stop"}"#).unwrap();
+        assert_eq!(a.task_id(), "t1");
+        assert_eq!(a.reason.as_deref(), Some("stop"));
+        let b: RunnerCancelPayload = serde_json::from_str(r#"{"id":"t2","status":"canceled"}"#).unwrap();
+        assert_eq!(b.task_id(), "t2");
+    }
+
+    #[test]
+    fn ws_helpers_emit_expected_json() {
+        let hello: Value = serde_json::from_str(&runner_hello_message(&["p1".into()])).unwrap();
+        assert_eq!(hello["type"], "runner:hello");
+        assert_eq!(hello["projectIds"][0], "p1");
+        assert_eq!(hello["runnerMode"], "builtin_readonly");
+
+        let status: Value =
+            serde_json::from_str(&runner_task_status_message("t1", "failed", Some("boom"))).unwrap();
+        assert_eq!(status["type"], "runner:task_status");
+        assert_eq!(status["taskId"], "t1");
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["error"], "boom");
+
+        let auth: Value = serde_json::from_str(&auth_message("tok")).unwrap();
+        assert_eq!(auth["type"], "auth");
+        assert_eq!(auth["token"], "tok");
+    }
+
+    #[test]
+    fn ws_event_payload_decodes() {
+        let event: WsServerEvent = serde_json::from_str(
+            r#"{"type":"agent_seat:presence","teamId":"team","projectId":"p1","payload":{"projectId":"p1","seatId":"s1","online":true},"timestamp":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(event.event_type, WS_AGENT_SEAT_PRESENCE);
+        let payload: AgentSeatPresencePayload = event.payload_as().unwrap();
+        assert_eq!(payload.seat_id.as_deref(), Some("s1"));
+        assert!(payload.online);
+    }
+}
