@@ -10,6 +10,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use cpui::{Bitmap, Color, FillRule, Font, FontSystem, IconName, Painter, Path, Rect, StrokeStyle};
 use cpui_render::{FontKind, Renderer};
@@ -646,6 +649,162 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
         })
 }
 
+// ---------------------------------------------------------------------------
+// Winc chat collaboration helpers (CPUI-M2-4)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of repository file references surfaced on a chat message card.
+pub const MAX_REPO_FILE_REFS: usize = 4;
+
+fn collab_token_re() -> &'static Regex {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    TOKEN.get_or_init(|| Regex::new(r"[A-Za-z0-9_.\-/]+").expect("valid path token regex"))
+}
+
+fn collab_backtick_re() -> &'static Regex {
+    static BACKTICK: OnceLock<Regex> = OnceLock::new();
+    BACKTICK.get_or_init(|| Regex::new(r"`([^`\r\n]{1,200})`").expect("valid backtick regex"))
+}
+
+fn trim_path_candidate(raw: &str) -> Option<String> {
+    let mut candidate = raw.trim().trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '、'
+                | '（'
+                | '）'
+        )
+    });
+    while let Some(stripped) = candidate.strip_suffix('.') {
+        candidate = stripped;
+    }
+    if candidate.is_empty() || candidate.len() > 200 {
+        return None;
+    }
+    if candidate.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if candidate.contains("://") || candidate.starts_with('/') || candidate.starts_with('~') {
+        return None;
+    }
+    if candidate == "." || candidate == ".." || !(candidate.contains('.') || candidate.contains('/'))
+    {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// Extracts safe, existing repository-relative file paths referenced in a chat message.
+///
+/// Paths may be wrapped in backticks or written as plain relative paths. Every candidate is
+/// validated through the read-only sandbox (`resolve_safe_path`), so `..` traversal, absolute
+/// paths, symlink escapes and sensitive files (`.env`, keys, secrets) are rejected. Results are
+/// deduplicated in message order and capped at [`MAX_REPO_FILE_REFS`].
+pub fn extract_repo_file_refs(content: &str, repo_root: &std::path::Path) -> Vec<String> {
+    if content.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(repo_root) else {
+        return Vec::new();
+    };
+    if !canonical_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for captures in collab_backtick_re().captures_iter(content) {
+        if let Some(inner) = captures.get(1) {
+            candidates.push((inner.start(), inner.as_str().to_string()));
+        }
+    }
+    for found in collab_token_re().find_iter(content) {
+        candidates.push((found.start(), found.as_str().to_string()));
+    }
+    candidates.sort_by_key(|(position, _)| *position);
+
+    let mut refs = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (_, raw) in candidates {
+        if refs.len() >= MAX_REPO_FILE_REFS {
+            break;
+        }
+        let Some(candidate) = trim_path_candidate(&raw) else {
+            continue;
+        };
+        let Ok(resolved) =
+            crate::runner_sandbox::resolve_safe_path(&canonical_root, &candidate)
+        else {
+            continue;
+        };
+        let Ok(relative) = resolved.strip_prefix(&canonical_root) else {
+            continue;
+        };
+        let rel_str = relative.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            continue;
+        }
+        if seen.insert(rel_str.clone()) {
+            refs.push(rel_str);
+        }
+    }
+    refs
+}
+
+/// Formats Winc preview/editor content as a Markdown quote snippet suitable for pasting into
+/// the chat composer. Secrets are redacted via `runner_engine::redact_secrets` before any
+/// truncation, and long content is cleanly clipped on a character boundary.
+pub fn format_winc_snippet_for_chat(title: &str, content: &str, max_chars: usize) -> String {
+    let safe_title = crate::runner_engine::redact_secrets(title.trim());
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let redacted = crate::runner_engine::redact_secrets(normalized.trim());
+    let total_chars = redacted.chars().count();
+    let excerpt = if total_chars > max_chars {
+        if max_chars == 0 {
+            String::new()
+        } else {
+            let mut clipped: String = redacted.chars().take(max_chars - 1).collect();
+            clipped.push('…');
+            clipped
+        }
+    } else {
+        redacted
+    };
+
+    let mut out = if safe_title.is_empty() {
+        "> 【Winc 引用】".to_string()
+    } else {
+        format!("> 【Winc 引用】{safe_title}")
+    };
+    if !excerpt.is_empty() {
+        for line in excerpt.split('\n') {
+            out.push('\n');
+            out.push('>');
+            if !line.is_empty() {
+                out.push(' ');
+                out.push_str(line);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +987,77 @@ graph TD
         assert_eq!(bitmap.size(), (2, 2));
         assert_eq!(bitmap.rgba().len(), 2 * 2 * 4);
         assert!(decode_svg_bitmap("<not-svg>").is_err());
+    }
+
+    #[test]
+    fn extract_repo_file_refs_finds_safe_duplicates_deduped_and_blocks_unsafe() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gteam-cpui-preview-collab-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/app.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(dir.join("src/other.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "# Guide\n").unwrap();
+        for i in 0..6 {
+            std::fs::write(dir.join(format!("src/f{i}.ts")), "x\n").unwrap();
+        }
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.join("server.pem"), "PRIVATE\n").unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "gteam-cpui-preview-outside-{}-{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&outside, "outside\n").unwrap();
+
+        let content = "请看 `src/app.ts` 和 src/app.ts，以及 docs/guide.md、.env、server.pem、../outside.txt、missing.rs，还有 `src/other.rs`。";
+        let refs = extract_repo_file_refs(content, &dir);
+        assert_eq!(
+            refs,
+            vec![
+                "src/app.ts".to_string(),
+                "docs/guide.md".to_string(),
+                "src/other.rs".to_string()
+            ]
+        );
+
+        // Missing/invalid repo returns empty.
+        assert!(extract_repo_file_refs(content, &dir.join("nope")).is_empty());
+        assert!(extract_repo_file_refs("   ", &dir).is_empty());
+
+        // Cap is 4 unique refs in message order.
+        let many = "src/f0.ts src/f1.ts src/f2.ts src/f3.ts src/f4.ts src/f5.ts";
+        let refs = extract_repo_file_refs(many, &dir);
+        assert_eq!(refs.len(), MAX_REPO_FILE_REFS);
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_winc_snippet_redacts_secrets_and_truncates_cleanly() {
+        let content = "API_KEY=supersecretvalue123\n第二行内容比较长需要被截断处理";
+        let snippet = format_winc_snippet_for_chat("README.md", content, 30);
+        assert!(snippet.contains("【Winc 引用】README.md"));
+        assert!(!snippet.contains("supersecretvalue123"));
+        assert!(snippet.contains("[REDACTED]"));
+        assert!(snippet.contains('…'));
+        for line in snippet.lines() {
+            assert!(line.starts_with('>'), "line={line}");
+        }
+
+        let title_secret = format_winc_snippet_for_chat("sk-proj-abcdefghijklmnopqrstuvwxyz123456", "ok", 100);
+        assert!(!title_secret.contains("sk-proj-"));
+        assert!(title_secret.contains("[REDACTED]"));
+
+        let short = format_winc_snippet_for_chat("a.md", "hello", 100);
+        assert_eq!(short, "> 【Winc 引用】a.md\n> hello");
+        assert_eq!(format_winc_snippet_for_chat("", "", 10), "> 【Winc 引用】");
     }
 
     #[test]

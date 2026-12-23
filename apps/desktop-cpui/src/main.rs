@@ -1,17 +1,24 @@
 //! GTeam v0.6 CPUI Native Client — Phase 1 PoC.
 
+mod cli_adapter;
 mod client;
+mod native_io;
+mod onboarding;
 mod preview;
 mod protocol;
 mod runner_engine;
 mod runner_sandbox;
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui::{App, Appearance, IconName, Options, Sizing, Ui, Waker};
 
+use crate::cli_adapter::{CliAdapterConfig, CliPreset, RunnerMode};
 use crate::client::{ClientCommand, ClientEvent, ClientHandle, WsStatus};
+use crate::native_io::{MediaKind, MediaTempCache, NativeIoEvent};
+use crate::onboarding::{OnboardingState, OnboardingStep};
 use crate::preview::{PreviewEngine, PreviewPalette};
 use crate::protocol::{AgentSeat, ChatAttachment, ChatMention, ChatMessage, Project, RunnerTask};
 
@@ -143,14 +150,32 @@ struct GTeamApp {
     decision_filter: DecisionFilter,
     message_input: String,
 
-    // Chat composer state: mentions, reply quote, image attachments.
+    // Chat composer state: mentions, reply quote, media attachments.
     pending_mentions: Vec<ChatMention>,
     reply_to_message: Option<ChatMessage>,
     attachment_path_input: String,
-    attachment_uploading: bool,
+    uploading_attachments: usize,
+    uploading_filenames: VecDeque<String>,
     pending_attachments: Vec<String>,
+    attachment_names: HashMap<String, String>,
     attachment_bitmaps: HashMap<String, cpui::Bitmap>,
     attachment_requests: HashSet<String>,
+    media_downloading: HashSet<String>,
+    media_cache: MediaTempCache,
+
+    // Native I/O (file pickers / clipboard / media temp open events).
+    native_tx: Sender<NativeIoEvent>,
+    native_rx: Receiver<NativeIoEvent>,
+
+    // Onboarding wizard state.
+    onboarding: OnboardingState,
+
+    // Runner mode + external CLI adapter config.
+    runner_mode: RunnerMode,
+    cli_preset: CliPreset,
+    cli_adapter_name: String,
+    cli_program: String,
+    cli_args_input: String,
 
     // Runner repo binding.
     repo_root_input: String,
@@ -160,6 +185,7 @@ struct GTeamApp {
     // Winc preview + editor.
     preview_engine: PreviewEngine,
     preview_source: String,
+    preview_source_label: String,
     preview_kind: PreviewKind,
     preview_mode: PreviewMode,
     preview_file_path: String,
@@ -173,6 +199,7 @@ struct GTeamApp {
 
 impl GTeamApp {
     fn new() -> Self {
+        let (native_tx, native_rx) = channel();
         Self {
             dark: false,
             waker: None,
@@ -199,15 +226,28 @@ impl GTeamApp {
             pending_mentions: Vec::new(),
             reply_to_message: None,
             attachment_path_input: String::new(),
-            attachment_uploading: false,
+            uploading_attachments: 0,
+            uploading_filenames: VecDeque::new(),
             pending_attachments: Vec::new(),
+            attachment_names: HashMap::new(),
             attachment_bitmaps: HashMap::new(),
             attachment_requests: HashSet::new(),
+            media_downloading: HashSet::new(),
+            media_cache: MediaTempCache::new(),
+            native_tx,
+            native_rx,
+            onboarding: OnboardingState::load(),
+            runner_mode: RunnerMode::BuiltinReadonly,
+            cli_preset: CliPreset::ClaudeCode,
+            cli_adapter_name: "claude-code".to_string(),
+            cli_program: "claude".to_string(),
+            cli_args_input: "-p".to_string(),
             repo_root_input: String::new(),
             repo_enabled: false,
             repo_bound: false,
             preview_engine: PreviewEngine::new(),
             preview_source: SAMPLE_MARKDOWN.to_string(),
+            preview_source_label: "内置示例文档".to_string(),
             preview_kind: PreviewKind::Markdown,
             preview_mode: PreviewMode::Split,
             preview_file_path: String::new(),
@@ -245,6 +285,76 @@ impl GTeamApp {
         }
         for event in events {
             self.handle_event(event);
+        }
+    }
+
+    fn pump_native_io(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(event) = self.native_rx.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            self.handle_native_io(event);
+        }
+    }
+
+    /// Launches a native I/O background task and bridges its result back to the UI channel,
+    /// waking the CPUI window so the result is rendered promptly.
+    fn launch_native_io(&self, launcher: impl FnOnce(Sender<NativeIoEvent>) + Send + 'static) {
+        let (local_tx, local_rx) = channel::<NativeIoEvent>();
+        launcher(local_tx);
+        let main_tx = self.native_tx.clone();
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("gteam-native-bridge".to_string())
+            .spawn(move || {
+                if let Ok(event) = local_rx.recv() {
+                    let _ = main_tx.send(event);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+            });
+    }
+
+    fn handle_native_io(&mut self, event: NativeIoEvent) {
+        match event {
+            NativeIoEvent::AttachmentFilePicked(path) => {
+                self.start_upload_from_path(&path);
+            }
+            NativeIoEvent::RepoFolderPicked(path) => {
+                self.repo_root_input = path.to_string_lossy().to_string();
+                self.repo_enabled = true;
+                self.status_message =
+                    Some("已选择本地仓库目录，请点击「应用绑定」或「绑定并上线」".into());
+            }
+            NativeIoEvent::PreviewFilePicked(path) => {
+                self.preview_file_path = path.to_string_lossy().to_string();
+                self.load_preview_path(&path, Some(format!("本地文件：{}", path.display())));
+                self.active_tab = WorkspaceTab::Preview;
+            }
+            NativeIoEvent::ClipboardImageReady {
+                filename,
+                mime_type,
+                bytes,
+            } => {
+                self.start_upload_bytes(filename, mime_type, bytes);
+            }
+            NativeIoEvent::MediaTempOpened { attachment_id, path } => {
+                self.media_downloading.remove(&attachment_id);
+                match native_io::open_media_file(&path) {
+                    Ok(()) => {
+                        self.status_message =
+                            Some(format!("已用系统播放器打开：{}", path.display()));
+                    }
+                    Err(error) => {
+                        self.status_message = Some(format!("打开媒体文件失败：{error}"));
+                    }
+                }
+            }
+            NativeIoEvent::Error(message) => {
+                self.status_message = Some(message);
+            }
         }
     }
 
@@ -389,16 +499,53 @@ impl GTeamApp {
                 project_id,
                 attachment_ids,
             } => {
-                self.attachment_uploading = false;
+                self.uploading_attachments = self.uploading_attachments.saturating_sub(1);
+                let uploaded_name = self.uploading_filenames.pop_front();
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
                     for id in attachment_ids {
+                        if let Some(name) = uploaded_name.as_ref() {
+                            self.attachment_names.insert(id.clone(), name.clone());
+                        }
                         if !self.pending_attachments.contains(&id) {
                             self.pending_attachments.push(id);
                         }
                     }
                     self.attachment_path_input.clear();
-                    self.status_message = Some("图片已上传，发送消息时将一并提交".into());
+                    self.status_message = Some("附件已上传，发送消息时将一并提交".into());
                 }
+            }
+            ClientEvent::MediaDownloaded {
+                attachment_id,
+                filename,
+                bytes,
+            } => {
+                self.media_downloading.remove(&attachment_id);
+                match self
+                    .media_cache
+                    .write_media(&attachment_id, &filename, &bytes)
+                {
+                    Ok(path) => {
+                        self.status_message =
+                            Some(format!("媒体已缓存，正在打开：{filename}"));
+                        let _ = self.native_tx.send(NativeIoEvent::MediaTempOpened {
+                            attachment_id,
+                            path,
+                        });
+                    }
+                    Err(error) => {
+                        self.status_message = Some(format!("媒体缓存失败：{error}"));
+                    }
+                }
+            }
+            ClientEvent::MediaDownloadFailed {
+                attachment_id,
+                error,
+            } => {
+                self.media_downloading.remove(&attachment_id);
+                self.status_message = Some(format!(
+                    "加载媒体 {} 失败：{error}",
+                    short_id(&attachment_id)
+                ));
             }
             ClientEvent::AttachmentFetched {
                 project_id,
@@ -437,7 +584,10 @@ impl GTeamApp {
                 self.ws_status = status;
             }
             ClientEvent::Error(message) => {
-                self.attachment_uploading = false;
+                if self.uploading_attachments > 0 {
+                    self.uploading_attachments -= 1;
+                    self.uploading_filenames.pop_front();
+                }
                 self.status_message = Some(message.clone());
                 if self.login_loading {
                     self.login_loading = false;
@@ -458,7 +608,13 @@ impl GTeamApp {
         self.pending_mentions.clear();
         self.reply_to_message = None;
         self.pending_attachments.clear();
-        self.attachment_uploading = false;
+        self.attachment_names.clear();
+        self.attachment_bitmaps.clear();
+        self.attachment_requests.clear();
+        self.media_downloading.clear();
+        self.media_cache.cleanup();
+        self.uploading_attachments = 0;
+        self.uploading_filenames.clear();
         self.attachment_path_input.clear();
         self.repo_root_input.clear();
         self.repo_enabled = false;
@@ -545,7 +701,11 @@ impl GTeamApp {
         self.pending_mentions.clear();
         self.reply_to_message = None;
         self.pending_attachments.clear();
-        self.attachment_uploading = false;
+        self.attachment_names.clear();
+        self.uploading_attachments = 0;
+        self.uploading_filenames.clear();
+        self.media_downloading.clear();
+        self.media_cache.cleanup();
         self.attachment_bitmaps.clear();
         self.attachment_requests.clear();
         self.password.clear();
@@ -559,6 +719,9 @@ impl GTeamApp {
         let Some(project_id) = self.selected_project.clone() else {
             return;
         };
+        if !self.apply_runner_mode() {
+            return;
+        }
         let own = self
             .seats
             .iter()
@@ -583,9 +746,64 @@ impl GTeamApp {
             project_id,
             display_name,
             role_label,
-            runner_mode: "builtin_readonly".into(),
+            runner_mode: self.runner_mode.as_str().to_string(),
             enabled,
         });
+    }
+
+    fn build_cli_config(&self) -> Result<CliAdapterConfig, String> {
+        let adapter_name = cli_adapter::sanitize_adapter_name(&self.cli_adapter_name)?;
+        let program = self.cli_program.trim().to_string();
+        cli_adapter::validate_cli_program(&program)?;
+        let args = cli_adapter::split_args_safely(&self.cli_args_input)?;
+        let config = CliAdapterConfig {
+            adapter_name,
+            program,
+            args,
+            timeout_secs: CliAdapterConfig::DEFAULT_TIMEOUT_SECS,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_runner_mode(&mut self) -> bool {
+        let cli_config = if self.runner_mode == RunnerMode::ExternalCli {
+            match self.build_cli_config() {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    self.status_message = Some(format!("外部 CLI 配置无效：{error}"));
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        self.send_cmd(ClientCommand::ConfigureRunnerMode {
+            runner_mode: self.runner_mode,
+            cli_config,
+        });
+        true
+    }
+
+    fn select_preset(&mut self, preset: CliPreset) {
+        self.cli_preset = preset;
+        let defaults = CliAdapterConfig::from_preset(preset);
+        self.cli_adapter_name = defaults.adapter_name;
+        if preset != CliPreset::Custom {
+            self.cli_program = defaults.program;
+            self.cli_args_input = defaults.args.join(" ");
+        } else {
+            if self.cli_program.trim().is_empty()
+                || matches!(self.cli_program.trim(), "claude" | "codex")
+            {
+                self.cli_program = "my-cli".to_string();
+            }
+            if self.cli_args_input.trim() == "-p"
+                || self.cli_args_input.trim() == "exec -"
+            {
+                self.cli_args_input.clear();
+            }
+        }
     }
 
     fn apply_repo_binding(&mut self) {
@@ -642,16 +860,18 @@ impl GTeamApp {
         };
         let path_str = self.attachment_path_input.trim().to_string();
         if path_str.is_empty() {
-            self.status_message = Some("请输入图片文件路径".into());
+            self.status_message = Some("请输入附件文件路径".into());
             return;
         }
         match client::validate_attachment_path(Path::new(&path_str)) {
-            Ok((_filename, _mime, _size)) => {
-                self.attachment_uploading = true;
+            Ok((filename, _mime, _size)) => {
+                self.uploading_attachments += 1;
+                self.uploading_filenames.push_back(filename.clone());
                 self.send_cmd(ClientCommand::UploadAttachment {
                     project_id,
                     file_path: path_str,
                 });
+                self.status_message = Some(format!("正在上传附件：{filename}"));
             }
             Err(error) => {
                 self.status_message = Some(format!("附件校验失败：{error}"));
@@ -659,10 +879,79 @@ impl GTeamApp {
         }
     }
 
+    fn start_upload_bytes(&mut self, filename: String, mime_type: String, bytes: Vec<u8>) {
+        let Some(project_id) = self.selected_project.clone() else {
+            self.status_message = Some("请先选择项目组再上传附件".into());
+            return;
+        };
+        let spec = match client::validate_attachment_bytes(&filename, &mime_type, &bytes) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status_message = Some(format!("附件校验失败：{error}"));
+                return;
+            }
+        };
+        self.uploading_attachments += 1;
+        self.uploading_filenames.push_back(filename.clone());
+        self.send_cmd(ClientCommand::UploadAttachmentBytes {
+            project_id,
+            filename: filename.clone(),
+            mime_type: spec.mime_type.to_string(),
+            bytes,
+        });
+        self.status_message = Some(format!("正在上传附件：{filename}"));
+    }
+
+    fn start_upload_from_path(&mut self, path: &Path) {
+        if self.selected_project.is_none() {
+            self.status_message = Some("请先选择项目组再上传附件".into());
+            return;
+        }
+        let (filename, mime, _size) = match client::validate_attachment_path(path) {
+            Ok(validated) => validated,
+            Err(error) => {
+                self.status_message = Some(format!("附件校验失败：{error}"));
+                return;
+            }
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status_message = Some(format!("读取附件失败：{error}"));
+                return;
+            }
+        };
+        self.start_upload_bytes(filename, mime.to_string(), bytes);
+    }
+
+    fn effective_repo_root(&self) -> Option<PathBuf> {
+        if !self.repo_bound {
+            return None;
+        }
+        let trimmed = self.repo_root_input.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    fn onboarding_sync(&mut self) {
+        let has_project = self.selected_project.is_some() && !self.projects.is_empty();
+        let has_repo = self.repo_bound;
+        let has_seat = self.has_enabled_own_seat();
+        self.onboarding
+            .sync_with_status(has_project, has_repo, has_seat, self.offline);
+    }
+
     fn send_chat_message(&mut self) {
         let Some(project_id) = self.selected_project.clone() else {
             return;
         };
+        if self.uploading_attachments > 0 {
+            self.status_message = Some("附件仍在上传中，请稍候再发送".into());
+            return;
+        }
         let content = self.message_input.trim().to_string();
         if content.is_empty() && self.pending_attachments.is_empty() {
             return;
@@ -688,6 +977,7 @@ impl GTeamApp {
 
     fn load_sample_markdown(&mut self) {
         self.preview_source = SAMPLE_MARKDOWN.to_string();
+        self.preview_source_label = "内置示例文档".to_string();
         self.preview_kind = PreviewKind::Markdown;
         self.preview_code = None;
         self.preview_bitmap = None;
@@ -701,7 +991,13 @@ impl GTeamApp {
             self.preview_status = Some("请输入本地文件路径".into());
             return;
         }
-        let path = Path::new(&path_str);
+        let path = PathBuf::from(&path_str);
+        self.load_preview_path(&path, Some(format!("本地文件：{path_str}")));
+    }
+
+    fn load_preview_path(&mut self, path: &Path, label: Option<String>) {
+        let path_str = path.to_string_lossy().to_string();
+        let source_label = label.unwrap_or_else(|| format!("本地文件：{path_str}"));
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -718,6 +1014,7 @@ impl GTeamApp {
                     self.preview_kind = PreviewKind::Image;
                     self.preview_bitmap = Some(bitmap);
                     self.preview_code = None;
+                    self.preview_source_label = source_label;
                     self.preview_status = Some(format!("已加载 SVG 图片：{path_str}"));
                 }
                 Err(error) => self.preview_status = Some(format!("SVG 解码失败：{error}")),
@@ -730,6 +1027,7 @@ impl GTeamApp {
                     self.preview_kind = PreviewKind::Image;
                     self.preview_bitmap = Some(bitmap);
                     self.preview_code = None;
+                    self.preview_source_label = source_label;
                     self.preview_status = Some(format!("已加载图片：{path_str}"));
                 }
                 Err(error) => self.preview_status = Some(format!("图片解码失败：{error}")),
@@ -744,6 +1042,7 @@ impl GTeamApp {
                     self.preview_bitmap = None;
                     self.preview_code = None;
                     self.preview_scroll_to = Some(0.0);
+                    self.preview_source_label = source_label;
                     self.preview_status = Some(format!("已加载 Markdown：{path_str}"));
                 }
                 Err(_) => self.preview_status = Some("文件不是有效 UTF-8，无法预览".into()),
@@ -765,10 +1064,116 @@ impl GTeamApp {
                 self.preview_kind = PreviewKind::Code;
                 self.preview_code = Some(doc);
                 self.preview_bitmap = None;
+                self.preview_source_label = source_label;
                 self.preview_status = Some(format!("已加载代码文件：{path_str}"));
             }
             Err(_) => self.preview_status = Some("文件不是有效 UTF-8，无法预览".into()),
         }
+    }
+
+    fn open_message_in_winc(&mut self, message: &ChatMessage) {
+        let sender = if message.sender_name.trim().is_empty() {
+            "未知成员".to_string()
+        } else {
+            message.sender_name.clone()
+        };
+        self.preview_source = message.content.clone();
+        self.preview_kind = PreviewKind::Markdown;
+        self.preview_code = None;
+        self.preview_bitmap = None;
+        self.preview_mode = PreviewMode::Split;
+        self.preview_scroll_to = Some(0.0);
+        self.preview_source_label = format!("聊天消息 · {sender}");
+        self.preview_status = Some("已从群聊载入消息到 Winc 预览/编辑器".into());
+        self.active_tab = WorkspaceTab::Preview;
+    }
+
+    fn open_image_in_winc(&mut self, attachment_id: &str) {
+        let Some(bitmap) = self.attachment_bitmaps.get(attachment_id).cloned() else {
+            self.status_message = Some("图片尚未加载完成，请稍后再试".into());
+            return;
+        };
+        let name = self
+            .attachment_names
+            .get(attachment_id)
+            .cloned()
+            .unwrap_or_else(|| short_id(attachment_id).to_string());
+        self.preview_kind = PreviewKind::Image;
+        self.preview_bitmap = Some(bitmap);
+        self.preview_code = None;
+        self.preview_mode = PreviewMode::Split;
+        self.preview_source_label = format!("聊天图片：{name}");
+        self.preview_status = Some("已从群聊加载图片到 Winc".into());
+        self.active_tab = WorkspaceTab::Preview;
+    }
+
+    fn request_media_open(&mut self, project_id: &str, attachment: &ChatAttachment) {
+        let project_id = if project_id.trim().is_empty() {
+            self.selected_project.clone().unwrap_or_default()
+        } else {
+            project_id.to_string()
+        };
+        if project_id.trim().is_empty() {
+            self.status_message = Some("尚未选择项目组，无法下载媒体".into());
+            return;
+        }
+        if attachment.id.trim().is_empty() || attachment.url.trim().is_empty() {
+            self.status_message = Some("媒体地址无效，无法打开".into());
+            return;
+        }
+        if !self.media_downloading.insert(attachment.id.clone()) {
+            return;
+        }
+        self.send_cmd(ClientCommand::DownloadMediaToCache {
+            project_id,
+            attachment_id: attachment.id.clone(),
+            filename: attachment.filename.clone(),
+            url: attachment.url.clone(),
+        });
+        self.status_message = Some(format!("正在下载并缓存媒体：{}", attachment.filename));
+    }
+
+    fn open_repo_file_in_winc(&mut self, rel_path: &str) {
+        let Some(root) = self.effective_repo_root() else {
+            self.status_message = Some("尚未绑定本地仓库目录".into());
+            return;
+        };
+        match runner_sandbox::resolve_safe_path(&root, rel_path) {
+            Ok(path) => {
+                self.preview_file_path = path.to_string_lossy().to_string();
+                self.load_preview_path(&path, Some(format!("仓库文件：{rel_path}")));
+                self.active_tab = WorkspaceTab::Preview;
+            }
+            Err(error) => {
+                self.status_message = Some(format!("无法打开仓库文件：{error}"));
+            }
+        }
+    }
+
+    fn quote_preview_to_chat(&mut self) {
+        let content = if self.preview_kind == PreviewKind::Image {
+            format!("[图片] {}", self.preview_source_label)
+        } else {
+            self.preview_source.clone()
+        };
+        let title = if self.preview_source_label.trim().is_empty() {
+            "Winc".to_string()
+        } else {
+            self.preview_source_label.clone()
+        };
+        let snippet = preview::format_winc_snippet_for_chat(&title, &content, 1200);
+        if !self.message_input.trim().is_empty() {
+            if !self.message_input.ends_with('\n') {
+                self.message_input.push('\n');
+            }
+            self.message_input.push('\n');
+        }
+        self.message_input.push_str(&snippet);
+        self.active_tab = WorkspaceTab::Chat;
+        if !self.offline && self.selected_project.is_some() {
+            self.refresh_messages("all");
+        }
+        self.status_message = Some("已将 Winc 内容引用到聊天输入框（未发送）".into());
     }
 
     // -----------------------------------------------------------------------
@@ -869,6 +1274,7 @@ impl GTeamApp {
     // -----------------------------------------------------------------------
 
     fn workspace_ui(&mut self, ui: &mut Ui<'_>) {
+        self.onboarding_sync();
         let theme = ui.theme();
         let ws_label = if self.offline {
             "离线演示".to_string()
@@ -935,16 +1341,301 @@ impl GTeamApp {
                     .h_fill()
                     .p(12)
                     .gap(8)
-                    .children(|ui| match self.active_tab {
-                        WorkspaceTab::Chat => self.chat_ui(ui),
-                        WorkspaceTab::Decisions => self.decisions_ui(ui),
-                        WorkspaceTab::Preview => self.preview_ui(ui),
+                    .children(|ui| {
+                        self.onboarding_ui(ui);
+                        match self.active_tab {
+                            WorkspaceTab::Chat => self.chat_ui(ui),
+                            WorkspaceTab::Decisions => self.decisions_ui(ui),
+                            WorkspaceTab::Preview => self.preview_ui(ui),
+                        }
                     });
             });
         });
 
         if tab != self.active_tab {
             self.switch_tab(tab);
+        }
+    }
+
+    fn onboarding_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.onboarding.visible {
+            return;
+        }
+        let theme = ui.theme();
+        let step = self.onboarding.step;
+        let step_index = self.onboarding.step_index();
+        let step_label = step.label();
+        let projects = self.projects.clone();
+        let selected = self.selected_project.clone();
+        let repo_bound = self.repo_bound;
+        let has_seat = self.has_enabled_own_seat();
+        let cli_preset = self.cli_preset;
+        let mut mode = self.runner_mode;
+
+        let mut select_project: Option<String> = None;
+        let mut refresh_projects = false;
+        let mut pick_repo = false;
+        let mut apply_bind = false;
+        let mut preset_clicked: Option<CliPreset> = None;
+        let mut apply_runner = false;
+        let mut enable_seat = false;
+        let mut next_requested = false;
+        let mut prev_requested = false;
+        let mut skip_requested = false;
+        let mut enter_chat = false;
+        let mut complete_requested = false;
+
+        ui.column()
+            .w_fill()
+            .p(12)
+            .gap(8)
+            .bg(theme.surface)
+            .bordered()
+            .rounded_lg()
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text("快速上手 · 30 秒完成引导").font_semibold();
+                        ui.badge(format!("第 {step_index}/3 步")).primary();
+                        ui.text(step_label).text_sm().muted();
+                        ui.spacer();
+                        if ui.button("跳过引导").ghost().small().clicked() {
+                            skip_requested = true;
+                        }
+                        if ui.button("直接进入群聊").outline().small().clicked() {
+                            enter_chat = true;
+                        }
+                    });
+                match step {
+                    OnboardingStep::SelectProject => {
+                        ui.text("1. 选择或确认要协作的项目组").text_sm().muted();
+                        if projects.is_empty() {
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                ui.text("暂无项目组，请刷新项目列表").text_sm().muted();
+                                if ui
+                                    .button("刷新项目组")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Refresh)
+                                    .clicked()
+                                {
+                                    refresh_projects = true;
+                                }
+                            });
+                        } else {
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                for project in projects.iter().take(6) {
+                                    let is_selected =
+                                        selected.as_deref() == Some(project.id.as_str());
+                                    let label = format!(
+                                        "{} {}",
+                                        if is_selected { "●" } else { "○" },
+                                        project.name
+                                    );
+                                    let clicked = if is_selected {
+                                        ui.button(label).primary().small().clicked()
+                                    } else {
+                                        ui.button(label).outline().small().clicked()
+                                    };
+                                    if clicked {
+                                        select_project = Some(project.id.clone());
+                                    }
+                                }
+                            });
+                            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                if let Some(id) = &selected {
+                                    let name = projects
+                                        .iter()
+                                        .find(|project| &project.id == id)
+                                        .map(|project| project.name.clone())
+                                        .unwrap_or_else(|| short_id(id).to_string());
+                                    ui.text(format!("当前项目：{name}")).text_sm().muted();
+                                } else {
+                                    ui.text("请先选择一个项目组").text_sm().muted();
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("确认当前项目并继续")
+                                    .primary()
+                                    .small()
+                                    .disabled(selected.is_none())
+                                    .clicked()
+                                {
+                                    next_requested = true;
+                                }
+                            });
+                        }
+                    }
+                    OnboardingStep::BindRepo => {
+                        ui.text("2. 选择本地仓库目录（Runner 工作目录将锁定在此目录）")
+                            .text_sm()
+                            .muted();
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.text_input(&mut self.repo_root_input)
+                                .placeholder("/abs/path/to/repo")
+                                .mono()
+                                .small()
+                                .w(360);
+                            if ui
+                                .button("选择目录")
+                                .outline()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .clicked()
+                            {
+                                pick_repo = true;
+                            }
+                            if ui.button("应用绑定").primary().small().clicked() {
+                                apply_bind = true;
+                            }
+                        });
+                        if repo_bound {
+                            ui.badge("仓库已绑定").success();
+                        } else {
+                            ui.badge("未绑定仓库");
+                        }
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if ui.button("上一步").ghost().small().clicked() {
+                                prev_requested = true;
+                            }
+                            if ui.button("下一步").primary().small().clicked() {
+                                next_requested = true;
+                            }
+                        });
+                    }
+                    OnboardingStep::EnableSeat => {
+                        ui.text("3. 开启本机 Agent 席位").text_sm().muted();
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("Runner 模式").text_sm().muted();
+                            ui.segmented(&mut mode).children(|group| {
+                                group.item(
+                                    RunnerMode::BuiltinReadonly,
+                                    RunnerMode::BuiltinReadonly.label(),
+                                );
+                                group.item(
+                                    RunnerMode::ExternalCli,
+                                    RunnerMode::ExternalCli.label(),
+                                );
+                            });
+                            if has_seat {
+                                ui.badge("席位已启用").success();
+                            } else {
+                                ui.badge("席位未启用");
+                            }
+                        });
+                        if mode == RunnerMode::ExternalCli {
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                for preset in [
+                                    CliPreset::ClaudeCode,
+                                    CliPreset::Codex,
+                                    CliPreset::Custom,
+                                ] {
+                                    let clicked = if cli_preset == preset {
+                                        ui.button(preset.label()).primary().small().clicked()
+                                    } else {
+                                        ui.button(preset.label()).outline().small().clicked()
+                                    };
+                                    if clicked {
+                                        preset_clicked = Some(preset);
+                                    }
+                                }
+                            });
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text("程序").text_sm().muted();
+                                ui.text_input(&mut self.cli_program)
+                                    .placeholder("claude / codex / my-cli")
+                                    .mono()
+                                    .small()
+                                    .w(160);
+                                ui.text("参数").text_sm().muted();
+                                ui.text_input(&mut self.cli_args_input)
+                                    .placeholder("-p 或 exec -")
+                                    .mono()
+                                    .small()
+                                    .w(180);
+                            });
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text("适配器名称").text_sm().muted();
+                                ui.text_input(&mut self.cli_adapter_name)
+                                    .placeholder("claude-code")
+                                    .mono()
+                                    .small()
+                                    .w(140);
+                                if ui.button("应用 Runner 配置").outline().small().clicked() {
+                                    apply_runner = true;
+                                }
+                            });
+                        }
+                        ui.text("工作目录锁定在绑定仓库内 · 严禁落盘任何密钥/Token")
+                            .text_sm()
+                            .muted();
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if ui.button("上一步").ghost().small().clicked() {
+                                prev_requested = true;
+                            }
+                            if ui.button("一键开启席位").primary().small().clicked() {
+                                enable_seat = true;
+                            }
+                            if ui.button("完成引导").outline().small().clicked() {
+                                complete_requested = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+        if let Some(preset) = preset_clicked {
+            self.select_preset(preset);
+            if self.runner_mode == RunnerMode::ExternalCli {
+                apply_runner = true;
+            }
+        }
+        if mode != self.runner_mode {
+            self.runner_mode = mode;
+            apply_runner = true;
+        }
+        if refresh_projects {
+            self.send_cmd(ClientCommand::FetchProjects);
+        }
+        if let Some(project_id) = select_project {
+            self.select_project(project_id);
+        }
+        if pick_repo {
+            self.launch_native_io(|tx| native_io::spawn_pick_repo_folder(tx));
+        }
+        if apply_bind {
+            self.repo_enabled = true;
+            self.apply_repo_binding();
+        }
+        if apply_runner {
+            self.apply_runner_mode();
+        }
+        if enable_seat {
+            self.update_seat(true);
+        }
+        if complete_requested {
+            self.onboarding.complete();
+            self.onboarding.save();
+        }
+        if next_requested {
+            self.onboarding.next();
+        }
+        if prev_requested {
+            self.onboarding.prev();
+        }
+        if skip_requested {
+            self.onboarding.dismiss();
+            self.onboarding.save();
+        }
+        if enter_chat {
+            self.onboarding.dismiss();
+            self.onboarding.save();
+            if self.active_tab != WorkspaceTab::Chat {
+                self.switch_tab(WorkspaceTab::Chat);
+            }
         }
     }
 
@@ -958,6 +1649,8 @@ impl GTeamApp {
         let user_name = self.user_name.clone();
         let status_message = self.status_message.clone();
         let repo_bound = self.repo_bound;
+        let runner_mode_start = self.runner_mode;
+        let cli_preset = self.cli_preset;
 
         let mut select_project: Option<String> = None;
         let mut refresh_projects = false;
@@ -967,6 +1660,9 @@ impl GTeamApp {
         let mut bind_clicked = false;
         let mut unbind_clicked = false;
         let mut binding_changed = false;
+        let mut open_onboarding = false;
+        let mut preset_clicked: Option<CliPreset> = None;
+        let mut apply_runner_clicked = false;
 
         ui.column()
             .w(252)
@@ -982,9 +1678,14 @@ impl GTeamApp {
                     .justify_between()
                     .children(|ui| {
                         ui.text("项目组").font_bold();
-                        if !offline && ui.button("刷新").small().ghost().clicked() {
-                            refresh_projects = true;
-                        }
+                        ui.row().items_center().gap(4).children(|ui| {
+                            if ui.button("引导向导").small().ghost().clicked() {
+                                open_onboarding = true;
+                            }
+                            if !offline && ui.button("刷新").small().ghost().clicked() {
+                                refresh_projects = true;
+                            }
+                        });
                     });
 
                 if offline {
@@ -1090,6 +1791,66 @@ impl GTeamApp {
                 }
 
                 ui.separator();
+                ui.sidebar_label("Runner 模式");
+                ui.segmented(&mut self.runner_mode).children(|group| {
+                    group.item(
+                        RunnerMode::BuiltinReadonly,
+                        RunnerMode::BuiltinReadonly.label(),
+                    );
+                    group.item(
+                        RunnerMode::ExternalCli,
+                        RunnerMode::ExternalCli.label(),
+                    );
+                });
+                ui.text("工作目录锁定在绑定仓库内 · 严禁落盘任何密钥/Token")
+                    .text_sm()
+                    .muted();
+                if self.runner_mode == RunnerMode::ExternalCli {
+                    ui.row().w_fill().gap(4).children(|ui| {
+                        for preset in [
+                            CliPreset::ClaudeCode,
+                            CliPreset::Codex,
+                            CliPreset::Custom,
+                        ] {
+                            let clicked = if cli_preset == preset {
+                                ui.button(preset.label()).primary().small().clicked()
+                            } else {
+                                ui.button(preset.label()).outline().small().clicked()
+                            };
+                            if clicked {
+                                preset_clicked = Some(preset);
+                            }
+                        }
+                    });
+                    ui.text("程序 program").text_sm().muted();
+                    ui.text_input(&mut self.cli_program)
+                        .placeholder("claude / codex / my-cli")
+                        .mono()
+                        .small();
+                    ui.text("参数 args（空格分隔，不经 Shell）")
+                        .text_sm()
+                        .muted();
+                    ui.text_input(&mut self.cli_args_input)
+                        .placeholder("-p 或 exec -")
+                        .mono()
+                        .small();
+                    ui.text("适配器名称").text_sm().muted();
+                    ui.text_input(&mut self.cli_adapter_name)
+                        .placeholder("claude-code")
+                        .mono()
+                        .small();
+                    if ui
+                        .button("应用 Runner 模式")
+                        .outline()
+                        .small()
+                        .w_fill()
+                        .clicked()
+                    {
+                        apply_runner_clicked = true;
+                    }
+                }
+
+                ui.separator();
                 ui.sidebar_label("本地仓库绑定");
                 let switch_changed = ui
                     .switch(&mut self.repo_enabled, "允许只读 Runner 读取本地仓库")
@@ -1136,11 +1897,31 @@ impl GTeamApp {
                 }
             });
 
+        if open_onboarding {
+            let has_project =
+                self.selected_project.is_some() && !self.projects.is_empty();
+            let has_seat = self.has_enabled_own_seat();
+            self.onboarding
+                .open(has_project, self.repo_bound, has_seat);
+            self.onboarding.save();
+        }
         if refresh_projects {
             self.send_cmd(ClientCommand::FetchProjects);
         }
         if let Some(project_id) = select_project {
             self.select_project(project_id);
+        }
+        if let Some(preset) = preset_clicked {
+            self.select_preset(preset);
+            if self.runner_mode == RunnerMode::ExternalCli {
+                self.apply_runner_mode();
+            }
+        }
+        if self.runner_mode != runner_mode_start {
+            self.apply_runner_mode();
+        }
+        if apply_runner_clicked {
+            self.apply_runner_mode();
         }
         if enable_seat {
             self.update_seat(true);
@@ -1209,13 +1990,29 @@ impl GTeamApp {
             .filter(|task| task.project_id == project_id && task.is_active())
             .cloned()
             .collect();
-        let messages = self.chat_messages.clone();
+        let repo_root_path = self.effective_repo_root();
+        let messages: Vec<(ChatMessage, Vec<String>)> = self
+            .chat_messages
+            .iter()
+            .map(|message| {
+                let refs = repo_root_path
+                    .as_deref()
+                    .map(|root| preview::extract_repo_file_refs(&message.content, root))
+                    .unwrap_or_default();
+                (message.clone(), refs)
+            })
+            .collect();
         let seats = self.seats.clone();
         let reply_to = self.reply_to_message.clone();
         let pending_attachments = self.pending_attachments.clone();
+        let attachment_names = self.attachment_names.clone();
+        let uploading_attachments = self.uploading_attachments;
         let theme = ui.theme();
         let needs_repo_hint = !self.repo_bound;
         let needs_seat_hint = !self.has_enabled_own_seat();
+        let show_onboarding_hint =
+            self.onboarding.hint_visible(needs_repo_hint, needs_seat_hint);
+        let hint_collapsed = self.onboarding.hint_collapsed;
         let mut refresh = false;
         let mut send_requested = false;
         let mut cancel_task: Option<String> = None;
@@ -1224,7 +2021,15 @@ impl GTeamApp {
         let mut clear_reply = false;
         let mut remove_attachment: Option<String> = None;
         let mut upload_requested = false;
+        let mut pick_attachment_file = false;
+        let mut read_clipboard = false;
+        let mut hint_toggle = false;
+        let mut reopen_wizard = false;
         let mut fetch_requests: Vec<(String, String)> = Vec::new();
+        let mut open_winc_message: Option<ChatMessage> = None;
+        let mut open_image_attachment: Option<String> = None;
+        let mut open_media_request: Option<(String, ChatAttachment)> = None;
+        let mut open_repo_file: Option<String> = None;
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -1238,17 +2043,49 @@ impl GTeamApp {
                     }
                 });
 
-            if needs_repo_hint || needs_seat_hint {
-                let mut hints: Vec<&str> = Vec::new();
-                if needs_repo_hint {
-                    hints.push("尚未绑定本地仓库：在左侧「本地仓库绑定」填写仓库路径并点击「绑定并上线」");
-                }
-                if needs_seat_hint {
-                    hints.push("我的 Agent 席位尚未启用：在左侧「Agent 席位」点击「启用我的席位」");
-                }
-                ui.alert(hints.join("；"))
-                    .title("快速开始 · 聊天仍可正常使用")
-                    .primary();
+            if show_onboarding_hint {
+                ui.column()
+                    .w_fill()
+                    .p(8)
+                    .gap(4)
+                    .bg(theme.surface)
+                    .border(1, theme.border)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text("快速开始提示 · 本地仓库或 Agent 席位尚未配置")
+                                    .text_sm()
+                                    .muted();
+                                ui.spacer();
+                                if ui
+                                    .button(if hint_collapsed { "展开引导" } else { "收起" })
+                                    .ghost()
+                                    .small()
+                                    .clicked()
+                                {
+                                    hint_toggle = true;
+                                }
+                            });
+                        if !hint_collapsed {
+                            if needs_repo_hint {
+                                ui.text("尚未绑定本地仓库：在左侧「本地仓库绑定」填写仓库路径并点击「绑定并上线」")
+                                    .text_sm()
+                                    .muted();
+                            }
+                            if needs_seat_hint {
+                                ui.text("我的 Agent 席位尚未启用：在左侧「Agent 席位」点击「启用我的席位」")
+                                    .text_sm()
+                                    .muted();
+                            }
+                            if ui.button("打开引导向导").small().outline().clicked() {
+                                reopen_wizard = true;
+                            }
+                        }
+                    });
             }
 
             for task in &active_tasks {
@@ -1281,15 +2118,34 @@ impl GTeamApp {
                 .stick_to_end()
                 .children(|ui| {
                     if messages.is_empty() {
-                        ui.text("暂无消息。在下方输入消息，使用 @Agent 名称 可触发内置只读 Runner。")
+                        ui.text("暂无消息。在下方输入消息，使用 @Agent 名称 可触发 Runner。")
                             .muted();
                     }
-                    for message in &messages {
-                        let card = message_card(ui, message, &self.attachment_bitmaps);
+                    for (message, refs) in &messages {
+                        let card = message_card(
+                            ui,
+                            message,
+                            &self.attachment_bitmaps,
+                            refs,
+                            &self.media_downloading,
+                        );
                         if card.quote_requested {
                             quote_target = Some(message.clone());
                         }
                         fetch_requests.extend(card.attachment_fetches);
+                        if card.open_in_winc {
+                            open_winc_message = Some(message.clone());
+                        }
+                        if let Some(id) = card.open_image_attachment {
+                            open_image_attachment = Some(id);
+                        }
+                        if let Some(attachment) = card.open_media {
+                            open_media_request =
+                                Some((message.project_id.clone(), attachment));
+                        }
+                        if let Some(rel) = card.open_repo_file {
+                            open_repo_file = Some(rel);
+                        }
                     }
                 });
 
@@ -1343,15 +2199,30 @@ impl GTeamApp {
                     });
             }
 
+            if uploading_attachments > 0 {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.badge(format!("上传中（{uploading_attachments}）")).warning();
+                        ui.text("附件上传完成后才能发送消息").text_sm().muted();
+                    });
+            }
+
             if !pending_attachments.is_empty() {
                 ui.row()
                     .w_fill()
                     .items_center()
                     .gap(6)
                     .children(|ui| {
-                        ui.text("待发送图片").text_sm().muted();
+                        ui.text("待发送附件").text_sm().muted();
                         for id in &pending_attachments {
-                            let label = format!("图片 {} ×", short_id(id));
+                            let name = attachment_names
+                                .get(id)
+                                .cloned()
+                                .unwrap_or_else(|| short_id(id).to_string());
+                            let label = format!("{name} ×");
                             if ui.button(label).small().outline().clicked() {
                                 remove_attachment = Some(id.clone());
                             }
@@ -1365,23 +2236,29 @@ impl GTeamApp {
                 .gap(8)
                 .children(|ui| {
                     ui.text_input(&mut self.attachment_path_input)
-                        .placeholder("/path/to/image.png · PNG/JPEG/WEBP/GIF ≤10MB")
+                        .placeholder("/path/to/media · 图片≤10MB 音频≤25MB 视频≤50MB")
                         .mono()
                         .small()
-                        .w(320);
-                    let can_upload = !self.attachment_uploading
-                        && !self.attachment_path_input.trim().is_empty();
+                        .w(300);
                     if ui
-                        .button(if self.attachment_uploading {
-                            "上传中…"
-                        } else {
-                            "上传图片"
-                        })
+                        .button("选文件")
+                        .outline()
+                        .small()
+                        .icon(IconName::Paperclip)
+                        .clicked()
+                    {
+                        pick_attachment_file = true;
+                    }
+                    if ui.button("粘贴截图").outline().small().clicked() {
+                        read_clipboard = true;
+                    }
+                    let can_upload = !self.attachment_path_input.trim().is_empty();
+                    if ui
+                        .button("上传附件")
                         .outline()
                         .small()
                         .icon(IconName::Paperclip)
                         .disabled(!can_upload)
-                        .loading(self.attachment_uploading)
                         .clicked()
                     {
                         upload_requested = true;
@@ -1395,14 +2272,18 @@ impl GTeamApp {
                 .children(|ui| {
                     let submitted = ui
                         .text_input(&mut self.message_input)
-                        .placeholder("输入消息… 使用 @Agent 名称 触发内置 Runner")
+                        .placeholder("输入消息… 使用 @Agent 名称 触发 Runner")
                         .submitted();
+                    let can_send = uploading_attachments == 0
+                        && (!self.message_input.trim().is_empty()
+                            || !pending_attachments.is_empty());
                     if ui
                         .button("发送")
                         .primary()
                         .icon(IconName::Send)
+                        .disabled(!can_send)
                         .clicked()
-                        || submitted
+                        || (submitted && can_send)
                     {
                         send_requested = true;
                     }
@@ -1432,6 +2313,36 @@ impl GTeamApp {
         }
         if let Some(id) = remove_attachment {
             self.pending_attachments.retain(|attachment| attachment != &id);
+            self.attachment_names.remove(&id);
+        }
+        if hint_toggle {
+            self.onboarding.toggle_hint();
+        }
+        if reopen_wizard {
+            let has_project =
+                self.selected_project.is_some() && !self.projects.is_empty();
+            let has_seat = self.has_enabled_own_seat();
+            self.onboarding
+                .open(has_project, self.repo_bound, has_seat);
+            self.onboarding.save();
+        }
+        if pick_attachment_file {
+            self.launch_native_io(|tx| native_io::spawn_pick_attachment_file(tx));
+        }
+        if read_clipboard {
+            self.launch_native_io(|tx| native_io::spawn_read_clipboard_image(tx));
+        }
+        if let Some(message) = open_winc_message {
+            self.open_message_in_winc(&message);
+        }
+        if let Some(id) = open_image_attachment {
+            self.open_image_in_winc(&id);
+        }
+        if let Some((media_project_id, attachment)) = open_media_request {
+            self.request_media_open(&media_project_id, &attachment);
+        }
+        if let Some(rel) = open_repo_file {
+            self.open_repo_file_in_winc(&rel);
         }
         if upload_requested {
             self.upload_attachment();
@@ -1465,11 +2376,18 @@ impl GTeamApp {
         };
         let mut filter = self.decision_filter;
         let mut refresh = false;
-        let messages: Vec<ChatMessage> = self
+        let repo_root_path = self.effective_repo_root();
+        let messages: Vec<(ChatMessage, Vec<String>)> = self
             .decision_messages
             .iter()
             .filter(|message| filter.matches(message))
-            .cloned()
+            .map(|message| {
+                let refs = repo_root_path
+                    .as_deref()
+                    .map(|root| preview::extract_repo_file_refs(&message.content, root))
+                    .unwrap_or_default();
+                (message.clone(), refs)
+            })
             .collect();
         let tasks: Vec<RunnerTask> = self
             .tasks
@@ -1480,6 +2398,10 @@ impl GTeamApp {
         let theme = ui.theme();
         let mut quote_target: Option<ChatMessage> = None;
         let mut fetch_requests: Vec<(String, String)> = Vec::new();
+        let mut open_winc_message: Option<ChatMessage> = None;
+        let mut open_image_attachment: Option<String> = None;
+        let mut open_media_request: Option<(String, ChatAttachment)> = None;
+        let mut open_repo_file: Option<String> = None;
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -1503,12 +2425,30 @@ impl GTeamApp {
                 if messages.is_empty() {
                     ui.text("暂无符合条件的消息。").muted();
                 }
-                for message in &messages {
-                    let card = message_card(ui, message, &self.attachment_bitmaps);
+                for (message, refs) in &messages {
+                    let card = message_card(
+                        ui,
+                        message,
+                        &self.attachment_bitmaps,
+                        refs,
+                        &self.media_downloading,
+                    );
                     if card.quote_requested {
                         quote_target = Some(message.clone());
                     }
                     fetch_requests.extend(card.attachment_fetches);
+                    if card.open_in_winc {
+                        open_winc_message = Some(message.clone());
+                    }
+                    if let Some(id) = card.open_image_attachment {
+                        open_image_attachment = Some(id);
+                    }
+                    if let Some(attachment) = card.open_media {
+                        open_media_request = Some((message.project_id.clone(), attachment));
+                    }
+                    if let Some(rel) = card.open_repo_file {
+                        open_repo_file = Some(rel);
+                    }
                 }
                 if !tasks.is_empty() {
                     ui.separator();
@@ -1545,6 +2485,18 @@ impl GTeamApp {
         for (attachment_id, url) in fetch_requests {
             self.request_attachment_fetch(&project_id, &attachment_id, &url);
         }
+        if let Some(message) = open_winc_message {
+            self.open_message_in_winc(&message);
+        }
+        if let Some(id) = open_image_attachment {
+            self.open_image_in_winc(&id);
+        }
+        if let Some((media_project_id, attachment)) = open_media_request {
+            self.request_media_open(&media_project_id, &attachment);
+        }
+        if let Some(rel) = open_repo_file {
+            self.open_repo_file_in_winc(&rel);
+        }
         if filter != self.decision_filter {
             self.decision_filter = filter;
             self.refresh_messages(filter.query());
@@ -1561,9 +2513,12 @@ impl GTeamApp {
         let theme = ui.theme();
         let window_width = ui.window_size().0;
         let status = self.preview_status.clone();
+        let source_label = self.preview_source_label.clone();
         let mut mode = self.preview_mode;
         let mut load_requested = false;
         let mut sample_requested = false;
+        let mut pick_file_requested = false;
+        let mut quote_requested = false;
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -1577,17 +2532,37 @@ impl GTeamApp {
                         group.item(PreviewMode::PreviewOnly, "仅预览");
                         group.item(PreviewMode::EditOnly, "仅编辑");
                     });
+                    ui.text(format!("来源：{source_label}"))
+                        .text_sm()
+                        .muted();
                     ui.spacer();
+                    if ui
+                        .button("选择文件")
+                        .outline()
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .clicked()
+                    {
+                        pick_file_requested = true;
+                    }
+                    if ui
+                        .button("引用到聊天室")
+                        .outline()
+                        .small()
+                        .icon(IconName::Quote)
+                        .clicked()
+                    {
+                        quote_requested = true;
+                    }
                     ui.text_input(&mut self.preview_file_path)
                         .placeholder("/path/to/file.md / .rs / .png")
                         .mono()
                         .small()
-                        .w(260);
+                        .w(220);
                     if ui
                         .button("加载文件")
                         .outline()
                         .small()
-                        .icon(IconName::FolderOpen)
                         .clicked()
                     {
                         load_requested = true;
@@ -1604,6 +2579,12 @@ impl GTeamApp {
 
         if mode != self.preview_mode {
             self.preview_mode = mode;
+        }
+        if pick_file_requested {
+            self.launch_native_io(|tx| native_io::spawn_pick_preview_file(tx));
+        }
+        if quote_requested {
+            self.quote_preview_to_chat();
         }
         if load_requested {
             self.load_preview_file();
@@ -1785,19 +2766,53 @@ impl GTeamApp {
 struct MessageCardResult {
     quote_requested: bool,
     attachment_fetches: Vec<(String, String)>,
+    open_in_winc: bool,
+    open_image_attachment: Option<String>,
+    open_media: Option<ChatAttachment>,
+    open_repo_file: Option<String>,
 }
 
-fn is_previewable_image_attachment(attachment: &ChatAttachment) -> bool {
+fn attachment_media_kind(attachment: &ChatAttachment) -> Option<MediaKind> {
+    match attachment.media_kind.trim().to_ascii_lowercase().as_str() {
+        "image" => return Some(MediaKind::Image),
+        "audio" => return Some(MediaKind::Audio),
+        "video" => return Some(MediaKind::Video),
+        _ => {}
+    }
     let mime = attachment.mime_type.to_ascii_lowercase();
     let mime = mime.split(';').next().unwrap_or("").trim();
-    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+    if mime.starts_with("image/") {
+        return Some(MediaKind::Image);
+    }
+    if mime.starts_with("audio/") {
+        return Some(MediaKind::Audio);
+    }
+    if mime.starts_with("video/") {
+        return Some(MediaKind::Video);
+    }
+    native_io::media_spec_for(&attachment.filename, None)
+        .ok()
+        .map(|spec| spec.media_kind)
+}
+
+fn format_human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn message_excerpt(message: &ChatMessage, max_chars: usize) -> String {
     let source = if !message.content.trim().is_empty() {
         message.content.trim().to_string()
     } else if let Some(first) = message.attachments.first() {
-        format!("[图片] {}", first.filename)
+        let label = attachment_media_kind(first)
+            .map(|kind| kind.label())
+            .unwrap_or("附件");
+        format!("[{label}] {}", first.filename)
     } else {
         "(空消息)".to_string()
     };
@@ -1817,6 +2832,8 @@ fn message_card(
     ui: &mut Ui<'_>,
     message: &ChatMessage,
     bitmaps: &HashMap<String, cpui::Bitmap>,
+    repo_file_refs: &[String],
+    media_downloading: &HashSet<String>,
 ) -> MessageCardResult {
     let theme = ui.theme();
     let is_agent = message.is_agent();
@@ -1833,6 +2850,10 @@ fn message_card(
     let mut result = MessageCardResult {
         quote_requested: false,
         attachment_fetches: Vec::new(),
+        open_in_winc: false,
+        open_image_attachment: None,
+        open_media: None,
+        open_repo_file: None,
     };
     ui.column()
         .w_fill()
@@ -1862,6 +2883,16 @@ fn message_card(
                         ui.badge(format!("第 {} 轮", message.round));
                     }
                     ui.spacer();
+                    if !message.content.trim().is_empty()
+                        && ui
+                            .button("在 Winc 中打开")
+                            .ghost()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .clicked()
+                    {
+                        result.open_in_winc = true;
+                    }
                     if ui
                         .button("引用")
                         .ghost()
@@ -1887,42 +2918,114 @@ fn message_card(
                 ui.text(&message.content).selectable();
             }
             for attachment in &message.attachments {
-                if is_previewable_image_attachment(attachment) {
-                    if let Some(bitmap) = bitmaps.get(&attachment.id) {
-                        let (bw, bh) = bitmap.size();
-                        let max_width = 240.0_f32;
-                        let max_height = 180.0_f32;
-                        let scale = if bw > 0 && bh > 0 {
-                            (max_width / bw as f32)
-                                .min(max_height / bh as f32)
-                                .min(1.0)
+                match attachment_media_kind(attachment) {
+                    Some(MediaKind::Image) => {
+                        if let Some(bitmap) = bitmaps.get(&attachment.id) {
+                            let (bw, bh) = bitmap.size();
+                            let max_width = 240.0_f32;
+                            let max_height = 180.0_f32;
+                            let scale = if bw > 0 && bh > 0 {
+                                (max_width / bw as f32)
+                                    .min(max_height / bh as f32)
+                                    .min(1.0)
+                            } else {
+                                1.0
+                            };
+                            let dw = (bw as f32 * scale).max(1.0);
+                            let dh = (bh as f32 * scale).max(1.0);
+                            ui.image(bitmap)
+                                .size(dw, dh)
+                                .alt(attachment.filename.as_str());
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .children(|ui| {
+                                    ui.text(&attachment.filename).text_sm().muted();
+                                    if ui
+                                        .button("在 Winc 查看")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .clicked()
+                                    {
+                                        result.open_image_attachment =
+                                            Some(attachment.id.clone());
+                                    }
+                                });
                         } else {
-                            1.0
-                        };
-                        let dw = (bw as f32 * scale).max(1.0);
-                        let dh = (bh as f32 * scale).max(1.0);
-                        ui.image(bitmap)
-                            .size(dw, dh)
-                            .alt(attachment.filename.as_str());
-                        ui.text(&attachment.filename).text_sm().muted();
-                    } else {
-                        ui.text(format!("[图片] {}（加载中…）", attachment.filename))
-                            .text_sm()
-                            .muted();
-                        if !attachment.id.is_empty() && !attachment.url.is_empty() {
-                            result
-                                .attachment_fetches
-                                .push((attachment.id.clone(), attachment.url.clone()));
+                            ui.text(format!("[图片] {}（加载中…）", attachment.filename))
+                                .text_sm()
+                                .muted();
+                            if !attachment.id.is_empty() && !attachment.url.is_empty() {
+                                result
+                                    .attachment_fetches
+                                    .push((attachment.id.clone(), attachment.url.clone()));
+                            }
                         }
                     }
-                } else {
-                    ui.text(format!(
-                        "[附件] {} ({})",
-                        attachment.filename, attachment.mime_type
-                    ))
-                    .text_sm()
-                    .muted();
+                    Some(kind @ (MediaKind::Audio | MediaKind::Video)) => {
+                        let downloading = media_downloading.contains(&attachment.id);
+                        let downloadable =
+                            !attachment.id.is_empty() && !attachment.url.is_empty();
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .gap(8)
+                            .p(6)
+                            .bg(theme.muted)
+                            .border(1, theme.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.badge(kind.label()).primary();
+                                ui.text(&attachment.filename).text_sm();
+                                ui.text(format_human_size(attachment.size_bytes))
+                                    .text_sm()
+                                    .muted();
+                                ui.spacer();
+                                if ui
+                                    .button(if downloading {
+                                        "下载中…"
+                                    } else {
+                                        "播放 / 打开"
+                                    })
+                                    .outline()
+                                    .small()
+                                    .disabled(downloading || !downloadable)
+                                    .clicked()
+                                {
+                                    result.open_media = Some(attachment.clone());
+                                }
+                            });
+                    }
+                    None => {
+                        ui.text(format!(
+                            "[附件] {} ({})",
+                            attachment.filename, attachment.mime_type
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
                 }
+            }
+            if !repo_file_refs.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text("仓库文件").text_sm().muted();
+                        for rel in repo_file_refs {
+                            if ui
+                                .button(format!("打开 {rel}"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                result.open_repo_file = Some(rel.clone());
+                            }
+                        }
+                    });
             }
         });
     result
@@ -2063,6 +3166,12 @@ fn short_time(timestamp: &str) -> String {
     format_shanghai_time(timestamp).unwrap_or_else(|| timestamp.to_string())
 }
 
+impl Drop for GTeamApp {
+    fn drop(&mut self) {
+        self.media_cache.cleanup();
+    }
+}
+
 impl App for GTeamApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if self.waker.is_none() {
@@ -2074,6 +3183,7 @@ impl App for GTeamApp {
             Appearance::Light
         });
         self.pump_events();
+        self.pump_native_io();
 
         match self.screen {
             Screen::Login => self.login_ui(ui),
@@ -2150,6 +3260,39 @@ mod tests {
         assert!(SAMPLE_MARKDOWN.contains("```rust"));
         let outline = preview::parse_outline(SAMPLE_MARKDOWN);
         assert!(outline.iter().any(|entry| entry.title == "数学公式"));
+    }
+
+    #[test]
+    fn human_size_formats_kb_and_mb() {
+        assert_eq!(format_human_size(0), "0 B");
+        assert_eq!(format_human_size(1024), "1.0 KB");
+        assert_eq!(format_human_size(1536), "1.5 KB");
+        assert_eq!(format_human_size(25 * 1024 * 1024), "25.0 MB");
+    }
+
+    #[test]
+    fn attachment_kind_uses_media_kind_mime_and_extension() {
+        let declared = ChatAttachment {
+            media_kind: "audio".into(),
+            filename: "voice.bin".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(attachment_media_kind(&declared), Some(MediaKind::Audio));
+
+        let by_mime = ChatAttachment {
+            mime_type: "video/mp4".into(),
+            filename: "clip".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(attachment_media_kind(&by_mime), Some(MediaKind::Video));
+
+        let by_ext = ChatAttachment {
+            filename: "shot.png".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(attachment_media_kind(&by_ext), Some(MediaKind::Image));
+
+        assert_eq!(attachment_media_kind(&ChatAttachment::default()), None);
     }
 
     #[test]

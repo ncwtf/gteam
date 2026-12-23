@@ -7,9 +7,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,14 +18,17 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+use crate::cli_adapter::{self, CliAdapterConfig, RunnerMode};
+use crate::native_io;
 use crate::protocol::{
     AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse, ChatMention,
-    ChatMessage, LoginRequest, LoginResponse, MessagesData, Project, RunnerTask,
-    SendMessageRequest, UpdateSeatRequest, User, WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR,
-    WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED,
-    WS_RUNNER_TASK_UPDATED, WsServerEvent, auth_message, runner_hello_message,
+    ChatMessage, LoginRequest, LoginResponse, MessagesData, Project, RunnerCancelPayload,
+    RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, UpdateSeatRequest, User,
+    WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
+    WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
+    auth_message, runner_hello_message_with_mode, runner_task_status_message,
 };
-use crate::runner_engine::{AgentRunnerEngine, RunnerConfig};
+use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, redact_secrets};
 
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
@@ -49,16 +52,37 @@ pub enum ClientCommand {
         mentions: Vec<ChatMention>,
         attachment_ids: Vec<String>,
     },
-    /// Uploads a local image file as a `multipart/form-data` chat attachment.
+    /// Uploads a local media/image file as a `multipart/form-data` chat attachment.
     UploadAttachment {
         project_id: String,
         file_path: String,
+    },
+    /// Uploads in-memory attachment bytes (native file picker / clipboard PNG) using the same
+    /// multipart/form-data endpoint and response parser.
+    UploadAttachmentBytes {
+        project_id: String,
+        filename: String,
+        mime_type: String,
+        bytes: Vec<u8>,
     },
     /// Downloads an image attachment with the user's Bearer token (same-origin only).
     FetchAttachment {
         project_id: String,
         attachment_id: String,
         url: String,
+    },
+    /// Downloads an audio/video attachment with the user's Bearer token (same-origin only) so the
+    /// UI can store it in the local media temp cache and open it with the system player.
+    DownloadMediaToCache {
+        project_id: String,
+        attachment_id: String,
+        filename: String,
+        url: String,
+    },
+    /// Switches the runner between the built-in read-only Runner (default) and an external CLI.
+    ConfigureRunnerMode {
+        runner_mode: RunnerMode,
+        cli_config: Option<CliAdapterConfig>,
     },
     FetchAgentSeats {
         project_id: String,
@@ -146,6 +170,15 @@ pub enum ClientEvent {
     AttachmentUploaded {
         project_id: String,
         attachment_ids: Vec<String>,
+    },
+    MediaDownloaded {
+        attachment_id: String,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    MediaDownloadFailed {
+        attachment_id: String,
+        error: String,
     },
     AttachmentFetched {
         project_id: String,
@@ -237,8 +270,47 @@ struct AuthState {
 }
 
 enum WsControl {
-    Hello(Vec<String>),
+    Hello,
     Close,
+}
+
+/// Shared runner mode state used to build `runner:hello` and route assigned tasks.
+#[derive(Debug, Clone)]
+struct RunnerModeState {
+    mode: RunnerMode,
+    cli_config: Option<CliAdapterConfig>,
+}
+
+impl Default for RunnerModeState {
+    fn default() -> Self {
+        Self {
+            mode: RunnerMode::BuiltinReadonly,
+            cli_config: None,
+        }
+    }
+}
+
+impl RunnerModeState {
+    fn hello_message(&self, project_ids: &[String]) -> String {
+        let adapter_name = if self.mode == RunnerMode::ExternalCli {
+            self.cli_config.as_ref().map(|config| config.adapter_name.as_str())
+        } else {
+            None
+        };
+        runner_hello_message_with_mode(project_ids, self.mode.as_str(), adapter_name)
+    }
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 pub fn normalize_server_url(url: &str) -> String {
@@ -280,45 +352,36 @@ fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
 }
 
-pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Image attachment limit (10 MB); kept for existing image-fetch callers.
+pub const MAX_ATTACHMENT_BYTES: u64 = native_io::MAX_IMAGE_BYTES;
+/// Audio attachment limit (25 MB).
+#[allow(dead_code)]
+pub const MAX_AUDIO_ATTACHMENT_BYTES: u64 = native_io::MAX_AUDIO_BYTES;
+/// Video attachment limit (50 MB).
+pub const MAX_VIDEO_ATTACHMENT_BYTES: u64 = native_io::MAX_VIDEO_BYTES;
 
-/// Maps a supported image filename to its MIME type. SVG/HTML and other types return `None`.
+/// Maps a supported media/image filename to its M2-0 MIME type. SVG/HTML/XML/JS and other
+/// unsupported types return `None`.
+#[allow(dead_code)]
 pub fn attachment_mime_for_name(filename: &str) -> Option<&'static str> {
-    let (_, ext) = filename.rsplit_once('.')?;
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    }
+    native_io::media_spec_for(filename, None)
+        .ok()
+        .map(|spec| spec.mime_type)
 }
 
-/// Client-side pre-validation of a chat image attachment: PNG/JPEG/WEBP/GIF and <= 10MB.
+/// Client-side pre-validation of a chat attachment: images <=10MB, audio <=25MB, video <=50MB.
 pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u64), String> {
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_string();
-    if filename.trim().is_empty() {
-        return Err("请输入图片文件路径".into());
-    }
-    let Some(mime) = attachment_mime_for_name(&filename) else {
-        return Err("仅支持 PNG / JPEG / WEBP / GIF 图片（不支持 SVG / HTML）".into());
-    };
-    let metadata = std::fs::metadata(path).map_err(|error| format!("读取文件失败：{error}"))?;
-    if !metadata.is_file() {
-        return Err("附件必须是有效文件".into());
-    }
-    let size = metadata.len();
-    if size > MAX_ATTACHMENT_BYTES {
-        return Err(format!(
-            "图片大小超过 10MB 限制（当前 {:.1}MB）",
-            size as f64 / (1024.0 * 1024.0)
-        ));
-    }
-    Ok((filename, mime, size))
+    native_io::validate_attachment_path(path)
+}
+
+/// Validates in-memory attachment bytes against the M2-0 contract.
+pub fn validate_attachment_bytes(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<native_io::MediaSpec, String> {
+    let hint = (!mime_type.trim().is_empty()).then_some(mime_type);
+    native_io::validate_media_bytes(filename, hint, bytes.len() as u64)
 }
 
 /// Resolves an attachment URL only when it is same-origin with the GTeam server.
@@ -406,11 +469,304 @@ async fn api_request<T: DeserializeOwned>(
     decode_envelope(status, &text)
 }
 
+fn sanitize_for_status(name: &str) -> String {
+    cli_adapter::sanitize_adapter_name(name).unwrap_or_else(|_| "custom-cli".to_string())
+}
+
+async fn upload_attachment_bytes(
+    http: &reqwest::Client,
+    state: &AuthState,
+    project_id: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Vec<String>, String> {
+    let boundary = next_multipart_boundary();
+    let body = build_multipart_body(&boundary, filename, mime, bytes);
+    let url = api_url(
+        &state.server_url,
+        &format!(
+            "/api/projects/{}/chat/attachments",
+            percent_encode_segment(project_id)
+        ),
+    );
+    let response = http
+        .post(&url)
+        .bearer_auth(&state.token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("上传附件失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取上传响应失败：{error}"))?;
+    let data = decode_envelope::<AttachmentUploadResponse>(status, &text)
+        .map_err(|error| format!("上传附件失败：{error}"))?;
+    let attachment_ids = data.ids();
+    if attachment_ids.is_empty() {
+        return Err("服务器未返回附件 ID".into());
+    }
+    Ok(attachment_ids)
+}
+
+fn current_hello_message(
+    repo_roots: &Arc<RwLock<HashMap<String, String>>>,
+    runner_mode: &Arc<RwLock<RunnerModeState>>,
+) -> String {
+    let mut project_ids: Vec<String> = repo_roots
+        .read()
+        .map(|roots| roots.keys().cloned().collect())
+        .unwrap_or_default();
+    project_ids.sort();
+    runner_mode
+        .read()
+        .map(|state| state.hello_message(&project_ids))
+        .unwrap_or_else(|_| {
+            runner_hello_message_with_mode(&project_ids, "builtin_readonly", None)
+        })
+}
+
+fn build_cli_prompt(payload: &RunnerTaskAssignedPayload) -> String {
+    let mut lines = Vec::new();
+    if let Some(summary) = payload.context_summary.as_deref() {
+        let trimmed = summary.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!(
+                "【项目上下文摘要】\n{}",
+                redact_secrets(trimmed)
+            ));
+        }
+    }
+    lines.push("【项目群最近对话】".to_string());
+    for message in &payload.messages {
+        let tag = if message.sender_type == "agent" {
+            "Agent"
+        } else {
+            "成员"
+        };
+        lines.push(format!(
+            "[{tag}] {}: {}",
+            message.sender_name,
+            redact_secrets(&message.content)
+        ));
+    }
+    lines.push(
+        "请基于当前绑定的本地仓库回答以上群聊请求，只输出简洁、可直接回复群聊的中文结果。"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+fn clear_cli_cancel(
+    cli_cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    task_id: &str,
+) {
+    if let Ok(mut cancels) = cli_cancels.lock() {
+        cancels.remove(task_id);
+    }
+}
+
+async fn post_cli_reply(
+    http: &reqwest::Client,
+    server_url: &str,
+    token: &str,
+    project_id: &str,
+    seat_id: &str,
+    task_id: &str,
+    reply_to: Option<&str>,
+    content: &str,
+) -> Result<(), String> {
+    let url = api_url(
+        server_url,
+        &format!(
+            "/api/projects/{}/chat/messages",
+            percent_encode_segment(project_id)
+        ),
+    );
+    let mut body = json!({
+        "content": content,
+        "messageKind": "chat",
+        "asAgentSeatId": seat_id,
+        "runnerTaskId": task_id,
+    });
+    if let Some(reply_to) = reply_to {
+        body["replyToMessageId"] = json!(reply_to);
+    }
+    let response = http
+        .post(&url)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("Runner 回复入群请求失败：{error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let snippet: String = response
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        return Err(format!(
+            "Runner 回复入群失败（HTTP {}）：{}",
+            status.as_u16(),
+            redact_secrets(&snippet)
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_external_cli_task(
+    event: &WsServerEvent,
+    config: CliAdapterConfig,
+    server_url: &str,
+    token: &str,
+    http: &reqwest::Client,
+    repo_roots: &Arc<RwLock<HashMap<String, String>>>,
+    cli_cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    repo_lock: &Arc<tokio::sync::Mutex<()>>,
+    ws_tx: &UnboundedSender<String>,
+) {
+    let Ok(payload) = event.payload_as::<RunnerTaskAssignedPayload>() else {
+        return;
+    };
+    let task_id = payload.task_id().to_string();
+    let project_id = payload.project_id().to_string();
+    let seat_id = payload.seat_id().to_string();
+    if task_id.is_empty() || project_id.is_empty() || seat_id.is_empty() {
+        return;
+    }
+    let reply_to = payload.reply_to_message_id().map(str::to_string);
+    let repo_root = repo_roots
+        .read()
+        .ok()
+        .and_then(|roots| roots.get(&project_id).cloned())
+        .unwrap_or_default();
+    let prompt = build_cli_prompt(&payload);
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut cancels) = cli_cancels.lock() {
+        cancels.insert(task_id.clone(), Arc::clone(&cancel));
+    }
+
+    let server_url = server_url.to_string();
+    let token = token.to_string();
+    let http = http.clone();
+    let cli_cancels = Arc::clone(cli_cancels);
+    let repo_lock = Arc::clone(repo_lock);
+    let ws_tx = ws_tx.clone();
+
+    tokio::spawn(async move {
+        let _ = ws_tx.send(runner_task_status_message(&task_id, "running", None));
+        let outcome: Result<String, String> = async {
+            if repo_root.trim().is_empty() {
+                return Err(
+                    "当前项目尚未绑定本地代码仓库目录，外部 CLI Runner 无法执行".to_string(),
+                );
+            }
+            // Repo root lock: serialize CLI tasks touching the bound repository; allow cancel
+            // while waiting for the lock.
+            let _repo_guard = loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("外部 CLI 执行已取消".to_string());
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(100),
+                    repo_lock.lock(),
+                )
+                .await
+                {
+                    Ok(guard) => break guard,
+                    Err(_) => continue,
+                }
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Err("外部 CLI 执行已取消".to_string());
+            }
+            let cfg = config.clone();
+            let root = repo_root.clone();
+            let prompt = prompt.clone();
+            let cancel_flag = Arc::clone(&cancel);
+            match tokio::task::spawn_blocking(move || {
+                cli_adapter::execute_cli_adapter(&cfg, Path::new(&root), &prompt, &cancel_flag)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(format!("外部 CLI 执行线程异常：{error}")),
+            }
+        }
+        .await;
+
+        clear_cli_cancel(&cli_cancels, &task_id);
+
+        match outcome {
+            Ok(output) => {
+                let content = output.trim().to_string();
+                if content.is_empty() {
+                    let _ = ws_tx.send(runner_task_status_message(
+                        &task_id,
+                        "failed",
+                        Some("外部 CLI 未返回任何输出"),
+                    ));
+                    return;
+                }
+                match post_cli_reply(
+                    &http,
+                    &server_url,
+                    &token,
+                    &project_id,
+                    &seat_id,
+                    &task_id,
+                    reply_to.as_deref(),
+                    &content,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(error) => {
+                        let redacted = redact_secrets(&error);
+                        let _ = ws_tx.send(runner_task_status_message(
+                            &task_id,
+                            "failed",
+                            Some(&redacted),
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = ws_tx.send(runner_task_status_message(&task_id, "canceled", None));
+                } else {
+                    let redacted = redact_secrets(&error);
+                    let _ = ws_tx.send(runner_task_status_message(
+                        &task_id,
+                        "failed",
+                        Some(&redacted),
+                    ));
+                }
+            }
+        }
+    });
+}
+
 async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: EventSink) {
     let http = reqwest::Client::builder()
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let repo_roots: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
+    let runner_mode: Arc<RwLock<RunnerModeState>> =
+        Arc::new(RwLock::new(RunnerModeState::default()));
+    let cli_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let cli_repo_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
     let mut auth: Option<AuthState> = None;
     let mut engine: Option<AgentRunnerEngine> = None;
     let mut ws_control: Option<UnboundedSender<WsControl>> = None;
@@ -448,6 +804,12 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         if let Ok(mut roots) = repo_roots.write() {
                             roots.clear();
                         }
+                        if let Ok(mut state) = runner_mode.write() {
+                            *state = RunnerModeState::default();
+                        }
+                        if let Ok(mut cancels) = cli_cancels.lock() {
+                            cancels.clear();
+                        }
                         let (out_tx, out_rx) = unbounded_channel::<String>();
                         let (control_tx, control_rx) = unbounded_channel::<WsControl>();
                         let runner = AgentRunnerEngine::new(
@@ -460,13 +822,19 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         let ws_base = base.clone();
                         let ws_token = login.token.clone();
                         let ws_roots = Arc::clone(&repo_roots);
+                        let ws_mode = Arc::clone(&runner_mode);
+                        let ws_cancels = Arc::clone(&cli_cancels);
+                        let ws_repo_lock = Arc::clone(&cli_repo_lock);
+                        let ws_tx = out_tx.clone();
+                        let ws_http = http.clone();
                         tokio::spawn(async move {
                             ws_session(
-                                ws_base, ws_token, control_rx, out_rx, ws_engine, ws_roots, ws_sink,
+                                ws_base, ws_token, control_rx, out_rx, ws_engine, ws_roots, ws_mode,
+                                ws_cancels, ws_repo_lock, ws_tx, ws_http, ws_sink,
                             )
                             .await;
                         });
-                        // Keep the original sender alive through the engine; drop the extra clone.
+                        // Keep the original sender alive through the engine and ws_session.
                         drop(out_tx);
                         engine = Some(runner);
                         ws_control = Some(control_tx);
@@ -611,54 +979,49 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         continue;
                     }
                 };
-                if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-                    sink.emit(ClientEvent::Error("图片大小超过 10MB 限制".into()));
+                if let Err(error) = validate_attachment_bytes(&filename, mime, &bytes) {
+                    sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
                     continue;
                 }
-                let boundary = next_multipart_boundary();
-                let body = build_multipart_body(&boundary, &filename, mime, &bytes);
-                let url = api_url(
-                    &state.server_url,
-                    &format!("/api/projects/{project_id}/chat/attachments"),
-                );
-                let response = http
-                    .post(&url)
-                    .bearer_auth(&state.token)
-                    .header(
-                        reqwest::header::CONTENT_TYPE,
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(body)
-                    .send()
-                    .await;
-                let response = match response {
-                    Ok(response) => response,
+                match upload_attachment_bytes(
+                    &http, &state, &project_id, &filename, mime, &bytes,
+                )
+                .await
+                {
+                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                        project_id,
+                        attachment_ids,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(error)),
+                }
+            }
+            ClientCommand::UploadAttachmentBytes {
+                project_id,
+                filename,
+                mime_type,
+                bytes,
+            } => {
+                let Some(state) = auth.as_ref().cloned() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let spec = match validate_attachment_bytes(&filename, &mime_type, &bytes) {
+                    Ok(spec) => spec,
                     Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("上传附件失败：{error}")));
+                        sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
                         continue;
                     }
                 };
-                let status = response.status();
-                let text = match response.text().await {
-                    Ok(text) => text,
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("读取上传响应失败：{error}")));
-                        continue;
-                    }
-                };
-                match decode_envelope::<AttachmentUploadResponse>(status, &text) {
-                    Ok(data) => {
-                        let attachment_ids = data.ids();
-                        if attachment_ids.is_empty() {
-                            sink.emit(ClientEvent::Error("服务器未返回附件 ID".into()));
-                        } else {
-                            sink.emit(ClientEvent::AttachmentUploaded {
-                                project_id,
-                                attachment_ids,
-                            });
-                        }
-                    }
-                    Err(error) => sink.emit(ClientEvent::Error(format!("上传附件失败：{error}"))),
+                match upload_attachment_bytes(
+                    &http, &state, &project_id, &filename, spec.mime_type, &bytes,
+                )
+                .await
+                {
+                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                        project_id,
+                        attachment_ids,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(error)),
                 }
             }
             ClientCommand::FetchAttachment {
@@ -728,6 +1091,112 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     attachment_id,
                     bytes: bytes.to_vec(),
                 });
+            }
+            ClientCommand::DownloadMediaToCache {
+                project_id,
+                attachment_id,
+                filename,
+                url,
+            } => {
+                let _ = project_id;
+                let Some(state) = auth.as_ref().cloned() else {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: "尚未登录".into(),
+                    });
+                    continue;
+                };
+                let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
+                else {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: "媒体地址与服务器不同源，已拒绝下载".into(),
+                    });
+                    continue;
+                };
+                let max_bytes = native_io::media_spec_for(&filename, None)
+                    .map(|spec| spec.max_bytes)
+                    .unwrap_or(MAX_VIDEO_ATTACHMENT_BYTES);
+                let response = http
+                    .get(&full_url)
+                    .bearer_auth(&state.token)
+                    .send()
+                    .await;
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        sink.emit(ClientEvent::MediaDownloadFailed {
+                            attachment_id,
+                            error: format!("下载媒体失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                let status = response.status();
+                if !status.is_success() {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: format!("下载媒体失败（HTTP {}）", status.as_u16()),
+                    });
+                    continue;
+                }
+                let bytes = match response.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        sink.emit(ClientEvent::MediaDownloadFailed {
+                            attachment_id,
+                            error: format!("读取媒体失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: "媒体内容为空或超过大小限制".into(),
+                    });
+                    continue;
+                }
+                sink.emit(ClientEvent::MediaDownloaded {
+                    attachment_id,
+                    filename,
+                    bytes: bytes.to_vec(),
+                });
+            }
+            ClientCommand::ConfigureRunnerMode {
+                runner_mode: requested_mode,
+                cli_config,
+            } => {
+                if requested_mode == RunnerMode::ExternalCli {
+                    let Some(config) = cli_config else {
+                        sink.emit(ClientEvent::Error(
+                            "外部 CLI 模式需要配置 CLI 适配器".into(),
+                        ));
+                        continue;
+                    };
+                    if let Err(error) = config.validate() {
+                        sink.emit(ClientEvent::Error(format!(
+                            "外部 CLI 配置无效：{error}"
+                        )));
+                        continue;
+                    }
+                    let adapter_name = sanitize_for_status(&config.adapter_name);
+                    if let Ok(mut state) = runner_mode.write() {
+                        state.mode = RunnerMode::ExternalCli;
+                        state.cli_config = Some(config);
+                    }
+                    sink.emit(ClientEvent::Info(format!(
+                        "已切换到外部 CLI Runner（适配器：{adapter_name}）"
+                    )));
+                } else {
+                    if let Ok(mut state) = runner_mode.write() {
+                        state.mode = RunnerMode::BuiltinReadonly;
+                    }
+                    sink.emit(ClientEvent::Info("已切换到内置只读 Runner".into()));
+                }
+                if let Some(control) = ws_control.as_ref() {
+                    let _ = control.send(WsControl::Hello);
+                }
             }
             ClientCommand::FetchAgentSeats { project_id } => {
                 let Some(state) = auth.as_ref().cloned() else {
@@ -801,6 +1270,11 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 if let Some(runner) = engine.as_ref() {
                     runner.cancel_task(&task_id, Some("user canceled"));
                 }
+                if let Ok(cancels) = cli_cancels.lock() {
+                    if let Some(flag) = cancels.get(&task_id) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
                 let url = api_url(
                     &state.server_url,
                     &format!("/api/projects/{project_id}/runner-tasks/{task_id}/cancel"),
@@ -857,7 +1331,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     runner.set_repo_roots(roots_snapshot);
                 }
                 if let Some(control) = ws_control.as_ref() {
-                    let _ = control.send(WsControl::Hello(project_ids.clone()));
+                    let _ = control.send(WsControl::Hello);
                 }
                 sink.emit(ClientEvent::RepoBindingUpdated {
                     project_id,
@@ -866,6 +1340,11 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 });
             }
             ClientCommand::Shutdown => {
+                if let Ok(cancels) = cli_cancels.lock() {
+                    for flag in cancels.values() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
                 if let Some(control) = ws_control.take() {
                     let _ = control.send(WsControl::Close);
                 }
@@ -878,6 +1357,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ws_session(
     server_url: String,
     token: String,
@@ -885,6 +1365,11 @@ async fn ws_session(
     mut out_rx: UnboundedReceiver<String>,
     engine: AgentRunnerEngine,
     repo_roots: Arc<RwLock<HashMap<String, String>>>,
+    runner_mode: Arc<RwLock<RunnerModeState>>,
+    cli_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    cli_repo_lock: Arc<tokio::sync::Mutex<()>>,
+    ws_tx: UnboundedSender<String>,
+    http: reqwest::Client,
     sink: EventSink,
 ) {
     let ws_url = to_ws_url(&server_url);
@@ -908,7 +1393,7 @@ async fn ws_session(
                             Some(WsControl::Close) | None => {
                                 control_open = false;
                             }
-                            Some(WsControl::Hello(_)) => {}
+                            Some(WsControl::Hello) => {}
                         }
                     }
                 }
@@ -955,13 +1440,9 @@ async fn ws_session(
                                             break 'session;
                                         }
                                     }
-                                    let mut project_ids: Vec<String> = repo_roots
-                                        .read()
-                                        .map(|roots| roots.keys().cloned().collect())
-                                        .unwrap_or_default();
-                                    project_ids.sort();
+                                    let hello = current_hello_message(&repo_roots, &runner_mode);
                                     if write
-                                        .send(Message::text(runner_hello_message(&project_ids)))
+                                        .send(Message::text(hello))
                                         .await
                                         .is_err()
                                     {
@@ -981,7 +1462,50 @@ async fn ws_session(
                                 "" => {}
                                 _ => {
                                     if let Ok(event) = serde_json::from_value::<WsServerEvent>(value) {
-                                        handle_ws_event(&event, &engine, &sink);
+                                        match event.event_type.as_str() {
+                                            WS_RUNNER_TASK_ASSIGNED => {
+                                                let cli_config = runner_mode
+                                                    .read()
+                                                    .ok()
+                                                    .and_then(|state| {
+                                                        if state.mode == RunnerMode::ExternalCli {
+                                                            state.cli_config.clone()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    });
+                                                match cli_config {
+                                                    Some(config) => dispatch_external_cli_task(
+                                                        &event,
+                                                        config,
+                                                        &server_url,
+                                                        &token,
+                                                        &http,
+                                                        &repo_roots,
+                                                        &cli_cancels,
+                                                        &cli_repo_lock,
+                                                        &ws_tx,
+                                                    ),
+                                                    None => {
+                                                        let _ = engine.handle_ws_message(&event);
+                                                    }
+                                                }
+                                            }
+                                            WS_RUNNER_CANCEL => {
+                                                if let Ok(payload) =
+                                                    event.payload_as::<RunnerCancelPayload>()
+                                                {
+                                                    let task_id = payload.task_id();
+                                                    if let Ok(cancels) = cli_cancels.lock() {
+                                                        if let Some(flag) = cancels.get(task_id) {
+                                                            flag.store(true, Ordering::SeqCst);
+                                                        }
+                                                    }
+                                                }
+                                                let _ = engine.handle_ws_message(&event);
+                                            }
+                                            _ => handle_ws_event(&event, &sink),
+                                        }
                                     }
                                 }
                             }
@@ -1019,14 +1543,12 @@ async fn ws_session(
                             control_open = false;
                             break 'session;
                         }
-                        Some(WsControl::Hello(project_ids)) => {
-                            if authed
-                                && write
-                                    .send(Message::text(runner_hello_message(&project_ids)))
-                                    .await
-                                    .is_err()
-                            {
-                                break 'session;
+                        Some(WsControl::Hello) => {
+                            if authed {
+                                let hello = current_hello_message(&repo_roots, &runner_mode);
+                                if write.send(Message::text(hello)).await.is_err() {
+                                    break 'session;
+                                }
                             }
                         }
                         None => control_open = false,
@@ -1047,7 +1569,7 @@ async fn ws_session(
                     Some(WsControl::Close) | None => {
                         break;
                     }
-                    Some(WsControl::Hello(_)) => {}
+                    Some(WsControl::Hello) => {}
                 }
             }
         }
@@ -1055,7 +1577,7 @@ async fn ws_session(
     sink.emit(ClientEvent::WsStatus(WsStatus::Disconnected));
 }
 
-fn handle_ws_event(event: &WsServerEvent, engine: &AgentRunnerEngine, sink: &EventSink) {
+fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
     match event.event_type.as_str() {
         WS_CHAT_MESSAGE_CREATED => {
             if let Ok(message) = event.payload_as::<ChatMessage>() {
@@ -1080,9 +1602,6 @@ fn handle_ws_event(event: &WsServerEvent, engine: &AgentRunnerEngine, sink: &Eve
             if let Ok(task) = event.payload_as::<RunnerTask>() {
                 sink.emit(ClientEvent::TaskUpdated(task));
             }
-        }
-        WS_RUNNER_TASK_ASSIGNED | WS_RUNNER_CANCEL => {
-            let _ = engine.handle_ws_message(event);
         }
         _ => {}
     }

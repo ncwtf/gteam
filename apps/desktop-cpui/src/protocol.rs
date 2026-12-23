@@ -252,6 +252,8 @@ pub struct AgentSeat {
     pub role_label: String,
     #[serde(default)]
     pub runner_mode: String,
+    #[serde(default, alias = "adapter_name")]
+    pub adapter_name: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -459,14 +461,32 @@ pub fn auth_message(token: &str) -> String {
     serde_json::json!({ "type": WS_AUTH, "token": token }).to_string()
 }
 
-/// Client-to-server WebSocket: declare the local repos the runner is online for.
-pub fn runner_hello_message(project_ids: &[String]) -> String {
-    serde_json::json!({
+/// Client-to-server WebSocket: declare the local repos the runner is online for, including the
+/// active runner mode (`builtin_readonly` or `cli`) and optional CLI adapter name.
+pub fn runner_hello_message_with_mode(
+    project_ids: &[String],
+    runner_mode: &str,
+    adapter_name: Option<&str>,
+) -> String {
+    let runner_mode = match runner_mode.trim() {
+        "cli" | "external_cli" | "external-cli" => "cli",
+        _ => "builtin_readonly",
+    };
+    let mut value = serde_json::json!({
         "type": WS_RUNNER_HELLO,
         "projectIds": project_ids,
-        "runnerMode": "builtin_readonly",
-    })
-    .to_string()
+        "runnerMode": runner_mode,
+    });
+    if let Some(name) = adapter_name.map(str::trim).filter(|name| !name.is_empty()) {
+        value["adapterName"] = Value::String(name.to_string());
+    }
+    value.to_string()
+}
+
+/// Client-to-server WebSocket: declare the local repos the runner is online for.
+#[allow(dead_code)]
+pub fn runner_hello_message(project_ids: &[String]) -> String {
+    runner_hello_message_with_mode(project_ids, "builtin_readonly", None)
 }
 
 /// Client-to-server WebSocket: report a runner task state transition.
@@ -620,6 +640,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids_shape.ids(), vec!["att-3", "att-4"]);
+    }
+
+    #[test]
+    fn runner_hello_serializes_mode_and_optional_adapter_name() {
+        let builtin = runner_hello_message_with_mode(&["p1".into()], "builtin_readonly", None);
+        let value: Value = serde_json::from_str(&builtin).unwrap();
+        assert_eq!(value["type"], "runner:hello");
+        assert_eq!(value["runnerMode"], "builtin_readonly");
+        assert!(value.get("adapterName").is_none());
+
+        let cli = runner_hello_message_with_mode(&["p1".into(), "p2".into()], "cli", Some("claude-code"));
+        let value: Value = serde_json::from_str(&cli).unwrap();
+        assert_eq!(value["runnerMode"], "cli");
+        assert_eq!(value["adapterName"], "claude-code");
+        assert_eq!(value["projectIds"][1], "p2");
+
+        let unknown = runner_hello_message_with_mode(&[], "weird", Some("  "));
+        let value: Value = serde_json::from_str(&unknown).unwrap();
+        assert_eq!(value["runnerMode"], "builtin_readonly");
+        assert!(value.get("adapterName").is_none());
+    }
+
+    #[test]
+    fn agent_seat_parses_adapter_name_camel_and_snake() {
+        let camel: AgentSeat = serde_json::from_str(
+            r#"{"id":"s1","projectId":"p1","runnerMode":"cli","adapterName":"claude-code"}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.adapter_name.as_deref(), Some("claude-code"));
+        assert_eq!(camel.runner_mode, "cli");
+
+        let snake: AgentSeat = serde_json::from_str(
+            r#"{"id":"s2","adapter_name":"codex","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(snake.adapter_name.as_deref(), Some("codex"));
+        assert!(snake.enabled);
+
+        let legacy: AgentSeat = serde_json::from_str(r#"{"id":"s3"}"#).unwrap();
+        assert_eq!(legacy.adapter_name, None);
     }
 
     #[test]

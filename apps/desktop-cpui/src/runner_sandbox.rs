@@ -314,6 +314,38 @@ fn resolve_confined_path(canonical_root: &Path, rel: &str) -> Result<(PathBuf, P
     Ok((clean_rel, resolved))
 }
 
+/// Resolves a relative path against `repo_root` for read-only access, rejecting absolute paths,
+/// `..` traversal, symlink escapes and sensitive credential files (`.env`, keys, secrets, ...).
+/// The target must already exist as a regular file inside the repository.
+pub fn resolve_safe_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径不能为空".into());
+    }
+    let canonical_root = fs::canonicalize(repo_root)
+        .map_err(|error| format!("无法访问仓库根目录：{error}"))?;
+    if !canonical_root.is_dir() {
+        return Err("仓库路径不是目录".into());
+    }
+    let (clean_rel, resolved) = resolve_confined_path(&canonical_root, trimmed)?;
+    if clean_rel.as_os_str().is_empty() {
+        return Err("文件路径不能为空".into());
+    }
+    if is_sensitive_rel_path(&clean_rel) {
+        return Err("该文件属于敏感凭据/配置，已拒绝访问".into());
+    }
+    if let Ok(real_rel) = resolved.strip_prefix(&canonical_root) {
+        if is_sensitive_rel_path(real_rel) {
+            return Err("目标文件属于敏感凭据/配置，已拒绝访问".into());
+        }
+    }
+    let meta = fs::metadata(&resolved).map_err(|error| format!("无法访问文件：{error}"))?;
+    if !meta.is_file() {
+        return Err("目标不是普通文件".into());
+    }
+    Ok(resolved)
+}
+
 fn to_slash_rel(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {
@@ -874,6 +906,23 @@ mod tests {
         assert!(runner_read_file(root, "/etc/passwd", None, None).is_err());
         assert!(runner_read_file(root, "bin.dat", None, None).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_safe_path_confines_and_blocks_sensitive_files() {
+        let dir = make_temp_repo("safe");
+        assert!(resolve_safe_path(&dir, "src/app.ts").is_ok());
+        assert!(resolve_safe_path(&dir, "./src/app.ts").is_ok());
+        assert!(resolve_safe_path(&dir, ".env.example").is_ok());
+        assert!(resolve_safe_path(&dir, ".env").is_err());
+        assert!(resolve_safe_path(&dir, "server.pem").is_err());
+        assert!(resolve_safe_path(&dir, "id_rsa").is_err());
+        assert!(resolve_safe_path(&dir, "../outside.txt").is_err());
+        assert!(resolve_safe_path(&dir, "/etc/passwd").is_err());
+        assert!(resolve_safe_path(&dir, "src").is_err());
+        assert!(resolve_safe_path(&dir, "missing.ts").is_err());
+        assert!(resolve_safe_path(&dir, "").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
