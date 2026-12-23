@@ -425,21 +425,22 @@ fn build_multipart_body(boundary: &str, filename: &str, mime: &str, bytes: &[u8]
 }
 
 fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str) -> Result<T, String> {
-    match serde_json::from_str::<ApiEnvelope<T>>(text) {
-        Ok(envelope) if envelope.success => {
-            envelope.data.ok_or_else(|| "服务器未返回数据".to_string())
+    if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(text) {
+        if envelope.success {
+            let data = envelope.data.ok_or_else(|| "服务器未返回数据".to_string())?;
+            return serde_json::from_value::<T>(data)
+                .map_err(|error| format!("解析响应数据失败：{error}"));
         }
-        Ok(envelope) => Err(envelope
+        return Err(envelope
             .error
             .or(envelope.message)
-            .unwrap_or_else(|| format!("请求失败（HTTP {}）", status.as_u16()))),
-        Err(_) if status.is_success() => {
-            serde_json::from_str::<T>(text).map_err(|error| format!("解析响应失败：{error}"))
-        }
-        Err(_) => {
-            let snippet: String = text.chars().take(200).collect();
-            Err(format!("请求失败（HTTP {}）：{}", status.as_u16(), snippet))
-        }
+            .unwrap_or_else(|| format!("请求失败（HTTP {}）", status.as_u16())));
+    }
+    if status.is_success() {
+        serde_json::from_str::<T>(text).map_err(|error| format!("解析响应失败：{error}"))
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        Err(format!("请求失败（HTTP {}）：{}", status.as_u16(), snippet))
     }
 }
 
@@ -1735,5 +1736,58 @@ mod tests {
         assert!(text.contains("name=\"file\"; filename=\"shot.png\""));
         assert!(text.contains("Content-Type: image/png\r\n\r\nabc"));
         assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+    }
+
+    #[test]
+    fn decode_envelope_parses_audio_video_messages_with_null_thumb_url() {
+        let payload = r#"{
+            "success": true,
+            "data": {
+                "messages": [
+                    {
+                        "id": "m1",
+                        "projectId": "p1",
+                        "senderName": "Tester",
+                        "content": "audio",
+                        "attachments": [
+                            {
+                                "id": "a1",
+                                "filename": "voice.mp3",
+                                "mimeType": "audio/mpeg",
+                                "mediaKind": "audio",
+                                "sizeBytes": 1024,
+                                "url": "/api/projects/p1/chat/attachments/a1",
+                                "thumbUrl": null
+                            }
+                        ]
+                    }
+                ],
+                "hasMore": false
+            }
+        }"#;
+        let parsed: crate::protocol::MessagesData =
+            decode_envelope(reqwest::StatusCode::OK, payload).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].attachments[0].thumb_url, "");
+    }
+
+    #[test]
+    fn decode_envelope_surfaces_data_deserialization_error_instead_of_empty_list() {
+        let broken = r#"{
+            "success": true,
+            "data": {
+                "messages": [
+                    {
+                        "id": 12345
+                    }
+                ]
+            }
+        }"#;
+        let err = decode_envelope::<crate::protocol::MessagesData>(
+            reqwest::StatusCode::OK,
+            broken,
+        )
+        .expect_err("broken envelope data must return explicit error, not empty list");
+        assert!(err.contains("解析响应数据失败"), "unexpected error: {err}");
     }
 }

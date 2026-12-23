@@ -82,22 +82,31 @@ pub struct Project {
     pub archived_at: Option<String>,
 }
 
+/// Accepts JSON `null` for a defaultable field (e.g. server sends `thumbUrl: null` for audio/video).
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub filename: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub mime_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub media_kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub size_bytes: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub thumb_url: String,
 }
 
@@ -695,5 +704,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(payload.reply_to_message_id(), Some("msg-trigger"));
+    }
+
+    #[test]
+    fn chat_attachment_and_message_list_accept_null_thumb_url() {
+        let json = r#"{
+            "success": true,
+            "data": {
+                "messages": [
+                    {
+                        "id": "m-audio",
+                        "projectId": "p1",
+                        "senderName": "Alice",
+                        "content": "voice note",
+                        "attachments": [
+                            {
+                                "id": "att-audio",
+                                "filename": "clip.mp3",
+                                "mimeType": "audio/mpeg",
+                                "mediaKind": "audio",
+                                "sizeBytes": 12345,
+                                "url": "/api/projects/p1/chat/attachments/att-audio",
+                                "thumbUrl": null
+                            }
+                        ]
+                    },
+                    {
+                        "id": "m-video",
+                        "projectId": "p1",
+                        "senderName": "Bob",
+                        "content": "demo video",
+                        "attachments": [
+                            {
+                                "id": "att-video",
+                                "filename": "demo.mp4",
+                                "mimeType": "video/mp4",
+                                "mediaKind": "video",
+                                "sizeBytes": 54321,
+                                "url": "/api/projects/p1/chat/attachments/att-video",
+                                "thumbUrl": null
+                            }
+                        ]
+                    }
+                ],
+                "hasMore": false
+            }
+        }"#;
+        let env: ApiEnvelope<MessagesData> = serde_json::from_str(json).unwrap();
+        assert!(env.success);
+        let data = env.data.unwrap();
+        assert_eq!(data.messages.len(), 2);
+        assert_eq!(data.messages[0].attachments[0].media_kind, "audio");
+        assert_eq!(data.messages[0].attachments[0].thumb_url, "");
+        assert_eq!(data.messages[1].attachments[0].media_kind, "video");
+        assert_eq!(data.messages[1].attachments[0].thumb_url, "");
     }
 }
