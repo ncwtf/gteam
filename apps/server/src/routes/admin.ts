@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import bcrypt from 'bcryptjs';
-import { randomInt } from 'crypto';
+import { randomBytes, randomInt } from 'crypto';
 import { getClient, query } from '../db';
 import { isUuid } from '../http';
 import { buildHealthResponse } from '../index';
@@ -15,7 +15,8 @@ import {
 } from '../settings';
 import { AiClientError, callAiChatCompletions } from '../aiClient';
 import { disconnectUser, getOnlineWebSocketCount } from '../websocket';
-import { authenticateToken, isAgentScopedToken } from './auth';
+import { avatarUrlForUser, normalizeDisplayName } from '../avatars';
+import { authenticateToken, buildInvitePayload, isAgentScopedToken, resolveInviteServerUrl } from './auth';
 
 const router = Router();
 
@@ -276,6 +277,8 @@ router.get('/users', async (req, res) => {
            u.email,
            u.name,
            COALESCE(u.kind, 'human') AS kind,
+           u.avatar_storage_key,
+           u.avatar_updated_at,
            u.created_at,
            COALESCE(BOOL_OR(tm.is_owner), FALSE) AS is_owner,
            COALESCE(BOOL_OR(tm.is_admin), FALSE) AS is_admin,
@@ -313,6 +316,7 @@ router.get('/users', async (req, res) => {
         id: String(row.id),
         email: String(row.email || ''),
         name: String(row.name || ''),
+        avatarUrl: avatarUrlForUser(String(row.id), row.avatar_storage_key, row.avatar_updated_at),
         kind,
         isOwner,
         isAdmin,
@@ -335,6 +339,115 @@ router.get('/users', async (req, res) => {
   } catch (error) {
     console.error('获取用户列表失败:', error);
     return res.status(500).json({ success: false, error: '获取用户列表失败' });
+  }
+});
+
+
+// POST /api/admin/users
+router.post('/users', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmailAddress(rawEmail)) {
+    return res.status(400).json({ success: false, error: '请提供有效的邮箱地址' });
+  }
+
+  const rawName = typeof req.body?.name === 'string' ? req.body.name : rawEmail.split('@')[0];
+  const nameCheck = normalizeDisplayName(rawName);
+  if (!nameCheck.ok) {
+    return res.status(400).json({ success: false, error: nameCheck.error });
+  }
+
+  const rawPassword = req.body?.password;
+  let nextPassword: string;
+  let generated = false;
+  if (rawPassword === undefined || rawPassword === null || rawPassword === '') {
+    nextPassword = generateTemporaryPassword(16);
+    generated = true;
+  } else if (typeof rawPassword !== 'string' || rawPassword.length < 8) {
+    return res.status(400).json({ success: false, error: '密码至少 8 位' });
+  } else if (rawPassword.length > 128) {
+    return res.status(400).json({ success: false, error: '密码长度不能超过 128 位' });
+  } else {
+    nextPassword = rawPassword;
+  }
+
+  const rawTeamId = typeof req.body?.teamId === 'string' ? req.body.teamId.trim() : '';
+  if (rawTeamId && !isUuid(rawTeamId)) {
+    return res.status(400).json({ success: false, error: '团队 ID 无效' });
+  }
+  const role = typeof req.body?.role === 'string' && req.body.role.trim()
+    ? req.body.role.trim().slice(0, 40)
+    : '其他';
+  const isAdmin = Boolean(req.body?.isAdmin);
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const dup = await client.query('SELECT id FROM users WHERE LOWER(email) = $1', [rawEmail]);
+    if (dup.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: '该邮箱已注册' });
+    }
+
+    let teamName: string | null = null;
+    if (rawTeamId) {
+      const teamRes = await client.query('SELECT id, name FROM teams WHERE id = $1', [rawTeamId]);
+      if (teamRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, error: '所选团队不存在' });
+      }
+      teamName = String(teamRes.rows[0].name || 'Team');
+    }
+
+    const passwordHash = await bcrypt.hash(nextPassword, 10);
+    const createdRes = await client.query(
+      'INSERT INTO users (email, password_hash, name) VALUES ($1, $2, $3) RETURNING id, email, name, created_at',
+      [rawEmail, passwordHash, nameCheck.name]
+    );
+    const created = createdRes.rows[0];
+
+    const teams: any[] = [];
+    if (rawTeamId) {
+      await client.query(
+        'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
+        [rawTeamId, created.id, role, isAdmin]
+      );
+      teams.push({
+        teamId: rawTeamId,
+        teamName: teamName || 'Team',
+        role,
+        isAdmin,
+        isOwner: false
+      });
+    }
+
+    await client.query('COMMIT');
+
+    return res.json({
+      success: true,
+      data: {
+        user: {
+          id: String(created.id),
+          email: String(created.email),
+          name: String(created.name),
+          avatarUrl: null,
+          kind: 'human',
+          isOwner: false,
+          isAdmin: rawTeamId ? isAdmin : false,
+          canResetPassword: true,
+          teams,
+          createdAt: created.created_at
+        },
+        ...(generated ? { temporaryPassword: nextPassword } : {})
+      }
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('管理员新建用户失败:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '新建用户失败' });
+  } finally {
+    client.release();
   }
 });
 
@@ -427,6 +540,119 @@ router.post('/users/:userId/reset-password', async (req, res) => {
     return res.status(500).json({ success: false, error: '重置密码失败' });
   } finally {
     client.release();
+  }
+});
+
+
+// GET /api/admin/invites
+router.get('/invites', async (req, res) => {
+  try {
+    const [teamsRes, invitesRes, serverUrl] = await Promise.all([
+      query('SELECT id, name, created_at FROM teams ORDER BY created_at ASC, id ASC'),
+      query(
+        `SELECT i.*, t.name AS team_name, u.name AS created_by_name
+         FROM invites i
+         LEFT JOIN teams t ON t.id = i.team_id
+         LEFT JOIN users u ON u.id = i.created_by
+         ORDER BY i.created_at DESC
+         LIMIT 200`
+      ),
+      resolveInviteServerUrl(req)
+    ]);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      data: {
+        teams: teamsRes.rows.map((t: any) => ({
+          id: String(t.id),
+          name: String(t.name || 'Team')
+        })),
+        invites: invitesRes.rows.map((row: any) => buildInvitePayload(row, serverUrl))
+      }
+    });
+  } catch (error) {
+    console.error('获取邀请列表失败:', error);
+    return res.status(500).json({ success: false, error: '获取邀请列表失败' });
+  }
+});
+
+// POST /api/admin/invites
+router.post('/invites', async (req, res) => {
+  try {
+    const actor = (req as any).adminActor as AdminActor;
+    const teamId = typeof req.body?.teamId === 'string' ? req.body.teamId.trim() : '';
+    if (!teamId || !isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '请选择有效的团队' });
+    }
+
+    const teamRes = await query('SELECT id, name FROM teams WHERE id = $1', [teamId]);
+    if (teamRes.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '团队不存在' });
+    }
+
+    const rawDays = req.body?.expiresInDays;
+    let parsedDays: number | null = null;
+    if (rawDays !== undefined && rawDays !== null && rawDays !== '') {
+      const n = Number(rawDays);
+      if (!Number.isFinite(n) || n <= 0 || n > 3650) {
+        return res.status(400).json({ success: false, error: '有效期天数需为 1 至 3650 的正数' });
+      }
+      parsedDays = n;
+    }
+
+    const rawMaxUses = req.body?.maxUses;
+    let parsedMaxUses: number | null = null;
+    if (rawMaxUses !== undefined && rawMaxUses !== null && rawMaxUses !== '') {
+      const n = Number(rawMaxUses);
+      if (!Number.isInteger(n) || n <= 0 || n > 100000) {
+        return res.status(400).json({ success: false, error: '最大使用次数需为正整数' });
+      }
+      parsedMaxUses = n;
+    }
+
+    const code = randomBytes(16).toString('hex');
+    const expiresAt = parsedDays
+      ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000)
+      : null;
+
+    const inserted = await query(
+      'INSERT INTO invites (team_id, code, created_by, expires_at, max_uses) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [teamId, code, actor.userId, expiresAt, parsedMaxUses]
+    );
+    const serverUrl = await resolveInviteServerUrl(req);
+    const teamName = String(teamRes.rows[0].name || 'Team');
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      data: buildInvitePayload(inserted.rows[0], serverUrl, teamName)
+    });
+  } catch (error) {
+    console.error('管理员创建邀请码失败:', error);
+    return res.status(500).json({ success: false, error: '创建邀请码失败' });
+  }
+});
+
+// DELETE /api/admin/invites/:inviteId
+router.delete('/invites/:inviteId', async (req, res) => {
+  try {
+    const inviteId = String(req.params.inviteId || '').trim();
+    if (!isUuid(inviteId)) {
+      return res.status(400).json({ success: false, error: '邀请 ID 无效' });
+    }
+    const deleted = await query('DELETE FROM invites WHERE id = $1 RETURNING id', [inviteId]);
+    if (deleted.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '邀请码不存在' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      data: { id: inviteId, deleted: true }
+    });
+  } catch (error) {
+    console.error('管理员撤销邀请码失败:', error);
+    return res.status(500).json({ success: false, error: '撤销邀请码失败' });
   }
 });
 

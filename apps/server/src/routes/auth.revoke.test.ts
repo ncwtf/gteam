@@ -42,7 +42,7 @@ async function interpret(sql: string, params: any[] = []) {
     }
     return { rows: [] };
   }
-  if (text.startsWith('SELECT id, email, name, created_at FROM users')) {
+  if (text.startsWith('SELECT id, email, name, created_at')) {
     return { rows: [{ id: USER, email: 'owner@example.com', name: '产品同学', created_at: new Date() }] };
   }
   throw new Error(`未模拟的 SQL: ${text}`);

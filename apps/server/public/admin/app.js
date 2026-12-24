@@ -27,7 +27,8 @@
     tabPanels: {
       status: document.getElementById('tab-status'),
       settings: document.getElementById('tab-settings'),
-      users: document.getElementById('tab-users')
+      users: document.getElementById('tab-users'),
+      invites: document.getElementById('tab-invites')
     },
     statusCards: document.getElementById('status-cards'),
     statusMeta: document.getElementById('status-meta'),
@@ -63,6 +64,31 @@
     userSearchForm: document.getElementById('user-search-form'),
     userSearchInput: document.getElementById('user-search-input'),
     usersTbody: document.getElementById('users-tbody'),
+    inviteCreateForm: document.getElementById('invite-create-form'),
+    inviteTeamSelect: document.getElementById('invite-team-select'),
+    inviteExpiresDays: document.getElementById('invite-expires-days'),
+    inviteMaxUses: document.getElementById('invite-max-uses'),
+    inviteCreateBtn: document.getElementById('invite-create-btn'),
+    invitesTotalBadge: document.getElementById('invites-total-badge'),
+    reloadInvitesBtn: document.getElementById('reload-invites-btn'),
+    invitesTbody: document.getElementById('invites-tbody'),
+    openCreateUserBtn: document.getElementById('open-create-user-btn'),
+    createUserBackdrop: document.getElementById('create-user-backdrop'),
+    createUserClose: document.getElementById('create-user-close'),
+    createUserError: document.getElementById('create-user-error'),
+    createUserForm: document.getElementById('create-user-form'),
+    createUserEmail: document.getElementById('create-user-email'),
+    createUserName: document.getElementById('create-user-name'),
+    createUserPassword: document.getElementById('create-user-password'),
+    createUserTeam: document.getElementById('create-user-team'),
+    createUserRole: document.getElementById('create-user-role'),
+    createUserIsAdmin: document.getElementById('create-user-is-admin'),
+    createUserCancel: document.getElementById('create-user-cancel'),
+    createUserSubmit: document.getElementById('create-user-submit'),
+    createUserResult: document.getElementById('create-user-result'),
+    createUserTempPassword: document.getElementById('create-user-temp-password'),
+    createUserCopyBtn: document.getElementById('create-user-copy-btn'),
+    createUserDoneBtn: document.getElementById('create-user-done-btn'),
     resetBackdrop: document.getElementById('reset-modal-backdrop'),
     resetTitle: document.getElementById('reset-modal-title'),
     resetClose: document.getElementById('reset-modal-close'),
@@ -304,7 +330,30 @@
       const tr = document.createElement('tr');
 
       const nameTd = document.createElement('td');
-      nameTd.textContent = user.name || '-';
+      const userCell = document.createElement('div');
+      userCell.className = 'user-cell';
+      const initial = (user.name || user.email || '?').trim().slice(0, 1).toUpperCase();
+      const avatarFallback = document.createElement('span');
+      avatarFallback.className = 'user-avatar';
+      avatarFallback.textContent = initial;
+      userCell.appendChild(avatarFallback);
+      if (user.avatarUrl && state.token) {
+        fetch(user.avatarUrl, { headers: { Authorization: 'Bearer ' + state.token } })
+          .then((r) => (r.ok ? r.blob() : null))
+          .then((blob) => {
+            if (!blob || !avatarFallback.parentNode) return;
+            const img = document.createElement('img');
+            img.className = 'user-avatar';
+            img.alt = user.name || 'avatar';
+            img.src = URL.createObjectURL(blob);
+            avatarFallback.parentNode.replaceChild(img, avatarFallback);
+          })
+          .catch(() => {});
+      }
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = user.name || '-';
+      userCell.appendChild(nameSpan);
+      nameTd.appendChild(userCell);
       tr.appendChild(nameTd);
 
       const emailTd = document.createElement('td');
@@ -388,6 +437,136 @@
     renderUsers(data);
   }
 
+  function renderInvites(data) {
+    const teams = Array.isArray(data.teams) ? data.teams : [];
+    const invites = Array.isArray(data.invites) ? data.invites : [];
+
+    const prevTeam = els.inviteTeamSelect.value;
+    clearNode(els.inviteTeamSelect);
+    teams.forEach((t) => {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.name;
+      els.inviteTeamSelect.appendChild(opt);
+    });
+    if (prevTeam && teams.some((t) => t.id === prevTeam)) {
+      els.inviteTeamSelect.value = prevTeam;
+    }
+
+    els.invitesTotalBadge.textContent = String(invites.length);
+    clearNode(els.invitesTbody);
+
+    if (invites.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.textContent = '暂无邀请码，请在上方生成一个团队邀请码。';
+      tr.appendChild(td);
+      els.invitesTbody.appendChild(tr);
+      return;
+    }
+
+    invites.forEach((inv) => {
+      const tr = document.createElement('tr');
+
+      const teamTd = document.createElement('td');
+      teamTd.textContent = inv.teamName || '-';
+      tr.appendChild(teamTd);
+
+      const codeTd = document.createElement('td');
+      codeTd.className = 'invite-code-cell';
+      codeTd.textContent = inv.code || '-';
+      tr.appendChild(codeTd);
+
+      const usesTd = document.createElement('td');
+      usesTd.textContent = inv.maxUses != null
+        ? String(inv.currentUses || 0) + ' / ' + String(inv.maxUses)
+        : String(inv.currentUses || 0) + ' / 不限';
+      tr.appendChild(usesTd);
+
+      const statusTd = document.createElement('td');
+      const badge = document.createElement('span');
+      if (inv.isExpired) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = '已过期';
+      } else if (inv.isExhausted) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = '已用完';
+      } else {
+        badge.className = 'badge badge-ok';
+        badge.textContent = inv.expiresAt ? ('有效至 ' + formatDateTime(inv.expiresAt)) : '长期有效';
+      }
+      statusTd.appendChild(badge);
+      tr.appendChild(statusTd);
+
+      const creatorTd = document.createElement('td');
+      creatorTd.textContent = inv.createdByName || '-';
+      tr.appendChild(creatorTd);
+
+      const createdTd = document.createElement('td');
+      createdTd.textContent = formatDateTime(inv.createdAt);
+      tr.appendChild(createdTd);
+
+      const actionTd = document.createElement('td');
+      actionTd.className = 'col-action';
+      const group = document.createElement('div');
+      group.className = 'action-group';
+
+      const copyCodeBtn = document.createElement('button');
+      copyCodeBtn.type = 'button';
+      copyCodeBtn.className = 'btn btn-secondary btn-sm';
+      copyCodeBtn.textContent = '复制码';
+      copyCodeBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(inv.code || '');
+          showGlobalAlert('已复制邀请码', 'success');
+        } catch {
+          showGlobalAlert('复制失败，请手动选中复制', 'error');
+        }
+      });
+      group.appendChild(copyCodeBtn);
+
+      const copyUrlBtn = document.createElement('button');
+      copyUrlBtn.type = 'button';
+      copyUrlBtn.className = 'btn btn-secondary btn-sm';
+      copyUrlBtn.textContent = '复制链接';
+      copyUrlBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(inv.inviteUrl || '');
+          showGlobalAlert('已复制邀请链接', 'success');
+        } catch {
+          showGlobalAlert('复制失败，请手动选中复制', 'error');
+        }
+      });
+      group.appendChild(copyUrlBtn);
+
+      const revokeBtn = document.createElement('button');
+      revokeBtn.type = 'button';
+      revokeBtn.className = 'btn btn-danger btn-sm';
+      revokeBtn.textContent = '撤销';
+      revokeBtn.addEventListener('click', async () => {
+        if (!window.confirm('确认撤销该邀请码？撤销后新成员将无法使用此邀请码加入。')) return;
+        try {
+          await apiRequest('/api/admin/invites/' + encodeURIComponent(inv.id), { method: 'DELETE' });
+          showGlobalAlert('邀请码已撤销', 'success');
+          await loadInvites();
+        } catch (err) {
+          showGlobalAlert((err && err.message) || '撤销失败', 'error');
+        }
+      });
+      group.appendChild(revokeBtn);
+
+      actionTd.appendChild(group);
+      tr.appendChild(actionTd);
+      els.invitesTbody.appendChild(tr);
+    });
+  }
+
+  async function loadInvites() {
+    const data = await apiRequest('/api/admin/invites');
+    renderInvites(data);
+  }
+
   async function loadActiveTab() {
     showGlobalAlert('', 'success');
     try {
@@ -397,6 +576,8 @@
         await loadSettings();
       } else if (state.activeTab === 'users') {
         await loadUsers();
+      } else if (state.activeTab === 'invites') {
+        await loadInvites();
       }
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) return;
@@ -674,4 +855,145 @@
   }
 
   void bootstrap();
+
+  if (els.reloadInvitesBtn) {
+    els.reloadInvitesBtn.addEventListener('click', () => {
+      void loadInvites().catch((err) => showGlobalAlert((err && err.message) || '刷新失败', 'error'));
+    });
+  }
+
+  if (els.inviteCreateForm) {
+    els.inviteCreateForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const teamId = els.inviteTeamSelect.value;
+      if (!teamId) {
+        showGlobalAlert('请先选择团队', 'error');
+        return;
+      }
+      els.inviteCreateBtn.disabled = true;
+      els.inviteCreateBtn.textContent = '生成中...';
+      try {
+        const body = { teamId };
+        if (els.inviteExpiresDays.value.trim() !== '') {
+          body.expiresInDays = Number(els.inviteExpiresDays.value.trim());
+        }
+        if (els.inviteMaxUses.value.trim() !== '') {
+          body.maxUses = Number(els.inviteMaxUses.value.trim());
+        }
+        const created = await apiRequest('/api/admin/invites', {
+          method: 'POST',
+          body
+        });
+        showGlobalAlert('邀请码已生成：' + (created.code || ''), 'success');
+        await loadInvites();
+      } catch (err) {
+        showGlobalAlert((err && err.message) || '生成邀请码失败', 'error');
+      } finally {
+        els.inviteCreateBtn.disabled = false;
+        els.inviteCreateBtn.textContent = '生成邀请码';
+      }
+    });
+  }
+
+
+  async function openCreateUserModal() {
+    els.createUserError.classList.add('hidden');
+    els.createUserError.textContent = '';
+    els.createUserForm.classList.remove('hidden');
+    els.createUserResult.classList.add('hidden');
+    els.createUserEmail.value = '';
+    els.createUserName.value = '';
+    els.createUserPassword.value = '';
+    els.createUserRole.value = '开发';
+    els.createUserIsAdmin.checked = false;
+    els.createUserTempPassword.textContent = '';
+    els.createUserCopyBtn.textContent = '复制密码';
+
+    clearNode(els.createUserTeam);
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '暂不加入团队';
+    els.createUserTeam.appendChild(noneOpt);
+    try {
+      const data = await apiRequest('/api/admin/invites');
+      const teams = Array.isArray(data.teams) ? data.teams : [];
+      teams.forEach((t, idx) => {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = t.name;
+        els.createUserTeam.appendChild(opt);
+        if (idx === 0) els.createUserTeam.value = t.id;
+      });
+    } catch {
+      // 忽略团队拉取失败，仍可创建无团队账号
+    }
+    els.createUserBackdrop.classList.remove('hidden');
+  }
+
+  function closeCreateUserModal() {
+    els.createUserBackdrop.classList.add('hidden');
+    els.createUserPassword.value = '';
+    els.createUserTempPassword.textContent = '';
+  }
+
+  if (els.openCreateUserBtn) {
+    els.openCreateUserBtn.addEventListener('click', () => {
+      void openCreateUserModal();
+    });
+  }
+  if (els.createUserClose) els.createUserClose.addEventListener('click', closeCreateUserModal);
+  if (els.createUserCancel) els.createUserCancel.addEventListener('click', closeCreateUserModal);
+  if (els.createUserDoneBtn) els.createUserDoneBtn.addEventListener('click', closeCreateUserModal);
+  if (els.createUserCopyBtn) {
+    els.createUserCopyBtn.addEventListener('click', async () => {
+      const pwd = els.createUserTempPassword.textContent || '';
+      if (!pwd) return;
+      try {
+        await navigator.clipboard.writeText(pwd);
+        els.createUserCopyBtn.textContent = '已复制';
+      } catch {
+        els.createUserCopyBtn.textContent = '请手动复制';
+      }
+    });
+  }
+  if (els.createUserForm) {
+    els.createUserForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      els.createUserError.classList.add('hidden');
+      els.createUserError.textContent = '';
+      els.createUserSubmit.disabled = true;
+      els.createUserSubmit.textContent = '创建中...';
+      try {
+        const body = {
+          email: els.createUserEmail.value.trim(),
+          name: els.createUserName.value.trim(),
+          role: els.createUserRole.value.trim() || '其他',
+          isAdmin: Boolean(els.createUserIsAdmin.checked)
+        };
+        if (els.createUserPassword.value) body.password = els.createUserPassword.value;
+        if (els.createUserTeam.value) body.teamId = els.createUserTeam.value;
+
+        const resData = await apiRequest('/api/admin/users', {
+          method: 'POST',
+          body
+        });
+        await loadUsers();
+        if (resData && resData.temporaryPassword) {
+          els.createUserTempPassword.textContent = resData.temporaryPassword;
+          els.createUserForm.classList.add('hidden');
+          els.createUserResult.classList.remove('hidden');
+        } else {
+          closeCreateUserModal();
+          showGlobalAlert('已创建用户：' + body.email, 'success');
+        }
+      } catch (err) {
+        els.createUserError.textContent = (err && err.message) || '创建用户失败';
+        els.createUserError.classList.remove('hidden');
+      } finally {
+        els.createUserSubmit.disabled = false;
+        els.createUserSubmit.textContent = '确认创建';
+      }
+    });
+  }
+
 })();

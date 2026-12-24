@@ -78,12 +78,19 @@ export function createApp(options?: { env?: NodeJS.ProcessEnv; healthDeps?: Heal
   app.use('/api/ai', express.json({ limit: '10mb' }));
   app.use(express.json());
 
-  app.get('/health', async (_req, res) => {
+  const handleHealth = async (_req: express.Request, res: express.Response) => {
     const result = await buildHealthResponse(options?.healthDeps);
     res.status(result.statusCode).json(result.body);
-  });
+  };
+  app.get('/health', handleHealth);
+  app.get('/api/health', handleHealth);
 
   setupRoutes(app);
+
+  // 兜底未知 /api/* 路径，统一返回 JSON 404 而非 HTML 页面
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ success: false, error: '接口不存在' });
+  });
 
   // 托管轻量管理后台静态页面（apps/server/public/admin），并附加严格安全头
   const adminPublicDir = path.resolve(__dirname, '../public/admin');
@@ -92,7 +99,7 @@ export function createApp(options?: { env?: NodeJS.ProcessEnv; healthDeps?: Heal
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
     );
     next();
   });
