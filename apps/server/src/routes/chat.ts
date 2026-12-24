@@ -13,6 +13,7 @@ import { mentionLabelsFromText } from '../mentions';
 import { toIso } from '../serialize';
 import {
   broadcastEvent,
+  pushToUsers,
   isRunnerOnline,
   sendToLatestRunner,
   setRunnerHandlers
@@ -560,7 +561,7 @@ router.get('/:projectId/chat/messages', requireProjectAccess, async (req: any, r
         SELECT cmt.message_id
         FROM chat_message_topics cmt
         JOIN chat_topics ct ON ct.id = cmt.topic_id
-        WHERE cmt.project_id = $1 AND ct.normalized_name = ${params.length}
+        WHERE cmt.project_id = $1 AND ct.normalized_name = $${params.length}
       )`;
     }
 
@@ -1073,6 +1074,34 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
           });
         }
         emitTaskUpdated(projectId, access.teamId, currentTask);
+        const taskOwnerUserId = String(currentTask.owner_user_id ?? '');
+        if (taskOwnerUserId) {
+          try {
+            pushToUsers([taskOwnerUserId], {
+              type: WSEventType.RunnerTaskDispatch,
+              teamId: access.teamId,
+              projectId,
+              payload: {
+                taskId: String(currentTask.id),
+                id: String(currentTask.id),
+                projectId,
+                teamId: access.teamId,
+                seatId: targetSeatId,
+                seatDisplayName: seatLabel,
+                seatHandle: seatLabel,
+                ownerUserId: taskOwnerUserId,
+                triggerMessageId: String(newRow.id),
+                content: String(newRow.content ?? ''),
+                topics: formatted.topics ?? [],
+                status: String(currentTask.status ?? 'queued'),
+                decisionStatus: String(currentTask.decision_status ?? 'pending_claim')
+              },
+              timestamp: new Date()
+            });
+          } catch {
+            // 忽略推送异常，不影响消息发送成功
+          }
+        }
       }
     }
 

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WebSocketServer } from 'ws';
 import {
   BOT_TASKS_RESOURCE_URI,
+  BotTaskChannelBridge,
   buildWsUrl,
   formatClaudeChannelNotification,
   gteamBotInbox,
@@ -85,4 +87,76 @@ test('channel mode detection, WS url conversion, and claude/channel notification
   assert.equal(note.params.meta.task_id, 'task-42');
   assert.equal(note.params.meta.topics, '发版清单');
   assert.ok(note.params.content.includes('gteam_bot_inbox'));
+});
+
+test('BotTaskChannelBridge real WS handshake, payload dispatch, cross-user filter & dedup', async () => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/ws' });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const addr = wss.address() as { port: number };
+  const serverUrl = `http://127.0.0.1:${addr.port}`;
+
+  const channelNotes: any[] = [];
+  const resourceUpdates: string[] = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw));
+      if (msg.type === 'auth' && msg.token === 'tok-b') {
+        ws.send(JSON.stringify({ type: 'auth_success', userId: 'user-b' }));
+        // 1) 跨用户团队广播必须被忽略
+        ws.send(JSON.stringify({
+          type: 'runner:task_updated',
+          payload: { id: 'task-other', projectId: 'proj-1', ownerUserId: 'user-a', status: 'queued', decisionStatus: 'pending_claim' }
+        }));
+        // 2) 定向 runner:task_dispatch（真实服务端 payload 结构）必须触发通知
+        ws.send(JSON.stringify({
+          type: 'runner:task_dispatch',
+          projectId: 'proj-1',
+          payload: {
+            taskId: 'task-b-1',
+            id: 'task-b-1',
+            projectId: 'proj-1',
+            ownerUserId: 'user-b',
+            seatHandle: 'Bob_bot',
+            triggerMessageId: 'msg-99',
+            content: '@Bob_bot 核对 #发版',
+            topics: ['发版'],
+            status: 'queued',
+            decisionStatus: 'pending_claim'
+          }
+        }));
+        // 3) 同一 taskId 紧随的 runner:task_updated 必须去重，不重复推送
+        ws.send(JSON.stringify({
+          type: 'runner:task_updated',
+          payload: { id: 'task-b-1', projectId: 'proj-1', ownerUserId: 'user-b', status: 'queued', decisionStatus: 'pending_claim' }
+        }));
+      }
+    });
+  });
+
+  const bridge = new BotTaskChannelBridge({
+    serverUrl,
+    getToken: () => 'tok-b',
+    enableClaudeChannel: true,
+    onChannelNotification: (note) => channelNotes.push(note),
+    onResourceUpdated: (uri) => resourceUpdates.push(uri)
+  });
+  bridge.setResourceSubscribed(true);
+  bridge.start();
+
+  const deadline = Date.now() + 2000;
+  while (channelNotes.length < 1 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await new Promise((r) => setTimeout(r, 80));
+
+  bridge.stop();
+  for (const c of wss.clients) c.terminate();
+  await new Promise<void>((resolve) => wss.close(() => resolve()));
+
+  assert.equal(channelNotes.length, 1);
+  assert.equal(channelNotes[0].method, 'notifications/claude/channel');
+  assert.equal(channelNotes[0].params.meta.task_id, 'task-b-1');
+  assert.equal(channelNotes[0].params.meta.topics, '发版');
+  assert.deepEqual(resourceUpdates, [BOT_TASKS_RESOURCE_URI]);
 });

@@ -383,6 +383,7 @@ export enum WSEventType {
   AgentSeatPresence = 'agent_seat:presence',
   RunnerTaskUpdated = 'runner:task_updated',
   RunnerTaskAssigned = 'runner:task_assigned',
+  RunnerTaskDispatch = 'runner:task_dispatch',
   RunnerCancel = 'runner:cancel'
 }
 

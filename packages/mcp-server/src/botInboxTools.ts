@@ -202,6 +202,8 @@ export class BotTaskChannelBridge {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelayMs = 2000;
   private resourceSubscribed = false;
+  private authedUserId: string | null = null;
+  private dispatchedTaskIds: Set<string> = new Set();
 
   constructor(private readonly opts: BotTaskBridgeOptions) {}
 
@@ -227,24 +229,47 @@ export class BotTaskChannelBridge {
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(String(raw));
-          if (msg?.type === 'runner:task_dispatch' && msg?.data?.taskId) {
-            const d = msg.data;
-            if (this.opts.enableClaudeChannel && this.opts.onChannelNotification) {
-              this.opts.onChannelNotification(
-                formatClaudeChannelNotification({
-                  taskId: String(d.taskId),
-                  projectId: String(d.projectId || ''),
-                  seatId: d.seatId ? String(d.seatId) : undefined,
-                  seatHandle: d.seatDisplayName ? String(d.seatDisplayName) : undefined,
-                  triggerMessageId: d.triggerMessageId ? String(d.triggerMessageId) : undefined,
-                  content: typeof d.content === 'string' ? d.content : undefined,
-                  topics: Array.isArray(d.topics) ? d.topics : undefined
-                })
-              );
-            }
-            if (this.resourceSubscribed && this.opts.onResourceUpdated) {
-              this.opts.onResourceUpdated(BOT_TASKS_RESOURCE_URI);
-            }
+          if (msg?.type === 'auth_success' && typeof msg.userId === 'string') {
+            this.authedUserId = msg.userId;
+            return;
+          }
+          const d = msg?.payload ?? msg?.data;
+          if (!d || typeof d !== 'object') return;
+          const taskId = d.taskId ?? d.id;
+          if (!taskId) return;
+          const tid = String(taskId);
+
+          const isTargetedDispatch = msg?.type === 'runner:task_dispatch';
+          const isPendingTaskUpdate =
+            msg?.type === 'runner:task_updated' &&
+            (d.decisionStatus === 'pending_claim' || d.status === 'queued');
+
+          if (!isTargetedDispatch && !isPendingTaskUpdate) return;
+          if (this.authedUserId && d.ownerUserId && String(d.ownerUserId) !== this.authedUserId) {
+            return;
+          }
+          if (this.dispatchedTaskIds.has(tid)) return;
+          this.dispatchedTaskIds.add(tid);
+          if (this.dispatchedTaskIds.size > 500) {
+            const first = this.dispatchedTaskIds.values().next().value;
+            if (first) this.dispatchedTaskIds.delete(first);
+          }
+
+          if (this.opts.enableClaudeChannel && this.opts.onChannelNotification) {
+            this.opts.onChannelNotification(
+              formatClaudeChannelNotification({
+                taskId: tid,
+                projectId: String(d.projectId || msg.projectId || ''),
+                seatId: d.seatId ? String(d.seatId) : undefined,
+                seatHandle: d.seatHandle ? String(d.seatHandle) : (d.seatDisplayName ? String(d.seatDisplayName) : undefined),
+                triggerMessageId: d.triggerMessageId ? String(d.triggerMessageId) : undefined,
+                content: typeof d.content === 'string' ? d.content : (typeof d.summary === 'string' ? d.summary : undefined),
+                topics: Array.isArray(d.topics) ? d.topics : undefined
+              })
+            );
+          }
+          if (this.resourceSubscribed && this.opts.onResourceUpdated) {
+            this.opts.onResourceUpdated(BOT_TASKS_RESOURCE_URI);
           }
         } catch {
           // 忽略非 JSON 消息

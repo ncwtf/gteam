@@ -2,6 +2,7 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../db';
+import { pushToUsers } from '../websocket';
 import { setupRoutes } from './index';
 import { detectChatAttachmentType } from '../chatAttachments';
 import { extractTopicsFromText, mergeTopics } from '../chatTopics';
@@ -288,6 +289,17 @@ describe('v0.6.2 HTTP 接口：#1a 个人 Bot 静默反应/认领/产出/拍板�
         msgTopics.push({ message_id: params[0], topic_id: params[1], project_id: params[2] });
         return { rows: [] } as any;
       }
+      if (sql.includes('FROM chat_messages') && sql.includes('chat_message_topics')) {
+        // 严格校验 P0 回归：必须使用 $2 占位符，绝不能拼成裸整数 = 2
+        if (!/ct\.normalized_name\s*=\s*\$\d+/.test(sql)) {
+          throw new Error(`Invalid SQL placeholder in topic filter: ${sql}`);
+        }
+        const topicKeyParam = params[1];
+        const matched = messages.filter((m) =>
+          (m.topics_json || []).some((name: string) => name.toLowerCase() === topicKeyParam)
+        );
+        return { rows: matched } as any;
+      }
       if (sql.includes('FROM chat_topics')) {
         const like = params.length >= 3 ? String(params[1]).replace(/%/g, '') : '';
         const rows = topics.filter((t) => !like || t.normalized_name.includes(like));
@@ -432,6 +444,29 @@ describe('v0.6.2 HTTP 接口：#1a 个人 Bot 静默反应/认领/产出/拍板�
       label: '已收到',
       actorName: 'Bob_bot'
     });
+
+    // P1 回归：服务端应定向 pushToUsers 给任务 owner 发送 runner:task_dispatch（含 payload.taskId）
+    const mockPushToUsers = pushToUsers as jest.MockedFunction<typeof pushToUsers>;
+    expect(mockPushToUsers).toHaveBeenCalledWith(
+      [USER_B],
+      expect.objectContaining({
+        type: 'runner:task_dispatch',
+        payload: expect.objectContaining({
+          ownerUserId: USER_B,
+          topics: ['接口对齐']
+        })
+      })
+    );
+
+    // P0 回归：按 #话题 筛选聊天消息必须使用合法 $2 参数占位符并返回匹配消息
+    const filteredMsgs = await req(
+      'GET',
+      `/api/projects/${PROJ_1}/chat/messages?topic=${encodeURIComponent('接口对齐')}`,
+      tokenA
+    );
+    expect(filteredMsgs.status).toBe(200);
+    expect(filteredMsgs.body.data.messages).toHaveLength(1);
+    expect(filteredMsgs.body.data.messages[0].topics).toEqual(['接口对齐']);
 
     const topicList = await req('GET', `/api/projects/${PROJ_1}/chat/topics?q=接口`, tokenA);
     expect(topicList.status).toBe(200);
