@@ -355,6 +355,51 @@ impl RunnerConfig {
     }
 }
 
+/// Local task lifecycle/progress payload forwarded to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerProgress {
+    pub task_id: String,
+    pub project_id: String,
+    pub round: u32,
+    /// `"running"`, `"completed"`, `"failed"` or `"canceled"`.
+    pub status: String,
+    pub prompt_summary: String,
+    pub step_label: Option<String>,
+    pub tool_calls: Vec<String>,
+    pub output_summary: Option<String>,
+}
+
+type ProgressListener = Arc<dyn Fn(RunnerProgress) + Send + Sync>;
+
+fn summarize_progress_text(text: &str, max_chars: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let truncated: String = cleaned.chars().take(max_chars).collect();
+        format!("{truncated}…")
+    }
+}
+
+fn payload_prompt_summary(payload: &RunnerTaskAssignedPayload) -> String {
+    if let Some(message) = payload
+        .messages
+        .iter()
+        .rev()
+        .find(|message| !message.content.trim().is_empty())
+    {
+        return summarize_progress_text(&redact_secrets(&message.content), 40);
+    }
+    if let Some(summary) = payload
+        .context_summary
+        .as_deref()
+        .filter(|summary| !summary.trim().is_empty())
+    {
+        return summarize_progress_text(&redact_secrets(summary), 40);
+    }
+    "处理群聊请求".to_string()
+}
+
 #[derive(Debug)]
 enum TaskError {
     Canceled,
@@ -373,6 +418,7 @@ struct Inner {
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
     seen_idempotency: Mutex<HashSet<String>>,
     ws_tx: UnboundedSender<String>,
+    progress: Mutex<Option<ProgressListener>>,
 }
 
 impl AgentRunnerEngine {
@@ -392,7 +438,30 @@ impl AgentRunnerEngine {
                 active: Mutex::new(HashMap::new()),
                 seen_idempotency: Mutex::new(HashSet::new()),
                 ws_tx,
+                progress: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Installs a listener that receives local task lifecycle/progress updates.
+    pub fn set_progress_listener(
+        &self,
+        listener: impl Fn(RunnerProgress) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut guard) = self.inner.progress.lock() {
+            *guard = Some(Arc::new(listener));
+        }
+    }
+
+    pub fn emit_progress(&self, progress: RunnerProgress) {
+        let listener = self
+            .inner
+            .progress
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(listener) = listener {
+            listener(progress);
         }
     }
 
@@ -516,14 +585,22 @@ impl AgentRunnerEngine {
             .unwrap_or(self.inner.config.max_rounds.max(1))
             .min(HARD_MAX_ROUNDS)
             .max(1);
+        let project_id = payload.project_id().to_string();
+        let round = payload.task.round;
+        let prompt_summary = payload_prompt_summary(&payload);
         if payload.task.round > max_rounds {
-            self.emit_status(
-                &task_id,
-                "failed",
-                Some(&format!(
-                    "已达到自动接力轮次上限（{max_rounds} 轮），请人工拍板"
-                )),
-            );
+            let message = format!("已达到自动接力轮次上限（{max_rounds} 轮），请人工拍板");
+            self.emit_status(&task_id, "failed", Some(&message));
+            self.emit_progress(RunnerProgress {
+                task_id: task_id.clone(),
+                project_id,
+                round,
+                status: "failed".into(),
+                prompt_summary,
+                step_label: Some("处理失败".into()),
+                tool_calls: Vec::new(),
+                output_summary: Some(message),
+            });
             return TaskOutcome::Failed;
         }
 
@@ -538,6 +615,17 @@ impl AgentRunnerEngine {
                 }
             }
         }
+
+        self.emit_progress(RunnerProgress {
+            task_id: task_id.clone(),
+            project_id: project_id.clone(),
+            round,
+            status: "running".into(),
+            prompt_summary: prompt_summary.clone(),
+            step_label: Some("准备中".into()),
+            tool_calls: Vec::new(),
+            output_summary: None,
+        });
 
         let outcome = match tokio::time::timeout(
             self.inner.config.task_timeout,
@@ -570,6 +658,30 @@ impl AgentRunnerEngine {
             }
         };
 
+        match &outcome {
+            TaskOutcome::Completed | TaskOutcome::Skipped => {}
+            TaskOutcome::Canceled => self.emit_progress(RunnerProgress {
+                task_id: task_id.clone(),
+                project_id: project_id.clone(),
+                round,
+                status: "canceled".into(),
+                prompt_summary: prompt_summary.clone(),
+                step_label: Some("已取消".into()),
+                tool_calls: Vec::new(),
+                output_summary: None,
+            }),
+            TaskOutcome::Failed => self.emit_progress(RunnerProgress {
+                task_id: task_id.clone(),
+                project_id: project_id.clone(),
+                round,
+                status: "failed".into(),
+                prompt_summary: prompt_summary.clone(),
+                step_label: Some("处理失败".into()),
+                tool_calls: Vec::new(),
+                output_summary: Some("AI 助手处理任务失败".into()),
+            }),
+        }
+
         if let Ok(mut active) = self.inner.active.lock() {
             active.remove(&task_id);
         }
@@ -596,7 +708,7 @@ impl AgentRunnerEngine {
         }
         if repo_root.trim().is_empty() {
             return Err(TaskError::Failed(
-                "当前项目尚未绑定本地代码仓库目录，内置只读 Runner 无法查阅代码".into(),
+                "当前项目尚未绑定本地代码仓库目录，内置只读 AI 助手无法查阅代码".into(),
             ));
         }
 
@@ -611,6 +723,10 @@ impl AgentRunnerEngine {
             normalize_server_url(&self.inner.config.server_url)
         );
         let mut final_reply = String::new();
+        let mut tool_labels: Vec<String> = Vec::new();
+        let project_id = payload.project_id().to_string();
+        let round = payload.task.round;
+        let prompt_summary = payload_prompt_summary(payload);
 
         for turn in 0..=max_tool_turns {
             if cancel.load(Ordering::SeqCst) {
@@ -675,6 +791,29 @@ impl AgentRunnerEngine {
                         .unwrap_or("");
                     let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
                     let output = execute_tool(&repo_root, name, args);
+                    let tool_label = if name.trim().is_empty() {
+                        "工具调用".to_string()
+                    } else {
+                        name.trim().to_string()
+                    };
+                    if !tool_labels.iter().any(|label| label == &tool_label) {
+                        tool_labels.push(tool_label.clone());
+                        if tool_labels.len() > 8 {
+                            tool_labels.remove(0);
+                        }
+                    }
+                    let output_summary =
+                        Some(summarize_progress_text(&redact_secrets(&output), 80));
+                    self.emit_progress(RunnerProgress {
+                        task_id: task_id.to_string(),
+                        project_id: project_id.clone(),
+                        round,
+                        status: "running".into(),
+                        prompt_summary: prompt_summary.clone(),
+                        step_label: Some(format!("调用工具：{tool_label}")),
+                        tool_calls: tool_labels.clone(),
+                        output_summary,
+                    });
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -718,11 +857,21 @@ impl AgentRunnerEngine {
             let text = self.response_text(response, cancel).await.unwrap_or_default();
             let snippet: String = text.chars().take(200).collect();
             return Err(TaskError::Failed(format!(
-                "Runner 回复入群失败（HTTP {}）：{}",
+                "AI 助手回复入群失败（HTTP {}）：{}",
                 status.as_u16(),
                 redact_secrets(&snippet)
             )));
         }
+        self.emit_progress(RunnerProgress {
+            task_id: task_id.to_string(),
+            project_id: project_id.clone(),
+            round,
+            status: "completed".into(),
+            prompt_summary: prompt_summary.clone(),
+            step_label: Some("已完成".into()),
+            tool_calls: tool_labels,
+            output_summary: Some(summarize_progress_text(&safe_reply, 120)),
+        });
         Ok(())
     }
 

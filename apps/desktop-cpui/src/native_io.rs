@@ -17,6 +17,8 @@ pub const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum accepted clipboard PNG size (10 MB), matching chat image attachment limits.
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum accepted generic chat attachment size (all file types, 50 MB).
+pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = MAX_VIDEO_BYTES;
 
 /// High-level media category for an attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,10 @@ pub enum NativeIoEvent {
         attachment_id: String,
         path: PathBuf,
     },
+    /// The document auto-save debounce timer fired for edit generation `u64`.
+    DocsAutosaveDue(u64),
+    /// A file chosen in the save-as dialog was written successfully.
+    FileSaved { path: PathBuf },
     Error(String),
 }
 
@@ -104,15 +110,14 @@ fn spawn_io_thread(
     }
 }
 
-/// Opens a native file picker for chat attachments (images, audio/video and all files).
+/// Opens a native file picker for chat attachments (all file types, including
+/// documents, archives, source files and extensionless files).
 pub fn spawn_pick_attachment_file(tx: Sender<NativeIoEvent>) {
     spawn_io_thread("gteam-pick-attachment", tx, |tx| {
+        // No extension filters: every OS file picker shows all files by default so
+        // `.docx`, `.pdf`, `.py`, `.zip` and extensionless files are never hidden.
         let picked = rfd::FileDialog::new()
             .set_title("选择聊天附件")
-            .add_filter("图片 (Images)", &["png", "jpg", "jpeg", "webp", "gif"])
-            .add_filter("音频 (Audio)", &["mp3", "wav", "ogg", "m4a", "webm"])
-            .add_filter("视频 (Video)", &["mp4", "mov", "webm"])
-            .add_filter("所有文件 (All Files)", &["*"])
             .pick_file();
         if let Some(path) = picked {
             let _ = tx.send(NativeIoEvent::AttachmentFilePicked(path));
@@ -185,6 +190,60 @@ pub fn spawn_attachment_thumbnail(
             rgba: pixels.rgba,
         });
     });
+}
+
+/// Opens a native save-as dialog off the UI thread and writes `bytes` to the chosen path.
+pub fn spawn_save_bytes_as(filename: String, bytes: Vec<u8>, tx: Sender<NativeIoEvent>) {
+    spawn_io_thread("gteam-save-attachment", tx, move |tx| {
+        write_with_save_dialog(&filename, &bytes, &tx);
+    });
+}
+
+/// Encodes a decoded RGBA bitmap as PNG off the UI thread and saves it through a save-as dialog.
+pub fn spawn_save_png_as(
+    filename: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    tx: Sender<NativeIoEvent>,
+) {
+    spawn_io_thread("gteam-save-image", tx, move |tx| {
+        match encode_rgba_to_png(width as usize, height as usize, &rgba) {
+            Ok(bytes) => write_with_save_dialog(&filename, &bytes, &tx),
+            Err(error) => {
+                let _ = tx.send(NativeIoEvent::Error(format!("保存图片失败：{error}")));
+            }
+        }
+    });
+}
+
+/// Copies an already-cached local file to a user-chosen path off the UI thread.
+pub fn spawn_copy_file_as(source: PathBuf, filename: String, tx: Sender<NativeIoEvent>) {
+    spawn_io_thread("gteam-save-cached", tx, move |tx| {
+        match std::fs::read(&source) {
+            Ok(bytes) => write_with_save_dialog(&filename, &bytes, &tx),
+            Err(error) => {
+                let _ = tx.send(NativeIoEvent::Error(format!("读取缓存文件失败：{error}")));
+            }
+        }
+    });
+}
+
+fn write_with_save_dialog(filename: &str, bytes: &[u8], tx: &Sender<NativeIoEvent>) {
+    let picked = rfd::FileDialog::new()
+        .set_title("保存附件到本地")
+        .set_file_name(filename)
+        .save_file();
+    if let Some(path) = picked {
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                let _ = tx.send(NativeIoEvent::FileSaved { path });
+            }
+            Err(error) => {
+                let _ = tx.send(NativeIoEvent::Error(format!("保存附件失败：{error}")));
+            }
+        }
+    }
 }
 
 enum ClipboardReadError {
@@ -400,6 +459,7 @@ pub fn validate_media_size(spec: &MediaSpec, size: u64) -> Result<(), String> {
 }
 
 /// Validates filename, optional MIME hint and payload size together.
+#[allow(dead_code)]
 pub fn validate_media_bytes(
     filename: &str,
     mime_hint: Option<&str>,
@@ -429,6 +489,119 @@ pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u6
     let size = metadata.len();
     validate_media_size(&spec, size)?;
     Ok((filename, spec.mime_type, size))
+}
+
+/// Classification for a general chat attachment (any file type, not just media).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAttachmentSpec {
+    pub mime_type: String,
+    pub media_kind: Option<MediaKind>,
+    pub max_bytes: u64,
+}
+
+/// Maps a filename extension to a conservative MIME type. Unknown extensions and
+/// extensionless files fall back to `application/octet-stream`.
+pub fn chat_attachment_mime(filename: &str, mime_hint: Option<&str>) -> String {
+    let hint = mime_hint
+        .map(|mime| mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|mime| !mime.is_empty() && !mime.contains('\r') && !mime.contains('\n'));
+    let ext = file_extension_lower(filename);
+    let mapped = match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("mp3") => Some("audio/mpeg"),
+        Some("wav") => Some("audio/wav"),
+        Some("ogg") => Some("audio/ogg"),
+        Some("m4a") => Some("audio/mp4"),
+        Some("mp4") | Some("mov") => Some("video/mp4"),
+        Some("webm") => Some("video/webm"),
+        Some("pdf") => Some("application/pdf"),
+        Some("doc") => Some("application/msword"),
+        Some("docx") => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        Some("xls") => Some("application/vnd.ms-excel"),
+        Some("xlsx") => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        Some("ppt") => Some("application/vnd.ms-powerpoint"),
+        Some("pptx") => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        Some("txt") => Some("text/plain"),
+        Some("md") | Some("markdown") => Some("text/markdown"),
+        Some("csv") => Some("text/csv"),
+        Some("json") => Some("application/json"),
+        Some("zip") => Some("application/zip"),
+        Some("gz") | Some("gzip") => Some("application/gzip"),
+        Some("tar") => Some("application/x-tar"),
+        Some("7z") => Some("application/x-7z-compressed"),
+        Some("rar") => Some("application/vnd.rar"),
+        Some("py") => Some("text/x-python"),
+        Some("js") | Some("mjs") | Some("cjs") => Some("text/javascript"),
+        Some("ts") | Some("tsx") => Some("text/typescript"),
+        Some("rs") => Some("text/x-rust"),
+        Some("html") | Some("htm") => Some("text/html"),
+        Some("xml") => Some("application/xml"),
+        Some("svg") => Some("image/svg+xml"),
+        _ => None,
+    };
+    match hint {
+        // Keep a caller-provided MIME hint (e.g. audio/webm) unless it is generic.
+        Some(hint) if hint != "application/octet-stream" => hint,
+        _ => mapped.unwrap_or("application/octet-stream").to_string(),
+    }
+}
+
+/// Validates any chat attachment regardless of file type (images, documents, archives,
+/// source code, extensionless files). Size limits still apply per media kind (image 10MB,
+/// audio 25MB, video 50MB; every other file type 50MB).
+pub fn validate_chat_attachment(
+    filename: &str,
+    mime_hint: Option<&str>,
+    size: u64,
+) -> Result<ChatAttachmentSpec, String> {
+    let base = filename
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    if base.is_empty() {
+        return Err("文件名不能为空".into());
+    }
+    let mime_type = chat_attachment_mime(base, mime_hint);
+    let ext = file_extension_lower(base);
+    let media_kind = if matches!(
+        mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        Some(MediaKind::Image)
+    } else if mime_type.starts_with("audio/") {
+        Some(MediaKind::Audio)
+    } else if mime_type.starts_with("video/") {
+        Some(MediaKind::Video)
+    } else {
+        match ext.as_deref() {
+            Some("mp3") | Some("wav") | Some("ogg") | Some("m4a") => Some(MediaKind::Audio),
+            Some("mp4") | Some("mov") | Some("webm") => Some(MediaKind::Video),
+            _ => None,
+        }
+    };
+    let max_bytes = media_kind
+        .map(MediaKind::max_bytes)
+        .unwrap_or(MAX_CHAT_ATTACHMENT_BYTES);
+    if size == 0 {
+        return Err("文件内容为空".into());
+    }
+    if size > max_bytes {
+        let max_mb = max_bytes / (1024 * 1024);
+        let label = media_kind.map(MediaKind::label).unwrap_or("附件");
+        return Err(format!(
+            "{label}大小超过 {max_mb}MB 限制（当前 {:.1}MB）",
+            size as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(ChatAttachmentSpec {
+        mime_type,
+        media_kind,
+        max_bytes,
+    })
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -848,5 +1021,41 @@ mod tests {
     fn open_media_file_rejects_missing_files() {
         let missing = temp_dir("missing").join("nope.mp3");
         assert!(open_media_file(&missing).is_err());
+    }
+
+    #[test]
+    fn chat_attachment_validation_supports_all_file_types_and_mime_fallback() {
+        for (name, expected_mime, expected_kind) in [
+            ("shot.png", "image/png", Some(MediaKind::Image)),
+            ("song.mp3", "audio/mpeg", Some(MediaKind::Audio)),
+            ("clip.mp4", "video/mp4", Some(MediaKind::Video)),
+            ("report.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", None),
+            ("slides.pdf", "application/pdf", None),
+            ("script.py", "text/x-python", None),
+            ("archive.zip", "application/zip", None),
+            ("README", "application/octet-stream", None),
+            ("unknown.weird", "application/octet-stream", None),
+        ] {
+            let spec = validate_chat_attachment(name, None, 128).unwrap();
+            assert_eq!(spec.mime_type, expected_mime, "{name}");
+            assert_eq!(spec.media_kind, expected_kind, "{name}");
+        }
+        assert_eq!(
+            chat_attachment_mime("README", Some("text/plain")),
+            "text/plain"
+        );
+        assert_eq!(
+            chat_attachment_mime("shot.png", Some("application/octet-stream")),
+            "image/png"
+        );
+        assert_eq!(
+            chat_attachment_mime("voice.webm", Some("audio/webm")),
+            "audio/webm"
+        );
+        assert!(validate_chat_attachment("empty.docx", None, 0).is_err());
+        assert!(validate_chat_attachment("huge.png", None, MAX_IMAGE_BYTES + 1).is_err());
+        assert!(validate_chat_attachment("huge.docx", None, MAX_CHAT_ATTACHMENT_BYTES + 1).is_err());
+        assert!(validate_chat_attachment("ok.docx", None, MAX_CHAT_ATTACHMENT_BYTES).is_ok());
+        assert!(validate_chat_attachment("   ", None, 1).is_err());
     }
 }

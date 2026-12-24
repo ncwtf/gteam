@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Native Preview + Editor engine.
 //!
 //! - Markdown parsing and heading outline via `winc_preview::markdown`.
@@ -653,6 +654,165 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// File content classification + text sniffing
+// ---------------------------------------------------------------------------
+
+/// Number of leading bytes inspected for text/binary sniffing.
+pub const CONTENT_SNIFF_BYTES: usize = 8192;
+
+/// Classification of a document/file payload for preview and editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentFileKind {
+    /// Raster image format decoded by `decode_bytes` / rendered as a bitmap.
+    Image,
+    /// SVG markup (previewable as an image and editable as text).
+    Svg,
+    /// Audio or video container.
+    AudioVideo,
+    /// PDF document.
+    Pdf,
+    /// Office / document container (docx, xlsx, pptx, legacy Office, epub).
+    Office,
+    /// Text-like content (source code, markup, config, logs, GBK text, ...).
+    Text,
+    /// Binary payload that should not be rendered as text.
+    Binary,
+}
+
+fn path_extension_lower(file_name: &str) -> String {
+    std::path::Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn classify_extension(ext: &str) -> Option<DocumentFileKind> {
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "cur" => {
+            Some(DocumentFileKind::Image)
+        }
+        "svg" => Some(DocumentFileKind::Svg),
+        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "mp4" | "webm" | "mov" | "mkv"
+        | "avi" => Some(DocumentFileKind::AudioVideo),
+        "pdf" => Some(DocumentFileKind::Pdf),
+        "docx" | "docm" | "dotx" | "dotm" | "xlsx" | "xlsm" | "pptx" | "epub" | "doc"
+        | "xls" | "ppt" => Some(DocumentFileKind::Office),
+        _ => None,
+    }
+}
+
+fn classify_magic(bytes: &[u8]) -> Option<DocumentFileKind> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+    {
+        return Some(DocumentFileKind::Image);
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some(DocumentFileKind::Pdf);
+    }
+    // Legacy OLE compound document magic (legacy Office formats).
+    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return Some(DocumentFileKind::Office);
+    }
+    None
+}
+
+fn classify_mime(mime: &str) -> Option<DocumentFileKind> {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() {
+        return None;
+    }
+    if mime == "image/svg+xml" {
+        return Some(DocumentFileKind::Svg);
+    }
+    if mime.starts_with("image/") {
+        return Some(DocumentFileKind::Image);
+    }
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
+        return Some(DocumentFileKind::AudioVideo);
+    }
+    if mime == "application/pdf" {
+        return Some(DocumentFileKind::Pdf);
+    }
+    if matches!(
+        mime.as_str(),
+        "application/msword"
+            | "application/vnd.ms-excel"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/epub+zip"
+    ) {
+        return Some(DocumentFileKind::Office);
+    }
+    None
+}
+
+/// Decodes text content by sniffing leading bytes: rejects NUL-containing payloads and falls
+/// back to `chardetng` + `encoding_rs` for legacy encodings such as GBK/GB18030/Shift-JIS.
+pub fn sniff_text_content(bytes: &[u8]) -> Option<String> {
+    let sample = &bytes[..bytes.len().min(CONTENT_SNIFF_BYTES)];
+    if sample.contains(&0) {
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_string());
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(sample, true);
+    let encoding = detector.guess(None, false);
+    let (decoded, had_errors) = encoding.decode_without_bom_handling(bytes);
+    if had_errors {
+        None
+    } else {
+        Some(decoded.into_owned())
+    }
+}
+
+/// Classifies a file using extension + magic bytes first, then content sniffing for everything
+/// else (so e.g. `.py` served as `application/octet-stream` is treated as text).
+pub fn classify_document_file(
+    file_name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> DocumentFileKind {
+    let ext = path_extension_lower(file_name);
+    if let Some(kind) = classify_extension(&ext) {
+        return kind;
+    }
+    if let Some(kind) = classify_magic(bytes) {
+        return kind;
+    }
+    if let Some(kind) = classify_mime(mime_type) {
+        return kind;
+    }
+    if sniff_text_content(bytes).is_some() {
+        DocumentFileKind::Text
+    } else {
+        DocumentFileKind::Binary
+    }
+}
+
+/// Returns decoded text for text-like documents (including SVG markup and legacy-encoded code),
+/// or `None` for binary formats.
+pub fn decode_file_text(file_name: &str, mime_type: &str, bytes: &[u8]) -> Option<String> {
+    match classify_document_file(file_name, mime_type, bytes) {
+        DocumentFileKind::Text | DocumentFileKind::Svg => sniff_text_content(bytes),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Chat collaboration helpers (M2-4)
 // ---------------------------------------------------------------------------
 
@@ -1079,5 +1239,103 @@ graph TD
         assert!(is_image_path(Path::new("a.png")));
         assert!(is_image_path(Path::new("photo.JPG")));
         assert!(!is_image_path(Path::new("main.rs")));
+    }
+
+    #[test]
+    fn python_octet_stream_is_sniffed_as_text_and_highlighted() {
+        let source = "def greet(name):\n    return f\"hi {name}\"\n";
+        let bytes = source.as_bytes();
+        assert_eq!(
+            classify_document_file("main.py", "application/octet-stream", bytes),
+            DocumentFileKind::Text
+        );
+        let decoded = decode_file_text("main.py", "application/octet-stream", bytes).unwrap();
+        assert_eq!(decoded, source);
+
+        let doc = tokenize_code("main.py", &decoded);
+        assert_eq!(doc.language, "python");
+        assert!(
+            doc.tokens[0]
+                .iter()
+                .any(|token| token.kind == TokenKind::Keyword),
+            "expected Python keyword token, got {:?}",
+            doc.tokens[0]
+        );
+    }
+
+    #[test]
+    fn gbk_encoded_text_is_detected_and_decoded() {
+        let original = "这是一个使用 GBK 编码保存的中文测试文件，用于验证自动检测与解码。";
+        let (bytes, _, had_errors) = encoding_rs::GBK.encode(original);
+        assert!(!had_errors);
+        assert!(std::str::from_utf8(&bytes).is_err());
+        assert_eq!(
+            classify_document_file("legacy.txt", "application/octet-stream", &bytes),
+            DocumentFileKind::Text
+        );
+        assert_eq!(
+            decode_file_text("legacy.txt", "application/octet-stream", &bytes).as_deref(),
+            Some(original)
+        );
+    }
+
+    #[test]
+    fn nul_containing_payload_is_binary() {
+        let mut bytes = b"hello world".to_vec();
+        bytes.insert(4, 0);
+        assert_eq!(sniff_text_content(&bytes), None);
+        assert_eq!(
+            classify_document_file("blob.dat", "application/octet-stream", &bytes),
+            DocumentFileKind::Binary
+        );
+        assert!(decode_file_text("blob.dat", "application/octet-stream", &bytes).is_none());
+    }
+
+    #[test]
+    fn known_non_text_formats_classified_by_extension_and_magic() {
+        assert_eq!(
+            classify_document_file("logo.png", "application/octet-stream", b"not-png"),
+            DocumentFileKind::Image
+        );
+        assert_eq!(
+            classify_document_file("photo.jpeg", "", b""),
+            DocumentFileKind::Image
+        );
+        assert_eq!(
+            classify_document_file("icon.svg", "image/svg+xml", b"<svg/>"),
+            DocumentFileKind::Svg
+        );
+        assert_eq!(
+            classify_document_file("spec.pdf", "application/octet-stream", b"%PDF-1.7"),
+            DocumentFileKind::Pdf
+        );
+        assert_eq!(
+            classify_document_file("unknown.pages", "application/octet-stream", b"%PDF-1.7"),
+            DocumentFileKind::Pdf
+        );
+        assert_eq!(
+            classify_document_file(
+                "report.docx",
+                "application/octet-stream",
+                b"PK\x03\x04"
+            ),
+            DocumentFileKind::Office
+        );
+        assert_eq!(
+            classify_document_file("legacy.doc", "", &[0xD0, 0xCF, 0x11, 0xE0]),
+            DocumentFileKind::Office
+        );
+        assert_eq!(
+            classify_document_file("book.epub", "application/epub+zip", b"PK\x03\x04"),
+            DocumentFileKind::Office
+        );
+        assert_eq!(
+            classify_document_file("clip.mp4", "video/mp4", &[0, 0, 0, 1]),
+            DocumentFileKind::AudioVideo
+        );
+        assert_eq!(
+            classify_document_file("voice.mp3", "audio/mpeg", &[0, 0, 0, 1]),
+            DocumentFileKind::AudioVideo
+        );
     }
 }

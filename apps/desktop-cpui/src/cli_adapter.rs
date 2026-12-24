@@ -42,7 +42,7 @@ impl RunnerMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            RunnerMode::BuiltinReadonly => "内置只读 Runner",
+            RunnerMode::BuiltinReadonly => "内置只读 AI 助手",
             RunnerMode::ExternalCli => "外部 CLI",
         }
     }
