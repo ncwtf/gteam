@@ -24,7 +24,7 @@ pub const KEYRING_SERVICE: &str = "com.gteam.desktop";
 ///
 /// This struct intentionally has no token/password/secret field; credentials are only stored
 /// through the OS keyring helpers below.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub server_url: String,
@@ -39,9 +39,19 @@ pub struct AppSettings {
     pub cli_adapter_name: String,
     /// project_id -> local repository path.
     pub repo_roots: HashMap<String, String>,
+    /// project_id -> last read chat message id (non-secret unread tracking).
+    #[serde(default)]
+    pub last_read_message_ids: HashMap<String, String>,
+    /// project_id -> timestamp of the last read chat message.
+    #[serde(default)]
+    pub last_read_timestamps: HashMap<String, String>,
     pub tutorial_completed: bool,
     pub tutorial_dismissed: bool,
     pub migrated_from_v038: bool,
+    /// Last main-window content width in logical pixels (clamped before use).
+    pub window_width: f32,
+    /// Last main-window content height in logical pixels (clamped before use).
+    pub window_height: f32,
 }
 
 impl Default for AppSettings {
@@ -57,11 +67,45 @@ impl Default for AppSettings {
             cli_args: "-p".to_string(),
             cli_adapter_name: "claude-code".to_string(),
             repo_roots: HashMap::new(),
+            last_read_message_ids: HashMap::new(),
+            last_read_timestamps: HashMap::new(),
             tutorial_completed: false,
             tutorial_dismissed: false,
             migrated_from_v038: false,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
         }
     }
+}
+
+/// Default main-window content size in logical pixels.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1180.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 780.0;
+/// Safe bounds for persisted main-window geometry.
+pub const MIN_WINDOW_WIDTH: f32 = 800.0;
+pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
+pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
+/// Clamps a window size into safe bounds so a saved size from a larger or disconnected
+/// display can never place the main window off-screen or unusably small.
+pub fn clamp_window_size(width: f32, height: f32) -> (f32, f32) {
+    let clamp_axis = |value: f32, fallback: f32, min: f32, max: f32| -> f32 {
+        if !value.is_finite() || value <= 0.0 {
+            fallback
+        } else {
+            value.clamp(min, max)
+        }
+    };
+    (
+        clamp_axis(width, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+        clamp_axis(
+            height,
+            DEFAULT_WINDOW_HEIGHT,
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+        ),
+    )
 }
 
 /// Platform-standard config directory for GTeam.
@@ -350,6 +394,12 @@ mod tests {
         settings
             .repo_roots
             .insert("proj-1".into(), "/tmp/repo".into());
+        settings
+            .last_read_message_ids
+            .insert("proj-1".into(), "msg-9".into());
+        settings
+            .last_read_timestamps
+            .insert("proj-1".into(), "2026-12-24T00:00:00Z".into());
         settings.tutorial_completed = true;
         settings.tutorial_dismissed = true;
         settings.migrated_from_v038 = true;
@@ -437,6 +487,43 @@ mod tests {
     }
 
     #[test]
+    fn window_geometry_clamps_and_falls_back_safely() {
+        assert_eq!(
+            clamp_window_size(500.0, 300.0),
+            (800.0, 560.0)
+        );
+        assert_eq!(
+            clamp_window_size(5000.0, 3000.0),
+            (3840.0, 2160.0)
+        );
+        assert_eq!(
+            clamp_window_size(1200.0, 800.0),
+            (1200.0, 800.0)
+        );
+        // Invalid/non-positive saved values fall back to the default size.
+        assert_eq!(
+            clamp_window_size(f32::NAN, 0.0),
+            (1180.0, 780.0)
+        );
+        assert_eq!(
+            clamp_window_size(-100.0, f32::INFINITY),
+            (1180.0, 780.0)
+        );
+
+        let mut settings = AppSettings::default();
+        settings.window_width = 1280.0;
+        settings.window_height = 820.0;
+        let text = serde_json::to_string(&settings).unwrap();
+        let round_trip = parse_settings(&text).unwrap();
+        assert_eq!(round_trip.window_width, 1280.0);
+        assert_eq!(round_trip.window_height, 820.0);
+        // Older settings.json without geometry fields still load defaults.
+        let legacy = parse_settings(r#"{"server_url":"https://example.com"}"#).unwrap();
+        assert_eq!(legacy.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(legacy.window_height, DEFAULT_WINDOW_HEIGHT);
+    }
+
+    #[test]
     fn app_settings_has_no_token_or_password_fields() {
         let value = serde_json::to_value(AppSettings::default()).unwrap();
         let object = value.as_object().unwrap();
@@ -457,9 +544,13 @@ mod tests {
             "cli_args",
             "cli_adapter_name",
             "repo_roots",
+            "last_read_message_ids",
+            "last_read_timestamps",
             "tutorial_completed",
             "tutorial_dismissed",
             "migrated_from_v038",
+            "window_width",
+            "window_height",
         ];
         for field in fields {
             assert!(object.contains_key(field), "missing settings field {field}");

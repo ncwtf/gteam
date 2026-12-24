@@ -22,14 +22,16 @@ use crate::cli_adapter::{self, CliAdapterConfig, RunnerMode};
 use crate::native_io;
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
-    ChatMention, ChatMessage, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
-    Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload, RunnerTask,
-    RunnerTaskAssignedPayload, SendMessageRequest, TeamMember, UpdateCheckInfo, UpdateSeatRequest,
-    User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS,
-    WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED,
-    WsServerEvent, auth_message, runner_hello_message_with_mode, runner_task_status_message,
+    ChatMention, ChatMessage, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload,
+    MessagesData, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
+    RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
+    UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE,
+    WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL,
+    WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent, auth_message,
+    runner_hello_message_with_mode, runner_task_status_message,
 };
-use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, redact_secrets};
+use crate::preview;
+use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, RunnerProgress, redact_secrets};
 
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
@@ -48,6 +50,8 @@ pub enum ClientCommand {
     FetchMessages {
         project_id: String,
         filter: String,
+        /// Monotonic generation echoed back on `MessagesLoaded` so the UI can drop stale replies.
+        generation: u64,
     },
     SendMessage {
         project_id: String,
@@ -150,9 +154,56 @@ pub enum ClientCommand {
     },
     #[allow(dead_code)]
     SaveDocumentContent {
-        document_id: String,
+        document: ProjectDocument,
         title: String,
         content: String,
+    },
+    /// Creates a folder under the project root or another folder.
+    #[allow(dead_code)]
+    CreateFolder {
+        project_id: String,
+        name: String,
+        parent_type: Option<String>,
+        parent_id: Option<String>,
+    },
+    /// Creates a text document (`POST /api/documents`).
+    #[allow(dead_code)]
+    CreateDocument {
+        project_id: String,
+        title: String,
+        content: String,
+        partition: String,
+        parent_type: Option<String>,
+        parent_id: Option<String>,
+    },
+    /// Renames a project folder (`PATCH /api/projects/:projectId/folders/:folderId`).
+    RenameFolder {
+        project_id: String,
+        folder_id: String,
+        name: String,
+    },
+    /// Deletes a project folder and its nested contents.
+    DeleteFolder {
+        project_id: String,
+        folder_id: String,
+    },
+    /// Renames a document (`PUT /api/documents/:id` with `{ title }`).
+    RenameDocument {
+        project_id: String,
+        document_id: String,
+        title: String,
+    },
+    /// Deletes a document (`DELETE /api/documents/:id`).
+    DeleteDocument {
+        project_id: String,
+        document_id: String,
+    },
+    /// Downloads an attachment's original bytes so the UI can offer a save-as dialog.
+    DownloadAttachmentToSave {
+        project_id: String,
+        attachment_id: String,
+        filename: String,
+        url: String,
     },
     #[allow(dead_code)]
     FetchWorkRoles {
@@ -178,6 +229,62 @@ pub enum ClientCommand {
     },
     /// Checks the GitHub releases API for the latest desktop build.
     CheckForUpdates,
+    /// Requests a 6-digit password reset verification code by email (no Bearer auth required).
+    #[allow(dead_code)]
+    RequestPasswordResetCode {
+        server_url: String,
+        email: String,
+    },
+    /// Submits the email verification code and a new password (no Bearer auth required).
+    #[allow(dead_code)]
+    SubmitPasswordReset {
+        server_url: String,
+        email: String,
+        code: String,
+        new_password: String,
+    },
+    /// Updates the signed-in user's display nickname (`PUT /api/auth/me`).
+    UpdateNickname {
+        name: String,
+    },
+    /// Uploads a new profile avatar (`POST /api/auth/me/avatar`, multipart field `file`).
+    UploadAvatar {
+        file_name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    },
+    /// Removes the signed-in user's avatar (`DELETE /api/auth/me/avatar`).
+    DeleteAvatar,
+    /// Fetches an avatar image with the user's Bearer token.
+    FetchAvatar {
+        avatar_url: String,
+    },
+    /// Creates a team invite link (`POST /api/auth/create-invite`, admin only).
+    #[allow(dead_code)]
+    CreateInvite {
+        team_id: String,
+        expires_in_days: Option<u32>,
+        max_uses: Option<u32>,
+    },
+    /// Lists a team's invite links (`GET /api/auth/invites?teamId=...`).
+    #[allow(dead_code)]
+    FetchInvites {
+        team_id: String,
+    },
+    /// Revokes one invite link (`DELETE /api/auth/invites/:inviteId`).
+    #[allow(dead_code)]
+    DeleteInvite {
+        invite_id: String,
+    },
+    /// Joins a team with an invite code (no Bearer token) and starts an authenticated session.
+    #[allow(dead_code)]
+    JoinInvite {
+        server_url: String,
+        invite_code: String,
+        email: String,
+        password: String,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +317,23 @@ pub enum ClientEvent {
         server_url: String,
     },
     LoginFailed(String),
+    /// The server accepted a forgot-password request and started a resend cooldown.
+    #[allow(dead_code)]
+    PasswordResetCodeSent {
+        message: String,
+        cooldown_seconds: u64,
+    },
+    /// A forgot-password or reset-password request failed.
+    #[allow(dead_code)]
+    PasswordResetFailed {
+        error: String,
+        retry_after_seconds: Option<u64>,
+    },
+    /// The password was reset successfully and the user may log in with the new password.
+    #[allow(dead_code)]
+    PasswordResetSucceeded {
+        message: String,
+    },
     /// Emitted when the server rejects the current token (HTTP 401 or WS `auth_error`).
     #[allow(dead_code)]
     AuthExpired(String),
@@ -220,6 +344,7 @@ pub enum ClientEvent {
         messages: Vec<ChatMessage>,
         #[allow(dead_code)]
         has_more: bool,
+        generation: u64,
     },
     MessageCreated(ChatMessage),
     #[allow(dead_code)]
@@ -303,14 +428,59 @@ pub enum ClientEvent {
         documents: Vec<ProjectDocument>,
     },
     #[allow(dead_code)]
+    FolderCreated {
+        project_id: String,
+        folder: ProjectFolder,
+    },
+    #[allow(dead_code)]
+    DocumentCreated {
+        project_id: String,
+        document: ProjectDocument,
+    },
+    #[allow(dead_code)]
     DocumentContentLoaded {
         document: ProjectDocument,
         content_bytes: Vec<u8>,
         text_content: Option<String>,
     },
     #[allow(dead_code)]
+    DocumentContentFailed {
+        document_id: String,
+        error: String,
+    },
+    #[allow(dead_code)]
     DocumentSaved {
         document: ProjectDocument,
+        /// Old document id when a file was replaced through upload + delete + rename.
+        replaced_id: Option<String>,
+    },
+    #[allow(dead_code)]
+    DocumentSaveFailed {
+        document_id: String,
+        error: String,
+    },
+    /// A folder was renamed through `PATCH /api/projects/:projectId/folders/:folderId`.
+    FolderUpdated(ProjectFolder),
+    /// A folder (and anything under it) was deleted.
+    FolderDeleted {
+        project_id: String,
+        folder_id: String,
+    },
+    /// A document was renamed through `PUT /api/documents/:id`.
+    DocumentUpdated(ProjectDocument),
+    /// A document was deleted.
+    DocumentDeleted {
+        project_id: String,
+        document_id: String,
+    },
+    /// Attachment bytes arrived for the save-as dialog.
+    AttachmentSaveReady {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    /// Downloading an attachment for save-as failed.
+    AttachmentSaveFailed {
+        error: String,
     },
     #[allow(dead_code)]
     WorkRolesLoaded {
@@ -341,6 +511,65 @@ pub enum ClientEvent {
     },
     #[allow(dead_code)]
     UpdateCheckCompleted(Result<UpdateCheckInfo, String>),
+    /// The signed-in user's profile (nickname/avatar) was updated successfully.
+    ProfileUpdated {
+        user: User,
+    },
+    /// A profile update request failed.
+    ProfileUpdateFailed {
+        error: String,
+    },
+    /// Avatar image bytes were fetched. Empty bytes mean the avatar could not be loaded.
+    AvatarLoaded {
+        avatar_url: String,
+        bytes: Vec<u8>,
+    },
+    /// Local AI task lifecycle/progress update emitted by the built-in engine or CLI adapter.
+    TaskProgress {
+        adapter_or_name: String,
+        progress: RunnerProgress,
+    },
+    /// An authenticated session was established (login restore or teammate invite join).
+    Connected {
+        user: User,
+        token: String,
+        server_url: String,
+        #[allow(dead_code)]
+        team_id: Option<String>,
+        #[allow(dead_code)]
+        team_name: Option<String>,
+        is_admin: bool,
+    },
+    /// A team invite join succeeded after `Connected`.
+    #[allow(dead_code)]
+    InviteJoined {
+        user: User,
+        server_url: String,
+        team_id: String,
+        team_name: String,
+        is_admin: bool,
+    },
+    /// Joining a team through an invite link failed.
+    #[allow(dead_code)]
+    InviteJoinFailed {
+        error: String,
+    },
+    /// A new team invite link was created.
+    #[allow(dead_code)]
+    InviteCreated(TeamInvite),
+    /// A team's invite list was loaded.
+    #[allow(dead_code)]
+    InvitesLoaded(Vec<TeamInvite>),
+    /// A team invite link was revoked.
+    #[allow(dead_code)]
+    InviteDeleted {
+        invite_id: String,
+    },
+    /// Creating, listing, or revoking team invites failed.
+    #[allow(dead_code)]
+    InviteActionFailed {
+        error: String,
+    },
     WsStatus(WsStatus),
     Error(String),
     Info(String),
@@ -469,6 +698,228 @@ impl AuthContext {
     }
 }
 
+impl AuthContext {
+    fn update_user(&self, user: User) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(state) = guard.as_mut() {
+                state.user = user;
+            }
+        }
+    }
+}
+
+/// Maximum accepted avatar image size (5 MB).
+pub const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Returns `true` when `msg` mentions the signed-in user (never on own messages).
+///
+/// Detects `@所有人` / `@all` broadcast mentions, `@` followed by the user's display name or
+/// email prefix, and structured `mentions` entries carrying the user's id/name.
+pub fn message_mentions_user(msg: &ChatMessage, me: &User) -> bool {
+    let my_id = me.id.trim();
+    if !my_id.is_empty()
+        && msg
+            .sender_user_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|sender| sender == my_id)
+    {
+        return false;
+    }
+    let content = msg.content.to_ascii_lowercase();
+    if content.contains("@所有人") || content.contains("@all") {
+        return true;
+    }
+    let name = me.name.trim().to_ascii_lowercase();
+    if !name.is_empty() && content.contains(&format!("@{name}")) {
+        return true;
+    }
+    if let Some((prefix, _)) = me.email.trim().split_once('@') {
+        let prefix = prefix.trim().to_ascii_lowercase();
+        if !prefix.is_empty() && content.contains(&format!("@{prefix}")) {
+            return true;
+        }
+    }
+    let matches_target = |value: &str| -> bool {
+        let value = value.trim();
+        if value.is_empty() {
+            return false;
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower == "all" || lower == "所有人" || lower == "@所有人" {
+            return true;
+        }
+        if !my_id.is_empty() && value == my_id {
+            return true;
+        }
+        if !name.is_empty() {
+            let stripped = lower.trim_start_matches('@');
+            if stripped == name || lower == name {
+                return true;
+            }
+        }
+        false
+    };
+    for mention in &msg.mentions {
+        match mention {
+            Value::String(raw) => {
+                if matches_target(raw) {
+                    return true;
+                }
+            }
+            Value::Object(map) => {
+                for key in ["id", "userId", "user_id", "label", "name"] {
+                    if let Some(value) = map.get(key).and_then(Value::as_str)
+                        && matches_target(value)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Validates a nickname: trimmed length must be 1..=60 Unicode scalar values.
+pub fn validate_nickname(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    let count = trimmed.chars().count();
+    if count == 0 {
+        return Err("昵称不能为空".into());
+    }
+    if count > 60 {
+        return Err("昵称长度不能超过 60 个字符".into());
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err("昵称不能包含控制字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalizes and validates an avatar upload; returns `(filename, mime_type)`.
+pub fn validate_avatar_upload(
+    file_name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    let filename = file_name
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(file_name)
+        .trim()
+        .to_string();
+    if filename.is_empty() {
+        return Err("头像文件名无效".into());
+    }
+    if bytes.is_empty() {
+        return Err("头像文件内容为空".into());
+    }
+    if bytes.len() as u64 > MAX_AVATAR_BYTES {
+        return Err("头像图片不能超过 5MB".into());
+    }
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let allowed = |value: &str| -> Option<&'static str> {
+        match value {
+            "image/png" => Some("image/png"),
+            "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+            "image/webp" => Some("image/webp"),
+            "image/gif" => Some("image/gif"),
+            _ => None,
+        }
+    };
+    let from_ext = || -> Option<&'static str> {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".png") {
+            Some("image/png")
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            Some("image/jpeg")
+        } else if lower.ends_with(".webp") {
+            Some("image/webp")
+        } else if lower.ends_with(".gif") {
+            Some("image/gif")
+        } else {
+            None
+        }
+    };
+    let resolved = if mime.is_empty() || mime == "application/octet-stream" {
+        from_ext()
+    } else {
+        allowed(&mime).or_else(from_ext)
+    };
+    let Some(mime) = resolved else {
+        return Err("仅支持 PNG/JPG/WebP/GIF 格式的头像图片".into());
+    };
+    Ok((filename, mime.to_string()))
+}
+
+/// Normalizes filename/MIME for chat attachment multipart uploads. Unknown or extensionless
+/// files fall back to `application/octet-stream`.
+pub fn normalize_attachment_upload(filename: &str, mime_type: &str) -> (String, String) {
+    let base = filename
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let safe_name: String = base
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n' | '\0') { '_' } else { ch })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "attachment".to_string()
+    } else {
+        safe_name
+    };
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mime = if mime.is_empty()
+        || mime.contains('\r')
+        || mime.contains('\n')
+        || !mime.contains('/')
+    {
+        "application/octet-stream".to_string()
+    } else {
+        mime
+    };
+    (safe_name, mime)
+}
+
+fn parse_profile_user(value: Value) -> Result<User, String> {
+    if let Some(user) = value.get("user").cloned()
+        && !user.is_null()
+    {
+        return serde_json::from_value::<User>(user)
+            .map_err(|error| format!("解析用户资料失败：{error}"));
+    }
+    serde_json::from_value::<User>(value).map_err(|error| format!("解析用户资料失败：{error}"))
+}
+
+fn merge_profile_user(base: &User, mut updated: User, preserve_avatar_on_none: bool) -> User {
+    if updated.id.trim().is_empty() {
+        updated.id = base.id.clone();
+    }
+    if updated.email.trim().is_empty() {
+        updated.email = base.email.clone();
+    }
+    if updated.name.trim().is_empty() {
+        updated.name = base.name.clone();
+    }
+    if preserve_avatar_on_none && updated.avatar_url.is_none() {
+        updated.avatar_url = base.avatar_url.clone();
+    }
+    updated
+}
+
 enum WsControl {
     Hello,
     Close,
@@ -517,6 +968,47 @@ pub fn normalize_server_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Validates the client-side constraints for the reset-password form.
+///
+/// - email must be non-empty and contain an `@` followed by a dotted domain
+/// - code must be exactly 6 ASCII digits
+/// - new password must be 8 to 128 characters (Unicode scalar values)
+pub fn validate_reset_password_input(
+    email: &str,
+    code: &str,
+    new_password: &str,
+) -> Result<(), String> {
+    validate_reset_email(email)?;
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("请输入 6 位数字验证码".into());
+    }
+    let password_len = new_password.chars().count();
+    if !(8..=128).contains(&password_len) {
+        return Err("新密码长度需为 8-128 位".into());
+    }
+    Ok(())
+}
+
+fn validate_reset_email(email: &str) -> Result<(), String> {
+    let email = email.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err("请输入有效的邮箱地址".into());
+    };
+    let valid = !local.is_empty()
+        && !domain.is_empty()
+        && !email.contains(char::is_whitespace)
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.');
+    if valid {
+        Ok(())
+    } else {
+        Err("请输入有效的邮箱地址".into())
+    }
+}
+
 fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     value
         .get(..prefix.len())
@@ -552,6 +1044,87 @@ fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
 }
 
+/// Project document list URL with `includeContent=false` so large text bodies are loaded on
+/// demand when a document is opened instead of with every project load.
+pub(crate) fn project_docs_list_url(server_url: &str, project_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/documents?projectId={}&includeContent=false",
+            percent_encode_segment(project_id)
+        ),
+    )
+}
+
+/// Document detail URL returning JSON metadata + `content`.
+pub(crate) fn document_detail_url(server_url: &str, document_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    )
+}
+
+/// Raw document content URL for binary (`kind == "file"`) documents.
+pub(crate) fn document_content_url(server_url: &str, document_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/documents/{}/content",
+            percent_encode_segment(document_id)
+        ),
+    )
+}
+
+/// Team invite creation URL (`POST /api/auth/create-invite`).
+pub(crate) fn create_invite_url(server_url: &str) -> String {
+    api_url(server_url, "/api/auth/create-invite")
+}
+
+/// Team invite list URL (`GET /api/auth/invites?teamId=...`).
+pub(crate) fn invites_list_url(server_url: &str, team_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/auth/invites?teamId={}",
+            percent_encode_segment(team_id)
+        ),
+    )
+}
+
+/// Single team invite URL (`DELETE /api/auth/invites/:inviteId`).
+pub(crate) fn invite_delete_url(server_url: &str, invite_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/auth/invites/{}",
+            percent_encode_segment(invite_id)
+        ),
+    )
+}
+
+/// Invite redemption URL (`POST /api/auth/join-invite`, no Bearer auth).
+pub(crate) fn join_invite_url(server_url: &str) -> String {
+    api_url(server_url, "/api/auth/join-invite")
+}
+
+/// How a document's content is fetched on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentFetchMode {
+    /// Text documents load JSON detail (`GET /api/documents/:id`) and read `content`.
+    DetailJson,
+    /// Binary library files stream raw bytes from (`GET /api/documents/:id/content`).
+    ContentBytes,
+}
+
+/// Chooses the on-demand fetch strategy for a document `kind`.
+pub(crate) fn document_fetch_mode(kind: Option<&str>) -> DocumentFetchMode {
+    if kind == Some("file") {
+        DocumentFetchMode::ContentBytes
+    } else {
+        DocumentFetchMode::DetailJson
+    }
+}
+
 /// Image attachment limit (10 MB); kept for existing image-fetch callers.
 pub const MAX_ATTACHMENT_BYTES: u64 = native_io::MAX_IMAGE_BYTES;
 /// Audio attachment limit (25 MB).
@@ -569,20 +1142,38 @@ pub fn attachment_mime_for_name(filename: &str) -> Option<&'static str> {
         .map(|spec| spec.mime_type)
 }
 
-/// Client-side pre-validation of a chat attachment: images <=10MB, audio <=25MB, video <=50MB.
+/// Client-side pre-validation of a chat attachment: supports all file types.
+/// Images <=10MB, audio <=25MB, video <=50MB, all other files <=50MB.
 #[allow(dead_code)]
-pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u64), String> {
-    native_io::validate_attachment_path(path)
+pub fn validate_attachment_path(
+    path: &Path,
+) -> Result<(String, native_io::ChatAttachmentSpec, u64), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if filename.trim().is_empty() || path.as_os_str().is_empty() {
+        return Err("请输入附件文件路径".into());
+    }
+    let metadata = std::fs::metadata(path).map_err(|error| format!("读取文件失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("附件必须是有效文件".into());
+    }
+    let size = metadata.len();
+    let spec = native_io::validate_chat_attachment(&filename, None, size)?;
+    Ok((filename, spec, size))
 }
 
-/// Validates in-memory attachment bytes against the M2-0 contract.
+/// Validates in-memory attachment bytes for any file type (fallback MIME
+/// `application/octet-stream` for unknown/extensionless files).
 pub fn validate_attachment_bytes(
     filename: &str,
     mime_type: &str,
     bytes: &[u8],
-) -> Result<native_io::MediaSpec, String> {
+) -> Result<native_io::ChatAttachmentSpec, String> {
     let hint = (!mime_type.trim().is_empty()).then_some(mime_type);
-    native_io::validate_media_bytes(filename, hint, bytes.len() as u64)
+    native_io::validate_chat_attachment(filename, hint, bytes.len() as u64)
 }
 
 /// Resolves an attachment URL only when it is same-origin with the GTeam server.
@@ -623,6 +1214,52 @@ fn build_multipart_body(boundary: &str, filename: &str, mime: &str, bytes: &[u8]
     body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     body
+}
+
+/// Builds a `multipart/form-data` body for `POST /api/documents/upload`: text fields first,
+/// then the `file` part with the original filename and MIME type.
+fn build_document_upload_body(
+    boundary: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    fields: &[(&str, String)],
+) -> Vec<u8> {
+    let safe_name = multipart_filename(filename);
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Temporary title used by the safe file-replace chain (upload new, delete old, rename back).
+fn sync_replace_temp_title(original_title: &str, timestamp_ms: u128) -> String {
+    let base = original_title.trim();
+    let base = if base.is_empty() { "file" } else { base };
+    format!("{base}.__gteam_replacing_{timestamp_ms}")
+}
+
+fn current_timestamp_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str) -> Result<T, String> {
@@ -696,8 +1333,9 @@ async fn upload_attachment_bytes(
     mime: &str,
     bytes: &[u8],
 ) -> Result<Vec<String>, String> {
+    let (filename, mime) = normalize_attachment_upload(filename, mime);
     let boundary = next_multipart_boundary();
-    let body = build_multipart_body(&boundary, filename, mime, bytes);
+    let body = build_multipart_body(&boundary, &filename, &mime, bytes);
     let url = api_url(
         &state.server_url,
         &format!(
@@ -735,7 +1373,7 @@ async fn upload_attachment_bytes(
 
 async fn validate_attachment_path_async(
     path: &Path,
-) -> Result<(String, &'static str, u64), String> {
+) -> Result<(String, String, u64), String> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -744,7 +1382,6 @@ async fn validate_attachment_path_async(
     if filename.trim().is_empty() || path.as_os_str().is_empty() {
         return Err("请输入附件文件路径".into());
     }
-    let spec = native_io::media_spec_for(&filename, None)?;
     let metadata = tokio::fs::metadata(path)
         .await
         .map_err(|error| format!("读取文件失败：{error}"))?;
@@ -755,7 +1392,7 @@ async fn validate_attachment_path_async(
     if size > MAX_LOCAL_FILE_BYTES {
         return Err("附件超过 50MB 限制".into());
     }
-    native_io::validate_media_size(&spec, size)?;
+    let spec = native_io::validate_chat_attachment(&filename, None, size)?;
     Ok((filename, spec.mime_type, size))
 }
 
@@ -772,32 +1409,10 @@ async fn upload_attachment_from_path(
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|error| format!("读取附件失败：{error}"))?;
-    validate_attachment_bytes(&filename, mime, &bytes)
-        .map_err(|error| format!("附件校验失败：{error}"))?;
-    upload_attachment_bytes(http, state, auth, project_id, &filename, mime, &bytes).await
-}
-
-fn looks_textual_mime(mime: &str, bytes: &[u8]) -> bool {
-    let mime = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if mime.is_empty() {
-        return std::str::from_utf8(bytes).is_ok();
+    if bytes.is_empty() {
+        return Err("附件校验失败：文件内容为空".into());
     }
-    mime.starts_with("text/")
-        || matches!(
-            mime.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/x-yaml"
-                | "application/yaml"
-                | "application/toml"
-                | "image/svg+xml"
-        )
+    upload_attachment_bytes(http, state, auth, project_id, &filename, &mime, &bytes).await
 }
 
 async fn fetch_document_content(
@@ -809,13 +1424,11 @@ async fn fetch_document_content(
     if document.id.trim().is_empty() {
         return Err("文档 ID 无效".into());
     }
-    let needs_detail = document.kind.is_none() || document.content_url.trim().is_empty();
-    if needs_detail {
-        let detail_url = api_url(
-            &state.server_url,
-            &format!("/api/documents/{}", percent_encode_segment(&document.id)),
-        );
-        match api_request::<ProjectDocument>(
+    // Text documents (or documents with unknown kind) are loaded on demand from the JSON detail
+    // endpoint because the project document list requests `includeContent=false`.
+    if document_fetch_mode(document.kind.as_deref()) == DocumentFetchMode::DetailJson {
+        let detail_url = document_detail_url(&state.server_url, &document.id);
+        let detail = api_request::<ProjectDocument>(
             http,
             reqwest::Method::GET,
             &detail_url,
@@ -823,58 +1436,415 @@ async fn fetch_document_content(
             None,
             Some(auth),
         )
-        .await
-        {
-            Ok(detail) => document = detail,
-            Err(error) if error == AUTH_EXPIRED_MESSAGE => return Err(error),
-            Err(_) => {}
+        .await?;
+        let mut merged = detail;
+        if merged.id.trim().is_empty() {
+            // Content-only response: keep the metadata we already have.
+            let content = std::mem::take(&mut merged.content);
+            let mut base = document;
+            base.content = content;
+            document = base;
+        } else {
+            if merged.project_id.trim().is_empty() {
+                merged.project_id = document.project_id.clone();
+            }
+            if merged.kind.is_none() {
+                merged.kind = document.kind.clone();
+            }
+            if merged.content_url.is_none() {
+                merged.content_url = document.content_url.clone();
+            }
+            document = merged;
+        }
+        if document.kind.as_deref() != Some("file") {
+            let content = document.content.clone();
+            let bytes = content.as_bytes().to_vec();
+            return Ok((document, bytes, Some(content)));
         }
     }
-    let is_file = document.kind.as_deref() == Some("file");
-    let should_fetch = is_file
-        || (document.content.is_empty() && !document.content_url.trim().is_empty());
-    let content_bytes = if should_fetch {
-        let content_url = if !document.content_url.trim().is_empty() {
-            resolve_same_origin_attachment_url(&state.server_url, document.content_url.trim())
-                .ok_or_else(|| "文档内容地址与服务器不同源，已拒绝加载".to_string())?
-        } else {
-            api_url(
-                &state.server_url,
-                &format!(
-                    "/api/documents/{}/content",
-                    percent_encode_segment(&document.id)
-                ),
-            )
-        };
-        let response = http
-            .get(&content_url)
-            .bearer_auth(&state.token)
-            .send()
-            .await
-            .map_err(|error| format!("请求文档内容失败：{error}"))?;
-        let status = response.status();
-        check_unauthorized(status, auth)?;
-        if !status.is_success() {
-            return Err(format!("获取文档内容失败（HTTP {}）", status.as_u16()));
-        }
-        response
-            .bytes()
-            .await
-            .map_err(|error| format!("读取文档内容失败：{error}"))?
-            .to_vec()
+    // Binary library file: fetch raw bytes from the content endpoint.
+    let content_url = document
+        .content_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let target_url = if !content_url.is_empty() {
+        resolve_same_origin_attachment_url(&state.server_url, &content_url)
+            .ok_or_else(|| "文档内容地址与服务器不同源，已拒绝加载".to_string())?
     } else {
-        document.content.as_bytes().to_vec()
+        document_content_url(&state.server_url, &document.id)
     };
-    let text_content = if is_file {
-        if looks_textual_mime(&document.mime_type, &content_bytes) {
-            String::from_utf8(content_bytes.clone()).ok()
-        } else {
-            None
-        }
-    } else {
-        Some(String::from_utf8_lossy(&content_bytes).into_owned())
-    };
+    let response = http
+        .get(&target_url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("请求文档内容失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    if !status.is_success() {
+        return Err(format!("获取文档内容失败（HTTP {}）", status.as_u16()));
+    }
+    let content_bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取文档内容失败：{error}"))?
+        .to_vec();
+    let file_name = document
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(document.title.trim());
+    let mime = document.mime_type.as_deref().unwrap_or("");
+    let text_content = preview::decode_file_text(file_name, mime, &content_bytes);
     Ok((document, content_bytes, text_content))
+}
+
+async fn save_text_document(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    document_id: &str,
+    title: &str,
+    content: &str,
+) -> Result<ProjectDocument, String> {
+    let content = if content.is_empty() { " " } else { content };
+    let body = json!({ "title": title, "content": content });
+    let url = api_url(
+        &state.server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    );
+    api_request::<ProjectDocument>(
+        http,
+        reqwest::Method::PUT,
+        &url,
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn post_document_upload(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    fields: &[(&str, String)],
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<ProjectDocument, String> {
+    let boundary = next_multipart_boundary();
+    let body = build_document_upload_body(&boundary, filename, mime, bytes, fields);
+    let url = api_url(&state.server_url, "/api/documents/upload");
+    let response = http
+        .post(&url)
+        .bearer_auth(&state.token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("上传文档失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth).map_err(|error| format!("上传文档失败：{error}"))?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取上传响应失败：{error}"))?;
+    decode_envelope::<ProjectDocument>(status, &text)
+        .map_err(|error| format!("上传文档失败：{error}"))
+}
+
+async fn delete_document(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    document_id: &str,
+) -> Result<(), String> {
+    let url = api_url(
+        &state.server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    );
+    let response = http
+        .delete(&url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("删除文档请求失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取删除响应失败：{error}"))?;
+    if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(&text) {
+        if !envelope.success {
+            return Err(envelope
+                .error
+                .or(envelope.message)
+                .unwrap_or_else(|| format!("删除文档失败（HTTP {}）", status.as_u16())));
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+    }
+    if status.is_success() {
+        Ok(())
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        Err(format!("删除文档失败（HTTP {}）：{}", status.as_u16(), snippet))
+    }
+}
+
+async fn rename_document(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    document_id: &str,
+    title: &str,
+) -> Result<ProjectDocument, String> {
+    let body = json!({ "title": title });
+    let url = api_url(
+        &state.server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    );
+    api_request::<ProjectDocument>(
+        http,
+        reqwest::Method::PUT,
+        &url,
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn rename_folder(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    project_id: &str,
+    folder_id: &str,
+    name: &str,
+) -> Result<ProjectFolder, String> {
+    let body = json!({ "name": name });
+    let url = api_url(
+        &state.server_url,
+        &format!(
+            "/api/projects/{}/folders/{}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(folder_id)
+        ),
+    );
+    api_request::<ProjectFolder>(
+        http,
+        reqwest::Method::PATCH,
+        &url,
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn delete_folder(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    project_id: &str,
+    folder_id: &str,
+) -> Result<(), String> {
+    let url = api_url(
+        &state.server_url,
+        &format!(
+            "/api/projects/{}/folders/{}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(folder_id)
+        ),
+    );
+    let response = http
+        .delete(&url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("删除文件夹请求失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取删除响应失败：{error}"))?;
+    if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(&text) {
+        if !envelope.success {
+            return Err(envelope
+                .error
+                .or(envelope.message)
+                .unwrap_or_else(|| format!("删除文件夹失败（HTTP {}）", status.as_u16())));
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+    }
+    if status.is_success() {
+        Ok(())
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        Err(format!(
+            "删除文件夹失败（HTTP {}）：{}",
+            status.as_u16(),
+            snippet
+        ))
+    }
+}
+
+async fn download_attachment_bytes(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    url: &str,
+    filename: &str,
+) -> Result<Vec<u8>, String> {
+    let full_url = resolve_same_origin_attachment_url(&state.server_url, url)
+        .ok_or_else(|| "附件地址与服务器不同源，已拒绝下载".to_string())?;
+    let response = http
+        .get(&full_url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("下载附件失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    if !status.is_success() {
+        return Err(format!("下载附件失败（HTTP {}）", status.as_u16()));
+    }
+    let max_bytes = native_io::media_spec_for(filename, None)
+        .map(|spec| spec.max_bytes)
+        .unwrap_or(native_io::MAX_CHAT_ATTACHMENT_BYTES);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取附件失败：{error}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        return Err("附件内容为空或超过大小限制".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Safe binary-document save: upload a new file under a temporary title, delete the old
+/// document, then rename the new document back to the original title. The old document is never
+/// deleted unless the upload succeeded.
+async fn replace_file_document(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    document: &ProjectDocument,
+    title: &str,
+    content: &str,
+) -> Result<ProjectDocument, String> {
+    let old_id = document.id.clone();
+    let orig_title = {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            doc_fallback_title(document)
+        }
+    };
+    let orig_filename = document
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(orig_title.as_str())
+        .to_string();
+    let mime = document
+        .mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let partition = document
+        .partition
+        .as_deref()
+        .map(str::trim)
+        .filter(|partition| !partition.is_empty())
+        .unwrap_or("collaborative")
+        .to_string();
+    let temp_title = sync_replace_temp_title(&orig_title, current_timestamp_ms());
+
+    let mut fields: Vec<(&str, String)> = vec![
+        ("projectId", document.project_id.clone()),
+        ("title", temp_title),
+        ("filename", orig_filename.clone()),
+        ("mimeType", mime.clone()),
+        ("partition", partition),
+    ];
+    if let Some(parent_type) = document
+        .parent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+    {
+        fields.push(("parentType", parent_type.to_string()));
+    }
+    if let Some(parent_id) = document
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+    {
+        fields.push(("parentId", parent_id.to_string()));
+    }
+
+    let uploaded = post_document_upload(
+        http,
+        state,
+        auth,
+        &fields,
+        &orig_filename,
+        &mime,
+        content.as_bytes(),
+    )
+    .await?;
+    if uploaded.id.trim().is_empty() {
+        return Err("上传成功但未返回新文档".into());
+    }
+    if uploaded.id == old_id {
+        return Err("上传未产生新文档，已保留原文件".into());
+    }
+    if let Err(error) = delete_document(http, state, auth, &old_id).await {
+        let _ = delete_document(http, state, auth, &uploaded.id).await;
+        return Err(format!("删除旧文档失败，已撤销替换：{error}"));
+    }
+    let new_id = uploaded.id.clone();
+    match rename_document(http, state, auth, &new_id, &orig_title).await {
+        Ok(final_doc) => Ok(final_doc),
+        Err(_) => {
+            // Old document is already gone and the new upload exists; keep the new id and
+            // present the requested title so callers do not point at a deleted document.
+            let mut fallback = uploaded;
+            fallback.title = orig_title;
+            Ok(fallback)
+        }
+    }
+}
+
+fn doc_fallback_title(document: &ProjectDocument) -> String {
+    let title = document.title.trim();
+    if !title.is_empty() {
+        return title.to_string();
+    }
+    let file_name = document.file_name.as_deref().unwrap_or("").trim();
+    if !file_name.is_empty() {
+        return file_name.to_string();
+    }
+    "file".to_string()
 }
 
 fn parse_update_check_info(value: &Value) -> Result<UpdateCheckInfo, String> {
@@ -1007,7 +1977,7 @@ async fn post_cli_reply(
         .json(&body)
         .send()
         .await
-        .map_err(|error| format!("Runner 回复入群请求失败：{error}"))?;
+        .map_err(|error| format!("AI 助手回复入群请求失败：{error}"))?;
     let status = response.status();
     check_unauthorized(status, auth)?;
     if !status.is_success() {
@@ -1019,7 +1989,7 @@ async fn post_cli_reply(
             .take(200)
             .collect();
         return Err(format!(
-            "Runner 回复入群失败（HTTP {}）：{}",
+            "AI 助手回复入群失败（HTTP {}）：{}",
             status.as_u16(),
             redact_secrets(&snippet)
         ));
@@ -1039,6 +2009,7 @@ fn dispatch_external_cli_task(
     repo_lock: &Arc<tokio::sync::Mutex<()>>,
     ws_tx: &UnboundedSender<String>,
     auth: &AuthContext,
+    sink: &EventSink,
 ) {
     let Ok(payload) = event.payload_as::<RunnerTaskAssignedPayload>() else {
         return;
@@ -1068,13 +2039,54 @@ fn dispatch_external_cli_task(
     let repo_lock = Arc::clone(repo_lock);
     let ws_tx = ws_tx.clone();
     let auth = auth.clone();
+    let sink = sink.clone();
+    let adapter_name = config.adapter_name.clone();
+    let round = payload.task.round;
+    let prompt_summary = payload
+        .messages
+        .iter()
+        .rev()
+        .find(|message| !message.content.trim().is_empty())
+        .map(|message| {
+            let cleaned = message.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let redacted = redact_secrets(&cleaned);
+            if redacted.chars().count() > 40 {
+                format!("{}…", redacted.chars().take(40).collect::<String>())
+            } else {
+                redacted
+            }
+        })
+        .or_else(|| {
+            payload
+                .context_summary
+                .as_deref()
+                .filter(|summary| !summary.trim().is_empty())
+                .map(|summary| summary.trim().to_string())
+        })
+        .unwrap_or_else(|| "处理群聊请求".to_string());
 
     tokio::spawn(async move {
+        let progress = |status: &str, step: Option<&str>, summary: Option<String>| {
+            RunnerProgress {
+                task_id: task_id.clone(),
+                project_id: project_id.clone(),
+                round,
+                status: status.to_string(),
+                prompt_summary: prompt_summary.clone(),
+                step_label: step.map(str::to_string),
+                tool_calls: vec![format!("外部 CLI：{adapter_name}")],
+                output_summary: summary,
+            }
+        };
+        sink.emit(ClientEvent::TaskProgress {
+            adapter_or_name: adapter_name.clone(),
+            progress: progress("running", Some("准备中"), None),
+        });
         let _ = ws_tx.send(runner_task_status_message(&task_id, "running", None));
         let outcome: Result<String, String> = async {
             if repo_root.trim().is_empty() {
                 return Err(
-                    "当前项目尚未绑定本地代码仓库目录，外部 CLI Runner 无法执行".to_string(),
+                    "当前项目尚未绑定本地代码仓库目录，外部 CLI 助手无法执行".to_string(),
                 );
             }
             // Repo root lock: serialize CLI tasks touching the bound repository; allow cancel
@@ -1117,6 +2129,14 @@ fn dispatch_external_cli_task(
             Ok(output) => {
                 let content = output.trim().to_string();
                 if content.is_empty() {
+                    sink.emit(ClientEvent::TaskProgress {
+                        adapter_or_name: adapter_name.clone(),
+                        progress: progress(
+                            "failed",
+                            Some("处理失败"),
+                            Some("外部 CLI 未返回任何输出".to_string()),
+                        ),
+                    });
                     let _ = ws_tx.send(runner_task_status_message(
                         &task_id,
                         "failed",
@@ -1137,9 +2157,23 @@ fn dispatch_external_cli_task(
                 )
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        let summary: String = content.chars().take(120).collect();
+                        sink.emit(ClientEvent::TaskProgress {
+                            adapter_or_name: adapter_name.clone(),
+                            progress: progress("completed", Some("已完成"), Some(summary)),
+                        });
+                    }
                     Err(error) => {
                         let redacted = redact_secrets(&error);
+                        sink.emit(ClientEvent::TaskProgress {
+                            adapter_or_name: adapter_name.clone(),
+                            progress: progress(
+                                "failed",
+                                Some("处理失败"),
+                                Some(redacted.clone()),
+                            ),
+                        });
                         let _ = ws_tx.send(runner_task_status_message(
                             &task_id,
                             "failed",
@@ -1150,9 +2184,21 @@ fn dispatch_external_cli_task(
             }
             Err(error) => {
                 if cancel.load(Ordering::SeqCst) {
+                    sink.emit(ClientEvent::TaskProgress {
+                        adapter_or_name: adapter_name.clone(),
+                        progress: progress("canceled", Some("已取消"), None),
+                    });
                     let _ = ws_tx.send(runner_task_status_message(&task_id, "canceled", None));
                 } else {
                     let redacted = redact_secrets(&error);
+                    sink.emit(ClientEvent::TaskProgress {
+                        adapter_or_name: adapter_name.clone(),
+                        progress: progress(
+                            "failed",
+                            Some("处理失败"),
+                            Some(redacted.clone()),
+                        ),
+                    });
                     let _ = ws_tx.send(runner_task_status_message(
                         &task_id,
                         "failed",
@@ -1176,6 +2222,7 @@ fn start_realtime_session(
     cli_cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     cli_repo_lock: &Arc<tokio::sync::Mutex<()>>,
     active_project: &Arc<Mutex<Option<String>>>,
+    active_generation: &Arc<Mutex<u64>>,
     ws_control: &mut Option<UnboundedSender<WsControl>>,
 ) -> AgentRunnerEngine {
     if let Some(control) = ws_control.take() {
@@ -1200,6 +2247,15 @@ fn start_realtime_session(
         Arc::clone(repo_roots),
         out_tx.clone(),
     );
+    {
+        let progress_sink = sink.clone();
+        runner.set_progress_listener(move |progress| {
+            progress_sink.emit(ClientEvent::TaskProgress {
+                adapter_or_name: "AI 助手".to_string(),
+                progress,
+            });
+        });
+    }
     let ws_engine = runner.clone();
     let ws_sink = sink.clone();
     let ws_auth = auth.clone();
@@ -1210,12 +2266,13 @@ fn start_realtime_session(
     let ws_cancels = Arc::clone(cli_cancels);
     let ws_repo_lock = Arc::clone(cli_repo_lock);
     let ws_active = Arc::clone(active_project);
+    let ws_generation = Arc::clone(active_generation);
     let ws_tx = out_tx.clone();
     let ws_http = http.clone();
     tokio::spawn(async move {
         ws_session(
             ws_base, ws_token, control_rx, out_rx, ws_engine, ws_roots, ws_mode, ws_cancels,
-            ws_repo_lock, ws_active, ws_tx, ws_http, ws_sink, ws_auth,
+            ws_repo_lock, ws_active, ws_generation, ws_tx, ws_http, ws_sink, ws_auth,
         )
         .await;
     });
@@ -1230,6 +2287,7 @@ async fn catch_up_active_project(
     server_url: &str,
     token: &str,
     active_project: &Arc<Mutex<Option<String>>>,
+    active_generation: &Arc<Mutex<u64>>,
     auth: &AuthContext,
     sink: &EventSink,
 ) {
@@ -1240,6 +2298,11 @@ async fn catch_up_active_project(
     else {
         return;
     };
+    let generation = active_generation
+        .lock()
+        .ok()
+        .map(|guard| *guard)
+        .unwrap_or(0);
     let url = api_url(
         server_url,
         &format!(
@@ -1262,6 +2325,7 @@ async fn catch_up_active_project(
             filter: "all".to_string(),
             messages: data.messages,
             has_more: data.has_more,
+            generation,
         }),
         Err(error) => {
             if error != AUTH_EXPIRED_MESSAGE {
@@ -1271,8 +2335,1755 @@ async fn catch_up_active_project(
     }
 }
 
+#[derive(Clone)]
+struct ClientShared {
+    http: reqwest::Client,
+    media_http: reqwest::Client,
+    auth: AuthContext,
+    sink: EventSink,
+    attachment_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+fn parse_retry_after_seconds(body: &Value, header: Option<&str>) -> Option<u64> {
+    let from_number = |value: &Value| -> Option<u64> {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number > 0.0)
+                .map(|number| number.ceil() as u64)
+        })
+    };
+    let data = body.get("data").unwrap_or(body);
+    let from_body = data
+        .get("retryAfterSeconds")
+        .or_else(|| body.get("retryAfterSeconds"))
+        .or_else(|| data.get("retry_after_seconds"))
+        .or_else(|| body.get("retry_after_seconds"))
+        .and_then(from_number);
+    from_body.or_else(|| {
+        header
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+    })
+}
+
+fn response_error_text(body: &Value, status: reqwest::StatusCode) -> String {
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let data = body.get("data");
+    non_empty(body.get("error"))
+        .or_else(|| data.and_then(|d| non_empty(d.get("error"))))
+        .or_else(|| non_empty(body.get("message")))
+        .or_else(|| data.and_then(|d| non_empty(d.get("message"))))
+        .unwrap_or_else(|| format!("请求失败（HTTP {}）", status.as_u16()))
+}
+
+async fn request_password_reset_code_async(
+    http: &reqwest::Client,
+    server_url: &str,
+    email: &str,
+    sink: &EventSink,
+) {
+    let base = normalize_server_url(server_url);
+    if base.is_empty() {
+        sink.emit(ClientEvent::PasswordResetFailed {
+            error: "服务器地址不能为空".into(),
+            retry_after_seconds: None,
+        });
+        return;
+    }
+    if let Err(error) = validate_reset_email(email) {
+        sink.emit(ClientEvent::PasswordResetFailed {
+            error,
+            retry_after_seconds: None,
+        });
+        return;
+    }
+    let url = api_url(&base, "/api/auth/forgot-password");
+    let response = match http
+        .post(&url)
+        .json(&json!({ "email": email.trim() }))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            sink.emit(ClientEvent::PasswordResetFailed {
+                error: format!("网络请求失败：{error}"),
+                retry_after_seconds: None,
+            });
+            return;
+        }
+    };
+    let status = response.status();
+    let retry_header = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(error) => {
+            sink.emit(ClientEvent::PasswordResetFailed {
+                error: format!("读取响应失败：{error}"),
+                retry_after_seconds: None,
+            });
+            return;
+        }
+    };
+    let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+    if status.is_success() {
+        let data = value.get("data");
+        let cooldown_seconds = data
+            .and_then(|d| d.get("cooldownSeconds"))
+            .or_else(|| value.get("cooldownSeconds"))
+            .and_then(Value::as_u64)
+            .unwrap_or(60);
+        let message = data
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                "如果该邮箱已注册，我们已发送 6 位验证码，请查收邮件。".to_string()
+            });
+        sink.emit(ClientEvent::PasswordResetCodeSent {
+            message,
+            cooldown_seconds,
+        });
+        return;
+    }
+    let error = response_error_text(&value, status);
+    let retry_after_seconds = parse_retry_after_seconds(&value, retry_header.as_deref());
+    let retry_after_seconds = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        retry_after_seconds.or(Some(60))
+    } else {
+        retry_after_seconds
+    };
+    sink.emit(ClientEvent::PasswordResetFailed {
+        error,
+        retry_after_seconds,
+    });
+}
+
+async fn submit_password_reset_async(
+    http: &reqwest::Client,
+    server_url: &str,
+    email: &str,
+    code: &str,
+    new_password: &str,
+    sink: &EventSink,
+) {
+    let base = normalize_server_url(server_url);
+    if base.is_empty() {
+        sink.emit(ClientEvent::PasswordResetFailed {
+            error: "服务器地址不能为空".into(),
+            retry_after_seconds: None,
+        });
+        return;
+    }
+    if let Err(error) = validate_reset_password_input(email, code, new_password) {
+        sink.emit(ClientEvent::PasswordResetFailed {
+            error,
+            retry_after_seconds: None,
+        });
+        return;
+    }
+    let url = api_url(&base, "/api/auth/reset-password");
+    let response = match http
+        .post(&url)
+        .json(&json!({
+            "email": email.trim(),
+            "code": code.trim(),
+            "newPassword": new_password,
+        }))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            sink.emit(ClientEvent::PasswordResetFailed {
+                error: format!("网络请求失败：{error}"),
+                retry_after_seconds: None,
+            });
+            return;
+        }
+    };
+    let status = response.status();
+    let retry_header = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(error) => {
+            sink.emit(ClientEvent::PasswordResetFailed {
+                error: format!("读取响应失败：{error}"),
+                retry_after_seconds: None,
+            });
+            return;
+        }
+    };
+    let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+    if status.is_success() {
+        let message = value
+            .get("data")
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            })
+            .unwrap_or("密码已重置，请使用新密码登录")
+            .to_string();
+        sink.emit(ClientEvent::PasswordResetSucceeded { message });
+        return;
+    }
+    let error = response_error_text(&value, status);
+    let retry_after_seconds = parse_retry_after_seconds(&value, retry_header.as_deref());
+    sink.emit(ClientEvent::PasswordResetFailed {
+        error,
+        retry_after_seconds,
+    });
+}
+
+async fn update_nickname_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    name: &str,
+) -> Result<User, String> {
+    let trimmed = validate_nickname(name)?;
+    let url = api_url(&state.server_url, "/api/auth/me");
+    let value = api_request::<Value>(
+        http,
+        reqwest::Method::PUT,
+        &url,
+        Some(&state.token),
+        Some(&json!({ "name": trimmed })),
+        Some(auth),
+    )
+    .await?;
+    parse_profile_user(value)
+}
+
+async fn upload_avatar_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    file_name: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<User, String> {
+    let (filename, mime) = validate_avatar_upload(file_name, mime_type, bytes)?;
+    let boundary = next_multipart_boundary();
+    let body = build_multipart_body(&boundary, &filename, &mime, bytes);
+    let url = api_url(&state.server_url, "/api/auth/me/avatar");
+    let response = http
+        .post(&url)
+        .bearer_auth(&state.token)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| format!("上传头像失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth).map_err(|error| format!("上传头像失败：{error}"))?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取上传响应失败：{error}"))?;
+    let value = decode_envelope::<Value>(status, &text)
+        .map_err(|error| format!("上传头像失败：{error}"))?;
+    parse_profile_user(value)
+}
+
+async fn delete_avatar_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+) -> Result<User, String> {
+    let url = api_url(&state.server_url, "/api/auth/me/avatar");
+    let response = http
+        .delete(&url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("删除头像失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth).map_err(|error| format!("删除头像失败：{error}"))?;
+    let text = response.text().await.unwrap_or_default();
+    let envelope = serde_json::from_str::<ApiEnvelope<Value>>(&text).ok();
+    if let Some(envelope) = envelope.as_ref() {
+        if !envelope.success {
+            return Err(envelope
+                .error
+                .clone()
+                .or_else(|| envelope.message.clone())
+                .unwrap_or_else(|| format!("删除头像失败（HTTP {}）", status.as_u16())));
+        }
+    } else if !status.is_success() {
+        let snippet: String = text.chars().take(200).collect();
+        return Err(format!("删除头像失败（HTTP {}）：{}", status.as_u16(), snippet));
+    }
+    if let Some(data) = envelope.and_then(|env| env.data).filter(|data| !data.is_null()) {
+        if let Ok(user) = parse_profile_user(data.clone()) {
+            return Ok(user);
+        }
+    }
+    let mut user = state.user.clone();
+    user.avatar_url = None;
+    Ok(user)
+}
+
+async fn fetch_avatar_bytes(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    avatar_url: &str,
+) -> Result<Vec<u8>, String> {
+    let trimmed = avatar_url.trim();
+    if trimmed.is_empty() {
+        return Err("头像地址为空".into());
+    }
+    let full_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        resolve_same_origin_attachment_url(&state.server_url, trimmed)
+            .ok_or_else(|| "头像地址与服务器不同源，已拒绝加载".to_string())?
+    } else if trimmed.starts_with("//") {
+        return Err("头像地址无效，已拒绝加载".into());
+    } else if trimmed.starts_with('/') {
+        resolve_same_origin_attachment_url(&state.server_url, trimmed)
+            .ok_or_else(|| "头像地址与服务器不同源，已拒绝加载".to_string())?
+    } else {
+        resolve_same_origin_attachment_url(&state.server_url, &format!("/{trimmed}"))
+            .ok_or_else(|| "头像地址与服务器不同源，已拒绝加载".to_string())?
+    };
+    let response = http
+        .get(&full_url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("加载头像失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    if !status.is_success() {
+        return Err(format!("加载头像失败（HTTP {}）", status.as_u16()));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取头像失败：{error}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_AVATAR_BYTES {
+        return Err("头像内容为空或超过 5MB 限制".into());
+    }
+    Ok(bytes.to_vec())
+}
+
+fn spawn_async_command(command: ClientCommand, shared: ClientShared) {
+    tokio::spawn(async move {
+        handle_async_command(command, shared).await;
+    });
+}
+
+fn parse_invites_payload(value: Value) -> Result<Vec<TeamInvite>, String> {
+    let payload = if value.is_array() {
+        value
+    } else if let Some(invites) = value.get("invites") {
+        invites.clone()
+    } else if let Some(invites) = value.get("data").and_then(|data| data.get("invites")) {
+        invites.clone()
+    } else if value.is_null() {
+        Value::Array(Vec::new())
+    } else {
+        return Err("解析邀请列表失败：响应格式无效".to_string());
+    };
+    serde_json::from_value::<Vec<TeamInvite>>(payload)
+        .map_err(|error| format!("解析邀请列表失败：{error}"))
+}
+
+/// Parses a `POST /api/auth/join-invite` response from either an envelope (`{ success, data }`)
+/// or a top-level payload (`{ user, token, teamId, teamName, isAdmin }`).
+pub(crate) fn parse_join_invite_response(
+    status: reqwest::StatusCode,
+    text: &str,
+) -> Result<JoinInviteResponse, String> {
+    let value = serde_json::from_str::<Value>(text)
+        .map_err(|error| format!("解析加入团队响应失败：{error}"))?;
+    let success_flag = value.get("success").and_then(Value::as_bool);
+    let data = value.get("data").filter(|data| data.is_object());
+    if !status.is_success() || success_flag == Some(false) {
+        return Err(response_error_text(&value, status));
+    }
+    let payload = data.cloned().unwrap_or(value);
+    let joined: JoinInviteResponse = serde_json::from_value(payload)
+        .map_err(|error| format!("解析加入团队响应失败：{error}"))?;
+    if joined.token.trim().is_empty() {
+        return Err("服务器未返回登录凭证".into());
+    }
+    Ok(joined)
+}
+
+async fn create_invite_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    team_id: &str,
+    expires_in_days: Option<u32>,
+    max_uses: Option<u32>,
+) -> Result<TeamInvite, String> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Err("缺少团队 ID".into());
+    }
+    let mut body = json!({ "teamId": team_id });
+    if let Some(days) = expires_in_days {
+        body["expiresInDays"] = json!(days);
+    }
+    if let Some(max_uses) = max_uses {
+        body["maxUses"] = json!(max_uses);
+    }
+    api_request::<TeamInvite>(
+        http,
+        reqwest::Method::POST,
+        &create_invite_url(&state.server_url),
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn fetch_invites_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    team_id: &str,
+) -> Result<Vec<TeamInvite>, String> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Err("缺少团队 ID".into());
+    }
+    let value = api_request::<Value>(
+        http,
+        reqwest::Method::GET,
+        &invites_list_url(&state.server_url, team_id),
+        Some(&state.token),
+        None,
+        Some(auth),
+    )
+    .await?;
+    parse_invites_payload(value)
+}
+
+async fn delete_invite_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    invite_id: &str,
+) -> Result<(), String> {
+    let invite_id = invite_id.trim();
+    if invite_id.is_empty() {
+        return Err("缺少邀请 ID".into());
+    }
+    let response = http
+        .delete(&invite_delete_url(&state.server_url, invite_id))
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("撤销邀请请求失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    let text = response.text().await.unwrap_or_default();
+    if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(&text) {
+        if !envelope.success {
+            return Err(envelope
+                .error
+                .or(envelope.message)
+                .unwrap_or_else(|| format!("撤销邀请失败（HTTP {}）", status.as_u16())));
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+    }
+    if status.is_success() {
+        Ok(())
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        Err(format!("撤销邀请失败（HTTP {}）：{}", status.as_u16(), snippet))
+    }
+}
+
+async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
+    let sink = shared.sink.clone();
+    let auth = shared.auth.clone();
+    match command {
+        ClientCommand::Login { .. }
+        | ClientCommand::RestoreSession { .. }
+        | ClientCommand::JoinInvite { .. }
+        | ClientCommand::ConfigureRunnerMode { .. }
+        | ClientCommand::CancelTask { .. }
+        | ClientCommand::SetProjectRepoRoot { .. }
+        | ClientCommand::Logout
+        | ClientCommand::SelectProject { .. } => {}
+        ClientCommand::RequestPasswordResetCode { server_url, email } => {
+            request_password_reset_code_async(&shared.http, &server_url, &email, &sink).await;
+        }
+        ClientCommand::SubmitPasswordReset {
+            server_url,
+            email,
+            code,
+            new_password,
+        } => {
+            submit_password_reset_async(
+                &shared.http,
+                &server_url,
+                &email,
+                &code,
+                &new_password,
+                &sink,
+            )
+            .await;
+        }
+        ClientCommand::FetchProjects => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            match api_request::<Vec<Project>>(
+                &shared.http,
+                reqwest::Method::GET,
+                &api_url(&state.server_url, "/api/projects"),
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(projects) => sink.emit(ClientEvent::ProjectsLoaded(projects)),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取项目组失败：{error}"))),
+            }
+        }
+        ClientCommand::FetchMessages {
+            project_id,
+            filter,
+            generation,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let filter = if matches!(filter.as_str(), "all" | "decisions" | "artifacts") {
+                filter
+            } else {
+                "all".to_string()
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/chat/messages?filter={}",
+                    percent_encode_segment(&project_id),
+                    filter
+                ),
+            );
+            match api_request::<MessagesData>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
+                    project_id,
+                    filter,
+                    messages: data.messages,
+                    has_more: data.has_more,
+                    generation,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取聊天消息失败：{error}"))),
+            }
+        }
+        ClientCommand::FetchOlderMessages {
+            project_id,
+            before_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/chat/messages?before={}&limit=50",
+                    percent_encode_segment(&project_id),
+                    percent_encode_segment(&before_id)
+                ),
+            );
+            match api_request::<MessagesData>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(data) => sink.emit(ClientEvent::OlderMessagesLoaded {
+                    project_id,
+                    messages: data.messages,
+                    has_more: data.has_more,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取更早消息失败：{error}"))),
+            }
+        }
+        ClientCommand::SendMessage {
+            project_id,
+            content,
+            message_kind,
+            reply_to_message_id,
+            as_agent_seat_id,
+            runner_task_id,
+            mentions,
+            attachment_ids,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let payload = SendMessageRequest {
+                content,
+                message_kind: if message_kind.is_empty() {
+                    "chat".into()
+                } else {
+                    message_kind
+                },
+                reply_to_message_id,
+                as_agent_seat_id,
+                runner_task_id,
+                mentions,
+                attachment_ids,
+            };
+            let body = match serde_json::to_value(&payload) {
+                Ok(value) => value,
+                Err(error) => {
+                    sink.emit(ClientEvent::Error(format!("序列化消息失败：{error}")));
+                    return;
+                }
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/chat/messages",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            match api_request::<ChatMessage>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(message) => {
+                    sink.emit(ClientEvent::MessageCreated(message.clone()));
+                    sink.emit(ClientEvent::MessageSent {
+                        project_id,
+                        message,
+                    });
+                }
+                Err(error) => sink.emit(ClientEvent::MessageSendFailed {
+                    project_id,
+                    error: format!("发送消息失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::UploadAttachment {
+            project_id,
+            file_path,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let path = PathBuf::from(file_path.trim());
+            match upload_attachment_from_path(&shared.media_http, &state, &auth, &project_id, &path)
+                .await
+            {
+                Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                    project_id,
+                    attachment_ids,
+                }),
+                Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error,
+                }),
+            }
+        }
+        ClientCommand::UploadAttachmentFromPath { project_id, path } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match upload_attachment_from_path(&shared.media_http, &state, &auth, &project_id, &path)
+                .await
+            {
+                Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                    project_id,
+                    attachment_ids,
+                }),
+                Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error,
+                }),
+            }
+        }
+        ClientCommand::ReadLocalFile { path } => {
+            let metadata = match tokio::fs::metadata(&path).await {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}")));
+                    return;
+                }
+            };
+            if !metadata.is_file() {
+                sink.emit(ClientEvent::Error("读取本地文件失败：不是有效文件".into()));
+                return;
+            }
+            if metadata.len() > MAX_LOCAL_FILE_BYTES {
+                sink.emit(ClientEvent::Error(
+                    "读取本地文件失败：文件超过 50MB 限制".into(),
+                ));
+                return;
+            }
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => sink.emit(ClientEvent::LocalFileRead { path, bytes }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}"))),
+            }
+        }
+        ClientCommand::UploadAttachmentBytes {
+            project_id,
+            filename,
+            mime_type,
+            bytes,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let spec = match validate_attachment_bytes(&filename, &mime_type, &bytes) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error: format!("附件校验失败：{error}"),
+                    });
+                    return;
+                }
+            };
+            match upload_attachment_bytes(
+                &shared.media_http,
+                &state,
+                &auth,
+                &project_id,
+                &filename,
+                &spec.mime_type,
+                &bytes,
+            )
+            .await
+            {
+                Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                    project_id,
+                    attachment_ids,
+                }),
+                Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                    project_id,
+                    error,
+                }),
+            }
+        }
+        ClientCommand::FetchAttachment {
+            project_id,
+            attachment_id,
+            url,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
+            else {
+                sink.emit(ClientEvent::AttachmentFetchFailed {
+                    project_id,
+                    attachment_id,
+                    error: "附件地址与服务器不同源，已拒绝加载".into(),
+                });
+                return;
+            };
+            let _permit = match shared.attachment_semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: "附件下载队列已关闭".into(),
+                    });
+                    return;
+                }
+            };
+            let response = shared
+                .media_http
+                .get(&full_url)
+                .bearer_auth(&state.token)
+                .send()
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: format!("网络请求失败：{error}"),
+                    });
+                    return;
+                }
+            };
+            let status = response.status();
+            if let Err(error) = check_unauthorized(status, &auth) {
+                sink.emit(ClientEvent::AttachmentFetchFailed {
+                    project_id,
+                    attachment_id,
+                    error,
+                });
+                return;
+            }
+            if !status.is_success() {
+                sink.emit(ClientEvent::AttachmentFetchFailed {
+                    project_id,
+                    attachment_id,
+                    error: format!("加载附件失败（HTTP {}）", status.as_u16()),
+                });
+                return;
+            }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error: format!("读取附件失败：{error}"),
+                    });
+                    return;
+                }
+            };
+            if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                sink.emit(ClientEvent::AttachmentFetchFailed {
+                    project_id,
+                    attachment_id,
+                    error: "附件内容为空或超过 10MB 限制".into(),
+                });
+                return;
+            }
+            sink.emit(ClientEvent::AttachmentFetched {
+                project_id,
+                attachment_id,
+                bytes: bytes.to_vec(),
+            });
+        }
+        ClientCommand::DownloadMediaToCache {
+            project_id,
+            attachment_id,
+            filename,
+            url,
+        } => {
+            let _ = project_id;
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::MediaDownloadFailed {
+                    attachment_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
+            else {
+                sink.emit(ClientEvent::MediaDownloadFailed {
+                    attachment_id,
+                    error: "媒体地址与服务器不同源，已拒绝下载".into(),
+                });
+                return;
+            };
+            let max_bytes = native_io::media_spec_for(&filename, None)
+                .map(|spec| spec.max_bytes)
+                .unwrap_or(MAX_VIDEO_ATTACHMENT_BYTES);
+            let response = shared
+                .media_http
+                .get(&full_url)
+                .bearer_auth(&state.token)
+                .send()
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: format!("下载媒体失败：{error}"),
+                    });
+                    return;
+                }
+            };
+            let status = response.status();
+            if let Err(error) = check_unauthorized(status, &auth) {
+                sink.emit(ClientEvent::MediaDownloadFailed {
+                    attachment_id,
+                    error,
+                });
+                return;
+            }
+            if !status.is_success() {
+                sink.emit(ClientEvent::MediaDownloadFailed {
+                    attachment_id,
+                    error: format!("下载媒体失败（HTTP {}）", status.as_u16()),
+                });
+                return;
+            }
+            let bytes = match response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error: format!("读取媒体失败：{error}"),
+                    });
+                    return;
+                }
+            };
+            if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+                sink.emit(ClientEvent::MediaDownloadFailed {
+                    attachment_id,
+                    error: "媒体内容为空或超过大小限制".into(),
+                });
+                return;
+            }
+            sink.emit(ClientEvent::MediaDownloaded {
+                attachment_id,
+                filename,
+                bytes: bytes.to_vec(),
+            });
+        }
+        ClientCommand::FetchAgentSeats { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/agent-seats",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            match api_request::<Vec<AgentSeat>>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(seats) => sink.emit(ClientEvent::SeatsLoaded { project_id, seats }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取席位失败：{error}"))),
+            }
+        }
+        ClientCommand::UpdateSeat {
+            project_id,
+            display_name,
+            role_label,
+            runner_mode,
+            enabled,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let payload = UpdateSeatRequest {
+                display_name,
+                role_label,
+                runner_mode: if runner_mode.is_empty() {
+                    "builtin_readonly".into()
+                } else {
+                    runner_mode
+                },
+                enabled,
+            };
+            let body = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/agent-seats/me",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            match api_request::<AgentSeat>(
+                &shared.http,
+                reqwest::Method::PUT,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(seat) => sink.emit(ClientEvent::SeatUpdated(seat)),
+                Err(error) => sink.emit(ClientEvent::Error(format!("保存席位失败：{error}"))),
+            }
+        }
+        ClientCommand::FetchTeamMembers { team_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!("/api/teams/{}/members", percent_encode_segment(&team_id)),
+            );
+            match api_request::<Vec<TeamMember>>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(members) => sink.emit(ClientEvent::TeamMembersLoaded { team_id, members }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取团队成员失败：{error}"))),
+            }
+        }
+        ClientCommand::FetchProjectDocs { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let folders_url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/folders",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            let documents_url = project_docs_list_url(&state.server_url, &project_id);
+            let (folders_result, documents_result) = tokio::join!(
+                api_request::<Vec<ProjectFolder>>(
+                    &shared.http,
+                    reqwest::Method::GET,
+                    &folders_url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                ),
+                api_request::<Vec<ProjectDocument>>(
+                    &shared.http,
+                    reqwest::Method::GET,
+                    &documents_url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                ),
+            );
+            match (folders_result, documents_result) {
+                (Ok(folders), Ok(documents)) => sink.emit(ClientEvent::ProjectDocsLoaded {
+                    project_id,
+                    folders,
+                    documents,
+                }),
+                (Err(error), _) => {
+                    sink.emit(ClientEvent::Error(format!("获取项目文件夹失败：{error}")))
+                }
+                (_, Err(error)) => {
+                    sink.emit(ClientEvent::Error(format!("获取项目文档失败：{error}")))
+                }
+            }
+        }
+        ClientCommand::FetchDocumentContent { document } => {
+            let document_id = document.id.clone();
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::DocumentContentFailed {
+                    document_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match fetch_document_content(&shared.media_http, &state, &auth, document).await {
+                Ok((document, content_bytes, text_content)) => {
+                    sink.emit(ClientEvent::DocumentContentLoaded {
+                        document,
+                        content_bytes,
+                        text_content,
+                    })
+                }
+                Err(error) => sink.emit(ClientEvent::DocumentContentFailed {
+                    document_id,
+                    error,
+                }),
+            }
+        }
+        ClientCommand::SaveDocumentContent {
+            document,
+            title,
+            content,
+        } => {
+            let document_id = document.id.clone();
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::DocumentSaveFailed {
+                    document_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            if document.kind.as_deref() == Some("file") {
+                match replace_file_document(
+                    &shared.media_http,
+                    &state,
+                    &auth,
+                    &document,
+                    &title,
+                    &content,
+                )
+                .await
+                {
+                    Ok(final_doc) => sink.emit(ClientEvent::DocumentSaved {
+                        document: final_doc,
+                        replaced_id: Some(document_id),
+                    }),
+                    Err(error) => sink.emit(ClientEvent::DocumentSaveFailed {
+                        document_id,
+                        error: format!("保存文档失败：{error}"),
+                    }),
+                }
+            } else {
+                match save_text_document(
+                    &shared.http,
+                    &state,
+                    &auth,
+                    &document_id,
+                    &title,
+                    &content,
+                )
+                .await
+                {
+                    Ok(saved) => sink.emit(ClientEvent::DocumentSaved {
+                        document: saved,
+                        replaced_id: None,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::DocumentSaveFailed {
+                        document_id,
+                        error: format!("保存文档失败：{error}"),
+                    }),
+                }
+            }
+        }
+        ClientCommand::CreateFolder {
+            project_id,
+            name,
+            parent_type,
+            parent_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let mut body = json!({ "name": name });
+            if let Some(parent_type) = parent_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                body["parentType"] = json!(parent_type);
+            }
+            if let Some(parent_id) = parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                body["parentId"] = json!(parent_id);
+            }
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/folders",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            match api_request::<ProjectFolder>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(folder) => sink.emit(ClientEvent::FolderCreated { project_id, folder }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("创建文件夹失败：{error}"))),
+            }
+        }
+        ClientCommand::CreateDocument {
+            project_id,
+            title,
+            content,
+            partition,
+            parent_type,
+            parent_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let partition = if partition.trim().is_empty() {
+                "collaborative".to_string()
+            } else {
+                partition.trim().to_string()
+            };
+            let content = if content.trim().is_empty() {
+                let trimmed_title = title.trim();
+                if trimmed_title.is_empty() {
+                    " ".to_string()
+                } else {
+                    format!("# {trimmed_title}\n")
+                }
+            } else {
+                content
+            };
+            let mut body = json!({
+                "projectId": project_id.clone(),
+                "title": title,
+                "content": content,
+                "partition": partition,
+            });
+            if let Some(parent_type) = parent_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                body["parentType"] = json!(parent_type);
+            }
+            if let Some(parent_id) = parent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                body["parentId"] = json!(parent_id);
+            }
+            let url = api_url(&state.server_url, "/api/documents");
+            match api_request::<ProjectDocument>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(document) => sink.emit(ClientEvent::DocumentCreated {
+                    project_id,
+                    document,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("创建文档失败：{error}"))),
+            }
+        }
+        ClientCommand::RenameFolder {
+            project_id,
+            folder_id,
+            name,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                sink.emit(ClientEvent::Error("文件夹名称不能为空".into()));
+                return;
+            }
+            match rename_folder(
+                &shared.http,
+                &state,
+                &auth,
+                &project_id,
+                &folder_id,
+                &name,
+            )
+            .await
+            {
+                Ok(folder) => sink.emit(ClientEvent::FolderUpdated(folder)),
+                Err(error) => sink.emit(ClientEvent::Error(format!("重命名文件夹失败：{error}"))),
+            }
+        }
+        ClientCommand::DeleteFolder {
+            project_id,
+            folder_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            match delete_folder(
+                &shared.http,
+                &state,
+                &auth,
+                &project_id,
+                &folder_id,
+            )
+            .await
+            {
+                Ok(()) => sink.emit(ClientEvent::FolderDeleted {
+                    project_id,
+                    folder_id,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("删除文件夹失败：{error}"))),
+            }
+        }
+        ClientCommand::RenameDocument {
+            project_id,
+            document_id,
+            title,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let title = title.trim().to_string();
+            if title.is_empty() {
+                sink.emit(ClientEvent::Error("文档标题不能为空".into()));
+                return;
+            }
+            match rename_document(&shared.http, &state, &auth, &document_id, &title).await {
+                Ok(mut document) => {
+                    if document.project_id.trim().is_empty() {
+                        document.project_id = project_id;
+                    }
+                    sink.emit(ClientEvent::DocumentUpdated(document));
+                }
+                Err(error) => sink.emit(ClientEvent::Error(format!("重命名文档失败：{error}"))),
+            }
+        }
+        ClientCommand::DeleteDocument {
+            project_id,
+            document_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            match delete_document(&shared.http, &state, &auth, &document_id).await {
+                Ok(()) => sink.emit(ClientEvent::DocumentDeleted {
+                    project_id,
+                    document_id,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("删除文档失败：{error}"))),
+            }
+        }
+        ClientCommand::DownloadAttachmentToSave {
+            project_id,
+            attachment_id,
+            filename,
+            url,
+        } => {
+            let _ = (&project_id, &attachment_id);
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::AttachmentSaveFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match download_attachment_bytes(
+                &shared.media_http,
+                &state,
+                &auth,
+                &url,
+                &filename,
+            )
+            .await
+            {
+                Ok(bytes) => sink.emit(ClientEvent::AttachmentSaveReady { filename, bytes }),
+                Err(error) => sink.emit(ClientEvent::AttachmentSaveFailed { error }),
+            }
+        }
+        ClientCommand::FetchWorkRoles { team_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/teams/{}/work-roles",
+                    percent_encode_segment(&team_id)
+                ),
+            );
+            match api_request::<WorkRolesPayload>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(payload) => sink.emit(ClientEvent::WorkRolesLoaded {
+                    team_id,
+                    roles: payload.roles,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取工作角色失败：{error}"))),
+            }
+        }
+        ClientCommand::FetchMemberRole { team_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let path = match team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                Some(id) => format!(
+                    "/api/auth/member-role?teamId={}",
+                    percent_encode_segment(id)
+                ),
+                None => "/api/auth/member-role".to_string(),
+            };
+            let url = api_url(&state.server_url, &path);
+            match api_request::<MemberRolePayload>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(payload) => sink.emit(ClientEvent::MemberRoleLoaded {
+                    role: payload.role,
+                    team_id: payload.team_id.or_else(|| team_id.clone()),
+                    is_admin: payload.is_admin,
+                }),
+                Err(error) => {
+                    sink.emit(ClientEvent::Error(format!("获取成员角色失败：{error}")))
+                }
+            }
+        }
+        ClientCommand::UpdateMemberRole { team_id, role } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let mut body = json!({ "role": role.clone() });
+            if let Some(team_id) = team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                body["teamId"] = json!(team_id);
+            }
+            let url = api_url(&state.server_url, "/api/auth/member-role");
+            match api_request::<MemberRolePayload>(
+                &shared.http,
+                reqwest::Method::PUT,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(payload) => sink.emit(ClientEvent::MemberRoleUpdated {
+                    role: payload.role.unwrap_or(role),
+                    team_id: payload.team_id.or(team_id),
+                }),
+                Err(error) => {
+                    sink.emit(ClientEvent::Error(format!("更新成员角色失败：{error}")))
+                }
+            }
+        }
+        ClientCommand::FetchRolePrompt { project_id, role } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/role-prompt?role={}",
+                    percent_encode_segment(&project_id),
+                    percent_encode_segment(&role)
+                ),
+            );
+            match api_request::<RolePromptResponse>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(response) => sink.emit(ClientEvent::RolePromptLoaded {
+                    project_id,
+                    role,
+                    prompt: response.prompt,
+                }),
+                Err(error) => {
+                    sink.emit(ClientEvent::Error(format!("获取角色提示词失败：{error}")))
+                }
+            }
+        }
+        ClientCommand::FetchAgentRules { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = api_url(
+                &state.server_url,
+                &format!(
+                    "/api/projects/{}/agent-rules",
+                    percent_encode_segment(&project_id)
+                ),
+            );
+            match api_request::<AgentRulesResponse>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(rules) => sink.emit(ClientEvent::AgentRulesLoaded { project_id, rules }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取 Agent 规则失败：{error}"))),
+            }
+        }
+        ClientCommand::CheckForUpdates => {
+            let result = match shared
+                .http
+                .get("https://api.github.com/repos/ncwtf/gteam/releases/latest")
+                .header(reqwest::header::USER_AGENT, "GTeam-Desktop")
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    let status = response.status();
+                    if !status.is_success() {
+                        Err(format!("检查更新失败（HTTP {}）", status.as_u16()))
+                    } else {
+                        match response.json::<Value>().await {
+                            Ok(value) => parse_update_check_info(&value),
+                            Err(error) => Err(format!("解析更新信息失败：{error}")),
+                        }
+                    }
+                }
+                Err(error) => Err(format!("检查更新网络失败：{error}")),
+            };
+            sink.emit(ClientEvent::UpdateCheckCompleted(result));
+        }
+        ClientCommand::UpdateNickname { name } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProfileUpdateFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match update_nickname_request(&shared.http, &state, &auth, &name).await {
+                Ok(user) => {
+                    let user = merge_profile_user(&state.user, user, true);
+                    auth.update_user(user.clone());
+                    sink.emit(ClientEvent::ProfileUpdated { user });
+                }
+                Err(error) => sink.emit(ClientEvent::ProfileUpdateFailed { error }),
+            }
+        }
+        ClientCommand::UploadAvatar {
+            file_name,
+            mime_type,
+            bytes,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProfileUpdateFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match upload_avatar_request(
+                &shared.media_http,
+                &state,
+                &auth,
+                &file_name,
+                &mime_type,
+                &bytes,
+            )
+            .await
+            {
+                Ok(user) => {
+                    let user = merge_profile_user(&state.user, user, true);
+                    auth.update_user(user.clone());
+                    sink.emit(ClientEvent::ProfileUpdated { user });
+                }
+                Err(error) => sink.emit(ClientEvent::ProfileUpdateFailed { error }),
+            }
+        }
+        ClientCommand::DeleteAvatar => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProfileUpdateFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match delete_avatar_request(&shared.http, &state, &auth).await {
+                Ok(user) => {
+                    let user = merge_profile_user(&state.user, user, false);
+                    auth.update_user(user.clone());
+                    sink.emit(ClientEvent::ProfileUpdated { user });
+                }
+                Err(error) => sink.emit(ClientEvent::ProfileUpdateFailed { error }),
+            }
+        }
+        ClientCommand::FetchAvatar { avatar_url } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::AvatarLoaded {
+                    avatar_url,
+                    bytes: Vec::new(),
+                });
+                return;
+            };
+            let result = async {
+                let _permit = shared
+                    .attachment_semaphore
+                    .acquire()
+                    .await
+                    .map_err(|_| "头像下载队列已关闭".to_string())?;
+                fetch_avatar_bytes(&shared.media_http, &state, &auth, &avatar_url).await
+            }
+            .await;
+            match result {
+                Ok(bytes) => sink.emit(ClientEvent::AvatarLoaded { avatar_url, bytes }),
+                Err(_) => sink.emit(ClientEvent::AvatarLoaded {
+                    avatar_url,
+                    bytes: Vec::new(),
+                }),
+            }
+        }
+        ClientCommand::CreateInvite {
+            team_id,
+            expires_in_days,
+            max_uses,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match create_invite_request(
+                &shared.http,
+                &state,
+                &auth,
+                &team_id,
+                expires_in_days,
+                max_uses,
+            )
+            .await
+            {
+                Ok(invite) => sink.emit(ClientEvent::InviteCreated(invite)),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("创建邀请失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::FetchInvites { team_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match fetch_invites_request(&shared.http, &state, &auth, &team_id).await {
+                Ok(invites) => sink.emit(ClientEvent::InvitesLoaded(invites)),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("获取邀请列表失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::DeleteInvite { invite_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match delete_invite_request(&shared.http, &state, &auth, &invite_id).await {
+                Ok(()) => sink.emit(ClientEvent::InviteDeleted { invite_id }),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("撤销邀请失败：{error}"),
+                }),
+            }
+        }
+    }
+}
+
 async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: EventSink) {
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let media_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let repo_roots: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
@@ -1283,6 +4094,15 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
     let cli_repo_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
     let auth = AuthContext::new(sink.clone());
     let active_project: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let active_generation: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+    let attachment_semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let shared = ClientShared {
+        http: http.clone(),
+        media_http: media_http.clone(),
+        auth: auth.clone(),
+        sink: sink.clone(),
+        attachment_semaphore,
+    };
     let mut engine: Option<AgentRunnerEngine> = None;
     let mut ws_control: Option<UnboundedSender<WsControl>> = None;
 
@@ -1325,6 +4145,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                             &cli_cancels,
                             &cli_repo_lock,
                             &active_project,
+                            &active_generation,
                             &mut ws_control,
                         );
                         engine = Some(runner);
@@ -1376,6 +4197,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                             &cli_cancels,
                             &cli_repo_lock,
                             &active_project,
+                            &active_generation,
                             &mut ws_control,
                         );
                         engine = Some(runner);
@@ -1397,434 +4219,116 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     Err(error) => sink.emit(ClientEvent::LoginFailed(error)),
                 }
             }
-            ClientCommand::FetchProjects => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                match api_request::<Vec<Project>>(
-                    &http,
-                    reqwest::Method::GET,
-                    &api_url(&state.server_url, "/api/projects"),
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(projects) => sink.emit(ClientEvent::ProjectsLoaded(projects)),
-                    Err(error) => sink.emit(ClientEvent::Error(format!("获取项目组失败：{error}"))),
-                }
-            }
-            ClientCommand::FetchMessages { project_id, filter } => {
-                if let Ok(mut active) = active_project.lock() {
-                    *active = Some(project_id.clone());
-                }
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let filter = if matches!(filter.as_str(), "all" | "decisions" | "artifacts") {
-                    filter
-                } else {
-                    "all".to_string()
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/chat/messages?filter={}",
-                        percent_encode_segment(&project_id),
-                        filter
-                    ),
-                );
-                match api_request::<MessagesData>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
-                        project_id,
-                        filter,
-                        messages: data.messages,
-                        has_more: data.has_more,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!("获取聊天消息失败：{error}"))),
-                }
-            }
-            ClientCommand::SelectProject { project_id } => {
-                if let Ok(mut active) = active_project.lock() {
-                    *active = Some(project_id);
-                }
-            }
-            ClientCommand::FetchOlderMessages {
-                project_id,
-                before_id,
+            ClientCommand::JoinInvite {
+                server_url,
+                invite_code,
+                email,
+                password,
+                name,
             } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/chat/messages?before={}&limit=50",
-                        percent_encode_segment(&project_id),
-                        percent_encode_segment(&before_id)
-                    ),
-                );
-                match api_request::<MessagesData>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(data) => sink.emit(ClientEvent::OlderMessagesLoaded {
-                        project_id,
-                        messages: data.messages,
-                        has_more: data.has_more,
-                    }),
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("获取更早消息失败：{error}")))
-                    }
-                }
-            }
-            ClientCommand::SendMessage {
-                project_id,
-                content,
-                message_kind,
-                reply_to_message_id,
-                as_agent_seat_id,
-                runner_task_id,
-                mentions,
-                attachment_ids,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let payload = SendMessageRequest {
-                    content,
-                    message_kind: if message_kind.is_empty() {
-                        "chat".into()
-                    } else {
-                        message_kind
-                    },
-                    reply_to_message_id,
-                    as_agent_seat_id,
-                    runner_task_id,
-                    mentions,
-                    attachment_ids,
-                };
-                let body = match serde_json::to_value(&payload) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("序列化消息失败：{error}")));
-                        continue;
-                    }
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/chat/messages",
-                        percent_encode_segment(&project_id)
-                    ),
-                );
-                match api_request::<ChatMessage>(
-                    &http,
-                    reqwest::Method::POST,
-                    &url,
-                    Some(&state.token),
-                    Some(&body),
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(message) => {
-                        sink.emit(ClientEvent::MessageCreated(message.clone()));
-                        sink.emit(ClientEvent::MessageSent {
-                            project_id,
-                            message,
-                        });
-                    }
-                    Err(error) => sink.emit(ClientEvent::MessageSendFailed {
-                        project_id,
-                        error: format!("发送消息失败：{error}"),
-                    }),
-                }
-            }
-            ClientCommand::UploadAttachment {
-                project_id,
-                file_path,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error: "尚未登录".into(),
+                let base = normalize_server_url(&server_url);
+                if base.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "服务器地址不能为空".into(),
                     });
                     continue;
-                };
-                let path = PathBuf::from(file_path.trim());
-                match upload_attachment_from_path(&http, &state, &auth, &project_id, &path).await {
-                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
-                        project_id,
-                        attachment_ids,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error,
-                    }),
                 }
-            }
-            ClientCommand::UploadAttachmentFromPath { project_id, path } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error: "尚未登录".into(),
+                let invite_code = invite_code.trim().to_string();
+                let email = email.trim().to_string();
+                if invite_code.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "邀请码不能为空".into(),
                     });
                     continue;
-                };
-                match upload_attachment_from_path(&http, &state, &auth, &project_id, &path).await {
-                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
-                        project_id,
-                        attachment_ids,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error,
-                    }),
                 }
-            }
-            ClientCommand::ReadLocalFile { path } => {
-                let metadata = match tokio::fs::metadata(&path).await {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}")));
-                        continue;
-                    }
-                };
-                if !metadata.is_file() {
-                    sink.emit(ClientEvent::Error("读取本地文件失败：不是有效文件".into()));
-                    continue;
-                }
-                if metadata.len() > MAX_LOCAL_FILE_BYTES {
-                    sink.emit(ClientEvent::Error(
-                        "读取本地文件失败：文件超过 50MB 限制".into(),
-                    ));
-                    continue;
-                }
-                match tokio::fs::read(&path).await {
-                    Ok(bytes) => sink.emit(ClientEvent::LocalFileRead { path, bytes }),
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}")))
-                    }
-                }
-            }
-            ClientCommand::UploadAttachmentBytes {
-                project_id,
-                filename,
-                mime_type,
-                bytes,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error: "尚未登录".into(),
+                if email.is_empty() || password.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "请输入邮箱和密码".into(),
                     });
                     continue;
-                };
-                let spec = match validate_attachment_bytes(&filename, &mime_type, &bytes) {
-                    Ok(spec) => spec,
-                    Err(error) => {
-                        sink.emit(ClientEvent::AttachmentUploadFailed {
-                            project_id,
-                            error: format!("附件校验失败：{error}"),
-                        });
-                        continue;
-                    }
-                };
-                match upload_attachment_bytes(
-                    &http,
-                    &state,
-                    &auth,
-                    &project_id,
-                    &filename,
-                    spec.mime_type,
-                    &bytes,
-                )
-                .await
-                {
-                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
-                        project_id,
-                        attachment_ids,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
-                        project_id,
-                        error,
-                    }),
                 }
-            }
-            ClientCommand::FetchAttachment {
-                project_id,
-                attachment_id,
-                url,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
-                else {
-                    sink.emit(ClientEvent::AttachmentFetchFailed {
-                        project_id,
-                        attachment_id,
-                        error: "附件地址与服务器不同源，已拒绝加载".into(),
-                    });
-                    continue;
-                };
-                let response = http
-                    .get(&full_url)
-                    .bearer_auth(&state.token)
+                let display_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let body = json!({
+                    "inviteCode": invite_code,
+                    "email": email,
+                    "password": password,
+                    "name": display_name,
+                });
+                // Invite redemption is unauthenticated: never attach the current Bearer token.
+                let response = match http
+                    .post(&join_invite_url(&base))
+                    .json(&body)
                     .send()
-                    .await;
-                let response = match response {
+                    .await
+                {
                     Ok(response) => response,
                     Err(error) => {
-                        sink.emit(ClientEvent::AttachmentFetchFailed {
-                            project_id,
-                            attachment_id,
+                        sink.emit(ClientEvent::InviteJoinFailed {
                             error: format!("网络请求失败：{error}"),
                         });
                         continue;
                     }
                 };
                 let status = response.status();
-                if let Err(error) = check_unauthorized(status, &auth) {
-                    sink.emit(ClientEvent::AttachmentFetchFailed {
-                        project_id,
-                        attachment_id,
-                        error,
-                    });
-                    continue;
-                }
-                if !status.is_success() {
-                    sink.emit(ClientEvent::AttachmentFetchFailed {
-                        project_id,
-                        attachment_id,
-                        error: format!("加载附件失败（HTTP {}）", status.as_u16()),
-                    });
-                    continue;
-                }
-                let bytes = match response.bytes().await {
-                    Ok(bytes) => bytes,
+                let text = match response.text().await {
+                    Ok(text) => text,
                     Err(error) => {
-                        sink.emit(ClientEvent::AttachmentFetchFailed {
-                            project_id,
-                            attachment_id,
-                            error: format!("读取附件失败：{error}"),
+                        sink.emit(ClientEvent::InviteJoinFailed {
+                            error: format!("读取响应失败：{error}"),
                         });
                         continue;
                     }
                 };
-                if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-                    sink.emit(ClientEvent::AttachmentFetchFailed {
-                        project_id,
-                        attachment_id,
-                        error: "附件内容为空或超过 10MB 限制".into(),
-                    });
-                    continue;
-                }
-                sink.emit(ClientEvent::AttachmentFetched {
-                    project_id,
-                    attachment_id,
-                    bytes: bytes.to_vec(),
-                });
-            }
-            ClientCommand::DownloadMediaToCache {
-                project_id,
-                attachment_id,
-                filename,
-                url,
-            } => {
-                let _ = project_id;
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::MediaDownloadFailed {
-                        attachment_id,
-                        error: "尚未登录".into(),
-                    });
-                    continue;
-                };
-                let Some(full_url) = resolve_same_origin_attachment_url(&state.server_url, &url)
-                else {
-                    sink.emit(ClientEvent::MediaDownloadFailed {
-                        attachment_id,
-                        error: "媒体地址与服务器不同源，已拒绝下载".into(),
-                    });
-                    continue;
-                };
-                let max_bytes = native_io::media_spec_for(&filename, None)
-                    .map(|spec| spec.max_bytes)
-                    .unwrap_or(MAX_VIDEO_ATTACHMENT_BYTES);
-                let response = http
-                    .get(&full_url)
-                    .bearer_auth(&state.token)
-                    .send()
-                    .await;
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        sink.emit(ClientEvent::MediaDownloadFailed {
-                            attachment_id,
-                            error: format!("下载媒体失败：{error}"),
+                match parse_join_invite_response(status, &text) {
+                    Ok(joined) => {
+                        let token = joined.token.trim().to_string();
+                        let user = joined.user;
+                        let team_id = joined.team_id.trim().to_string();
+                        let team_name = joined.team_name.trim().to_string();
+                        let runner = start_realtime_session(
+                            &base,
+                            &token,
+                            &http,
+                            &sink,
+                            &auth,
+                            &repo_roots,
+                            &runner_mode,
+                            &cli_cancels,
+                            &cli_repo_lock,
+                            &active_project,
+                            &active_generation,
+                            &mut ws_control,
+                        );
+                        engine = Some(runner);
+                        auth.set(Some(AuthState {
+                            server_url: base.clone(),
+                            token: token.clone(),
+                            user: user.clone(),
+                        }));
+                        let team_id_opt = (!team_id.is_empty()).then(|| team_id.clone());
+                        let team_name_opt = (!team_name.is_empty()).then(|| team_name.clone());
+                        sink.emit(ClientEvent::Connected {
+                            user: user.clone(),
+                            token,
+                            server_url: base.clone(),
+                            team_id: team_id_opt,
+                            team_name: team_name_opt,
+                            is_admin: joined.is_admin,
                         });
-                        continue;
-                    }
-                };
-                let status = response.status();
-                if let Err(error) = check_unauthorized(status, &auth) {
-                    sink.emit(ClientEvent::MediaDownloadFailed {
-                        attachment_id,
-                        error,
-                    });
-                    continue;
-                }
-                if !status.is_success() {
-                    sink.emit(ClientEvent::MediaDownloadFailed {
-                        attachment_id,
-                        error: format!("下载媒体失败（HTTP {}）", status.as_u16()),
-                    });
-                    continue;
-                }
-                let bytes = match response.bytes().await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        sink.emit(ClientEvent::MediaDownloadFailed {
-                            attachment_id,
-                            error: format!("读取媒体失败：{error}"),
+                        sink.emit(ClientEvent::InviteJoined {
+                            user,
+                            server_url: base,
+                            team_id,
+                            team_name,
+                            is_admin: joined.is_admin,
                         });
-                        continue;
+                        sink.emit(ClientEvent::WsStatus(WsStatus::Connecting));
                     }
-                };
-                if bytes.is_empty() || bytes.len() as u64 > max_bytes {
-                    sink.emit(ClientEvent::MediaDownloadFailed {
-                        attachment_id,
-                        error: "媒体内容为空或超过大小限制".into(),
-                    });
-                    continue;
+                    Err(error) => sink.emit(ClientEvent::InviteJoinFailed { error }),
                 }
-                sink.emit(ClientEvent::MediaDownloaded {
-                    attachment_id,
-                    filename,
-                    bytes: bytes.to_vec(),
-                });
             }
             ClientCommand::ConfigureRunnerMode {
                 runner_mode: requested_mode,
@@ -1849,79 +4353,16 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         state.cli_config = Some(config);
                     }
                     sink.emit(ClientEvent::Info(format!(
-                        "已切换到外部 CLI Runner（适配器：{adapter_name}）"
+                        "已切换到外部 CLI 助手（适配器：{adapter_name}）"
                     )));
                 } else {
                     if let Ok(mut state) = runner_mode.write() {
                         state.mode = RunnerMode::BuiltinReadonly;
                     }
-                    sink.emit(ClientEvent::Info("已切换到内置只读 Runner".into()));
+                    sink.emit(ClientEvent::Info("已切换到内置只读 AI 助手".into()));
                 }
                 if let Some(control) = ws_control.as_ref() {
                     let _ = control.send(WsControl::Hello);
-                }
-            }
-            ClientCommand::FetchAgentSeats { project_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!("/api/projects/{project_id}/agent-seats"),
-                );
-                match api_request::<Vec<AgentSeat>>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(seats) => sink.emit(ClientEvent::SeatsLoaded { project_id, seats }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!("获取席位失败：{error}"))),
-                }
-            }
-            ClientCommand::UpdateSeat {
-                project_id,
-                display_name,
-                role_label,
-                runner_mode,
-                enabled,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let payload = UpdateSeatRequest {
-                    display_name,
-                    role_label,
-                    runner_mode: if runner_mode.is_empty() {
-                        "builtin_readonly".into()
-                    } else {
-                        runner_mode
-                    },
-                    enabled,
-                };
-                let body = serde_json::to_value(&payload).unwrap_or_else(|_| json!({}));
-                let url = api_url(
-                    &state.server_url,
-                    &format!("/api/projects/{project_id}/agent-seats/me"),
-                );
-                match api_request::<AgentSeat>(
-                    &http,
-                    reqwest::Method::PUT,
-                    &url,
-                    Some(&state.token),
-                    Some(&body),
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(seat) => sink.emit(ClientEvent::SeatUpdated(seat)),
-                    Err(error) => sink.emit(ClientEvent::Error(format!("保存席位失败：{error}"))),
                 }
             }
             ClientCommand::CancelTask {
@@ -2005,294 +4446,6 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     project_ids,
                 });
             }
-            ClientCommand::FetchTeamMembers { team_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!("/api/teams/{}/members", percent_encode_segment(&team_id)),
-                );
-                match api_request::<Vec<TeamMember>>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(members) => sink.emit(ClientEvent::TeamMembersLoaded { team_id, members }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取团队成员失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchProjectDocs { project_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let folders_url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/folders",
-                        percent_encode_segment(&project_id)
-                    ),
-                );
-                let documents_url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/documents?projectId={}",
-                        percent_encode_segment(&project_id)
-                    ),
-                );
-                let (folders_result, documents_result) = tokio::join!(
-                    api_request::<Vec<ProjectFolder>>(
-                        &http,
-                        reqwest::Method::GET,
-                        &folders_url,
-                        Some(&state.token),
-                        None,
-                        Some(&auth),
-                    ),
-                    api_request::<Vec<ProjectDocument>>(
-                        &http,
-                        reqwest::Method::GET,
-                        &documents_url,
-                        Some(&state.token),
-                        None,
-                        Some(&auth),
-                    ),
-                );
-                match (folders_result, documents_result) {
-                    (Ok(folders), Ok(documents)) => {
-                        sink.emit(ClientEvent::ProjectDocsLoaded {
-                            project_id,
-                            folders,
-                            documents,
-                        })
-                    }
-                    (Err(error), _) => sink.emit(ClientEvent::Error(format!(
-                        "获取项目文件夹失败：{error}"
-                    ))),
-                    (_, Err(error)) => sink.emit(ClientEvent::Error(format!(
-                        "获取项目文档失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchDocumentContent { document } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                match fetch_document_content(&http, &state, &auth, document).await {
-                    Ok((document, content_bytes, text_content)) => {
-                        sink.emit(ClientEvent::DocumentContentLoaded {
-                            document,
-                            content_bytes,
-                            text_content,
-                        })
-                    }
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取文档内容失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::SaveDocumentContent {
-                document_id,
-                title,
-                content,
-            } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let body = json!({ "title": title, "content": content });
-                let url = api_url(
-                    &state.server_url,
-                    &format!("/api/documents/{}", percent_encode_segment(&document_id)),
-                );
-                match api_request::<ProjectDocument>(
-                    &http,
-                    reqwest::Method::PUT,
-                    &url,
-                    Some(&state.token),
-                    Some(&body),
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(document) => sink.emit(ClientEvent::DocumentSaved { document }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "保存文档失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchWorkRoles { team_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/teams/{}/work-roles",
-                        percent_encode_segment(&team_id)
-                    ),
-                );
-                match api_request::<WorkRolesPayload>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(payload) => sink.emit(ClientEvent::WorkRolesLoaded {
-                        team_id,
-                        roles: payload.roles,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取工作角色失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchMemberRole { team_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let path = match team_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    Some(id) => format!(
-                        "/api/auth/member-role?teamId={}",
-                        percent_encode_segment(id)
-                    ),
-                    None => "/api/auth/member-role".to_string(),
-                };
-                let url = api_url(&state.server_url, &path);
-                match api_request::<MemberRolePayload>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(payload) => sink.emit(ClientEvent::MemberRoleLoaded {
-                        role: payload.role,
-                        team_id: payload.team_id.or_else(|| team_id.clone()),
-                        is_admin: payload.is_admin,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取成员角色失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::UpdateMemberRole { team_id, role } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let mut body = json!({ "role": role.clone() });
-                if let Some(team_id) = team_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    body["teamId"] = json!(team_id);
-                }
-                let url = api_url(&state.server_url, "/api/auth/member-role");
-                match api_request::<MemberRolePayload>(
-                    &http,
-                    reqwest::Method::PUT,
-                    &url,
-                    Some(&state.token),
-                    Some(&body),
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(payload) => sink.emit(ClientEvent::MemberRoleUpdated {
-                        role: payload.role.unwrap_or(role),
-                        team_id: payload.team_id.or(team_id),
-                    }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "更新成员角色失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchRolePrompt { project_id, role } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/role-prompt?role={}",
-                        percent_encode_segment(&project_id),
-                        percent_encode_segment(&role)
-                    ),
-                );
-                match api_request::<RolePromptResponse>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(response) => sink.emit(ClientEvent::RolePromptLoaded {
-                        project_id,
-                        role,
-                        prompt: response.prompt,
-                    }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取角色提示词失败：{error}"
-                    ))),
-                }
-            }
-            ClientCommand::FetchAgentRules { project_id } => {
-                let Some(state) = auth.current() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
-                    continue;
-                };
-                let url = api_url(
-                    &state.server_url,
-                    &format!(
-                        "/api/projects/{}/agent-rules",
-                        percent_encode_segment(&project_id)
-                    ),
-                );
-                match api_request::<AgentRulesResponse>(
-                    &http,
-                    reqwest::Method::GET,
-                    &url,
-                    Some(&state.token),
-                    None,
-                    Some(&auth),
-                )
-                .await
-                {
-                    Ok(rules) => sink.emit(ClientEvent::AgentRulesLoaded { project_id, rules }),
-                    Err(error) => sink.emit(ClientEvent::Error(format!(
-                        "获取 Agent 规则失败：{error}"
-                    ))),
-                }
-            }
             ClientCommand::Logout => {
                 auth.set(None);
                 if let Some(control) = ws_control.take() {
@@ -2313,32 +4466,38 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 if let Ok(mut active) = active_project.lock() {
                     *active = None;
                 }
+                if let Ok(mut generation) = active_generation.lock() {
+                    *generation = 0;
+                }
                 sink.emit(ClientEvent::WsStatus(WsStatus::Disconnected));
                 sink.emit(ClientEvent::Info("已退出登录".into()));
             }
-            ClientCommand::CheckForUpdates => {
-                let result = match http
-                    .get("https://api.github.com/repos/ncwtf/gteam/releases/latest")
-                    .header(reqwest::header::USER_AGENT, "GTeam-Desktop")
-                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-                    .send()
-                    .await
-                {
-                    Ok(response) => {
-                        let status = response.status();
-                        if !status.is_success() {
-                            Err(format!("检查更新失败（HTTP {}）", status.as_u16()))
-                        } else {
-                            match response.json::<Value>().await {
-                                Ok(value) => parse_update_check_info(&value),
-                                Err(error) => Err(format!("解析更新信息失败：{error}")),
-                            }
-                        }
-                    }
-                    Err(error) => Err(format!("检查更新网络失败：{error}")),
-                };
-                sink.emit(ClientEvent::UpdateCheckCompleted(result));
+            ClientCommand::SelectProject { project_id } => {
+                if let Ok(mut active) = active_project.lock() {
+                    *active = Some(project_id);
+                }
             }
+            ClientCommand::FetchMessages {
+                project_id,
+                filter,
+                generation,
+            } => {
+                if let Ok(mut active) = active_project.lock() {
+                    *active = Some(project_id.clone());
+                }
+                if let Ok(mut current) = active_generation.lock() {
+                    *current = generation;
+                }
+                spawn_async_command(
+                    ClientCommand::FetchMessages {
+                        project_id,
+                        filter,
+                        generation,
+                    },
+                    shared.clone(),
+                );
+            }
+            other => spawn_async_command(other, shared.clone()),
         }
     }
 }
@@ -2355,6 +4514,7 @@ async fn ws_session(
     cli_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     cli_repo_lock: Arc<tokio::sync::Mutex<()>>,
     active_project: Arc<Mutex<Option<String>>>,
+    active_generation: Arc<Mutex<u64>>,
     ws_tx: UnboundedSender<String>,
     http: reqwest::Client,
     sink: EventSink,
@@ -2457,6 +4617,7 @@ async fn ws_session(
                                             &server_url,
                                             &token,
                                             &active_project,
+                                            &active_generation,
                                             &auth,
                                             &sink,
                                         )
@@ -2484,6 +4645,7 @@ async fn ws_session(
                                             &server_url,
                                             &token,
                                             &active_project,
+                                            &active_generation,
                                             &auth,
                                             &sink,
                                         )
@@ -2517,6 +4679,7 @@ async fn ws_session(
                                                         &cli_repo_lock,
                                                         &ws_tx,
                                                         &auth,
+                                                        &sink,
                                                     ),
                                                     None => {
                                                         let _ = engine.handle_ws_message(&event);
@@ -2612,7 +4775,12 @@ async fn ws_session(
 fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
     match event.event_type.as_str() {
         WS_CHAT_MESSAGE_CREATED => {
-            if let Ok(message) = event.payload_as::<ChatMessage>() {
+            if let Ok(mut message) = event.payload_as::<ChatMessage>() {
+                if message.project_id.trim().is_empty()
+                    && let Some(project_id) = event.project_id.as_deref()
+                {
+                    message.project_id = project_id.to_string();
+                }
                 sink.emit(ClientEvent::MessageCreated(message));
             }
         }
@@ -2672,6 +4840,55 @@ mod tests {
     }
 
     #[test]
+    fn validate_reset_password_input_accepts_valid_and_rejects_invalid_forms() {
+        assert!(validate_reset_password_input("ada@example.com", "123456", "password123").is_ok());
+        assert!(validate_reset_password_input("  ada@example.com  ", " 012345 ", "密码密码密码密码").is_ok());
+
+        // Invalid email shapes.
+        assert!(validate_reset_password_input("", "123456", "password123").is_err());
+        assert!(validate_reset_password_input("ada", "123456", "password123").is_err());
+        assert!(validate_reset_password_input("ada@", "123456", "password123").is_err());
+        assert!(validate_reset_password_input("@example.com", "123456", "password123").is_err());
+        assert!(validate_reset_password_input("ada@localhost", "123456", "password123").is_err());
+        assert!(validate_reset_password_input("ada @example.com", "123456", "password123").is_err());
+
+        // Verification code must be exactly 6 ASCII digits.
+        assert!(validate_reset_password_input("ada@example.com", "12345", "password123").is_err());
+        assert!(validate_reset_password_input("ada@example.com", "1234567", "password123").is_err());
+        assert!(validate_reset_password_input("ada@example.com", "12345a", "password123").is_err());
+        assert!(validate_reset_password_input("ada@example.com", "１２３４５６", "password123").is_err());
+
+        // Password length bounds are 8..=128 characters.
+        assert!(validate_reset_password_input("ada@example.com", "123456", "1234567").is_err());
+        assert!(validate_reset_password_input("ada@example.com", "123456", "12345678").is_ok());
+        assert!(validate_reset_password_input("ada@example.com", "123456", &"a".repeat(128)).is_ok());
+        assert!(validate_reset_password_input("ada@example.com", "123456", &"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn password_reset_error_parsing_prefers_json_error_and_parses_retry_after() {
+        let body = json!({
+            "success": false,
+            "error": "验证码错误",
+            "data": { "retryAfterSeconds": 42 }
+        });
+        assert_eq!(
+            response_error_text(&body, reqwest::StatusCode::BAD_REQUEST),
+            "验证码错误"
+        );
+        assert_eq!(parse_retry_after_seconds(&body, None), Some(42));
+        assert_eq!(
+            parse_retry_after_seconds(&json!({}), Some("17")),
+            Some(17)
+        );
+        assert_eq!(parse_retry_after_seconds(&json!({}), Some("bad")), None);
+        assert_eq!(
+            response_error_text(&json!({}), reqwest::StatusCode::BAD_GATEWAY),
+            "请求失败（HTTP 502）"
+        );
+    }
+
+    #[test]
     fn ws_event_payloads_are_forwarded_as_typed_events() {
         // Exercise the same deserialization path used by handle_ws_event without needing a
         // network connection.
@@ -2700,27 +4917,42 @@ mod tests {
     }
 
     #[test]
-    fn attachment_pre_validation_accepts_supported_images_and_rejects_unsafe_files() {
+    fn attachment_pre_validation_accepts_all_file_types_and_enforces_limits() {
         let dir = std::env::temp_dir().join(format!("gteam-cpui-attach-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        for name in ["shot.png", "photo.JPG", "pic.jpeg", "anim.webp", "loop.GIF"] {
+        for name in [
+            "shot.png",
+            "photo.JPG",
+            "pic.jpeg",
+            "anim.webp",
+            "loop.GIF",
+            "report.docx",
+            "slides.pdf",
+            "script.py",
+            "archive.zip",
+            "README",
+            "modern.unknownext",
+        ] {
             let path = dir.join(name);
-            std::fs::write(&path, b"fake-image-bytes").unwrap();
+            std::fs::write(&path, b"file-bytes").unwrap();
             assert!(
                 validate_attachment_path(&path).is_ok(),
                 "{name} should be accepted"
             );
         }
 
-        for name in ["vector.svg", "page.html", "script.js", "notes.txt"] {
-            let path = dir.join(name);
-            std::fs::write(&path, b"<svg></svg>").unwrap();
-            assert!(
-                validate_attachment_path(&path).is_err(),
-                "{name} should be rejected"
-            );
-        }
+        let (_, docx_spec, _) = validate_attachment_path(&dir.join("report.docx")).unwrap();
+        assert_eq!(docx_spec.media_kind, None);
+        assert!(docx_spec.mime_type.contains("wordprocessingml"));
+        let (_, pdf_spec, _) = validate_attachment_path(&dir.join("slides.pdf")).unwrap();
+        assert_eq!(pdf_spec.mime_type, "application/pdf");
+        assert_eq!(pdf_spec.media_kind, None);
+        let (_, extensionless_spec, _) = validate_attachment_path(&dir.join("README")).unwrap();
+        assert_eq!(extensionless_spec.mime_type, "application/octet-stream");
+        assert_eq!(extensionless_spec.media_kind, None);
+        let (_, unknown_spec, _) = validate_attachment_path(&dir.join("modern.unknownext")).unwrap();
+        assert_eq!(unknown_spec.mime_type, "application/octet-stream");
 
         let oversized = dir.join("huge.png");
         let file = std::fs::File::create(&oversized).unwrap();
@@ -2734,7 +4966,290 @@ mod tests {
         drop(file);
         assert!(validate_attachment_path(&at_limit).is_ok());
 
+        let huge_doc = dir.join("huge.docx");
+        let file = std::fs::File::create(&huge_doc).unwrap();
+        file.set_len(native_io::MAX_CHAT_ATTACHMENT_BYTES + 1).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&huge_doc).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
+
+        let bytes_spec = validate_attachment_bytes("README", "", b"hello").unwrap();
+        assert_eq!(bytes_spec.mime_type, "application/octet-stream");
+        assert_eq!(bytes_spec.media_kind, None);
+        assert!(validate_attachment_bytes("empty.py", "text/x-python", b"").is_err());
+    }
+
+    #[test]
+    fn normalize_attachment_upload_sanitizes_name_and_falls_back_mime() {
+        assert_eq!(
+            normalize_attachment_upload("dir/报告.docx", ""),
+            ("报告.docx".to_string(), "application/octet-stream".to_string())
+        );
+        assert_eq!(
+            normalize_attachment_upload("a\r\n.py", "text/x-python; charset=utf-8"),
+            ("a__.py".to_string(), "text/x-python".to_string())
+        );
+        assert_eq!(
+            normalize_attachment_upload("", "not-a-mime"),
+            ("attachment".to_string(), "application/octet-stream".to_string())
+        );
+    }
+
+    #[test]
+    fn message_mentions_user_handles_self_broadcast_name_email_and_structured_mentions() {
+        let me = User {
+            id: "u1".into(),
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+            avatar_url: None,
+            created_at: None,
+        };
+        let own = ChatMessage {
+            sender_user_id: Some("u1".into()),
+            content: "@所有人".into(),
+            ..ChatMessage::default()
+        };
+        assert!(!message_mentions_user(&own, &me));
+
+        let broadcast = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "请 @所有人 查看".into(),
+            ..ChatMessage::default()
+        };
+        assert!(message_mentions_user(&broadcast, &me));
+        let all_en = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "ping @ALL now".into(),
+            ..ChatMessage::default()
+        };
+        assert!(message_mentions_user(&all_en, &me));
+        let named = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "hi @ada please review".into(),
+            ..ChatMessage::default()
+        };
+        assert!(message_mentions_user(&named, &me));
+        let email_prefix = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "cc @ada check".into(),
+            ..ChatMessage::default()
+        };
+        assert!(message_mentions_user(&email_prefix, &me));
+        let structured = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "look".into(),
+            mentions: vec![json!({ "kind": "user", "id": "u1", "label": "Ada" })],
+            ..ChatMessage::default()
+        };
+        assert!(message_mentions_user(&structured, &me));
+        let unrelated = ChatMessage {
+            sender_user_id: Some("u2".into()),
+            content: "hi @bob".into(),
+            ..ChatMessage::default()
+        };
+        assert!(!message_mentions_user(&unrelated, &me));
+        let empty_me = User::default();
+        assert!(!message_mentions_user(&unrelated, &empty_me));
+    }
+
+    #[test]
+    fn nickname_and_avatar_validation_enforce_contracts() {
+        assert_eq!(validate_nickname("  小明  ").unwrap(), "小明");
+        assert!(validate_nickname("").is_err());
+        assert!(validate_nickname("   ").is_err());
+        assert!(validate_nickname(&"a".repeat(60)).is_ok());
+        assert!(validate_nickname(&"a".repeat(61)).is_err());
+        assert!(validate_nickname("bad\nname").is_err());
+
+        assert_eq!(MAX_AVATAR_BYTES, 5 * 1024 * 1024);
+        assert_eq!(
+            validate_avatar_upload("a.PNG", "", b"img").unwrap(),
+            ("a.PNG".to_string(), "image/png".to_string())
+        );
+        assert_eq!(
+            validate_avatar_upload("photo.jpg", "image/jpeg", b"img").unwrap().1,
+            "image/jpeg"
+        );
+        assert_eq!(
+            validate_avatar_upload("anim.webp", "image/webp", b"img").unwrap().1,
+            "image/webp"
+        );
+        assert_eq!(
+            validate_avatar_upload("loop.gif", "image/gif", b"img").unwrap().1,
+            "image/gif"
+        );
+        assert!(validate_avatar_upload("doc.pdf", "application/pdf", b"pdf").is_err());
+        assert!(validate_avatar_upload("a.png", "image/png", b"").is_err());
+        let at_limit = vec![0_u8; MAX_AVATAR_BYTES as usize];
+        assert!(validate_avatar_upload("a.png", "image/png", &at_limit).is_ok());
+        let oversized = vec![0_u8; (MAX_AVATAR_BYTES + 1) as usize];
+        assert!(validate_avatar_upload("a.png", "image/png", &oversized).is_err());
+    }
+
+    #[test]
+    fn document_urls_request_metadata_list_and_on_demand_detail_content() {
+        let base = "https://team.example.com";
+        assert_eq!(
+            project_docs_list_url(base, "proj-1"),
+            "https://team.example.com/api/documents?projectId=proj-1&includeContent=false"
+        );
+        assert_eq!(
+            document_detail_url(base, "doc-1"),
+            "https://team.example.com/api/documents/doc-1"
+        );
+        assert_eq!(
+            document_content_url(base, "doc-1"),
+            "https://team.example.com/api/documents/doc-1/content"
+        );
+
+        // The detail endpoint supplies the text content that the list omitted.
+        assert_eq!(
+            document_fetch_mode(Some("text")),
+            DocumentFetchMode::DetailJson
+        );
+        assert_eq!(document_fetch_mode(None), DocumentFetchMode::DetailJson);
+        assert_eq!(
+            document_fetch_mode(Some("file")),
+            DocumentFetchMode::ContentBytes
+        );
+        let detail = r##"{
+            "success": true,
+            "data": {
+                "id": "doc-1", "projectId": "proj-1", "title": "设计文档",
+                "content": "# 标题\n\n正文", "kind": "text"
+            }
+        }"##;
+        let doc: ProjectDocument =
+            decode_envelope(reqwest::StatusCode::OK, detail).unwrap();
+        assert_eq!(doc.id, "doc-1");
+        assert_eq!(doc.content, "# 标题\n\n正文");
+        assert!(!doc.is_file());
+
+        // A list entry without content still deserializes cleanly.
+        let list = r#"[{"id":"doc-1","projectId":"proj-1","title":"设计文档","kind":"text"}]"#;
+        let docs: Vec<ProjectDocument> =
+            decode_envelope(reqwest::StatusCode::OK, list).unwrap();
+        assert_eq!(docs[0].content, "");
+    }
+
+    #[test]
+    fn invite_urls_and_join_response_parsing_follow_server_contract() {
+        let base = "https://team.example.com/";
+        assert_eq!(
+            create_invite_url(base),
+            "https://team.example.com/api/auth/create-invite"
+        );
+        assert_eq!(
+            invites_list_url(base, "team-1"),
+            "https://team.example.com/api/auth/invites?teamId=team-1"
+        );
+        assert_eq!(
+            invite_delete_url(base, "inv-1"),
+            "https://team.example.com/api/auth/invites/inv-1"
+        );
+        assert_eq!(
+            join_invite_url(base),
+            "https://team.example.com/api/auth/join-invite"
+        );
+
+        let envelope = r#"{
+            "success": true,
+            "data": {
+                "user": { "id": "u1", "email": "a@b.c", "name": "Ada" },
+                "token": "tok-1",
+                "teamId": "t1",
+                "teamName": "GTeam",
+                "isAdmin": true
+            }
+        }"#;
+        let joined =
+            parse_join_invite_response(reqwest::StatusCode::OK, envelope).unwrap();
+        assert_eq!(joined.user.id, "u1");
+        assert_eq!(joined.token, "tok-1");
+        assert_eq!(joined.team_id, "t1");
+        assert_eq!(joined.team_name, "GTeam");
+        assert!(joined.is_admin);
+
+        // Top-level payload shape (no envelope).
+        let top_level = r#"{
+            "user": { "id": "u2", "email": "b@b.c", "name": "Bob" },
+            "token": "tok-2",
+            "teamId": "t2",
+            "teamName": "Other",
+            "isAdmin": false
+        }"#;
+        let joined =
+            parse_join_invite_response(reqwest::StatusCode::OK, top_level).unwrap();
+        assert_eq!(joined.user.name, "Bob");
+        assert_eq!(joined.token, "tok-2");
+        assert!(!joined.is_admin);
+
+        let error = r#"{"success": false, "error": "邀请码已过期"}"#;
+        let err =
+            parse_join_invite_response(reqwest::StatusCode::BAD_REQUEST, error).unwrap_err();
+        assert!(err.contains("邀请码已过期"), "unexpected error: {err}");
+
+        let missing_token = r#"{"success": true, "data": {"user": {"id":"u3"}}}"#;
+        assert!(parse_join_invite_response(reqwest::StatusCode::OK, missing_token).is_err());
+    }
+
+    #[test]
+    fn parse_invites_payload_accepts_array_and_wrapped_shapes() {
+        let array = json!([
+            { "id": "i1", "teamId": "t1", "code": "abc", "teamName": "GTeam", "isActive": true }
+        ]);
+        let invites = parse_invites_payload(array).unwrap();
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].code, "abc");
+
+        let wrapped = json!({
+            "invites": [
+                { "id": "i2", "teamId": "t1", "code": "def", "teamName": "GTeam" }
+            ]
+        });
+        let invites = parse_invites_payload(wrapped).unwrap();
+        assert_eq!(invites[0].id, "i2");
+    }
+
+    #[test]
+    fn chat_attachment_limit_is_50_mib_and_media_kind_file_stays_file() {
+        assert_eq!(native_io::MAX_CHAT_ATTACHMENT_BYTES, 50 * 1024 * 1024);
+        assert_eq!(MAX_LOCAL_FILE_BYTES, 50 * 1024 * 1024);
+        let dir = std::env::temp_dir().join(format!("gteam-cpui-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at_limit = dir.join("limit.docx");
+        let file = std::fs::File::create(&at_limit).unwrap();
+        file.set_len(50 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&at_limit).is_ok());
+        let over = dir.join("over.docx");
+        let file = std::fs::File::create(&over).unwrap();
+        file.set_len(50 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&over).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let spec = validate_attachment_bytes("notes.bin", "", b"data").unwrap();
+        assert_eq!(spec.mime_type, "application/octet-stream");
+        assert_eq!(spec.media_kind, None);
+    }
+
+    #[test]
+    fn send_message_request_serializes_attachment_ids_in_camel_case() {
+        let request = SendMessageRequest {
+            content: "hi".into(),
+            message_kind: "chat".into(),
+            reply_to_message_id: None,
+            as_agent_seat_id: None,
+            runner_task_id: None,
+            mentions: vec![],
+            attachment_ids: vec!["att-1".into(), "att-2".into()],
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["attachmentIds"][0], "att-1");
+        assert_eq!(value["attachmentIds"][1], "att-2");
+        assert!(value.get("attachment_ids").is_none());
     }
 
     #[test]
@@ -2766,6 +5281,45 @@ mod tests {
         assert!(text.starts_with("--BOUNDARY\r\n"));
         assert!(text.contains("name=\"file\"; filename=\"shot.png\""));
         assert!(text.contains("Content-Type: image/png\r\n\r\nabc"));
+        assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
+    }
+
+    #[test]
+    fn sync_replace_temp_title_formats_with_timestamp_suffix() {
+        assert_eq!(
+            sync_replace_temp_title("report.pdf", 1_700_000_000_000),
+            "report.pdf.__gteam_replacing_1700000000000"
+        );
+        assert_eq!(
+            sync_replace_temp_title("  notes.txt  ", 42),
+            "notes.txt.__gteam_replacing_42"
+        );
+        assert_eq!(
+            sync_replace_temp_title("   ", 7),
+            "file.__gteam_replacing_7"
+        );
+    }
+
+    #[test]
+    fn document_upload_body_includes_text_fields_and_file_part() {
+        let fields = vec![
+            ("projectId", "p1".to_string()),
+            ("title", "report.pdf.__gteam_replacing_9".to_string()),
+            ("filename", "report.pdf".to_string()),
+            ("mimeType", "application/pdf".to_string()),
+            ("partition", "collaborative".to_string()),
+            ("parentType", "folder".to_string()),
+            ("parentId", "f1".to_string()),
+        ];
+        let body =
+            build_document_upload_body("BOUNDARY", "report.pdf", "application/pdf", b"pdf", &fields);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("name=\"projectId\"\r\n\r\np1\r\n"));
+        assert!(text.contains("name=\"title\"\r\n\r\nreport.pdf.__gteam_replacing_9\r\n"));
+        assert!(text.contains("name=\"parentType\"\r\n\r\nfolder\r\n"));
+        assert!(text.contains("name=\"parentId\"\r\n\r\nf1\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"report.pdf\""));
+        assert!(text.contains("Content-Type: application/pdf\r\n\r\npdf"));
         assert!(text.ends_with("\r\n--BOUNDARY--\r\n"));
     }
 

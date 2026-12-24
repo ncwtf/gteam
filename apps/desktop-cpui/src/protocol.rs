@@ -40,6 +40,8 @@ pub struct User {
     pub email: String,
     #[serde(default)]
     pub name: String,
+    #[serde(default, alias = "avatar_url")]
+    pub avatar_url: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
 }
@@ -94,19 +96,53 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "attachment_id",
+        alias = "attachmentId",
+        deserialize_with = "null_to_default"
+    )]
     pub id: String,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "fileName",
+        alias = "file_name",
+        deserialize_with = "null_to_default"
+    )]
     pub filename: String,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "mime_type",
+        deserialize_with = "null_to_default"
+    )]
     pub mime_type: String,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "media_kind",
+        deserialize_with = "null_to_default"
+    )]
     pub media_kind: String,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "size_bytes",
+        alias = "size",
+        alias = "fileSize",
+        alias = "file_size",
+        deserialize_with = "null_to_default"
+    )]
     pub size_bytes: u64,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "downloadUrl",
+        alias = "download_url",
+        deserialize_with = "null_to_default"
+    )]
     pub url: String,
-    #[serde(default, deserialize_with = "null_to_default")]
+    #[serde(
+        default,
+        alias = "thumb_url",
+        deserialize_with = "null_to_default"
+    )]
     pub thumb_url: String,
 }
 
@@ -177,10 +213,22 @@ pub struct TeamMember {
     pub role: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub mention: Option<String>,
     #[serde(default, alias = "is_admin")]
     pub is_admin: bool,
+    #[serde(default, alias = "is_owner")]
+    pub is_owner: bool,
     #[serde(default, alias = "is_agent")]
     pub is_agent: bool,
+    #[serde(default, alias = "avatar_url")]
+    pub avatar_url: Option<String>,
+    #[serde(default, alias = "can_be_mentioned")]
+    pub can_be_mentioned: bool,
+    #[serde(default, alias = "can_be_assigned")]
+    pub can_be_assigned: bool,
+    #[serde(default, alias = "can_reset_password")]
+    pub can_reset_password: bool,
 }
 
 /// `GET /api/projects/:projectId/folders` entry (`mapProjectFolder`).
@@ -194,10 +242,10 @@ pub struct ProjectFolder {
     pub project_id: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
-    #[serde(default, alias = "parent_type", deserialize_with = "null_to_default")]
-    pub parent_type: String,
-    #[serde(default, alias = "parent_id", deserialize_with = "null_to_default")]
-    pub parent_id: String,
+    #[serde(default, alias = "parent_type")]
+    pub parent_type: Option<String>,
+    #[serde(default, alias = "parent_id")]
+    pub parent_id: Option<String>,
     #[serde(default)]
     pub stage: Option<String>,
 }
@@ -219,20 +267,151 @@ pub struct ProjectDocument {
     pub partition: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default, alias = "parent_type", deserialize_with = "null_to_default")]
-    pub parent_type: String,
-    #[serde(default, alias = "parent_id", deserialize_with = "null_to_default")]
-    pub parent_id: String,
-    #[serde(default, alias = "file_name", deserialize_with = "null_to_default")]
-    pub file_name: String,
-    #[serde(default, alias = "mime_type", deserialize_with = "null_to_default")]
-    pub mime_type: String,
+    #[serde(default, alias = "parent_type")]
+    pub parent_type: Option<String>,
+    #[serde(default, alias = "parent_id")]
+    pub parent_id: Option<String>,
+    #[serde(default, alias = "file_name")]
+    pub file_name: Option<String>,
+    #[serde(default, alias = "mime_type")]
+    pub mime_type: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
     #[serde(default, alias = "updated_at", deserialize_with = "null_to_default")]
     pub updated_at: String,
-    #[serde(default, alias = "content_url", deserialize_with = "null_to_default")]
-    pub content_url: String,
+    #[serde(default, alias = "content_url")]
+    pub content_url: Option<String>,
+}
+
+impl ProjectDocument {
+    /// Whether this document is a stored library file (binary content) rather than text.
+    #[allow(dead_code)]
+    pub fn is_file(&self) -> bool {
+        self.kind.as_deref() == Some("file")
+    }
+}
+
+/// Team invite entry returned by `POST /api/auth/create-invite` and
+/// `GET /api/auth/invites`. Accepts both camelCase and snake_case wire shapes.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInvite {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
+    pub team_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub code: String,
+    #[serde(default, alias = "created_by", deserialize_with = "null_to_default")]
+    pub created_by: String,
+    #[serde(default, alias = "created_by_name", deserialize_with = "null_to_default")]
+    pub created_by_name: String,
+    #[serde(default, alias = "team_name", deserialize_with = "null_to_default")]
+    pub team_name: String,
+    #[serde(default, alias = "expires_at")]
+    pub expires_at: Option<String>,
+    #[serde(default, alias = "max_uses")]
+    pub max_uses: Option<u32>,
+    #[serde(default, alias = "current_uses", deserialize_with = "null_to_default")]
+    pub current_uses: u32,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default, alias = "invite_url", deserialize_with = "null_to_default")]
+    pub invite_url: String,
+    #[serde(default, alias = "is_expired", deserialize_with = "null_to_default")]
+    pub is_expired: bool,
+    #[serde(default, alias = "is_exhausted", deserialize_with = "null_to_default")]
+    pub is_exhausted: bool,
+    #[serde(default, alias = "is_active", deserialize_with = "null_to_default")]
+    pub is_active: bool,
+}
+
+impl TeamInvite {
+    /// Whether the invite can still be redeemed (not expired and not exhausted).
+    #[allow(dead_code)]
+    pub fn is_usable(&self) -> bool {
+        self.is_active && !self.is_expired && !self.is_exhausted
+    }
+}
+
+/// `data` of `POST /api/auth/join-invite`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinInviteResponse {
+    #[serde(default)]
+    pub user: User,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub token: String,
+    #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
+    pub team_id: String,
+    #[serde(default, alias = "team_name", deserialize_with = "null_to_default")]
+    pub team_name: String,
+    #[serde(default, alias = "is_admin", deserialize_with = "null_to_default")]
+    pub is_admin: bool,
+}
+
+/// Parses a GTeam invite link or a bare invite code into `(server_url, invite_code)`.
+///
+/// Accepted forms:
+/// - `gteam://join?server=<url>&invite=<code>` (URL-decoded, returns `Some((Some(server), code))`)
+/// - `https://host/join?server=<url>&invite=<code>` (same query contract, also accepts an
+///   explicit `http://` join link)
+/// - a plain invite code (trimmed, non-empty, no whitespace) returning `Some((None, code))`
+///
+/// Any other scheme (for example `javascript:` or `data:`) and malformed links are rejected.
+#[allow(dead_code)]
+pub fn parse_gteam_invite_link(raw: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(trimmed) {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme != "gteam" && scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let path_matches_join = url
+            .path()
+            .trim_matches('/')
+            .eq_ignore_ascii_case("join");
+        let is_join = if scheme == "gteam" {
+            url.host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("join"))
+                || path_matches_join
+        } else {
+            path_matches_join
+        };
+        let mut server: Option<String> = None;
+        let mut invite: Option<String> = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "invite" | "code" if invite.is_none() => invite = Some(value.into_owned()),
+                "server" if server.is_none() => server = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        if !is_join {
+            return None;
+        }
+        let code = invite?.trim().to_string();
+        if code.is_empty() || code.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let server = server
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        return Some((server, code));
+    }
+    // A bare invite code: no whitespace and no URL-ish punctuation.
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("://")
+        || trimmed.contains(['/', '?', '#', '=', '&'])
+    {
+        return None;
+    }
+    Some((None, trimmed.to_string()))
 }
 
 /// `GET /api/teams/:teamId/work-roles` role entry.
@@ -319,13 +498,13 @@ pub struct UpdateCheckInfo {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentUploadResponse {
-    #[serde(default)]
+    #[serde(default, alias = "attachment_id", alias = "attachmentId")]
     pub id: Option<String>,
     #[serde(default)]
     pub attachment: Option<ChatAttachment>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
-    #[serde(default)]
+    #[serde(default, alias = "attachment_ids")]
     pub attachment_ids: Vec<String>,
 }
 
@@ -376,6 +555,13 @@ pub struct ChatMessage {
     pub sender_agent_seat_id: Option<String>,
     #[serde(default)]
     pub sender_name: String,
+    #[serde(
+        default,
+        alias = "sender_avatar_url",
+        alias = "avatarUrl",
+        alias = "avatar_url"
+    )]
+    pub sender_avatar_url: Option<String>,
     #[serde(default)]
     pub content: String,
     #[serde(default = "default_message_kind")]
@@ -959,17 +1145,40 @@ mod tests {
         .unwrap();
         assert_eq!(camel.id, "f1");
         assert_eq!(camel.project_id, "p1");
-        assert_eq!(camel.parent_type, "project");
-        assert_eq!(camel.parent_id, "");
+        assert_eq!(camel.parent_type.as_deref(), Some("project"));
+        assert_eq!(camel.parent_id, None);
         assert_eq!(camel.stage, None);
 
         let snake: ProjectFolder = serde_json::from_str(
             r#"{"id":"f2","project_id":"p2","name":"阶段","parent_type":"stage","parent_id":"s1","stage":"需求"}"#,
         )
         .unwrap();
-        assert_eq!(snake.parent_type, "stage");
-        assert_eq!(snake.parent_id, "s1");
+        assert_eq!(snake.parent_type.as_deref(), Some("stage"));
+        assert_eq!(snake.parent_id.as_deref(), Some("s1"));
         assert_eq!(snake.stage.as_deref(), Some("需求"));
+    }
+
+    #[test]
+    fn project_folder_and_document_preserve_camel_case_parent_ids() {
+        let folder: ProjectFolder = serde_json::from_str(
+            r#"{"id":"f1","projectId":"p1","name":"子目录","parentType":"folder","parentId":"f0"}"#,
+        )
+        .unwrap();
+        assert_eq!(folder.parent_type.as_deref(), Some("folder"));
+        assert_eq!(folder.parent_id.as_deref(), Some("f0"));
+        let folder_value = serde_json::to_value(&folder).unwrap();
+        assert_eq!(folder_value["parentType"], "folder");
+        assert_eq!(folder_value["parentId"], "f0");
+
+        let doc: ProjectDocument = serde_json::from_str(
+            r#"{"id":"d1","projectId":"p1","title":"main.py","parentType":"folder","parentId":"f1"}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.parent_type.as_deref(), Some("folder"));
+        assert_eq!(doc.parent_id.as_deref(), Some("f1"));
+        let doc_value = serde_json::to_value(&doc).unwrap();
+        assert_eq!(doc_value["parentType"], "folder");
+        assert_eq!(doc_value["parentId"], "f1");
     }
 
     #[test]
@@ -988,13 +1197,13 @@ mod tests {
         assert_eq!(text.title, "方案");
         assert_eq!(text.content, "# hello");
         assert_eq!(text.kind.as_deref(), Some("text"));
-        assert_eq!(text.parent_type, "folder");
-        assert_eq!(text.parent_id, "f1");
-        assert_eq!(text.file_name, "");
-        assert_eq!(text.mime_type, "");
+        assert_eq!(text.parent_type.as_deref(), Some("folder"));
+        assert_eq!(text.parent_id.as_deref(), Some("f1"));
+        assert_eq!(text.file_name, None);
+        assert_eq!(text.mime_type, None);
         assert_eq!(text.size, None);
         assert_eq!(text.updated_at, "2026-01-01T00:00:00.000Z");
-        assert_eq!(text.content_url, "/api/documents/d1/content");
+        assert_eq!(text.content_url.as_deref(), Some("/api/documents/d1/content"));
 
         let file: ProjectDocument = serde_json::from_str(
             r#"{
@@ -1007,9 +1216,10 @@ mod tests {
         .unwrap();
         assert_eq!(file.content, "");
         assert_eq!(file.kind.as_deref(), Some("file"));
-        assert_eq!(file.file_name, "report.pdf");
-        assert_eq!(file.mime_type, "application/pdf");
+        assert_eq!(file.file_name.as_deref(), Some("report.pdf"));
+        assert_eq!(file.mime_type.as_deref(), Some("application/pdf"));
         assert_eq!(file.size, Some(2048));
+        assert_eq!(file.content_url.as_deref(), Some("/api/documents/d2/content"));
     }
 
     #[test]
@@ -1057,6 +1267,56 @@ mod tests {
     }
 
     #[test]
+    fn team_member_parses_admin_owner_agent_and_capability_flags() {
+        let camel: TeamMember = serde_json::from_str(
+            r#"{
+                "userId": "u1", "name": "Ada", "role": "owner", "kind": "human",
+                "mention": "@Ada", "isAdmin": true, "isOwner": true, "isAgent": false,
+                "canBeMentioned": true, "canBeAssigned": true, "canResetPassword": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(camel.user_id, "u1");
+        assert_eq!(camel.name, "Ada");
+        assert_eq!(camel.role.as_deref(), Some("owner"));
+        assert_eq!(camel.kind.as_deref(), Some("human"));
+        assert_eq!(camel.mention.as_deref(), Some("@Ada"));
+        assert!(camel.is_admin);
+        assert!(camel.is_owner);
+        assert!(!camel.is_agent);
+        assert!(camel.can_be_mentioned);
+        assert!(camel.can_be_assigned);
+        assert!(camel.can_reset_password);
+
+        let snake: TeamMember = serde_json::from_str(
+            r#"{
+                "user_id": "a1", "name": "Bot", "kind": "agent", "is_agent": true,
+                "is_admin": false, "can_be_mentioned": true, "can_be_assigned": false,
+                "can_reset_password": false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snake.user_id, "a1");
+        assert_eq!(snake.kind.as_deref(), Some("agent"));
+        assert!(snake.is_agent);
+        assert!(!snake.is_admin);
+        assert!(!snake.is_owner);
+        assert!(snake.can_be_mentioned);
+        assert!(!snake.can_be_assigned);
+        assert!(!snake.can_reset_password);
+
+        // Older payloads omit the newer fields entirely and still deserialize cleanly.
+        let legacy: TeamMember = serde_json::from_str(
+            r#"{"userId":"u2","name":"Old","isAdmin":true,"isAgent":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.user_id, "u2");
+        assert!(legacy.is_admin);
+        assert!(!legacy.is_owner);
+        assert!(!legacy.can_reset_password);
+    }
+
+    #[test]
     fn chat_mention_user_marks_human_non_agent_mention() {
         let mention = ChatMention::user("u1", "Ada");
         assert_eq!(mention.kind, "user");
@@ -1066,5 +1326,233 @@ mod tests {
         assert_eq!(value["kind"], "user");
         assert_eq!(value["id"], "u1");
         assert_eq!(value["label"], "Ada");
+    }
+
+    #[test]
+    fn user_and_member_avatars_parse_camel_snake_and_legacy() {
+        let camel: User = serde_json::from_str(
+            r#"{"id":"u1","email":"a@b.c","name":"Ada","avatarUrl":"/api/avatars/u1"}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.avatar_url.as_deref(), Some("/api/avatars/u1"));
+        let snake: User = serde_json::from_str(
+            r#"{"id":"u2","email":"b@b.c","name":"Bob","avatar_url":"https://x/a.png"}"#,
+        )
+        .unwrap();
+        assert_eq!(snake.avatar_url.as_deref(), Some("https://x/a.png"));
+        let legacy: User = serde_json::from_str(r#"{"id":"u3","email":"c@b.c","name":"Old"}"#).unwrap();
+        assert_eq!(legacy.avatar_url, None);
+
+        let member: TeamMember = serde_json::from_str(
+            r#"{"userId":"u1","name":"Ada","avatarUrl":"/av/1","isAdmin":false}"#,
+        )
+        .unwrap();
+        assert_eq!(member.avatar_url.as_deref(), Some("/av/1"));
+        let member_snake: TeamMember =
+            serde_json::from_str(r#"{"user_id":"u2","name":"Bob","avatar_url":"/av/2"}"#).unwrap();
+        assert_eq!(member_snake.avatar_url.as_deref(), Some("/av/2"));
+        let member_legacy: TeamMember =
+            serde_json::from_str(r#"{"userId":"u3","name":"Old"}"#).unwrap();
+        assert_eq!(member_legacy.avatar_url, None);
+    }
+
+    #[test]
+    fn chat_message_sender_avatar_and_attachment_alias_shapes_parse() {
+        let msg: ChatMessage = serde_json::from_str(
+            r#"{
+                "id":"m1","projectId":"p1","senderName":"Ada","senderUserId":"u1",
+                "senderAvatarUrl":"/av/u1","content":"doc","senderType":"user"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(msg.sender_name, "Ada");
+        assert_eq!(msg.sender_avatar_url.as_deref(), Some("/av/u1"));
+
+        let msg_alias: ChatMessage = serde_json::from_str(
+            r#"{
+                "id":"m2","projectId":"p1","senderName":"Bob",
+                "avatar_url":"/av/bob","content":"alias","senderType":"user",
+                "attachments":[
+                    {
+                        "attachment_id":"a1","fileName":"报告.docx",
+                        "mime_type":"application/octet-stream","size":2048,
+                        "download_url":"/api/projects/p1/chat/attachments/a1"
+                    },
+                    {
+                        "id":"a2","file_name":"notes","fileSize":12,
+                        "mimeType":"application/octet-stream",
+                        "downloadUrl":"/api/projects/p1/chat/attachments/a2"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(msg_alias.sender_avatar_url.as_deref(), Some("/av/bob"));
+        assert_eq!(msg_alias.attachments.len(), 2);
+        assert_eq!(msg_alias.attachments[0].id, "a1");
+        assert_eq!(msg_alias.attachments[0].filename, "报告.docx");
+        assert_eq!(msg_alias.attachments[0].mime_type, "application/octet-stream");
+        assert_eq!(msg_alias.attachments[0].size_bytes, 2048);
+        assert_eq!(
+            msg_alias.attachments[0].url,
+            "/api/projects/p1/chat/attachments/a1"
+        );
+        assert_eq!(msg_alias.attachments[1].filename, "notes");
+        assert_eq!(msg_alias.attachments[1].size_bytes, 12);
+        assert_eq!(
+            msg_alias.attachments[1].url,
+            "/api/projects/p1/chat/attachments/a2"
+        );
+
+        // Backward compatibility: legacy payload without avatar or new fields.
+        let legacy: ChatMessage = serde_json::from_str(
+            r#"{"id":"m3","projectId":"p1","senderName":"Old","content":"hi"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.sender_avatar_url, None);
+        assert!(legacy.attachments.is_empty());
+    }
+
+    #[test]
+    fn attachment_upload_response_accepts_snake_case_ids_and_attachment_id() {
+        let snake: AttachmentUploadResponse =
+            serde_json::from_str(r#"{"attachment_ids":["a1","a2"]}"#).unwrap();
+        assert_eq!(snake.ids(), vec!["a1", "a2"]);
+        let single: AttachmentUploadResponse =
+            serde_json::from_str(r#"{"attachment_id":"a3"}"#).unwrap();
+        assert_eq!(single.ids(), vec!["a3"]);
+        let nested: AttachmentUploadResponse =
+            serde_json::from_str(r#"{"attachment":{"id":"a4"}}"#).unwrap();
+        assert_eq!(nested.ids(), vec!["a4"]);
+    }
+
+    #[test]
+    fn parse_gteam_invite_link_accepts_links_and_plain_codes() {
+        let (server, code) =
+            parse_gteam_invite_link("gteam://join?server=https%3A%2F%2Fteam.example.com&invite=abc123")
+                .unwrap();
+        assert_eq!(server.as_deref(), Some("https://team.example.com"));
+        assert_eq!(code, "abc123");
+
+        // Query parameters are URL-decoded by the URL parser (server with port + path).
+        let (server, code) = parse_gteam_invite_link(
+            "gteam://join?server=https%3A%2F%2Fteam.example.com%3A8443%2Fgteam&invite=code%2Dxyz",
+        )
+        .unwrap();
+        assert_eq!(server.as_deref(), Some("https://team.example.com:8443/gteam"));
+        assert_eq!(code, "code-xyz");
+
+        // Invite link without an explicit server parameter.
+        let (server, code) =
+            parse_gteam_invite_link("gteam://join?invite=onlycode").unwrap();
+        assert_eq!(server, None);
+        assert_eq!(code, "onlycode");
+
+        // HTTPS join links share the same query contract.
+        let (server, code) = parse_gteam_invite_link(
+            "https://app.example.com/join?server=https%3A%2F%2Fapi.example.com&invite=https-code",
+        )
+        .unwrap();
+        assert_eq!(server.as_deref(), Some("https://api.example.com"));
+        assert_eq!(code, "https-code");
+
+        // Plain invite code is trimmed.
+        assert_eq!(
+            parse_gteam_invite_link("  abc123  "),
+            Some((None, "abc123".to_string()))
+        );
+
+        // Invalid/empty/unsafe inputs are rejected.
+        assert_eq!(parse_gteam_invite_link(""), None);
+        assert_eq!(parse_gteam_invite_link("   "), None);
+        assert_eq!(parse_gteam_invite_link("two words"), None);
+        assert_eq!(parse_gteam_invite_link("gteam://join?invite="), None);
+        assert_eq!(parse_gteam_invite_link("gteam://join?server=https://x"), None);
+        assert_eq!(parse_gteam_invite_link("javascript:alert(1)"), None);
+        assert_eq!(parse_gteam_invite_link("data:text/html,<script>"), None);
+        assert_eq!(parse_gteam_invite_link("https://example.com/other?invite=x"), None);
+    }
+
+    #[test]
+    fn team_invite_parses_camel_snake_and_missing_fields() {
+        let camel: TeamInvite = serde_json::from_str(
+            r#"{
+                "id": "inv1", "teamId": "t1", "code": "abc123", "createdBy": "u1",
+                "createdByName": "Ada", "teamName": "GTeam", "expiresAt": "2026-02-01T00:00:00.000Z",
+                "maxUses": 5, "currentUses": 2, "createdAt": "2026-01-01T00:00:00.000Z",
+                "inviteUrl": "gteam://join?server=https%3A%2F%2Fx&invite=abc123",
+                "isExpired": false, "isExhausted": false, "isActive": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(camel.id, "inv1");
+        assert_eq!(camel.team_id, "t1");
+        assert_eq!(camel.code, "abc123");
+        assert_eq!(camel.created_by, "u1");
+        assert_eq!(camel.created_by_name, "Ada");
+        assert_eq!(camel.team_name, "GTeam");
+        assert_eq!(camel.max_uses, Some(5));
+        assert_eq!(camel.current_uses, 2);
+        assert_eq!(camel.expires_at.as_deref(), Some("2026-02-01T00:00:00.000Z"));
+        assert_eq!(camel.invite_url, "gteam://join?server=https%3A%2F%2Fx&invite=abc123");
+        assert!(!camel.is_expired);
+        assert!(!camel.is_exhausted);
+        assert!(camel.is_active);
+        assert!(camel.is_usable());
+
+        let snake: TeamInvite = serde_json::from_str(
+            r#"{
+                "id": "inv2", "team_id": "t2", "code": "s2", "created_by": "u2",
+                "created_by_name": "Bob", "team_name": "Team", "expires_at": null,
+                "max_uses": null, "current_uses": null, "created_at": null,
+                "invite_url": "gteam://join?invite=s2",
+                "is_expired": true, "is_exhausted": false, "is_active": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snake.team_id, "t2");
+        assert_eq!(snake.created_by_name, "Bob");
+        assert!(snake.is_expired);
+        assert!(!snake.is_usable());
+        assert!(!snake.code.is_empty());
+    }
+
+    #[test]
+    fn join_invite_response_parses_envelope_data() {
+        let env: ApiEnvelope<JoinInviteResponse> = serde_json::from_str(
+            r#"{
+                "success": true,
+                "data": {
+                    "user": { "id": "u1", "email": "a@b.c", "name": "Ada" },
+                    "token": "tok",
+                    "teamId": "t1",
+                    "teamName": "GTeam",
+                    "isAdmin": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let joined = env.data.unwrap();
+        assert_eq!(joined.user.name, "Ada");
+        assert_eq!(joined.token, "tok");
+        assert_eq!(joined.team_id, "t1");
+        assert_eq!(joined.team_name, "GTeam");
+        assert!(!joined.is_admin);
+    }
+
+    #[test]
+    fn project_document_without_content_is_treated_as_unloaded() {
+        let doc: ProjectDocument = serde_json::from_str(
+            r#"{"id":"d1","projectId":"p1","title":"notes","kind":"text"}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.content, "");
+        assert!(!doc.is_file());
+        let file: ProjectDocument = serde_json::from_str(
+            r#"{"id":"d2","projectId":"p1","title":"a.pdf","kind":"file","content":null}"#,
+        )
+        .unwrap();
+        assert_eq!(file.content, "");
+        assert!(file.is_file());
     }
 }
