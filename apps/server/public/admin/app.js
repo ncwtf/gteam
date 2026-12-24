@@ -72,6 +72,23 @@
     invitesTotalBadge: document.getElementById('invites-total-badge'),
     reloadInvitesBtn: document.getElementById('reload-invites-btn'),
     invitesTbody: document.getElementById('invites-tbody'),
+    openCreateUserBtn: document.getElementById('open-create-user-btn'),
+    createUserBackdrop: document.getElementById('create-user-backdrop'),
+    createUserClose: document.getElementById('create-user-close'),
+    createUserError: document.getElementById('create-user-error'),
+    createUserForm: document.getElementById('create-user-form'),
+    createUserEmail: document.getElementById('create-user-email'),
+    createUserName: document.getElementById('create-user-name'),
+    createUserPassword: document.getElementById('create-user-password'),
+    createUserTeam: document.getElementById('create-user-team'),
+    createUserRole: document.getElementById('create-user-role'),
+    createUserIsAdmin: document.getElementById('create-user-is-admin'),
+    createUserCancel: document.getElementById('create-user-cancel'),
+    createUserSubmit: document.getElementById('create-user-submit'),
+    createUserResult: document.getElementById('create-user-result'),
+    createUserTempPassword: document.getElementById('create-user-temp-password'),
+    createUserCopyBtn: document.getElementById('create-user-copy-btn'),
+    createUserDoneBtn: document.getElementById('create-user-done-btn'),
     resetBackdrop: document.getElementById('reset-modal-backdrop'),
     resetTitle: document.getElementById('reset-modal-title'),
     resetClose: document.getElementById('reset-modal-close'),
@@ -874,6 +891,107 @@
       } finally {
         els.inviteCreateBtn.disabled = false;
         els.inviteCreateBtn.textContent = '生成邀请码';
+      }
+    });
+  }
+
+
+  async function openCreateUserModal() {
+    els.createUserError.classList.add('hidden');
+    els.createUserError.textContent = '';
+    els.createUserForm.classList.remove('hidden');
+    els.createUserResult.classList.add('hidden');
+    els.createUserEmail.value = '';
+    els.createUserName.value = '';
+    els.createUserPassword.value = '';
+    els.createUserRole.value = '开发';
+    els.createUserIsAdmin.checked = false;
+    els.createUserTempPassword.textContent = '';
+    els.createUserCopyBtn.textContent = '复制密码';
+
+    clearNode(els.createUserTeam);
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '暂不加入团队';
+    els.createUserTeam.appendChild(noneOpt);
+    try {
+      const data = await apiRequest('/api/admin/invites');
+      const teams = Array.isArray(data.teams) ? data.teams : [];
+      teams.forEach((t, idx) => {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = t.name;
+        els.createUserTeam.appendChild(opt);
+        if (idx === 0) els.createUserTeam.value = t.id;
+      });
+    } catch {
+      // 忽略团队拉取失败，仍可创建无团队账号
+    }
+    els.createUserBackdrop.classList.remove('hidden');
+  }
+
+  function closeCreateUserModal() {
+    els.createUserBackdrop.classList.add('hidden');
+    els.createUserPassword.value = '';
+    els.createUserTempPassword.textContent = '';
+  }
+
+  if (els.openCreateUserBtn) {
+    els.openCreateUserBtn.addEventListener('click', () => {
+      void openCreateUserModal();
+    });
+  }
+  if (els.createUserClose) els.createUserClose.addEventListener('click', closeCreateUserModal);
+  if (els.createUserCancel) els.createUserCancel.addEventListener('click', closeCreateUserModal);
+  if (els.createUserDoneBtn) els.createUserDoneBtn.addEventListener('click', closeCreateUserModal);
+  if (els.createUserCopyBtn) {
+    els.createUserCopyBtn.addEventListener('click', async () => {
+      const pwd = els.createUserTempPassword.textContent || '';
+      if (!pwd) return;
+      try {
+        await navigator.clipboard.writeText(pwd);
+        els.createUserCopyBtn.textContent = '已复制';
+      } catch {
+        els.createUserCopyBtn.textContent = '请手动复制';
+      }
+    });
+  }
+  if (els.createUserForm) {
+    els.createUserForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      els.createUserError.classList.add('hidden');
+      els.createUserError.textContent = '';
+      els.createUserSubmit.disabled = true;
+      els.createUserSubmit.textContent = '创建中...';
+      try {
+        const body = {
+          email: els.createUserEmail.value.trim(),
+          name: els.createUserName.value.trim(),
+          role: els.createUserRole.value.trim() || '其他',
+          isAdmin: Boolean(els.createUserIsAdmin.checked)
+        };
+        if (els.createUserPassword.value) body.password = els.createUserPassword.value;
+        if (els.createUserTeam.value) body.teamId = els.createUserTeam.value;
+
+        const resData = await apiRequest('/api/admin/users', {
+          method: 'POST',
+          body
+        });
+        await loadUsers();
+        if (resData && resData.temporaryPassword) {
+          els.createUserTempPassword.textContent = resData.temporaryPassword;
+          els.createUserForm.classList.add('hidden');
+          els.createUserResult.classList.remove('hidden');
+        } else {
+          closeCreateUserModal();
+          showGlobalAlert('已创建用户：' + body.email, 'success');
+        }
+      } catch (err) {
+        els.createUserError.textContent = (err && err.message) || '创建用户失败';
+        els.createUserError.classList.remove('hidden');
+      } finally {
+        els.createUserSubmit.disabled = false;
+        els.createUserSubmit.textContent = '确认创建';
       }
     });
   }

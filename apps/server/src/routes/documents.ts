@@ -240,6 +240,8 @@ router.get('/', async (req, res) => {
     const parentId = asString(req.query.parentId) ?? asString(req.query.parent_id);
     const stage = asString(req.query.stage);
     const q = asString(req.query.q)?.trim() ?? '';
+    const includeContentRaw = (asString(req.query.includeContent) ?? asString(req.query.include_content) ?? '').trim().toLowerCase();
+    const includeContent = !['false', '0', 'no'].includes(includeContentRaw);
     const parentActive = [parentType, parentId, stage].some((value) => value != null && value !== '');
 
     if (projectId && !isUuid(projectId)) {
@@ -271,8 +273,11 @@ router.get('/', async (req, res) => {
       parent = resolved.parent;
     }
 
+    const selectCols = !includeContent && !q
+      ? `d.id, d.project_id, d.title, ''::text AS content, d.partition, d.owner_id, d.metadata, d.created_at, d.updated_at, d.kind, d.parent_type, d.parent_id, d.parent_stage, d.file_name, d.mime_type, d.file_size, d.storage_path, d.author_id`
+      : 'd.*';
     let queryText = `
-      SELECT DISTINCT d.* 
+      SELECT DISTINCT ${selectCols}
       FROM documents d
       JOIN projects p ON d.project_id = p.id
       JOIN teams t ON p.team_id = t.id
@@ -333,7 +338,14 @@ router.get('/', async (req, res) => {
       rows = matched;
     }
 
-    res.json({ success: true, data: rows.map(mapDocument) });
+    const mapped = rows.map((row: any) => {
+      const item = mapDocument(row);
+      if (!includeContent) {
+        item.content = '';
+      }
+      return item;
+    });
+    res.json({ success: true, data: mapped });
   } catch (error) {
     console.error('获取文档列表错误:', error);
     res.status(500).json({ success: false, error: '获取文档列表失败' });

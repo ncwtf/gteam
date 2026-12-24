@@ -189,10 +189,13 @@
         <div class="card">
           <div class="card-header">
             <h2>用户列表 <span id="users-total-badge" class="badge">0</span></h2>
-            <form id="user-search-form" class="inline-row">
-              <input id="user-search-input" type="search" placeholder="按姓名或邮箱搜索..." />
-              <button type="submit" class="btn btn-secondary btn-sm">搜索</button>
-            </form>
+            <div class="inline-row">
+              <form id="user-search-form" class="inline-row">
+                <input id="user-search-input" type="search" placeholder="按姓名或邮箱搜索..." />
+                <button type="submit" class="btn btn-secondary btn-sm">搜索</button>
+              </form>
+              <button id="open-create-user-btn" type="button" class="btn btn-primary btn-sm">新建用户</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -293,6 +296,60 @@
         </div>
         <div class="modal-actions">
           <button id="reset-done-btn" type="button" class="btn btn-primary">我已记下，关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- 新建用户模态框 -->
+  <div id="create-user-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="create-user-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="create-user-title">新建用户</h3>
+        <button id="create-user-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="create-user-error" class="alert alert-error hidden" role="alert"></div>
+
+      <form id="create-user-form" class="form-stack">
+        <div class="field">
+          <label for="create-user-email">邮箱（登录账号）</label>
+          <input id="create-user-email" type="email" placeholder="user@example.com" required />
+        </div>
+        <div class="field">
+          <label for="create-user-name">姓名 / 昵称</label>
+          <input id="create-user-name" type="text" maxlength="60" placeholder="例如 张三" required />
+        </div>
+        <div class="field">
+          <label for="create-user-password">初始密码（留空则自动生成 16 位强随机密码）</label>
+          <input id="create-user-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="留空自动生成，或输入至少 8 位密码" />
+        </div>
+        <div class="field">
+          <label for="create-user-team">加入团队（可选）</label>
+          <select id="create-user-team"></select>
+        </div>
+        <div class="field">
+          <label for="create-user-role">团队岗位</label>
+          <input id="create-user-role" type="text" maxlength="40" value="开发" placeholder="例如 开发 / 产品 / 测试 / 其他" />
+        </div>
+        <label class="checkbox-inline">
+          <input id="create-user-is-admin" type="checkbox" />
+          <span>设为该团队管理员</span>
+        </label>
+        <div class="modal-actions">
+          <button id="create-user-cancel" type="button" class="btn btn-secondary">取消</button>
+          <button id="create-user-submit" type="submit" class="btn btn-primary">确认创建</button>
+        </div>
+      </form>
+
+      <div id="create-user-result" class="form-stack hidden">
+        <p class="hint">用户已创建并生成一次性初始密码，密码仅显示一次，请复制并安全发送给对方：</p>
+        <div class="temp-password-box">
+          <code id="create-user-temp-password"></code>
+          <button id="create-user-copy-btn" type="button" class="btn btn-primary btn-sm">复制密码</button>
+        </div>
+        <div class="modal-actions">
+          <button id="create-user-done-btn" type="button" class="btn btn-primary">我已记下，关闭</button>
         </div>
       </div>
     </div>

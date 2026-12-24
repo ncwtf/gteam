@@ -15,7 +15,7 @@ import {
 } from '../settings';
 import { AiClientError, callAiChatCompletions } from '../aiClient';
 import { disconnectUser, getOnlineWebSocketCount } from '../websocket';
-import { avatarUrlForUser } from '../avatars';
+import { avatarUrlForUser, normalizeDisplayName } from '../avatars';
 import { authenticateToken, buildInvitePayload, isAgentScopedToken, resolveInviteServerUrl } from './auth';
 
 const router = Router();
@@ -339,6 +339,115 @@ router.get('/users', async (req, res) => {
   } catch (error) {
     console.error('获取用户列表失败:', error);
     return res.status(500).json({ success: false, error: '获取用户列表失败' });
+  }
+});
+
+
+// POST /api/admin/users
+router.post('/users', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmailAddress(rawEmail)) {
+    return res.status(400).json({ success: false, error: '请提供有效的邮箱地址' });
+  }
+
+  const rawName = typeof req.body?.name === 'string' ? req.body.name : rawEmail.split('@')[0];
+  const nameCheck = normalizeDisplayName(rawName);
+  if (!nameCheck.ok) {
+    return res.status(400).json({ success: false, error: nameCheck.error });
+  }
+
+  const rawPassword = req.body?.password;
+  let nextPassword: string;
+  let generated = false;
+  if (rawPassword === undefined || rawPassword === null || rawPassword === '') {
+    nextPassword = generateTemporaryPassword(16);
+    generated = true;
+  } else if (typeof rawPassword !== 'string' || rawPassword.length < 8) {
+    return res.status(400).json({ success: false, error: '密码至少 8 位' });
+  } else if (rawPassword.length > 128) {
+    return res.status(400).json({ success: false, error: '密码长度不能超过 128 位' });
+  } else {
+    nextPassword = rawPassword;
+  }
+
+  const rawTeamId = typeof req.body?.teamId === 'string' ? req.body.teamId.trim() : '';
+  if (rawTeamId && !isUuid(rawTeamId)) {
+    return res.status(400).json({ success: false, error: '团队 ID 无效' });
+  }
+  const role = typeof req.body?.role === 'string' && req.body.role.trim()
+    ? req.body.role.trim().slice(0, 40)
+    : '其他';
+  const isAdmin = Boolean(req.body?.isAdmin);
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const dup = await client.query('SELECT id FROM users WHERE LOWER(email) = $1', [rawEmail]);
+    if (dup.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: '该邮箱已注册' });
+    }
+
+    let teamName: string | null = null;
+    if (rawTeamId) {
+      const teamRes = await client.query('SELECT id, name FROM teams WHERE id = $1', [rawTeamId]);
+      if (teamRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, error: '所选团队不存在' });
+      }
+      teamName = String(teamRes.rows[0].name || 'Team');
+    }
+
+    const passwordHash = await bcrypt.hash(nextPassword, 10);
+    const createdRes = await client.query(
+      'INSERT INTO users (email, password_hash, name) VALUES ($1, $2, $3) RETURNING id, email, name, created_at',
+      [rawEmail, passwordHash, nameCheck.name]
+    );
+    const created = createdRes.rows[0];
+
+    const teams: any[] = [];
+    if (rawTeamId) {
+      await client.query(
+        'INSERT INTO team_members (team_id, user_id, role, is_admin) VALUES ($1, $2, $3, $4)',
+        [rawTeamId, created.id, role, isAdmin]
+      );
+      teams.push({
+        teamId: rawTeamId,
+        teamName: teamName || 'Team',
+        role,
+        isAdmin,
+        isOwner: false
+      });
+    }
+
+    await client.query('COMMIT');
+
+    return res.json({
+      success: true,
+      data: {
+        user: {
+          id: String(created.id),
+          email: String(created.email),
+          name: String(created.name),
+          avatarUrl: null,
+          kind: 'human',
+          isOwner: false,
+          isAdmin: rawTeamId ? isAdmin : false,
+          canResetPassword: true,
+          teams,
+          createdAt: created.created_at
+        },
+        ...(generated ? { temporaryPassword: nextPassword } : {})
+      }
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('管理员新建用户失败:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '新建用户失败' });
+  } finally {
+    client.release();
   }
 });
 
