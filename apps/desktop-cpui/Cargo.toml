@@ -22,7 +22,7 @@ winc-typeset = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3
 winc-syntax = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
 winc-core = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "bf0b4e93d3815fc583498a9289c6f63defc96402" }
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
