@@ -428,7 +428,7 @@ describe('token_valid_after 校验', () => {
     db.users[0].token_valid_after = new Date();
     const fresh = jwt.sign({ userId: HUMAN_ID, email: 'alice@example.com' }, SECRET);
     mockQuery.mockImplementation((async (sql: string, params?: any[]) => {
-      if (norm(sql).startsWith('SELECT id, email, name, created_at FROM users')) {
+      if (norm(sql).startsWith('SELECT id, email, name, created_at')) {
         return { rows: [{ id: HUMAN_ID, email: 'alice@example.com', name: 'Alice' }] };
       }
       return exec(sql, params);

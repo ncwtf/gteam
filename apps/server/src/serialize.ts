@@ -1,4 +1,5 @@
 import { normalizeRequirementStages } from '@gteam/shared';
+import { avatarUrlForUser } from './avatars';
 
 /** 把数据库蛇形字段转成客户端和 shared 类型使用的驼峰字段。 */
 
@@ -50,6 +51,11 @@ export function mapTeamMember(row: any) {
     isAgent,
     kind: isAgent ? (isAgentKind(kind) ? kind : 'agent') : 'human',
     mention: mentionTokenForName(name, userId),
+    avatarUrl: avatarUrlForUser(
+      userId,
+      row.avatarStorageKey ?? row.avatar_storage_key,
+      row.avatarUpdatedAt ?? row.avatar_updated_at
+    ),
     canBeMentioned: true,
     canBeAssigned: true
   };
@@ -74,6 +80,11 @@ export function mapUser(row: any) {
     id: row.id,
     email: row.email,
     name: row.name,
+    avatarUrl: avatarUrlForUser(
+      row.id,
+      row.avatarStorageKey ?? row.avatar_storage_key,
+      row.avatarUpdatedAt ?? row.avatar_updated_at
+    ),
     createdAt: toIso(row.createdAt ?? row.created_at)
   };
 }

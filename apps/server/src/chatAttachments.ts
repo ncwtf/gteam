@@ -6,14 +6,61 @@ import path from 'path';
 export const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_CHAT_AUDIO_BYTES = 25 * 1024 * 1024;
 export const MAX_CHAT_VIDEO_BYTES = 50 * 1024 * 1024;
-/** multer 硬上限：视频允许的最大体积，具体类型限制在魔数识别后再校验。 */
+export const MAX_CHAT_FILE_BYTES = 50 * 1024 * 1024;
+/** multer 硬上限：单文件允许的最大体积，具体类型限制在识别后再校验。 */
 export const MAX_CHAT_ATTACHMENT_BYTES = MAX_CHAT_VIDEO_BYTES;
 export const DEFAULT_CHAT_TEAM_QUOTA_BYTES = 500 * 1024 * 1024;
 
 const INSPECT_HEADER_BYTES = 64 * 1024;
 const INSPECT_TAIL_BYTES = 64;
 
-export type ChatMediaKind = 'image' | 'audio' | 'video';
+export type ChatMediaKind = 'image' | 'audio' | 'video' | 'file';
+
+export const DANGEROUS_INLINE_MIMES = new Set([
+  'text/html',
+  'image/svg+xml',
+  'application/xhtml+xml',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'text/xml',
+  'application/xml'
+]);
+
+const SAFE_FILE_EXT_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.7z': 'application/x-7z-compressed',
+  '.rar': 'application/vnd.rar',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.py': 'text/x-python',
+  '.rs': 'text/plain',
+  '.ts': 'text/plain',
+  '.tsx': 'text/plain',
+  '.go': 'text/plain',
+  '.java': 'text/plain',
+  '.c': 'text/plain',
+  '.cpp': 'text/plain',
+  '.h': 'text/plain',
+  '.sh': 'text/plain',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.toml': 'text/plain',
+  '.sql': 'text/plain',
+  '.log': 'text/plain',
+  '.css': 'text/css'
+};
 
 export interface DetectedChatMedia {
   mimeType: string;
@@ -197,6 +244,62 @@ export function detectChatMediaType(
   return null;
 }
 
+export interface DetectChatAttachmentOptions extends DetectChatMediaOptions {
+  filename?: string;
+}
+
+export function safeFileExtension(filename: unknown): string {
+  const raw = typeof filename === 'string' ? filename.replace(/\\/g, '/') : '';
+  const ext = path.extname(path.basename(raw)).toLowerCase();
+  if (/^\.[a-z0-9]{1,16}$/.test(ext)) return ext;
+  return '.bin';
+}
+
+export function sanitizeDownloadMime(mime: unknown): string {
+  const normalized = String(mime ?? '').split(';')[0].trim().toLowerCase();
+  if (!normalized || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(normalized)) {
+    return 'application/octet-stream';
+  }
+  if (DANGEROUS_INLINE_MIMES.has(normalized)) {
+    return 'application/octet-stream';
+  }
+  return normalized;
+}
+
+/**
+ * 识别聊天附件类型：
+ * 1) 先严格按魔数识别 image/audio/video（防伪造媒体载荷）；
+ * 2) 其余任意格式按通用文件 mediaKind='file' 放行，危险脚本/HTML/SVG MIME 一律降级为 application/octet-stream，
+ *    配合 GET 响应的 Content-Disposition: attachment + nosniff + CSP: sandbox 安全下载。
+ */
+export function detectChatAttachmentType(
+  header: Buffer,
+  opts: DetectChatAttachmentOptions = {}
+): DetectedChatMedia {
+  const media = detectChatMediaType(header, opts);
+  if (media) return media;
+
+  const ext = safeFileExtension(opts.filename);
+  const declared = sanitizeDownloadMime(opts.declaredMime);
+  const extMime = SAFE_FILE_EXT_MIME[ext];
+  // 伪造媒体声明（如把 HTML/PDF 标成 image/png 或 video/mp4）不能沿用声称的媒体 MIME
+  const declaredIsMedia =
+    declared.startsWith('image/') ||
+    declared.startsWith('audio/') ||
+    declared.startsWith('video/');
+  const mimeType =
+    declared !== 'application/octet-stream' && !declaredIsMedia
+      ? declared
+      : extMime || 'application/octet-stream';
+
+  return {
+    mimeType,
+    ext,
+    mediaKind: 'file',
+    maxBytes: MAX_CHAT_FILE_BYTES
+  };
+}
+
 /** 兼容 M1 的图片识别入口：仅返回 image 类型。 */
 export function detectChatImageType(buffer: Buffer): DetectedChatImage | null {
   const detected = detectChatMediaType(buffer);
@@ -312,6 +415,52 @@ export async function inspectChatMediaFile(
   return { detected, sizeBytes, sha256: hash.digest('hex') };
 }
 
+/** 流式读取任意聊天附件：优先按魔数识别音视频/图片，其余作为通用文件（mediaKind='file'）返回。 */
+export async function inspectChatAttachmentFile(
+  filePath: string,
+  opts: { declaredMime?: string; filename?: string } = {}
+): Promise<{ detected: DetectedChatMedia; sizeBytes: number; sha256: string }> {
+  const hash = createHash('sha256');
+  let sizeBytes = 0;
+  const headerChunks: Buffer[] = [];
+  let headerLength = 0;
+  let tail = Buffer.alloc(0);
+
+  await new Promise<void>((resolve, reject) => {
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      hash.update(buf);
+      sizeBytes += buf.length;
+      if (headerLength < INSPECT_HEADER_BYTES) {
+        const need = INSPECT_HEADER_BYTES - headerLength;
+        const part = buf.length > need ? buf.subarray(0, need) : buf;
+        if (part.length > 0) {
+          headerChunks.push(Buffer.from(part));
+          headerLength += part.length;
+        }
+      }
+      if (buf.length >= INSPECT_TAIL_BYTES) {
+        tail = Buffer.from(buf.subarray(buf.length - INSPECT_TAIL_BYTES));
+      } else if (buf.length > 0) {
+        const combined = Buffer.concat([tail, buf]);
+        tail = Buffer.from(combined.subarray(Math.max(0, combined.length - INSPECT_TAIL_BYTES)));
+      }
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve());
+  });
+
+  const header = Buffer.concat(headerChunks);
+  const detected = detectChatAttachmentType(header, {
+    declaredMime: opts.declaredMime,
+    filename: opts.filename,
+    fullSize: sizeBytes,
+    tail
+  });
+  return { detected, sizeBytes, sha256: hash.digest('hex') };
+}
+
 /** 将临时上传文件移动到最终存储目录：UUID + 安全扩展名，并防止目录穿越。 */
 export async function moveTempAttachmentToStorage(
   tmpPath: string,
@@ -319,7 +468,7 @@ export async function moveTempAttachmentToStorage(
 ): Promise<string> {
   const rawExt = String(ext ?? '');
   const normalizedExt = rawExt.startsWith('.') ? rawExt : rawExt ? `.${rawExt}` : '';
-  const safeExt = /^\.[a-zA-Z0-9]{1,8}$/.test(normalizedExt)
+  const safeExt = /^\.[a-zA-Z0-9]{1,16}$/.test(normalizedExt)
     ? normalizedExt.toLowerCase()
     : '';
   const storageKey = `${randomUUID()}${safeExt}`;

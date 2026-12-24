@@ -43,7 +43,7 @@ async function resolveTeamId(userId: string, teamIdRaw: unknown, requireSingle: 
 async function listAgentsForTeams(teamIds: string[]) {
   if (teamIds.length === 0) return [];
   const result = await query(
-    `SELECT tm.user_id, tm.role, tm.is_admin, u.name, u.kind
+    `SELECT tm.user_id, tm.role, tm.is_admin, u.name, u.kind, u.avatar_storage_key, u.avatar_updated_at
      FROM team_members tm
      JOIN users u ON u.id = tm.user_id
      WHERE tm.team_id = ANY($1::uuid[]) AND u.kind = 'agent'

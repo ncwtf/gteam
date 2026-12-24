@@ -18,16 +18,19 @@ import {
   setRunnerHandlers
 } from '../websocket';
 import type { RunnerTaskStatusUpdate } from '../websocket';
+import { avatarUrlForUser } from '../avatars';
+import { contentDisposition, filenameFromPart } from '../files';
 import {
   MAX_CHAT_VIDEO_BYTES,
   chatAttachmentTmpDir,
   chatTeamQuotaBytes,
-  inspectChatMediaFile,
+  inspectChatAttachmentFile,
   moveTempAttachmentToStorage,
   normalizeChatAttachmentFilename,
   parseSingleByteRange,
   removeChatAttachmentFile,
-  resolveChatAttachmentPath
+  resolveChatAttachmentPath,
+  sanitizeDownloadMime
 } from '../chatAttachments';
 
 const router = Router();
@@ -264,7 +267,8 @@ function formatChatMessage(
   row: any,
   projectId: string,
   parentById: Map<string, any>,
-  attachmentById: Map<string, any>
+  attachmentById: Map<string, any>,
+  userById: Map<string, any> = new Map()
 ) {
   const attachmentIds = parseJsonArray(row.attachments_json ?? row.attachments)
     .map((item: any) => (typeof item === 'string' ? item : item?.id))
@@ -286,13 +290,30 @@ function formatChatMessage(
       }
     : null;
 
+  const senderUserId = row.sender_user_id ?? row.senderUserId ?? null;
+  const senderType = String(row.sender_type ?? row.senderType ?? 'user');
+  const senderUser =
+    senderType === 'user' && senderUserId ? userById.get(String(senderUserId)) : null;
+  const senderName =
+    senderUser && typeof senderUser.name === 'string' && senderUser.name.trim()
+      ? senderUser.name
+      : String(row.sender_name ?? row.senderName ?? '');
+  const senderAvatarUrl = senderUser
+    ? avatarUrlForUser(
+        senderUser.id,
+        senderUser.avatar_storage_key ?? senderUser.avatarStorageKey,
+        senderUser.avatar_updated_at ?? senderUser.avatarUpdatedAt
+      )
+    : null;
+
   return {
     id: String(row.id),
     projectId,
-    senderUserId: row.sender_user_id ?? row.senderUserId ?? null,
-    senderType: String(row.sender_type ?? row.senderType ?? 'user'),
+    senderUserId,
+    senderType,
     senderAgentSeatId: row.sender_agent_seat_id ?? row.senderAgentSeatId ?? null,
-    senderName: String(row.sender_name ?? row.senderName ?? ''),
+    senderName,
+    senderAvatarUrl,
     content: String(row.content ?? ''),
     messageKind: String(row.message_kind ?? row.messageKind ?? 'chat'),
     replyTo,
@@ -349,7 +370,32 @@ async function presentMessages(rows: any[], projectId: string) {
     }
   }
 
-  return rows.map((row) => formatChatMessage(row, projectId, parentById, attachmentById));
+  const senderUserIds = Array.from(
+    new Set(
+      rows
+        .filter((row) => String(row.sender_type ?? row.senderType ?? 'user') === 'user')
+        .map((row) => row.sender_user_id ?? row.senderUserId)
+        .filter((id: any) => typeof id === 'string' && isUuid(id))
+    )
+  ) as string[];
+  const userById = new Map<string, any>();
+  if (senderUserIds.length > 0) {
+    try {
+      const users = await query(
+        `SELECT id, name, avatar_storage_key, avatar_updated_at
+         FROM users
+         WHERE id = ANY($1::uuid[])`,
+        [senderUserIds]
+      );
+      for (const row of users.rows || []) {
+        userById.set(String(row.id), row);
+      }
+    } catch {
+      // 兼容老库或未模拟该查询的测试桩：静默回退到消息自带 sender_name 与 null 头像
+    }
+  }
+
+  return rows.map((row) => formatChatMessage(row, projectId, parentById, attachmentById, userById));
 }
 
 function mentionKind(mention: any): string | null {
@@ -630,6 +676,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     const newMsgId = randomUUID();
     let senderType = 'user';
     let senderName = '';
+    const senderUserById = new Map<string, any>();
     let senderAgentSeatId: string | null = null;
     let seatRow: any = null;
     let taskRow: any = null;
@@ -701,8 +748,14 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
         ? Number(taskRow.round ?? 1)
         : Number(parentRow?.round ?? 0);
     } else {
-      const userResult = await query('SELECT id, name, email FROM users WHERE id = $1', [userId]);
+      const userResult = await query(
+        'SELECT id, name, email, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1',
+        [userId]
+      );
       const userRow = userResult.rows?.[0] || {};
+      if (userRow.id) {
+        senderUserById.set(String(userRow.id), userRow);
+      }
       const jwtUser = req.user || {};
       senderType = 'user';
       senderName = String(
@@ -763,7 +816,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     const parentById = new Map<string, any>();
     if (parentRow) parentById.set(String(parentRow.id), parentRow);
     parentById.set(String(newRow.id), newRow);
-    const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById);
+    const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById, senderUserById);
 
     safeBroadcast({
       type: WSEventType.ChatMessageCreated,
@@ -1244,15 +1297,12 @@ router.post(
         });
       }
 
-      const inspected = await inspectChatMediaFile(tmpPath, file?.mimetype);
+      const decodedOriginalName = filenameFromPart(file?.originalname) ?? file?.originalname;
+      const inspected = await inspectChatAttachmentFile(tmpPath, {
+        declaredMime: file?.mimetype,
+        filename: decodedOriginalName
+      });
       const detected = inspected.detected;
-      if (!detected) {
-        return res.status(400).json({
-          success: false,
-          error: '仅支持图片、音频、视频附件',
-          code: 'UNSUPPORTED_ATTACHMENT_TYPE'
-        });
-      }
       if (inspected.sizeBytes > detected.maxBytes) {
         return res.status(413).json({
           success: false,
@@ -1277,7 +1327,7 @@ router.post(
       }
 
       const attachmentId = randomUUID();
-      const filename = normalizeChatAttachmentFilename(file?.originalname, detected);
+      const filename = normalizeChatAttachmentFilename(decodedOriginalName, detected);
       storageKey = await moveTempAttachmentToStorage(tmpPath, detected.ext);
       try {
         const inserted = await query(
@@ -1365,8 +1415,18 @@ router.get('/:projectId/chat/attachments/:attachmentId', requireProjectAccess, a
       return res.end();
     }
 
-    const mimeType = String(row.mime_type || 'application/octet-stream');
+    const mediaKind = String(row.media_kind || 'file');
+    const rawMime = String(row.mime_type || 'application/octet-stream');
+    const mimeType = mediaKind === 'file' ? sanitizeDownloadMime(rawMime) : rawMime;
+    const forceAttachment =
+      mediaKind === 'file' ||
+      String(req.query?.download || '') === '1' ||
+      String(req.query?.disposition || '').toLowerCase() === 'attachment';
     res.setHeader('Content-Type', mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      contentDisposition(String(row.filename || 'attachment'), forceAttachment ? 'attachment' : 'inline')
+    );
 
     if (range.kind === 'range') {
       const { start, end } = range;
@@ -1387,6 +1447,9 @@ router.get('/:projectId/chat/attachments/:attachmentId', requireProjectAccess, a
 
     res.status(200);
     res.setHeader('Content-Length', String(totalSize));
+    if (totalSize === 0) {
+      return res.end();
+    }
     const stream = createReadStream(filePath);
     stream.on('error', () => {
       if (!res.headersSent) {

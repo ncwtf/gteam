@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import multer from 'multer';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { randomBytes, randomUUID } from 'crypto';
@@ -24,6 +25,15 @@ import {
 } from '../passwordReset';
 import { getEffectiveSmtpConfig, getGeneralSettings } from '../settings';
 import { MailerError, isValidEmailAddress, sendPasswordResetCodeEmail } from '../mailer';
+import {
+  MAX_AVATAR_BYTES,
+  normalizeDisplayName,
+  openAvatarStream,
+  removeAvatarFile,
+  saveAvatarFile,
+  statAvatarFile
+} from '../avatars';
+import { detectChatImageType } from '../chatAttachments';
 
 const router = Router();
 
@@ -296,11 +306,38 @@ router.post('/login', loginRateLimiter, async (req, res) => {
   }
 });
 
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_AVATAR_BYTES, files: 1 }
+});
+
+function parseAvatarUpload(req: any, res: any, next: any) {
+  avatarUpload.fields([
+    { name: 'avatar', maxCount: 1 },
+    { name: 'file', maxCount: 1 }
+  ])(req, res, (err: any) => {
+    if (err) {
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          success: false,
+          error: '头像文件不能超过 5MB',
+          code: 'AVATAR_TOO_LARGE'
+        });
+      }
+      return res.status(400).json({ success: false, error: '上传头像内容无效' });
+    }
+    next();
+  });
+}
+
 // 验证 token
 router.get('/me', authenticateToken, async (req, res) => {
   try {
     const userId = (req as any).user.userId;
-    const result = await query('SELECT id, email, name, created_at FROM users WHERE id = $1', [userId]);
+    const result = await query(
+      'SELECT id, email, name, created_at, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1',
+      [userId]
+    );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: '用户不存在' });
@@ -310,6 +347,192 @@ router.get('/me', authenticateToken, async (req, res) => {
   } catch (error) {
     console.error('获取用户信息错误:', error);
     res.status(500).json({ success: false, error: '获取用户信息失败' });
+  }
+});
+
+async function handleUpdateMe(req: any, res: any) {
+  try {
+    const userId = String(req.user.userId);
+    const normalized = normalizeDisplayName(field(req.body, 'name', 'displayName', 'display_name'));
+    if (!normalized.ok) {
+      return res.status(400).json({ success: false, error: normalized.error });
+    }
+    const updated = await query(
+      `UPDATE users
+       SET name = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2
+       RETURNING id, email, name, created_at, avatar_storage_key, avatar_updated_at`,
+      [normalized.name, userId]
+    );
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    return res.json({ success: true, data: mapUser(updated.rows[0]) });
+  } catch (error) {
+    console.error('更新个人资料错误:', error);
+    return res.status(500).json({ success: false, error: '更新个人资料失败' });
+  }
+}
+
+// 修改当前登录用户昵称
+router.put('/me', authenticateToken, handleUpdateMe);
+router.patch('/me', authenticateToken, handleUpdateMe);
+
+// 上传 / 替换当前登录用户头像（支持 PNG/JPEG/GIF/WebP，最大 5MB）
+router.post('/me/avatar', authenticateToken, parseAvatarUpload, async (req: any, res: any) => {
+  let newStorageKey: string | null = null;
+  try {
+    const userId = String(req.user.userId);
+    const files = (req.files || {}) as Record<string, Array<{ buffer?: Buffer; size?: number }>>;
+    const file = files.avatar?.[0] ?? files.file?.[0];
+    if (!file || !Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
+      return res.status(400).json({ success: false, error: '缺少头像图片文件' });
+    }
+    if (file.buffer.length > MAX_AVATAR_BYTES) {
+      return res.status(413).json({
+        success: false,
+        error: '头像文件不能超过 5MB',
+        code: 'AVATAR_TOO_LARGE'
+      });
+    }
+    const detected = detectChatImageType(file.buffer);
+    if (!detected) {
+      return res.status(400).json({
+        success: false,
+        error: '仅支持 PNG、JPEG、GIF、WebP 格式图片',
+        code: 'UNSUPPORTED_AVATAR_TYPE'
+      });
+    }
+
+    const existing = await query(
+      'SELECT id, avatar_storage_key FROM users WHERE id = $1',
+      [userId]
+    );
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    const previousKey = existing.rows[0].avatar_storage_key as string | null | undefined;
+
+    newStorageKey = `${randomUUID()}${detected.ext}`;
+    await saveAvatarFile(newStorageKey, file.buffer);
+
+    const updated = await query(
+      `UPDATE users
+       SET avatar_storage_key = $1,
+           avatar_mime_type = $2,
+           avatar_updated_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $3
+       RETURNING id, email, name, created_at, avatar_storage_key, avatar_updated_at`,
+      [newStorageKey, detected.mimeType, userId]
+    );
+    if (updated.rows.length === 0) {
+      await removeAvatarFile(newStorageKey);
+      return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    if (previousKey && previousKey !== newStorageKey) {
+      await removeAvatarFile(previousKey);
+    }
+    return res.json({ success: true, data: mapUser(updated.rows[0]) });
+  } catch (error) {
+    if (newStorageKey) {
+      await removeAvatarFile(newStorageKey);
+    }
+    console.error('上传头像错误:', error);
+    return res.status(500).json({ success: false, error: '上传头像失败' });
+  }
+});
+
+// 清除当前登录用户头像
+router.delete('/me/avatar', authenticateToken, async (req: any, res: any) => {
+  try {
+    const userId = String(req.user.userId);
+    const existing = await query(
+      'SELECT id, avatar_storage_key FROM users WHERE id = $1',
+      [userId]
+    );
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    const previousKey = existing.rows[0].avatar_storage_key as string | null | undefined;
+    const updated = await query(
+      `UPDATE users
+       SET avatar_storage_key = NULL,
+           avatar_mime_type = NULL,
+           avatar_updated_at = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+       RETURNING id, email, name, created_at, avatar_storage_key, avatar_updated_at`,
+      [userId]
+    );
+    if (previousKey) {
+      await removeAvatarFile(previousKey);
+    }
+    return res.json({ success: true, data: mapUser(updated.rows[0]) });
+  } catch (error) {
+    console.error('清除头像错误:', error);
+    return res.status(500).json({ success: false, error: '清除头像失败' });
+  }
+});
+
+// 读取指定用户头像（仅本人或同团队成员可读取）
+router.get('/users/:userId/avatar', authenticateToken, async (req: any, res: any) => {
+  try {
+    const viewerId = String(req.user.userId);
+    const targetUserId = String(req.params.userId || '');
+    if (!isUuid(targetUserId)) {
+      return res.status(400).json({ success: false, error: '用户 ID 无效' });
+    }
+    if (viewerId !== targetUserId) {
+      const sharedTeam = await query(
+        `SELECT 1
+         FROM team_members a
+         JOIN team_members b ON a.team_id = b.team_id
+         WHERE a.user_id = $1 AND b.user_id = $2
+         LIMIT 1`,
+        [viewerId, targetUserId]
+      );
+      if (sharedTeam.rows.length === 0) {
+        return res.status(403).json({ success: false, error: '无权访问该用户头像' });
+      }
+    }
+
+    const result = await query(
+      'SELECT avatar_storage_key, avatar_mime_type FROM users WHERE id = $1',
+      [targetUserId]
+    );
+    const row = result.rows?.[0];
+    if (!row || !row.avatar_storage_key) {
+      return res.status(404).json({ success: false, error: '用户未设置头像' });
+    }
+    const fileInfo = await statAvatarFile(String(row.avatar_storage_key));
+    if (!fileInfo) {
+      return res.status(404).json({ success: false, error: '头像文件不存在' });
+    }
+
+    const mimeType = String(row.avatar_mime_type || 'application/octet-stream');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Length', String(fileInfo.size));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+
+    const stream = openAvatarStream(fileInfo.absolute);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ success: false, error: '头像文件不存在' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  } catch (error) {
+    console.error('获取用户头像错误:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, error: '获取用户头像失败' });
+    } else {
+      res.destroy();
+    }
   }
 });
 

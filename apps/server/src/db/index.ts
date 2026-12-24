@@ -87,6 +87,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261223_004_m2_seat_adapter_name',
     description: 'Add project_agent_seats.adapter_name'
+  },
+  {
+    version: '20261224_005_user_profile_avatar',
+    description: 'Add users.avatar_storage_key, users.avatar_mime_type and users.avatar_updated_at'
   }
 ];
 
@@ -795,6 +799,13 @@ export const initDatabase = async () => {
         ON agent_runner_tasks(team_id);
       CREATE INDEX IF NOT EXISTS idx_agent_runner_tasks_seat_id
         ON agent_runner_tasks(seat_id);
+    `);
+
+    // 个人头像字段（无损幂等迁移，兼容已有老库）
+    await client.query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_storage_key VARCHAR(255);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime_type VARCHAR(120);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMP WITH TIME ZONE;
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据

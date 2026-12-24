@@ -112,7 +112,7 @@ router.get('/:teamId/members', async (req, res) => {
     const access = await loadTeamAccess(userId, teamId);
     if (!access.ok) return sendAccessError(res, access);
     const result = await query(
-      `SELECT tm.user_id, tm.role, tm.is_admin, tm.is_owner, u.name, u.kind
+      `SELECT tm.user_id, tm.role, tm.is_admin, tm.is_owner, u.name, u.kind, u.avatar_storage_key, u.avatar_updated_at
        FROM team_members tm
        JOIN users u ON u.id = tm.user_id
        WHERE tm.team_id = $1

@@ -186,9 +186,35 @@ function installFakeDb() {
       ]);
     }
 
-    if (text.startsWith('SELECT id, name, email FROM users WHERE id = $1')) {
+    if (text.startsWith('SELECT id, name, email, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1')) {
       const user = state.users.get(params[0]);
-      return rows(user ? [{ id: user.id, name: user.name, email: user.email }] : []);
+      return rows(
+        user
+          ? [
+              {
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                avatar_storage_key: user.avatar_storage_key ?? null,
+                avatar_updated_at: user.avatar_updated_at ?? null
+              }
+            ]
+          : []
+      );
+    }
+
+    if (text.startsWith('SELECT id, name, avatar_storage_key, avatar_updated_at FROM users WHERE id = ANY($1::uuid[])')) {
+      const ids: string[] = params[0] || [];
+      const list = ids
+        .map((id) => state.users.get(id))
+        .filter(Boolean)
+        .map((user) => ({
+          id: user.id,
+          name: user.name,
+          avatar_storage_key: user.avatar_storage_key ?? null,
+          avatar_updated_at: user.avatar_updated_at ?? null
+        }));
+      return rows(list);
     }
 
     // Runner hello: 更新席位 last_seen_at（可选 adapter_name）
@@ -1480,23 +1506,41 @@ describe('安全附件（魔数、配额、IDOR、响应头）', () => {
       type: 'image/png',
       bytes: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
     });
-    expect(svg.status).toBe(400);
-    expect(svg.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+    expect(svg.status).toBe(201);
+    expect(svg.body.data).toMatchObject({
+      mediaKind: 'file',
+      mimeType: 'application/octet-stream',
+      thumbUrl: null
+    });
+    const svgDownload = await request('GET', svg.body.data.url, { token: ownerToken });
+    expect(svgDownload.status).toBe(200);
+    expect(svgDownload.headers.get('content-disposition')).toMatch(/^attachment;/);
+    expect(svgDownload.headers.get('content-type')).toBe('application/octet-stream');
+    expect(svgDownload.headers.get('x-content-type-options')).toBe('nosniff');
 
     const html = await uploadAttachment(P1, ownerToken, {
       name: 'fake-png.png',
       type: 'image/png',
       bytes: Buffer.from('<html><body><script>alert(1)</script></body></html>')
     });
-    expect(html.status).toBe(400);
-    expect(html.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+    expect(html.status).toBe(201);
+    expect(html.body.data).toMatchObject({
+      mediaKind: 'file',
+      mimeType: 'application/octet-stream',
+      thumbUrl: null
+    });
 
     const pdf = await uploadAttachment(P1, ownerToken, {
-      name: 'doc.png',
-      type: 'image/png',
+      name: 'doc.pdf',
+      type: 'application/pdf',
       bytes: Buffer.from('%PDF-1.7\n1 0 obj\n')
     });
-    expect(pdf.status).toBe(400);
+    expect(pdf.status).toBe(201);
+    expect(pdf.body.data).toMatchObject({
+      mediaKind: 'file',
+      mimeType: 'application/pdf',
+      thumbUrl: null
+    });
   });
 
   it('拒绝 GIF/HTML 多态载荷，接受带合法尺寸与 trailer 的 GIF89a', async () => {
@@ -1505,8 +1549,12 @@ describe('安全附件（魔数、配额、IDOR、响应头）', () => {
       type: 'image/gif',
       bytes: Buffer.from('GIF89a<html><script>alert(1)</script></html>')
     });
-    expect(polyglot.status).toBe(400);
-    expect(polyglot.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+    expect(polyglot.status).toBe(201);
+    expect(polyglot.body.data).toMatchObject({
+      mediaKind: 'file',
+      mimeType: 'application/octet-stream',
+      thumbUrl: null
+    });
 
     const minimalGif = Buffer.concat([
       Buffer.from('GIF89a'),
@@ -1698,8 +1746,8 @@ describe('M2-1 音视频附件、单区间 Range 与临时文件清理', () => {
     });
   });
 
-  it('伪装成 .mp4/.mp3 的 HTML/SVG/未知字节返回 400 且清理临时文件', async () => {
-    const rejected = [
+  it('伪装成 .mp4/.mp3 的 HTML/SVG/未知字节不识别为音视频，降级为通用文件附件并强制 attachment 下载头且清理临时文件', async () => {
+    const downgraded = [
       {
         name: 'fake.mp4',
         type: 'video/mp4',
@@ -1716,13 +1764,110 @@ describe('M2-1 音视频附件、单区间 Range 与临时文件清理', () => {
         bytes: Buffer.from('not a media file at all')
       }
     ];
-    for (const file of rejected) {
+    for (const file of downgraded) {
       const res = await uploadAttachment(P1, ownerToken, file);
-      expect(res.status).toBe(400);
-      expect(res.body.code).toBe('UNSUPPORTED_ATTACHMENT_TYPE');
+      expect(res.status).toBe(201);
+      expect(res.body.data).toMatchObject({
+        mediaKind: 'file',
+        mimeType: 'application/octet-stream',
+        thumbUrl: null
+      });
+      const dl = await request('GET', res.body.data.url, { token: ownerToken });
+      expect(dl.status).toBe(200);
+      expect(dl.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(dl.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(dl.headers.get('content-security-policy')).toBe('sandbox');
       expect(tmpEntries()).toEqual([]);
     }
     expect(tmpEntries()).toEqual([]);
+  });
+
+  it('#24 支持任意格式文档附件（docx/pdf/py/zip/中文名/空文件），可附带发消息并以 attachment 安全下载', async () => {
+    const files = [
+      {
+        name: '需求说明书.docx',
+        type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        bytes: Buffer.from('PK\x03\x04fake-docx-content')
+      },
+      {
+        name: 'script.py',
+        type: 'text/x-python',
+        bytes: Buffer.from('print("hello gteam")\n')
+      },
+      {
+        name: 'archive.zip',
+        type: 'application/zip',
+        bytes: Buffer.from('PK\x03\x04zip-bytes')
+      },
+      {
+        name: 'empty.txt',
+        type: 'text/plain',
+        bytes: Buffer.alloc(0)
+      }
+    ];
+    const uploadedIds: string[] = [];
+    for (const item of files) {
+      const res = await uploadAttachment(P1, ownerToken, item);
+      expect(res.status).toBe(201);
+      expect(res.body.data).toMatchObject({
+        filename: item.name,
+        mediaKind: 'file',
+        sizeBytes: item.bytes.length,
+        thumbUrl: null
+      });
+      uploadedIds.push(res.body.data.id);
+
+      const dl = await request('GET', res.body.data.url, { token: ownerToken });
+      expect(dl.status).toBe(200);
+      expect(dl.headers.get('content-disposition')).toMatch(/^attachment;/);
+      expect(dl.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(dl.headers.get('content-security-policy')).toBe('sandbox');
+      expect(dl.buffer.equals(item.bytes)).toBe(true);
+    }
+
+    const sent = await request('POST', `/api/projects/${P1}/chat/messages`, {
+      token: ownerToken,
+      body: { content: '请查收文档附件', attachmentIds: uploadedIds }
+    });
+    expect(sent.status).toBe(201);
+    expect(sent.body.data.attachments).toHaveLength(4);
+    expect(sent.body.data.attachments[0].filename).toBe('需求说明书.docx');
+
+    const listed = await request('GET', `/api/projects/${P1}/chat/messages`, {
+      token: ownerToken
+    });
+    expect(listed.status).toBe(200);
+    const msg = listed.body.data.messages.find((m: any) => m.id === sent.body.data.id);
+    expect(msg.attachments).toHaveLength(4);
+    expect(msg.attachments.map((a: any) => a.mediaKind)).toEqual(['file', 'file', 'file', 'file']);
+  });
+
+  it('#22 聊天消息返回 senderAvatarUrl 并同步最新用户昵称', async () => {
+    const ownerUser = state.users.get(OWNER);
+    const updatedAt = new Date('2026-12-24T08:00:00.000Z');
+    ownerUser.avatar_storage_key = 'owner-avatar.png';
+    ownerUser.avatar_updated_at = updatedAt;
+
+    const sent = await request('POST', `/api/projects/${P1}/chat/messages`, {
+      token: ownerToken,
+      body: { content: '带头像发一条消息' }
+    });
+    expect(sent.status).toBe(201);
+    expect(sent.body.data.senderAvatarUrl).toBe(
+      `/api/auth/users/${OWNER}/avatar?v=${updatedAt.getTime()}`
+    );
+
+    // 改昵称后拉历史消息，自动反映最新昵称与头像
+    ownerUser.name = '新昵称Owner';
+    const listed = await request('GET', `/api/projects/${P1}/chat/messages`, {
+      token: ownerToken
+    });
+    expect(listed.status).toBe(200);
+    const msg = listed.body.data.messages.find((m: any) => m.id === sent.body.data.id);
+    expect(msg.senderName).toBe('新昵称Owner');
+    expect(msg.senderAvatarUrl).toBe(
+      `/api/auth/users/${OWNER}/avatar?v=${updatedAt.getTime()}`
+    );
   });
 
   it('单区间 Range 返回 206 精确切片与安全头；多区间/越界返回 416', async () => {
