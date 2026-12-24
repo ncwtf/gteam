@@ -19,7 +19,9 @@ use cpui::{Bitmap, Color, FillRule, Font, FontSystem, IconName, Painter, Path, R
 use cpui_render::{FontKind, Renderer};
 use winc_preview::image::decode_bytes as decode_image_bytes;
 use winc_preview::markdown::{Block, Markdown, parse as parse_markdown_doc};
-use winc_syntax::{Token, TokenKind, detect as detect_language, highlight_block};
+use winc_syntax::{
+    Language, Token, TokenKind, detect_with_first_line, find as find_language, highlight_block,
+};
 use winc_typeset::{
     Colors, Cx, Env, ImageSlot, Item, LaidBlock, Memo, margins, shift as shift_stroke,
 };
@@ -525,16 +527,881 @@ pub struct CodeDoc {
     pub tokens: Vec<Vec<Token>>,
 }
 
-/// Detects the language from `file_name` and highlights `source` line by line.
+fn code_file_base_name(file_name: &str) -> &str {
+    file_name
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(file_name)
+}
+
+fn code_extension_lower(file_name: &str) -> String {
+    let base = code_file_base_name(file_name);
+    match base.rsplit_once('.') {
+        Some((stem, ext))
+            if !ext.is_empty() && (!stem.is_empty() || base.starts_with('.')) =>
+        {
+            ext.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Resolves the highlight language for a file using its base name, extension aliases and
+/// first-line shebang/mode line.
+fn resolve_code_language(file_name: &str, first_line: &str) -> &'static Language {
+    let base = code_file_base_name(file_name);
+    let detected = detect_with_first_line(base, first_line);
+    if detected.id != "text" {
+        return detected;
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower == ".env"
+        || lower.starts_with(".env.")
+        || (lower == "dockerfile" || lower.starts_with("dockerfile."))
+        || (lower == "containerfile" || lower.starts_with("containerfile."))
+        || lower == "makefile"
+        || lower == "gnumakefile"
+        || lower.starts_with("makefile.")
+        || lower == "cmakelists.txt"
+        || lower == "justfile"
+    {
+        let id = if lower.starts_with(".env") {
+            "dotenv"
+        } else if lower.starts_with("dockerfile") || lower.starts_with("containerfile") {
+            "dockerfile"
+        } else if lower.starts_with("makefile") || lower == "gnumakefile" {
+            "makefile"
+        } else if lower == "cmakelists.txt" {
+            "cmake"
+        } else {
+            "justfile"
+        };
+        if let Some(language) = find_language(id) {
+            return language;
+        }
+    }
+    let ext = code_extension_lower(base);
+    let alias = match ext.as_str() {
+        "rs" => "rust",
+        "py" | "pyi" | "pyw" => "python",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "html" | "htm" | "xhtml" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "sass" => "sass",
+        "less" => "less",
+        "sql" => "sql",
+        "sh" | "bash" | "zsh" | "ksh" | "ash" => "shell",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" | "csx" => "csharp",
+        "xml" | "csproj" | "fsproj" | "vbproj" | "xaml" | "plist" | "xsd" | "xsl"
+        | "xslt" => "xml",
+        "svg" => "svg",
+        "dockerfile" => "dockerfile",
+        "ini" | "cfg" | "conf" => "ini",
+        "properties" => "properties",
+        "md" | "markdown" | "mdown" | "mkd" | "mkdn" => "markdown",
+        "mdx" => "mdx",
+        "csv" => "csv",
+        "tsv" | "tab" => "tsv",
+        "mk" | "mak" => "makefile",
+        "env" => "dotenv",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "proto" => "protobuf",
+        "graphql" | "gql" => "graphql",
+        "rb" => "ruby",
+        "php" => "php",
+        "swift" => "swift",
+        "dart" => "dart",
+        "lua" => "lua",
+        "r" => "r",
+        "bat" | "cmd" => "batch",
+        "ps1" | "psm1" | "psd1" => "powershell",
+        "tf" | "tfvars" | "hcl" => "hcl",
+        "diff" | "patch" => "diff",
+        "log" => "log",
+        "zig" => "zig",
+        "scala" => "scala",
+        "d" => "d",
+        _ => "",
+    };
+    if !alias.is_empty() {
+        if let Some(language) = find_language(alias) {
+            return language;
+        }
+    }
+    detected
+}
+
+/// Returns whether `file_name` is a source/config file that should open in the default
+/// read-only syntax-highlighted preview mode (line numbers + selectable text).
+pub fn is_code_preview_file(file_name: &str) -> bool {
+    let base = code_file_base_name(file_name);
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower == "dockerfile"
+        || lower.starts_with("dockerfile.")
+        || lower == "containerfile"
+        || lower.starts_with("containerfile.")
+        || lower == "makefile"
+        || lower == "gnumakefile"
+        || lower.starts_with("makefile.")
+        || lower == "cmakelists.txt"
+        || lower == "justfile"
+        || lower == ".env"
+        || lower.starts_with(".env.")
+        || matches!(
+            lower.as_str(),
+            ".gitignore"
+                | ".dockerignore"
+                | ".npmignore"
+                | ".prettierignore"
+                | ".eslintignore"
+                | ".editorconfig"
+                | ".gitattributes"
+                | ".bashrc"
+                | ".zshrc"
+                | ".profile"
+                | ".bash_profile"
+                | ".zprofile"
+                | ".zshenv"
+                | ".envrc"
+                | "cargo.lock"
+                | "pipfile"
+                | "yarn.lock"
+        )
+    {
+        return true;
+    }
+    let ext = code_extension_lower(base);
+    if matches!(
+        ext.as_str(),
+        "txt" | "text" | "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "rtf" | "log"
+    ) {
+        return false;
+    }
+    if matches!(
+        ext.as_str(),
+        "rs" | "py"
+            | "pyi"
+            | "pyw"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "jsonl"
+            | "ndjson"
+            | "webmanifest"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ksh"
+            | "ash"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+            | "cs"
+            | "csx"
+            | "xml"
+            | "xsd"
+            | "xsl"
+            | "xslt"
+            | "xaml"
+            | "csproj"
+            | "fsproj"
+            | "vbproj"
+            | "props"
+            | "targets"
+            | "svg"
+            | "dockerfile"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            | "env"
+            | "csv"
+            | "tsv"
+            | "tab"
+            | "mk"
+            | "mak"
+            | "vue"
+            | "svelte"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "rb"
+            | "php"
+            | "swift"
+            | "dart"
+            | "lua"
+            | "r"
+            | "zig"
+            | "scala"
+            | "d"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "diff"
+            | "patch"
+            | "m"
+            | "mm"
+            | "pl"
+            | "pm"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "hs"
+            | "ml"
+            | "clj"
+            | "el"
+    ) {
+        return true;
+    }
+    resolve_code_language(base, "").id != "text"
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn starts_with_chars(chars: &[char], at: usize, needle: &str) -> bool {
+    let mut index = at;
+    for ch in needle.chars() {
+        if chars.get(index) != Some(&ch) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn consume_until(chars: &[char], from: usize, end: &str) -> usize {
+    let mut index = from;
+    while index < chars.len() {
+        if starts_with_chars(chars, index, end) {
+            return index + end.chars().count();
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn line_comment_markers(language: &str) -> &'static [&'static str] {
+    match language {
+        "python" | "shell" | "yaml" | "toml" | "properties" | "dotenv" | "dockerfile"
+        | "makefile" | "ruby" | "perl" | "r" | "julia" | "nix" | "cmake" | "powershell"
+        | "elixir" | "ignore" | "awk" | "fish" | "nim" | "justfile" | "just" => &["#"],
+        "ini" => &["#", ";"],
+        "sql" | "lua" | "haskell" | "ada" | "vhdl" | "elm" => &["--"],
+        "lisp" | "common-lisp" | "clojure" | "scheme" | "assembly" | "asm" => &[";"],
+        "latex" | "matlab" => &["%"],
+        "html" | "xml" | "svg" | "vue" | "svelte" | "markdown" | "mdx" => &["<!--"],
+        "rust" | "javascript" | "typescript" | "tsx" | "jsx" | "go" | "java" | "kotlin"
+        | "c" | "cpp" | "csharp" | "swift" | "dart" | "scala" | "groovy" | "php" | "scss"
+        | "less" | "sass" | "zig" | "d" | "vala" | "solidity" | "protobuf" | "graphql"
+        | "hcl" | "objective-c" | "objective-cpp" => &["//"],
+        "json" | "jsonc" | "json5" => &["//"],
+        "css" => &["/*"],
+        _ => &["//", "#", "/*"],
+    }
+}
+
+fn language_has_block_comments(language: &str) -> bool {
+    matches!(
+        language,
+        "rust"
+            | "javascript"
+            | "typescript"
+            | "tsx"
+            | "jsx"
+            | "go"
+            | "java"
+            | "kotlin"
+            | "c"
+            | "cpp"
+            | "csharp"
+            | "swift"
+            | "dart"
+            | "scala"
+            | "groovy"
+            | "php"
+            | "css"
+            | "scss"
+            | "less"
+            | "sass"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "zig"
+            | "d"
+            | "vala"
+            | "solidity"
+            | "hcl"
+            | "protobuf"
+            | "graphql"
+            | "objective-c"
+            | "objective-cpp"
+            | ""
+    )
+}
+
+fn marker_starts_comment(chars: &[char], index: usize, marker: &str) -> bool {
+    if !starts_with_chars(chars, index, marker) {
+        return false;
+    }
+    match marker {
+        "#" => index == 0 || chars[index - 1].is_whitespace(),
+        ";" => {
+            index == 0
+                || chars[index - 1].is_whitespace()
+                || chars[index - 1] == ']'
+        }
+        "//" => !(index > 0 && chars[index - 1] == ':'),
+        _ => true,
+    }
+}
+
+fn scan_string_token(chars: &[char], start: usize) -> usize {
+    let quote = chars[start];
+    let len = chars.len();
+    let triple = matches!(quote, '"' | '\'')
+        && chars.get(start + 1) == Some(&quote)
+        && chars.get(start + 2) == Some(&quote);
+    let mut index = start + if triple { 3 } else { 1 };
+    while index < len {
+        let ch = chars[index];
+        if ch == '\\' {
+            index = (index + 2).min(len);
+            continue;
+        }
+        if triple {
+            if ch == quote
+                && chars.get(index + 1) == Some(&quote)
+                && chars.get(index + 2) == Some(&quote)
+            {
+                return index + 3;
+            }
+        } else if ch == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    len
+}
+
+fn scan_number_token(chars: &[char], start: usize) -> usize {
+    let len = chars.len();
+    let mut index = start;
+    if chars[index] == '0' && index + 1 < len {
+        match chars[index + 1] {
+            'x' | 'X' | 'b' | 'B' | 'o' | 'O' => {
+                index += 2;
+                while index < len && (chars[index].is_ascii_hexdigit() || chars[index] == '_') {
+                    index += 1;
+                }
+                while index < len && (chars[index].is_ascii_alphanumeric() || chars[index] == '_')
+                {
+                    index += 1;
+                }
+                return index;
+            }
+            _ => {}
+        }
+    }
+    while index < len && (chars[index].is_ascii_digit() || chars[index] == '_') {
+        index += 1;
+    }
+    if index < len
+        && chars[index] == '.'
+        && index + 1 < len
+        && chars[index + 1].is_ascii_digit()
+    {
+        index += 1;
+        while index < len && (chars[index].is_ascii_digit() || chars[index] == '_') {
+            index += 1;
+        }
+    }
+    if index < len && matches!(chars[index], 'e' | 'E') {
+        let mut next = index + 1;
+        if next < len && matches!(chars[next], '+' | '-') {
+            next += 1;
+        }
+        if next < len && chars[next].is_ascii_digit() {
+            index = next + 1;
+            while index < len && chars[index].is_ascii_digit() {
+                index += 1;
+            }
+        }
+    }
+    while index < len && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
+        index += 1;
+    }
+    index
+}
+
+fn next_non_whitespace(chars: &[char], mut index: usize) -> Option<char> {
+    while index < chars.len() {
+        if !chars[index].is_whitespace() {
+            return Some(chars[index]);
+        }
+        index += 1;
+    }
+    None
+}
+
+const FALLBACK_KEYWORDS: &[&str] = &[
+    "abstract", "and", "any", "as", "assert", "async", "await", "boolean", "break", "byte",
+    "case", "catch", "chan", "char", "class", "const", "continue", "crate", "def", "default",
+    "defer", "del", "delete", "do", "done", "double", "dyn", "elif", "else", "end", "enum",
+    "esac", "except", "export", "extends", "extern", "fi", "final", "finally", "float", "fn",
+    "for", "from", "func", "function", "global", "go", "goto", "if", "impl", "implements",
+    "import", "in", "inline", "instanceof", "int", "interface", "is", "keyof", "lambda", "let",
+    "local", "long", "loop", "map", "match", "mod", "module", "move", "mut", "namespace",
+    "never", "new", "nonlocal", "not", "number", "object", "of", "or", "override", "package",
+    "pass", "private", "protected", "pub", "public", "raise", "range", "readonly", "ref",
+    "register", "return", "satisfies", "select", "self", "short", "signed", "sizeof", "static",
+    "string", "struct", "super", "switch", "then", "this", "throw", "throws", "trait", "try",
+    "type", "typedef", "typeof", "union", "unknown", "unsafe", "unsigned", "use", "using", "val",
+    "var", "virtual", "void", "volatile", "when", "where", "while", "with", "yield",
+];
+
+const FALLBACK_SQL_KEYWORDS: &[&str] = &[
+    "all", "alter", "and", "as", "avg", "by", "case", "count", "create", "database", "delete",
+    "distinct", "drop", "else", "end", "exists", "foreign", "from", "group", "having", "if",
+    "in", "index", "inner", "insert", "into", "is", "join", "key", "left", "like", "limit",
+    "max", "min", "not", "null", "offset", "on", "or", "order", "outer", "primary", "references",
+    "right", "select", "set", "sum", "table", "then", "union", "update", "values", "view",
+    "when", "where",
+];
+
+const FALLBACK_BUILTINS: &[&str] = &[
+    "assert", "bool", "cin", "console", "cout", "dict", "echo", "endl", "filter", "float",
+    "format", "int", "json", "len", "list", "log", "map", "math", "open", "os", "panic", "pop",
+    "print", "printf", "println", "push", "range", "read", "reduce", "require", "set", "std",
+    "str", "string", "sys", "tuple", "vec",
+];
+
+fn word_kind(word: &str, language: &str) -> Option<TokenKind> {
+    let lower = word.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "none" | "nil" | "undefined" | "nan" | "infinity"
+    ) {
+        return Some(TokenKind::Constant);
+    }
+    if language == "sql" {
+        if FALLBACK_SQL_KEYWORDS.contains(&lower.as_str()) {
+            return Some(TokenKind::Keyword);
+        }
+    } else if FALLBACK_KEYWORDS.contains(&word) {
+        return Some(TokenKind::Keyword);
+    }
+    if FALLBACK_BUILTINS.contains(&word) {
+        return Some(TokenKind::Builtin);
+    }
+    if word.starts_with('$') && word.len() > 1 {
+        return Some(TokenKind::Variable);
+    }
+    let mut chars = word.chars();
+    if chars.next().is_some_and(char::is_uppercase) {
+        if word.chars().any(char::is_lowercase) {
+            return Some(TokenKind::Type);
+        }
+        if word.chars().any(char::is_alphabetic) {
+            return Some(TokenKind::Constant);
+        }
+    }
+    None
+}
+
+fn push_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: TokenKind) {
+    if end > start {
+        tokens.push(Token { start, end, kind });
+    }
+}
+
+fn is_operator_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '~' | '?' | ':'
+    )
+}
+
+/// Lightweight, dependency-free lexical fallback highlighter for a single line.
+///
+/// Used when `winc_syntax` has no language rule for a file or produces only plain tokens.
+pub fn fallback_tokenize_line(line: &str) -> Vec<Token> {
+    fallback_tokenize_line_with_language(line, "")
+}
+
+/// Same as [`fallback_tokenize_line`] with a language id/alias for keyword/comment selection.
+pub fn fallback_tokenize_line_with_language(line: &str, language: &str) -> Vec<Token> {
+    let raw = language.trim().to_ascii_lowercase();
+    let normalized: &str = match raw.as_str() {
+        "sh" | "bash" | "zsh" => "shell",
+        "js" => "javascript",
+        "ts" => "typescript",
+        "yml" => "yaml",
+        "conf" | "cfg" => "ini",
+        "md" => "markdown",
+        "py" => "python",
+        "rs" => "rust",
+        "kt" => "kotlin",
+        "cs" => "csharp",
+        "c++" => "cpp",
+        "docker" => "dockerfile",
+        "make" => "makefile",
+        "jsonc" | "json5" => "json",
+        other => other,
+    };
+    fallback_tokenize_line_impl(line, normalized)
+}
+
+fn fallback_tokenize_line_impl(line: &str, language: &str) -> Vec<Token> {
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut tokens: Vec<Token> = Vec::new();
+    if len == 0 {
+        return tokens;
+    }
+    let markup = matches!(
+        language,
+        "html" | "xml" | "svg" | "vue" | "svelte" | "xhtml"
+    );
+    let css = matches!(language, "css" | "scss" | "sass" | "less" | "wxss");
+    let config_props = matches!(
+        language,
+        "json" | "yaml" | "toml" | "ini" | "properties" | "dotenv"
+    );
+    let markers = line_comment_markers(language);
+    let has_block = language_has_block_comments(language);
+    let allow_dash = css || markup;
+    let first_non_ws = chars
+        .iter()
+        .position(|ch| !ch.is_whitespace())
+        .unwrap_or(len);
+    let mut in_tag = false;
+    let mut expect_tag_name = false;
+    let mut index = 0usize;
+
+    while index < len {
+        let ch = chars[index];
+
+        // Comments (line/block/markup) are recognized before any other token.
+        if has_block && starts_with_chars(&chars, index, "/*") {
+            let end = consume_until(&chars, index + 2, "*/");
+            push_token(&mut tokens, index, end, TokenKind::Comment);
+            index = end;
+            continue;
+        }
+        if markers.contains(&"<!--") && starts_with_chars(&chars, index, "<!--") {
+            let end = consume_until(&chars, index + 4, "-->");
+            push_token(&mut tokens, index, end, TokenKind::Comment);
+            index = end;
+            continue;
+        }
+        let mut line_comment_end: Option<usize> = None;
+        for marker in markers {
+            if *marker == "/*" || *marker == "<!--" {
+                continue;
+            }
+            if marker_starts_comment(&chars, index, marker) {
+                line_comment_end = Some(len);
+                break;
+            }
+        }
+        if let Some(end) = line_comment_end {
+            push_token(&mut tokens, index, end, TokenKind::Comment);
+            break;
+        }
+
+        if markup && !in_tag {
+            if ch == '<' {
+                push_token(&mut tokens, index, index + 1, TokenKind::Operator);
+                in_tag = true;
+                expect_tag_name = true;
+                index += 1;
+                continue;
+            }
+            if ch == '&' {
+                let end = consume_until(&chars, index + 1, ";");
+                if end > index + 1 && end <= len && chars.get(end - 1) == Some(&';') {
+                    push_token(&mut tokens, index, end, TokenKind::Escape);
+                    index = end;
+                    continue;
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        if markup && in_tag {
+            if ch == '>' {
+                push_token(&mut tokens, index, index + 1, TokenKind::Operator);
+                in_tag = false;
+                expect_tag_name = false;
+                index += 1;
+                continue;
+            }
+            if matches!(ch, '"' | '\'') {
+                let end = scan_string_token(&chars, index);
+                push_token(&mut tokens, index, end, TokenKind::String);
+                index = end;
+                continue;
+            }
+            if is_ident_start(ch) {
+                let start = index;
+                let mut end = index + 1;
+                while end < len && (is_ident_char(chars[end]) || chars[end] == '-') {
+                    end += 1;
+                }
+                let kind = if expect_tag_name {
+                    expect_tag_name = false;
+                    TokenKind::Tag
+                } else {
+                    TokenKind::Attribute
+                };
+                push_token(&mut tokens, start, end, kind);
+                index = end;
+                continue;
+            }
+            if is_operator_char(ch) {
+                let start = index;
+                index += 1;
+                while index < len
+                    && is_operator_char(chars[index])
+                    && !starts_with_chars(&chars, index, "//")
+                    && !starts_with_chars(&chars, index, "/*")
+                {
+                    index += 1;
+                }
+                push_token(&mut tokens, start, index, TokenKind::Operator);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+
+        if matches!(ch, '"' | '\'' | '`') {
+            let end = scan_string_token(&chars, index);
+            let kind = if config_props && next_non_whitespace(&chars, end) == Some(':') {
+                TokenKind::Property
+            } else {
+                TokenKind::String
+            };
+            push_token(&mut tokens, index, end, kind);
+            index = end;
+            continue;
+        }
+
+        if (language == "toml" || language == "ini") && index == first_non_ws && ch == '[' {
+            if let Some(close) = chars[index..].iter().position(|&c| c == ']') {
+                let end = index + close + 1;
+                push_token(&mut tokens, index, end, TokenKind::Heading);
+                index = end;
+                continue;
+            }
+        }
+
+        if css && ch == '#' {
+            let mut end = index + 1;
+            while end < len && chars[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > index + 1 && (end - index - 1 == 3 || end - index - 1 == 4 || end - index - 1 == 6 || end - index - 1 == 8) {
+                push_token(&mut tokens, index, end, TokenKind::Number);
+                index = end;
+                continue;
+            }
+        }
+
+        if ch == '#' && language == "rust" {
+            if chars.get(index + 1) == Some(&'[') {
+                let mut end = index + 2;
+                while end < len && is_ident_char(chars[end]) {
+                    end += 1;
+                }
+                push_token(&mut tokens, index, end, TokenKind::Decorator);
+                index = end;
+                continue;
+            }
+        }
+
+        if ch == '#'
+            && index == first_non_ws
+            && matches!(language, "c" | "cpp" | "csharp" | "objective-c" | "objective-cpp")
+        {
+            let mut end = index + 1;
+            if end < len && is_ident_start(chars[end]) {
+                end += 1;
+                while end < len && is_ident_char(chars[end]) {
+                    end += 1;
+                }
+            }
+            push_token(&mut tokens, index, end, TokenKind::Decorator);
+            index = end;
+            continue;
+        }
+
+        if ch == '@' && chars.get(index + 1).is_some_and(|next| is_ident_start(*next)) {
+            let mut end = index + 2;
+            while end < len && is_ident_char(chars[end]) {
+                end += 1;
+            }
+            push_token(&mut tokens, index, end, TokenKind::Decorator);
+            index = end;
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            let end = scan_number_token(&chars, index);
+            push_token(&mut tokens, index, end, TokenKind::Number);
+            index = end;
+            continue;
+        }
+
+        if is_ident_start(ch) {
+            let start = index;
+            let mut end = index + 1;
+            while end < len
+                && (is_ident_char(chars[end]) || (allow_dash && chars[end] == '-'))
+            {
+                end += 1;
+            }
+            if language == "rust" && chars.get(end) == Some(&'!') {
+                push_token(&mut tokens, start, end + 1, TokenKind::Macro);
+                index = end + 1;
+                continue;
+            }
+            let word: String = chars[start..end].iter().collect();
+            let next = next_non_whitespace(&chars, end);
+            let is_key_value_key = config_props && matches!(next, Some(':') | Some('='))
+                || css && next == Some(':');
+            let kind = if is_key_value_key {
+                Some(TokenKind::Property)
+            } else {
+                word_kind(&word, language).or_else(|| {
+                    if next == Some('(') {
+                        Some(TokenKind::Function)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(kind) = kind {
+                push_token(&mut tokens, start, end, kind);
+            }
+            index = end;
+            continue;
+        }
+
+        if is_operator_char(ch) {
+            let start = index;
+            index += 1;
+            while index < len
+                && is_operator_char(chars[index])
+                && !starts_with_chars(&chars, index, "//")
+                && !starts_with_chars(&chars, index, "/*")
+                && !starts_with_chars(&chars, index, "--")
+            {
+                index += 1;
+            }
+            push_token(&mut tokens, start, index, TokenKind::Operator);
+            continue;
+        }
+
+        index += 1;
+    }
+    tokens
+}
+
+/// Detects the language from `file_name` (with first-line shebang fallback) and highlights
+/// `source` line by line. Falls back to the lexical highlighter when `winc_syntax` yields only
+/// plain tokens.
 pub fn tokenize_code(file_name: &str, source: &str) -> CodeDoc {
-    let language = detect_language(file_name);
-    let mut rows = highlight_block(language, source);
+    let base = code_file_base_name(file_name);
+    let first_line = source.lines().next().unwrap_or("");
+    let language = resolve_code_language(base, first_line);
     let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
+    let mut rows = if language.id == "text" {
+        vec![Vec::new(); lines.len()]
+    } else {
+        highlight_block(language, source)
+    };
     while rows.len() < lines.len() {
         rows.push(Vec::new());
     }
     while lines.len() < rows.len() {
         lines.push(String::new());
+    }
+    let fallback_language = if language.id == "text" {
+        ""
+    } else {
+        language.id
+    };
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let only_plain = rows[index].is_empty()
+            || rows[index]
+                .iter()
+                .all(|token| token.kind == TokenKind::Text);
+        if only_plain {
+            let fallback = fallback_tokenize_line_with_language(line, fallback_language);
+            if !fallback.is_empty() {
+                rows[index] = fallback;
+            }
+        }
     }
     CodeDoc {
         language: language.id.to_string(),
@@ -601,6 +1468,143 @@ pub fn paint_code(painter: &mut Painter<'_>, doc: &CodeDoc, origin: (f32, f32)) 
 /// Height needed to display a highlighted code document.
 pub fn code_doc_height(doc: &CodeDoc) -> f32 {
     doc.lines.len().max(1) as f32 * 19.0 + 32.0
+}
+
+// ---------------------------------------------------------------------------
+// Unified image preview state (document window + chat lightbox)
+// ---------------------------------------------------------------------------
+
+pub const IMAGE_ZOOM_MIN: f32 = 0.25;
+pub const IMAGE_ZOOM_MAX: f32 = 5.0;
+pub const IMAGE_ZOOM_STEP: f32 = 1.25;
+
+/// Pan/zoom/fit state shared by the document-window image preview and the chat image lightbox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePreviewState {
+    pub zoom: f32,
+    pub fit_to_window: bool,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub dragging: bool,
+    pub drag_start_x: f32,
+    pub drag_start_y: f32,
+    pub drag_origin_pan_x: f32,
+    pub drag_origin_pan_y: f32,
+}
+
+impl Default for ImagePreviewState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            fit_to_window: true,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dragging: false,
+            drag_start_x: 0.0,
+            drag_start_y: 0.0,
+            drag_origin_pan_x: 0.0,
+            drag_origin_pan_y: 0.0,
+        }
+    }
+}
+
+impl ImagePreviewState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Multiplies the zoom by `factor`, clamped to `[0.25, 5.0]`.
+    pub fn zoom_by_factor(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        self.zoom = (self.zoom * factor).clamp(IMAGE_ZOOM_MIN, IMAGE_ZOOM_MAX);
+        self.fit_to_window = false;
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.zoom_by_factor(IMAGE_ZOOM_STEP);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.zoom_by_factor(1.0 / IMAGE_ZOOM_STEP);
+    }
+
+    /// Handles a mouse-wheel delta: positive scrolls up (zoom in), negative zooms out.
+    pub fn zoom_wheel(&mut self, delta_y: f32) {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        if delta_y > 0.0 {
+            self.zoom_by_factor(1.1);
+        } else {
+            self.zoom_by_factor(1.0 / 1.1);
+        }
+    }
+
+    /// Restores fit-to-window mode (100% base zoom, no pan).
+    pub fn reset_fit(&mut self) {
+        self.zoom = 1.0;
+        self.fit_to_window = true;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = false;
+        self.drag_start_x = 0.0;
+        self.drag_start_y = 0.0;
+        self.drag_origin_pan_x = 0.0;
+        self.drag_origin_pan_y = 0.0;
+    }
+
+    /// Switches to 1:1 actual size (leaves fit-to-window mode, clears pan).
+    pub fn reset_actual_size(&mut self) {
+        self.zoom = 1.0;
+        self.fit_to_window = false;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = false;
+        self.drag_start_x = 0.0;
+        self.drag_start_y = 0.0;
+        self.drag_origin_pan_x = 0.0;
+        self.drag_origin_pan_y = 0.0;
+    }
+
+    pub fn begin_drag(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.dragging = true;
+        self.drag_start_x = x;
+        self.drag_start_y = y;
+        self.drag_origin_pan_x = self.pan_x;
+        self.drag_origin_pan_y = self.pan_y;
+    }
+
+    pub fn update_drag(&mut self, x: f32, y: f32) {
+        if !self.dragging || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.fit_to_window = false;
+        self.pan_x = self.drag_origin_pan_x + (x - self.drag_start_x);
+        self.pan_y = self.drag_origin_pan_y + (y - self.drag_start_y);
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    pub fn zoom_percent(&self) -> u32 {
+        (self.zoom * 100.0).round() as u32
+    }
+}
+
+/// Steps a gallery index by `delta`, wrapping around `[0, total)` cleanly.
+pub fn step_gallery_index(current: usize, total: usize, delta: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let current = current.min(total - 1) as i128;
+    let total = total as i128;
+    ((current + delta as i128).rem_euclid(total)) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,5 +2705,317 @@ graph TD
             resolve_doc_link("missing.md", Some(current), &documents, &folders),
             DocLinkTarget::Unresolved("missing.md".into())
         );
+    }
+
+    fn non_plain_count(doc: &CodeDoc) -> usize {
+        doc.tokens
+            .iter()
+            .flatten()
+            .filter(|token| token.kind != TokenKind::Text)
+            .count()
+    }
+
+    #[test]
+    fn code_highlighting_covers_all_required_languages() {
+        let cases: &[(&str, &str)] = &[
+            ("main.rs", "fn main() {\n    let answer = 42;\n}\n"),
+            ("main.py", "def greet(name):\n    return f\"hi {name}\"\n"),
+            ("app.ts", "const value: number = 42;\n"),
+            ("app.js", "function add(a, b) { return a + b; }\n"),
+            ("App.tsx", "export const App = () => <div className=\"x\">{1}</div>;\n"),
+            ("App.jsx", "const el = <div>hi</div>;\n"),
+            ("config.json", "{\"name\": \"gteam\", \"count\": 42}\n"),
+            ("config.yaml", "name: gteam\ncount: 42\n"),
+            ("Cargo.toml", "name = \"gteam\"\n[mcp_servers.gteam]\ncommand = \"gteam-mcp\"\n"),
+            ("index.html", "<div class=\"box\">hello</div>\n"),
+            ("style.css", ".box { color: #fff; margin: 10px; }\n"),
+            ("style.scss", "$primary: #ff0000;\n.box { color: $primary; }\n"),
+            ("query.sql", "SELECT id FROM users WHERE id = 42;\n"),
+            ("script.sh", "#!/bin/bash\nif [ -f \"x\" ]; then echo \"ok\"; fi\n"),
+            ("main.go", "package main\nfunc main() { x := 42 }\n"),
+            ("Main.java", "public class Main { public static void main(String[] args) {} }\n"),
+            ("Main.kt", "fun main() { val x = 42 }\n"),
+            ("main.c", "#include <stdio.h>\nint main(void) { return 0; }\n"),
+            ("main.cpp", "#include <iostream>\nint main() { std::cout << \"hi\"; return 0; }\n"),
+            ("Main.cs", "public class Main { public static int X = 42; }\n"),
+            ("layout.xml", "<root attr=\"value\"><child>42</child></root>\n"),
+            ("Dockerfile", "FROM rust:1.80\nRUN cargo build --release\n"),
+            ("server.conf", "[server]\nport = 8080\n"),
+            ("README.md", "# Title\n\n**bold** and [link](https://example.com)\n"),
+            ("data.csv", "name,count\nAda,42\nBob,7\n"),
+            ("data.tsv", "name\tcount\nAda\t42\n"),
+            ("Makefile", "all:\n\techo \"build\"\n"),
+            (".env", "GTEAM_TOKEN=${GTEAM_TOKEN}\nPORT=3000\n"),
+        ];
+        for (file_name, source) in cases {
+            let doc = tokenize_code(file_name, source);
+            assert_eq!(doc.lines.len(), doc.tokens.len(), "{file_name}");
+            assert!(
+                non_plain_count(&doc) > 0,
+                "{file_name} ({}) produced no highlighted tokens: {:?}",
+                doc.language,
+                doc.tokens
+            );
+        }
+    }
+
+    #[test]
+    fn code_language_mapping_handles_extensions_and_filenames() {
+        let cases: &[(&str, &str)] = &[
+            ("src/main.rs", "rust"),
+            ("app.py", "python"),
+            ("app.ts", "typescript"),
+            ("app.mts", "typescript"),
+            ("app.cts", "typescript"),
+            ("app.tsx", "tsx"),
+            ("app.js", "javascript"),
+            ("app.jsx", "javascript"),
+            ("app.mjs", "javascript"),
+            ("app.cjs", "javascript"),
+            ("data.json", "json"),
+            ("conf.yml", "yaml"),
+            ("conf.yaml", "yaml"),
+            ("Cargo.toml", "toml"),
+            ("index.html", "html"),
+            ("style.css", "css"),
+            ("style.scss", "scss"),
+            ("query.sql", "sql"),
+            ("run.sh", "shell"),
+            ("run.bash", "shell"),
+            ("run.zsh", "shell"),
+            ("main.go", "go"),
+            ("Main.java", "java"),
+            ("Main.kt", "kotlin"),
+            ("main.c", "c"),
+            ("main.h", "c"),
+            ("main.cpp", "cpp"),
+            ("main.hpp", "cpp"),
+            ("Program.cs", "csharp"),
+            ("layout.xml", "xml"),
+            ("app.csproj", "xml"),
+            ("Dockerfile", "dockerfile"),
+            ("Dockerfile.dev", "dockerfile"),
+            ("/tmp/nested/Dockerfile.prod", "dockerfile"),
+            ("server.conf", "ini"),
+            ("settings.cfg", "ini"),
+            ("app.ini", "ini"),
+            ("app.properties", "properties"),
+            ("/tmp/Makefile", "makefile"),
+            ("script.mk", "makefile"),
+            (".env", "dotenv"),
+            (".env.local", "dotenv"),
+            ("prod.env", "dotenv"),
+            ("README.md", "markdown"),
+            ("data.csv", "csv"),
+            ("data.tsv", "tsv"),
+            ("notes.txt", "text"),
+            ("unknown.xyz", "text"),
+        ];
+        for (file_name, expected) in cases {
+            let doc = tokenize_code(file_name, "plain\n");
+            assert_eq!(&doc.language, expected, "language mismatch for {file_name}");
+        }
+    }
+
+    #[test]
+    fn code_preview_file_detection_covers_code_and_config() {
+        for file_name in [
+            "src/main.rs",
+            "config.yml",
+            "config.yaml",
+            "Cargo.toml",
+            "Dockerfile",
+            "Dockerfile.dev",
+            ".env",
+            ".env.local",
+            "server.conf",
+            "settings.cfg",
+            "Makefile",
+            "app.csproj",
+            "query.sql",
+            "script.sh",
+            "index.html",
+            "style.scss",
+            "data.json",
+        ] {
+            assert!(is_code_preview_file(file_name), "expected code preview: {file_name}");
+        }
+        for file_name in ["notes.txt", "README.md", "photo.png", "archive.zip", ""] {
+            assert!(!is_code_preview_file(file_name), "expected non-code: {file_name}");
+        }
+    }
+
+    #[test]
+    fn token_colors_are_readable_and_distinct_for_light_and_dark() {
+        let kinds = [
+            TokenKind::Keyword,
+            TokenKind::Builtin,
+            TokenKind::Type,
+            TokenKind::String,
+            TokenKind::Escape,
+            TokenKind::Number,
+            TokenKind::Constant,
+            TokenKind::Comment,
+            TokenKind::Function,
+            TokenKind::Macro,
+            TokenKind::Decorator,
+            TokenKind::Property,
+            TokenKind::Attribute,
+            TokenKind::Variable,
+            TokenKind::Parameter,
+            TokenKind::Interpolation,
+            TokenKind::Operator,
+            TokenKind::Tag,
+            TokenKind::Heading,
+            TokenKind::Emphasis,
+            TokenKind::Strong,
+            TokenKind::Link,
+            TokenKind::Inserted,
+            TokenKind::Deleted,
+            TokenKind::Warning,
+            TokenKind::Namespace,
+            TokenKind::Separator,
+            TokenKind::Text,
+        ];
+        for kind in kinds {
+            let light = token_color(kind, false);
+            let dark = token_color(kind, true);
+            assert_ne!(light, dark, "{kind:?} should differ between light and dark themes");
+        }
+        assert_ne!(
+            token_color(TokenKind::Keyword, false),
+            token_color(TokenKind::Comment, false)
+        );
+        assert_ne!(
+            token_color(TokenKind::String, true),
+            token_color(TokenKind::Number, true)
+        );
+    }
+
+    #[test]
+    fn fallback_tokenizer_highlights_lexical_categories() {
+        let line = r#"let answer: i32 = 42; // result "ok""#;
+        let tokens = fallback_tokenize_line_with_language(line, "rust");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|token| token.kind).collect();
+        assert!(kinds.contains(&TokenKind::Keyword));
+        assert!(kinds.contains(&TokenKind::Number));
+        assert!(kinds.contains(&TokenKind::Comment));
+        assert!(kinds.contains(&TokenKind::Operator));
+        let chars: Vec<char> = line.chars().collect();
+        let comment = tokens
+            .iter()
+            .find(|token| token.kind == TokenKind::Comment)
+            .unwrap();
+        let comment_text: String = chars[comment.start..comment.end].iter().collect();
+        assert_eq!(comment_text, "// result \"ok\"");
+
+        let tokens = fallback_tokenize_line_with_language(r#"port = 8080"#, "toml");
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Property));
+        let tokens = fallback_tokenize_line_with_language(r#"let s = "hello";"#, "rust");
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::String));
+
+        let tokens = fallback_tokenize_line_with_language(
+            "#[derive(Debug)] fn main() { println!(\"hi\"); }",
+            "rust",
+        );
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Decorator));
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Macro));
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Type));
+        let tokens = fallback_tokenize_line("@decorator");
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Decorator));
+
+        let tokens = fallback_tokenize_line("x = 1 + 2");
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Number));
+        assert!(tokens.iter().any(|token| token.kind == TokenKind::Operator));
+
+        // Unknown file types still get lexical highlighting through the fallback.
+        let doc = tokenize_code(
+            "unknown.xyz",
+            "fn main() {\n  let x = 42; // comment\n}\n",
+        );
+        assert_eq!(doc.language, "text");
+        assert!(doc
+            .tokens
+            .iter()
+            .flatten()
+            .any(|token| token.kind == TokenKind::Keyword));
+        assert!(doc
+            .tokens
+            .iter()
+            .flatten()
+            .any(|token| token.kind == TokenKind::Number));
+        assert!(doc
+            .tokens
+            .iter()
+            .flatten()
+            .any(|token| token.kind == TokenKind::Comment));
+    }
+
+    #[test]
+    fn image_preview_state_handles_zoom_pan_reset_and_gallery_navigation() {
+        let mut state = ImagePreviewState::new();
+        assert_eq!(state.zoom, 1.0);
+        assert!(state.fit_to_window);
+        assert_eq!(state.zoom_percent(), 100);
+
+        state.zoom_in();
+        assert!(state.zoom > 1.0);
+        assert!(!state.fit_to_window);
+        state.zoom_out();
+        assert!((state.zoom - 1.0).abs() < 1e-4);
+
+        for _ in 0..100 {
+            state.zoom_in();
+        }
+        assert_eq!(state.zoom, IMAGE_ZOOM_MAX);
+        assert_eq!(state.zoom_percent(), 500);
+        for _ in 0..100 {
+            state.zoom_out();
+        }
+        assert_eq!(state.zoom, IMAGE_ZOOM_MIN);
+        assert_eq!(state.zoom_percent(), 25);
+
+        let before = state.zoom;
+        state.zoom_by_factor(f32::NAN);
+        state.zoom_by_factor(f32::INFINITY);
+        state.zoom_by_factor(-1.0);
+        state.zoom_by_factor(0.0);
+        assert_eq!(state.zoom, before);
+
+        state.reset_actual_size();
+        assert_eq!(state.zoom, 1.0);
+        assert!(!state.fit_to_window);
+        assert_eq!((state.pan_x, state.pan_y), (0.0, 0.0));
+
+        state.zoom_wheel(1.0);
+        let zoomed_in = state.zoom;
+        assert!(zoomed_in > 1.0);
+        state.zoom_wheel(-1.0);
+        assert!(state.zoom < zoomed_in);
+
+        state.begin_drag(100.0, 50.0);
+        assert!(state.dragging);
+        state.update_drag(130.0, 70.0);
+        assert_eq!((state.pan_x, state.pan_y), (30.0, 20.0));
+        state.update_drag(180.0, 10.0);
+        assert_eq!((state.pan_x, state.pan_y), (80.0, -40.0));
+        state.end_drag();
+        assert!(!state.dragging);
+        state.update_drag(0.0, 0.0);
+        assert_eq!((state.pan_x, state.pan_y), (80.0, -40.0));
+
+        state.reset_fit();
+        assert_eq!(state.zoom, 1.0);
+        assert!(state.fit_to_window);
+        assert_eq!((state.pan_x, state.pan_y), (0.0, 0.0));
+        assert!(!state.dragging);
+
+        assert_eq!(step_gallery_index(0, 5, 1), 1);
+        assert_eq!(step_gallery_index(4, 5, 1), 0);
+        assert_eq!(step_gallery_index(0, 5, -1), 4);
+        assert_eq!(step_gallery_index(2, 5, -3), 4);
+        assert_eq!(step_gallery_index(2, 5, 0), 2);
+        assert_eq!(step_gallery_index(9, 5, 1), 0);
+        assert_eq!(step_gallery_index(0, 0, 1), 0);
     }
 }

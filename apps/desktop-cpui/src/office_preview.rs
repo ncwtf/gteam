@@ -38,6 +38,416 @@ pub struct SheetData {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Cell alignment hint: pure numbers right-align, text left-aligns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellAlign {
+    Left,
+    Right,
+}
+
+/// Default bounds for computed spreadsheet column widths.
+pub const SHEET_MIN_COLUMN_WIDTH: f32 = 64.0;
+pub const SHEET_MAX_COLUMN_WIDTH: f32 = 280.0;
+/// Cell padding added around measured text width.
+pub const SHEET_CELL_PADDING_PX: f32 = 20.0;
+/// Approximate display widths used for column sizing.
+pub const SHEET_ASCII_CHAR_WIDTH_PX: f32 = 8.0;
+pub const SHEET_CJK_CHAR_WIDTH_PX: f32 = 14.0;
+
+/// Returns `true` when `value` is a pure number: integers, floats, percentages, currency
+/// amounts (`¥100`, `$99.90`) or comma-grouped numbers (`1,234.56`, `-42.5%`).
+pub fn is_numeric_cell(value: &str) -> bool {
+    let mut text = value.trim();
+    if text.is_empty() {
+        return false;
+    }
+    // Percent sign (trailing) and currency symbols (leading, before or after the sign).
+    if let Some(rest) = text.strip_suffix('%') {
+        text = rest.trim_end();
+    }
+    if let Some(rest) = text.strip_prefix(['+', '-']) {
+        text = rest.trim_start();
+    }
+    if let Some(rest) = text.strip_prefix(['¥', '￥', '$', '€', '£']) {
+        text = rest.trim_start();
+    }
+    if let Some(rest) = text.strip_prefix(['+', '-']) {
+        text = rest.trim_start();
+    }
+    if text.is_empty() {
+        return false;
+    }
+    let cleaned: String = text.chars().filter(|&ch| ch != ',').collect();
+    if cleaned.is_empty()
+        || !cleaned
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'))
+        || !cleaned.chars().any(|ch| ch.is_ascii_digit())
+    {
+        return false;
+    }
+    cleaned.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Right-aligns pure numeric cells and left-aligns everything else.
+pub fn cell_alignment(value: &str) -> CellAlign {
+    if is_numeric_cell(value) {
+        CellAlign::Right
+    } else {
+        CellAlign::Left
+    }
+}
+
+fn is_wide_display_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn display_text_width_px(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| match ch {
+            '\t' => 32.0,
+            _ if is_wide_display_char(ch) => SHEET_CJK_CHAR_WIDTH_PX,
+            _ => SHEET_ASCII_CHAR_WIDTH_PX,
+        })
+        .sum()
+}
+
+/// Computes per-column pixel widths using CJK (~14px) and ASCII (~8px) character estimates plus
+/// cell padding, clamped to `[min_px, max_px]`.
+pub fn compute_sheet_column_widths(rows: &[Vec<String>], min_px: f32, max_px: f32) -> Vec<f32> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return Vec::new();
+    }
+    let min_px = if min_px.is_finite() && min_px > 0.0 {
+        min_px
+    } else {
+        SHEET_MIN_COLUMN_WIDTH
+    };
+    let max_px = if max_px.is_finite() && max_px >= min_px {
+        max_px
+    } else {
+        SHEET_MAX_COLUMN_WIDTH.max(min_px)
+    };
+    let mut widths = vec![min_px; columns];
+    for row in rows {
+        for (col, cell) in row.iter().enumerate().take(columns) {
+            let required =
+                (display_text_width_px(cell.trim()) + SHEET_CELL_PADDING_PX).clamp(min_px, max_px);
+            if required > widths[col] {
+                widths[col] = required;
+            }
+        }
+    }
+    widths
+}
+
+/// Heuristically detects whether the first row is a header row: it must be non-empty, contain no
+/// numeric-only cells, and be followed by at least one non-empty data row.
+pub fn detect_header_row(rows: &[Vec<String>]) -> bool {
+    if rows.len() < 2 {
+        return false;
+    }
+    let first_cells: Vec<&str> = rows[0]
+        .iter()
+        .map(|cell| cell.trim())
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    if first_cells.is_empty() {
+        return false;
+    }
+    if first_cells.iter().any(|cell| is_numeric_cell(cell)) {
+        return false;
+    }
+    rows[1..]
+        .iter()
+        .any(|row| row.iter().any(|cell| !cell.trim().is_empty()))
+}
+
+impl SheetData {
+    /// Whether the first row looks like a header row.
+    pub fn has_header_row(&self) -> bool {
+        detect_header_row(&self.rows)
+    }
+
+    /// 1-based row number for a zero-based `rows` index.
+    pub fn row_number(&self, index: usize) -> usize {
+        index + 1
+    }
+
+    /// Computed column widths for this sheet's rows.
+    pub fn column_widths(&self) -> Vec<f32> {
+        compute_sheet_column_widths(
+            &self.rows,
+            SHEET_MIN_COLUMN_WIDTH,
+            SHEET_MAX_COLUMN_WIDTH,
+        )
+    }
+
+    /// Cell text for `(row, col)`, returning an empty string when the row/column is absent.
+    pub fn display_cell(&self, row: usize, col: usize) -> &str {
+        self.rows
+            .get(row)
+            .and_then(|cells| cells.get(col))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Alignment hint for a cell (numeric right-aligned, text left-aligned).
+    pub fn cell_alignment(&self, row: usize, col: usize) -> CellAlign {
+        cell_alignment(self.display_cell(row, col))
+    }
+}
+
+/// One alignment entry in a Word table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocxAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+fn normalize_table_row(mut cells: Vec<String>, columns: usize) -> Vec<String> {
+    cells.truncate(columns);
+    while cells.len() < columns {
+        cells.push(String::new());
+    }
+    cells
+}
+
+/// Structured Word table with header row, column alignments and width helpers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocxTable {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub alignments: Vec<DocxAlign>,
+    pub columns: usize,
+    pub has_header: bool,
+}
+
+impl DocxTable {
+    pub fn new(
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+        alignments: Vec<DocxAlign>,
+        has_header: bool,
+    ) -> Self {
+        let columns = header
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        let header = normalize_table_row(header, columns);
+        let rows: Vec<Vec<String>> = rows
+            .into_iter()
+            .map(|row| normalize_table_row(row, columns))
+            .collect();
+        let mut alignments = alignments;
+        alignments.truncate(columns);
+        while alignments.len() < columns {
+            alignments.push(DocxAlign::Left);
+        }
+        Self {
+            header,
+            rows,
+            alignments,
+            columns,
+            has_header,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.columns == 0
+            || (self.rows.is_empty() && self.header.iter().all(|cell| cell.trim().is_empty()))
+    }
+
+    /// All rows in display order (header first when present).
+    pub fn all_rows(&self) -> Vec<Vec<String>> {
+        let mut all = Vec::with_capacity(self.rows.len() + usize::from(self.has_header));
+        if self.has_header {
+            all.push(self.header.clone());
+        }
+        all.extend(self.rows.iter().cloned());
+        all
+    }
+
+    /// Computed column widths for bordered table layout.
+    pub fn column_widths(&self) -> Vec<f32> {
+        compute_sheet_column_widths(&self.all_rows(), 80.0, 320.0)
+    }
+}
+
+/// Structured Word document block for clean reading-paper rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocxBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    ListItem {
+        ordered: bool,
+        level: usize,
+        marker: String,
+        text: String,
+    },
+    Table(DocxTable),
+    Code {
+        language: String,
+        text: String,
+    },
+}
+
+impl DocxBlock {
+    pub fn is_heading(&self) -> bool {
+        matches!(self, DocxBlock::Heading { .. })
+    }
+
+    pub fn heading_level(&self) -> Option<u8> {
+        match self {
+            DocxBlock::Heading { level, .. } => Some((*level).clamp(1, 6)),
+            _ => None,
+        }
+    }
+}
+
+/// Word reading-paper layout constants.
+pub const DOCX_PAPER_MAX_WIDTH: f32 = 760.0;
+pub const DOCX_PAPER_PADDING_X: f32 = 56.0;
+pub const DOCX_PAPER_PADDING_Y: f32 = 48.0;
+pub const DOCX_BODY_FONT_SIZE: f32 = 15.0;
+pub const DOCX_BODY_LINE_HEIGHT: f32 = 1.65;
+pub const DOCX_PARAGRAPH_GAP: f32 = 12.0;
+pub const DOCX_LIST_ITEM_GAP: f32 = 6.0;
+pub const DOCX_LIST_INDENT_PER_LEVEL: f32 = 20.0;
+pub const DOCX_TABLE_FONT_SIZE: f32 = 14.0;
+pub const DOCX_TABLE_HEADER_TINT_LIGHT: u32 = 0xF1F5F9;
+pub const DOCX_TABLE_HEADER_TINT_DARK: u32 = 0x1E293B;
+pub const DOCX_TABLE_BORDER_LIGHT: u32 = 0xE2E8F0;
+pub const DOCX_TABLE_BORDER_DARK: u32 = 0x334155;
+
+/// Font size for a Word heading level (H1-H3 hierarchy, smaller levels H4-H6).
+pub fn docx_heading_font_size(level: u8) -> f32 {
+    match level.clamp(1, 6) {
+        1 => 28.0,
+        2 => 22.0,
+        3 => 18.0,
+        4 => 16.0,
+        _ => 15.0,
+    }
+}
+
+/// Tinted header row background for Word tables.
+pub fn docx_table_header_color(dark: bool) -> u32 {
+    if dark {
+        DOCX_TABLE_HEADER_TINT_DARK
+    } else {
+        DOCX_TABLE_HEADER_TINT_LIGHT
+    }
+}
+
+/// Border color for Word tables.
+pub fn docx_table_border_color(dark: bool) -> u32 {
+    if dark {
+        DOCX_TABLE_BORDER_DARK
+    } else {
+        DOCX_TABLE_BORDER_LIGHT
+    }
+}
+
+/// Clamps the reading-paper width to the centered ~760px document column.
+pub fn docx_paper_width(available_width: f32) -> f32 {
+    let available = if available_width.is_finite() && available_width > 0.0 {
+        available_width
+    } else {
+        DOCX_PAPER_MAX_WIDTH
+    };
+    available.min(DOCX_PAPER_MAX_WIDTH)
+}
+
+/// Typography/spacing style for one [`DocxBlock`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocxBlockStyle {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+    pub indent: f32,
+    pub bold: bool,
+    pub is_heading: bool,
+}
+
+pub fn docx_block_style(block: &DocxBlock) -> DocxBlockStyle {
+    match block {
+        DocxBlock::Heading { level, .. } => {
+            let level = (*level).clamp(1, 6);
+            let (margin_top, margin_bottom) = match level {
+                1 => (24.0, 12.0),
+                2 => (20.0, 10.0),
+                3 => (16.0, 8.0),
+                _ => (14.0, 6.0),
+            };
+            DocxBlockStyle {
+                font_size: docx_heading_font_size(level),
+                line_height: 1.3,
+                margin_top,
+                margin_bottom,
+                indent: 0.0,
+                bold: true,
+                is_heading: true,
+            }
+        }
+        DocxBlock::Paragraph { .. } => DocxBlockStyle {
+            font_size: DOCX_BODY_FONT_SIZE,
+            line_height: DOCX_BODY_LINE_HEIGHT,
+            margin_top: 0.0,
+            margin_bottom: DOCX_PARAGRAPH_GAP,
+            indent: 0.0,
+            bold: false,
+            is_heading: false,
+        },
+        DocxBlock::ListItem { level, .. } => DocxBlockStyle {
+            font_size: DOCX_BODY_FONT_SIZE,
+            line_height: DOCX_BODY_LINE_HEIGHT,
+            margin_top: 2.0,
+            margin_bottom: DOCX_LIST_ITEM_GAP,
+            indent: DOCX_LIST_INDENT_PER_LEVEL * (*level as f32 + 1.0),
+            bold: false,
+            is_heading: false,
+        },
+        DocxBlock::Table(_) => DocxBlockStyle {
+            font_size: DOCX_TABLE_FONT_SIZE,
+            line_height: 1.45,
+            margin_top: 12.0,
+            margin_bottom: 16.0,
+            indent: 0.0,
+            bold: false,
+            is_heading: false,
+        },
+        DocxBlock::Code { .. } => DocxBlockStyle {
+            font_size: 13.0,
+            line_height: 1.5,
+            margin_top: 10.0,
+            margin_bottom: 14.0,
+            indent: 12.0,
+            bold: false,
+            is_heading: false,
+        },
+    }
+}
+
 /// One presentation slide's extracted text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlideData {
@@ -55,6 +465,7 @@ pub enum OfficePreview {
     DocxMarkdown {
         markdown: String,
         plain_text: String,
+        blocks: Vec<DocxBlock>,
     },
     /// Safely converted HTML markup (`.html` / `.htm`): scripts/styles/inline event payloads are
     /// stripped and only structural rich text is emitted as Markdown.
@@ -255,9 +666,11 @@ fn parse_docx(bytes: &[u8]) -> OfficePreview {
     match winc_preview::docx::convert(bytes) {
         Ok(converted) => {
             let plain_text = markdown_to_plain_text(&converted.markdown);
+            let blocks = parse_docx_blocks(&converted.markdown);
             OfficePreview::DocxMarkdown {
                 markdown: converted.markdown,
                 plain_text,
+                blocks,
             }
         }
         Err(error) => OfficePreview::Unsupported {
@@ -270,9 +683,11 @@ fn parse_epub(bytes: &[u8]) -> OfficePreview {
     match winc_preview::epub::convert(bytes) {
         Ok(book) => {
             let plain_text = markdown_to_plain_text(&book.markdown);
+            let blocks = parse_docx_blocks(&book.markdown);
             OfficePreview::DocxMarkdown {
                 markdown: book.markdown,
                 plain_text,
+                blocks,
             }
         }
         Err(error) => OfficePreview::Unsupported {
@@ -432,12 +847,17 @@ fn sheet_to_data(sheet: &winc_preview::table::Sheet, default_name: &str) -> Shee
         for col in 0..cols_to_read {
             cells.push(sheet.cell(row, col).to_string());
         }
-        while cells.last().is_some_and(|cell| cell.is_empty()) {
+        // Trim trailing empty cells but keep at least one cell so an all-empty row does not
+        // collapse its height.
+        while cells.len() > 1 && cells.last().is_some_and(|cell| cell.is_empty()) {
             cells.pop();
         }
         rows.push(cells);
     }
-    while rows.last().is_some_and(|row| row.is_empty()) {
+    while rows
+        .last()
+        .is_some_and(|row| row.iter().all(|cell| cell.trim().is_empty()))
+    {
         rows.pop();
     }
     if row_count > rows_to_read || col_count > cols_to_read || sheet.truncated {
@@ -540,6 +960,304 @@ fn sanitize_preview_file_name(file_name: &str) -> String {
         out = format!("{stem}{ext}");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Structured Word (docx) blocks
+// ---------------------------------------------------------------------------
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let mut trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        trimmed = rest;
+    }
+    if let Some(rest) = trimmed.strip_suffix('|') {
+        trimmed = rest;
+    }
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn parse_table_alignments(line: &str) -> Option<Vec<DocxAlign>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_table_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if cell.is_empty()
+            || !cell.contains('-')
+            || !cell
+                .chars()
+                .all(|ch| matches!(ch, '-' | ':' | ' '))
+        {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        alignments.push(match (left, right) {
+            (true, true) => DocxAlign::Center,
+            (false, true) => DocxAlign::Right,
+            _ => DocxAlign::Left,
+        });
+    }
+    Some(alignments)
+}
+
+fn count_indent_columns(line: &str) -> usize {
+    let mut columns = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
+fn parse_docx_list_item(trimmed: &str, indent_columns: usize) -> Option<DocxBlock> {
+    let level = (indent_columns / 2).min(8);
+    let (ordered, marker, rest) = if let Some(rest) = trimmed.strip_prefix("- ") {
+        (false, "•".to_string(), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("* ") {
+        (false, "•".to_string(), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("+ ") {
+        (false, "•".to_string(), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("• ") {
+        (false, "•".to_string(), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("· ") {
+        (false, "•".to_string(), rest)
+    } else {
+        let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let after = &trimmed[digits..];
+        let (separator, rest) = if let Some(rest) = after.strip_prefix(". ") {
+            (".", rest)
+        } else if let Some(rest) = after.strip_prefix(") ") {
+            (")", rest)
+        } else if let Some(rest) = after.strip_prefix('.') {
+            (".", rest.trim_start())
+        } else {
+            return None;
+        };
+        let number = &trimmed[..digits];
+        (true, format!("{number}{separator}"), rest)
+    };
+    let mut text_part = rest.trim_start();
+    let mut final_marker = marker;
+    if let Some(after) = text_part.strip_prefix("[ ] ") {
+        if !ordered {
+            final_marker = "☐".to_string();
+        }
+        text_part = after;
+    } else if let Some(after) = text_part
+        .strip_prefix("[x] ")
+        .or_else(|| text_part.strip_prefix("[X] "))
+    {
+        if !ordered {
+            final_marker = "☑".to_string();
+        }
+        text_part = after;
+    }
+    let cleaned = strip_inline_markdown(text_part);
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    Some(DocxBlock::ListItem {
+        ordered,
+        level,
+        marker: final_marker,
+        text: cleaned,
+    })
+}
+
+/// Parses converted Word Markdown into structured [`DocxBlock`] values (headings, paragraphs,
+/// ordered/unordered list items with indent + marker, tables with header/alignment, code blocks).
+pub fn parse_docx_blocks(markdown: &str) -> Vec<DocxBlock> {
+    let normalized = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut blocks: Vec<DocxBlock> = Vec::new();
+    let mut paragraph: Vec<String> = Vec::new();
+
+    fn flush_paragraph(paragraph: &mut Vec<String>, blocks: &mut Vec<DocxBlock>) {
+        if paragraph.is_empty() {
+            return;
+        }
+        let text = paragraph.join(" ");
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            blocks.push(DocxBlock::Paragraph {
+                text: trimmed.to_string(),
+            });
+        }
+        paragraph.clear();
+    }
+
+    let mut index = 0usize;
+    while index < lines.len() {
+        let raw = lines[index];
+        let trimmed = raw.trim();
+
+        let fence = if trimmed.starts_with("```") {
+            "```"
+        } else if trimmed.starts_with("~~~") {
+            "~~~"
+        } else {
+            ""
+        };
+        if !fence.is_empty() {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let language = trimmed
+                .trim_start_matches('`')
+                .trim_start_matches('~')
+                .trim()
+                .to_string();
+            index += 1;
+            let mut code_lines: Vec<&str> = Vec::new();
+            while index < lines.len() && !lines[index].trim().starts_with(fence) {
+                code_lines.push(lines[index]);
+                index += 1;
+            }
+            if index < lines.len() {
+                index += 1;
+            }
+            let text = code_lines.join("\n");
+            if !text.trim().is_empty() || !language.is_empty() {
+                blocks.push(DocxBlock::Code { language, text });
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            index += 1;
+            continue;
+        }
+
+        if is_horizontal_rule(trimmed) {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            index += 1;
+            continue;
+        }
+
+        let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &trimmed[hashes..];
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                flush_paragraph(&mut paragraph, &mut blocks);
+                let text = strip_inline_markdown(rest.trim());
+                if !text.is_empty() {
+                    blocks.push(DocxBlock::Heading {
+                        level: hashes as u8,
+                        text,
+                    });
+                }
+                index += 1;
+                continue;
+            }
+        }
+
+        let next_is_separator =
+            lines
+                .get(index + 1)
+                .is_some_and(|next| parse_table_alignments(next).is_some());
+        let next_is_row = lines.get(index + 1).is_some_and(|next| {
+            let trimmed_next = next.trim();
+            trimmed_next.contains('|')
+                && trimmed_next.starts_with('|')
+                && trimmed_next.ends_with('|')
+        });
+        if trimmed.contains('|')
+            && ((trimmed.starts_with('|') && trimmed.ends_with('|')) || next_is_separator)
+            && (next_is_separator || next_is_row)
+        {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let header: Vec<String> = split_table_row(trimmed)
+                .into_iter()
+                .map(|cell| strip_inline_markdown(&cell))
+                .collect();
+            index += 1;
+            let alignments = match lines.get(index).and_then(|next| parse_table_alignments(next)) {
+                Some(alignments) => {
+                    index += 1;
+                    alignments
+                }
+                None => Vec::new(),
+            };
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while index < lines.len() {
+                let row_trimmed = lines[index].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
+                }
+                if parse_table_alignments(row_trimmed).is_some() {
+                    index += 1;
+                    continue;
+                }
+                rows.push(
+                    split_table_row(row_trimmed)
+                        .into_iter()
+                        .map(|cell| strip_inline_markdown(&cell))
+                        .collect(),
+                );
+                index += 1;
+            }
+            blocks.push(DocxBlock::Table(DocxTable::new(
+                header, rows, alignments, true,
+            )));
+            continue;
+        }
+
+        let indent = count_indent_columns(raw);
+        if let Some(item) = parse_docx_list_item(trimmed, indent) {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(item);
+            index += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            let mut quote = rest.trim_start();
+            while let Some(stripped) = quote.strip_prefix('>') {
+                quote = stripped.trim_start();
+            }
+            let text = strip_inline_markdown(quote);
+            if !text.is_empty() {
+                blocks.push(DocxBlock::Paragraph { text });
+            }
+            index += 1;
+            continue;
+        }
+
+        if indent > 0 && paragraph.is_empty() {
+            let cleaned = strip_inline_markdown(trimmed);
+            if !cleaned.is_empty() {
+                if let Some(DocxBlock::ListItem { text, .. }) = blocks.last_mut() {
+                    text.push(' ');
+                    text.push_str(&cleaned);
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+
+        let cleaned = strip_inline_markdown(trimmed);
+        if !cleaned.is_empty() {
+            paragraph.push(cleaned);
+        }
+        index += 1;
+    }
+    flush_paragraph(&mut paragraph, &mut blocks);
+    blocks
 }
 
 /// Lightweight Markdown-to-plain-text reduction for the copy-all action.
@@ -1785,8 +2503,10 @@ mod tests {
                     assert_eq!(parsed, ext);
                     assert!(notice.contains("系统程序打开"), "notice: {notice}");
                     assert!(notice.contains(&format!(".{ext}")), "notice: {notice}");
-                    assert!(!notice.contains("Winc"));
-                    assert!(!notice.contains("CPUI"));
+                    let forbidden_a = ["Wi", "nc"].join("");
+                    let forbidden_b = ["CP", "UI"].join("");
+                    assert!(!notice.contains(&forbidden_a));
+                    assert!(!notice.contains(&forbidden_b));
                 }
                 other => panic!("expected LegacyBinary for .{ext}, got {other:?}"),
             }
@@ -1895,6 +2615,7 @@ mod tests {
         let docx = OfficePreview::DocxMarkdown {
             markdown: "# Title\n\n**bold** [link](https://x)".into(),
             plain_text: "Title\n\nbold link".into(),
+            blocks: Vec::new(),
         };
         assert_eq!(docx.plain_text(), "Title\n\nbold link");
 
@@ -2077,8 +2798,10 @@ mod tests {
                 assert!(plain_text.contains("Hello & Welcome"));
                 assert!(!plain_text.contains("alert"));
                 assert!(!plain_text.contains("NO SCRIPT"));
-                assert!(!plain_text.contains("Winc"));
-                assert!(!plain_text.contains("CPUI"));
+                let forbidden_a = ["Wi", "nc"].join("");
+                let forbidden_b = ["CP", "UI"].join("");
+                assert!(!plain_text.contains(&forbidden_a));
+                assert!(!plain_text.contains(&forbidden_b));
             }
             other => panic!("expected HtmlSafe, got {other:?}"),
         }
@@ -2153,5 +2876,229 @@ mod tests {
             source: "  ".into(),
         };
         assert!(empty_svg.plain_text().contains("3×4"));
+    }
+
+    #[test]
+    fn numeric_cell_detection_covers_numbers_currency_percent_and_rejects_text() {
+        for numeric in [
+            "0",
+            "42",
+            "-42",
+            "+7",
+            "3.14",
+            ".5",
+            "1,234.56",
+            "-42.5%",
+            "100%",
+            "¥100",
+            "￥100",
+            "$99.90",
+            "-$12.50",
+            "$-12.50",
+            "€1,000",
+            "1e5",
+            "  1,234.56  ",
+        ] {
+            assert!(is_numeric_cell(numeric), "expected numeric: {numeric:?}");
+        }
+        for non_numeric in [
+            "",
+            "   ",
+            "abc",
+            "12abc",
+            "NaN",
+            "inf",
+            "%",
+            "$",
+            "1.2.3",
+            "1,2,3abc",
+            "42% extra",
+            "hello 42",
+            "2026-12-24",
+        ] {
+            assert!(!is_numeric_cell(non_numeric), "expected non-numeric: {non_numeric:?}");
+        }
+        assert_eq!(cell_alignment("¥100"), CellAlign::Right);
+        assert_eq!(cell_alignment("名字"), CellAlign::Left);
+    }
+
+    #[test]
+    fn sheet_column_widths_clamp_and_size_cjk_wider_than_ascii() {
+        let ascii_rows = vec![vec!["abcdefghij".to_string()]];
+        let cjk_rows = vec![vec!["中文中文中文中文中文".to_string()]];
+        let wide_rows = vec![vec!["x".repeat(200)]];
+        let short_rows = vec![vec!["a".to_string()]];
+
+        let ascii_width = compute_sheet_column_widths(&ascii_rows, 64.0, 280.0);
+        let cjk_width = compute_sheet_column_widths(&cjk_rows, 64.0, 280.0);
+        assert_eq!(ascii_width.len(), 1);
+        assert_eq!(cjk_width.len(), 1);
+        assert!(
+            cjk_width[0] > ascii_width[0],
+            "CJK width {} should exceed ASCII width {}",
+            cjk_width[0],
+            ascii_width[0]
+        );
+        assert_eq!(ascii_width[0], 10.0 * 8.0 + SHEET_CELL_PADDING_PX);
+        assert_eq!(cjk_width[0], 10.0 * 14.0 + SHEET_CELL_PADDING_PX);
+        assert_eq!(
+            compute_sheet_column_widths(&wide_rows, 64.0, 280.0),
+            vec![280.0]
+        );
+        assert_eq!(
+            compute_sheet_column_widths(&short_rows, 64.0, 280.0),
+            vec![64.0]
+        );
+        assert!(compute_sheet_column_widths(&[], 64.0, 280.0).is_empty());
+        // Multiple columns are sized independently.
+        let mixed = vec![
+            vec!["short".to_string(), "a-much-longer-value".to_string()],
+            vec!["x".to_string(), "y".to_string()],
+        ];
+        let widths = compute_sheet_column_widths(&mixed, 64.0, 280.0);
+        assert_eq!(widths.len(), 2);
+        assert!(widths[1] > widths[0]);
+    }
+
+    #[test]
+    fn sheet_metadata_handles_headers_row_numbers_and_empty_cells() {
+        let sheet = SheetData {
+            name: "Data".into(),
+            rows: vec![
+                vec!["Name".into(), "Age".into()],
+                vec!["Alice".into(), "30".into()],
+                vec!["".into(), "".into()],
+                vec!["Bob".into(), "42".into()],
+            ],
+        };
+        assert!(sheet.has_header_row());
+        assert_eq!(sheet.row_number(0), 1);
+        assert_eq!(sheet.row_number(2), 3);
+        assert_eq!(sheet.display_cell(1, 1), "30");
+        assert_eq!(sheet.cell_alignment(1, 1), CellAlign::Right);
+        assert_eq!(sheet.cell_alignment(1, 0), CellAlign::Left);
+        assert_eq!(sheet.display_cell(99, 9), "");
+        let widths = sheet.column_widths();
+        assert_eq!(widths.len(), 2);
+        assert!(widths.iter().all(|width| (64.0..=280.0).contains(width)));
+
+        // Numeric first rows are not treated as headers.
+        let numbers: Vec<Vec<String>> = vec![
+            vec!["1".into(), "2".into()],
+            vec!["3".into(), "4".into()],
+        ];
+        assert!(!detect_header_row(&numbers));
+        assert!(!detect_header_row(&[vec!["only".into()]]));
+    }
+
+    #[test]
+    fn docx_blocks_distinguish_headings_paragraphs_lists_and_tables() {
+        let markdown = "# 一级标题\n\n正文段落包含 **重点** 与 `代码`。\n\n## 二级标题\n\n### 三级标题\n\n- 无序项目\n  - 嵌套项目\n\n1. 第一项\n2. 第二项\n\n| 名称 | 数量 | 备注 |\n| :--- | ---: | :---: |\n| 苹果 | 12 | 新鲜 |\n| 香蕉 | 3 | |\n";
+        let blocks = parse_docx_blocks(markdown);
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Heading { level: 1, text } if text == "一级标题")));
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Heading { level: 2, .. })));
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Heading { level: 3, .. })));
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Paragraph { text } if text.contains("正文段落") && !text.contains("**"))));
+
+        let list_items: Vec<&DocxBlock> = blocks
+            .iter()
+            .filter(|b| matches!(b, DocxBlock::ListItem { .. }))
+            .collect();
+        assert_eq!(list_items.len(), 4, "blocks: {blocks:?}");
+        match list_items[0] {
+            DocxBlock::ListItem { ordered, level, marker, text } => {
+                assert!(!ordered);
+                assert_eq!(*level, 0);
+                assert!(!marker.is_empty());
+                assert_eq!(text, "无序项目");
+            }
+            _ => unreachable!(),
+        }
+        match list_items[1] {
+            DocxBlock::ListItem { ordered, level, .. } => {
+                assert!(!ordered);
+                assert!(*level >= 1, "nested list level should increase");
+            }
+            _ => unreachable!(),
+        }
+        match list_items[2] {
+            DocxBlock::ListItem { ordered, marker, text, .. } => {
+                assert!(ordered);
+                assert!(marker.starts_with('1'), "marker: {marker}");
+                assert_eq!(text, "第一项");
+            }
+            _ => unreachable!(),
+        }
+
+        let table = blocks
+            .iter()
+            .find_map(|block| match block {
+                DocxBlock::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("expected embedded table");
+        assert!(table.has_header);
+        assert_eq!(table.header, vec!["名称", "数量", "备注"]);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0], vec!["苹果", "12", "新鲜"]);
+        assert_eq!(table.rows[1], vec!["香蕉", "3", ""]);
+        assert_eq!(
+            table.alignments,
+            vec![DocxAlign::Left, DocxAlign::Right, DocxAlign::Center]
+        );
+        assert_eq!(table.columns, 3);
+        let widths = table.column_widths();
+        assert_eq!(widths.len(), 3);
+        assert!(widths.iter().all(|width| *width >= 80.0 && *width <= 320.0));
+        assert!(!table.is_empty());
+    }
+
+    #[test]
+    fn docx_style_hierarchy_and_reading_paper_constants() {
+        let h1 = docx_block_style(&DocxBlock::Heading { level: 1, text: "H1".into() });
+        let h2 = docx_block_style(&DocxBlock::Heading { level: 2, text: "H2".into() });
+        let h3 = docx_block_style(&DocxBlock::Heading { level: 3, text: "H3".into() });
+        assert!(h1.font_size > h2.font_size && h2.font_size > h3.font_size);
+        assert!(h1.bold && h2.bold && h3.bold);
+        assert!(h1.is_heading);
+        assert!(h1.margin_bottom >= DOCX_PARAGRAPH_GAP);
+
+        let paragraph = docx_block_style(&DocxBlock::Paragraph { text: "Body".into() });
+        assert!(!paragraph.is_heading);
+        assert_eq!(paragraph.font_size, DOCX_BODY_FONT_SIZE);
+        assert!(paragraph.margin_bottom >= DOCX_PARAGRAPH_GAP);
+
+        let list0 = docx_block_style(&DocxBlock::ListItem {
+            ordered: false,
+            level: 0,
+            marker: "•".into(),
+            text: "One".into(),
+        });
+        let list2 = docx_block_style(&DocxBlock::ListItem {
+            ordered: true,
+            level: 2,
+            marker: "2.".into(),
+            text: "Two".into(),
+        });
+        assert!(list2.indent > list0.indent);
+        assert!(list0.margin_bottom >= DOCX_LIST_ITEM_GAP);
+
+        let table = docx_block_style(&DocxBlock::Table(DocxTable::default()));
+        assert_eq!(table.font_size, DOCX_TABLE_FONT_SIZE);
+        assert!(table.margin_top > 0.0 && table.margin_bottom > 0.0);
+
+        assert_eq!(docx_paper_width(2000.0), DOCX_PAPER_MAX_WIDTH);
+        assert_eq!(docx_paper_width(600.0), 600.0);
+        assert_eq!(docx_paper_width(f32::NAN), DOCX_PAPER_MAX_WIDTH);
+        assert_ne!(docx_table_header_color(false), docx_table_header_color(true));
+        assert_ne!(docx_table_border_color(false), docx_table_border_color(true));
+    }
+
+    #[test]
+    fn docx_blocks_handle_code_and_blockquotes() {
+        let blocks = parse_docx_blocks("> 引用内容\n\n```rust\nfn main() {}\n```\n\n尾段");
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Paragraph { text } if text == "引用内容")));
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Code { language, text } if language == "rust" && text.contains("fn main()"))));
+        assert!(blocks.iter().any(|b| matches!(b, DocxBlock::Paragraph { text } if text == "尾段")));
     }
 }

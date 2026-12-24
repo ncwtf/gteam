@@ -31,6 +31,20 @@ pub struct ApiEnvelope<T> {
     pub message: Option<String>,
 }
 
+/// One team membership (with role and admin flag) attached to a [`User`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserTeamRole {
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub team_name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
@@ -44,6 +58,8 @@ pub struct User {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
+    #[serde(default)]
+    pub teams: Vec<UserTeamRole>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -1554,5 +1570,36 @@ mod tests {
         .unwrap();
         assert_eq!(file.content, "");
         assert!(file.is_file());
+    }
+
+    #[test]
+    fn user_parses_team_roles_and_defaults_missing_teams() {
+        let raw = r#"{
+            "id": "u1", "email": "ada@example.com", "name": "Ada",
+            "teams": [
+                {
+                    "teamId": "t1", "teamName": "GTeam", "role": "管理员", "isAdmin": true
+                },
+                {
+                    "teamId": "t2"
+                }
+            ]
+        }"#;
+        let user: User = serde_json::from_str(raw).unwrap();
+        assert_eq!(user.teams.len(), 2);
+        assert_eq!(user.teams[0].team_id, "t1");
+        assert_eq!(user.teams[0].team_name, "GTeam");
+        assert_eq!(user.teams[0].role, "管理员");
+        assert!(user.teams[0].is_admin);
+        assert_eq!(user.teams[1].team_id, "t2");
+        assert_eq!(user.teams[1].team_name, "");
+        assert!(!user.teams[1].is_admin);
+
+        let legacy: User = serde_json::from_str(r#"{"id":"u2","name":"Old"}"#).unwrap();
+        assert!(legacy.teams.is_empty());
+        assert_eq!(UserTeamRole::default(), UserTeamRole::default());
+        let serialized = serde_json::to_value(&user).unwrap();
+        assert_eq!(serialized["teams"][0]["teamId"], "t1");
+        assert_eq!(serialized["teams"][0]["isAdmin"], true);
     }
 }

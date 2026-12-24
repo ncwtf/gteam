@@ -1126,6 +1126,7 @@ pub(crate) fn document_fetch_mode(kind: Option<&str>) -> DocumentFetchMode {
 }
 
 /// Image attachment limit (10 MB); kept for existing image-fetch callers.
+#[allow(dead_code)]
 pub const MAX_ATTACHMENT_BYTES: u64 = native_io::MAX_IMAGE_BYTES;
 /// Audio attachment limit (25 MB).
 #[allow(dead_code)]
@@ -3212,11 +3213,13 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                     return;
                 }
             };
-            if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            if bytes.is_empty()
+                || bytes.len() as u64 > native_io::MAX_CHAT_ATTACHMENT_BYTES
+            {
                 sink.emit(ClientEvent::AttachmentFetchFailed {
                     project_id,
                     attachment_id,
-                    error: "附件内容为空或超过 10MB 限制".into(),
+                    error: "附件内容为空或超过 50MB 限制".into(),
                 });
                 return;
             }
@@ -5004,6 +5007,7 @@ mod tests {
             email: "ada@example.com".into(),
             avatar_url: None,
             created_at: None,
+            teams: Vec::new(),
         };
         let own = ChatMessage {
             sender_user_id: Some("u1".into()),

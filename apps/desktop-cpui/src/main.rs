@@ -22,8 +22,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpui::{
-    Align, App, AppControl, Appearance, IconName, Key, KeyCode, Options, Place, Shortcut, Side,
-    Ui, Waker, Window,
+    Align, App, AppControl, Appearance, CursorIcon, IconName, Key, KeyCode, Options, Place,
+    Shortcut, Side, Ui, Waker, Window,
 };
 
 use crate::chat_markdown::{ChatMarkdown, ChatMarkdownCache, ChatMdBlock, ChatMdLine, ChatMdRun};
@@ -34,7 +34,7 @@ use crate::client::{
 use crate::native_io::{MediaKind, MediaTempCache, NativeIoEvent};
 use crate::live_markdown::{split_markdown_blocks, splice_markdown_block};
 use crate::office_preview::OfficePreview;
-use crate::onboarding::{McpClient, TutorialStep};
+use crate::onboarding::{McpClient, McpPathMode, TutorialStep};
 use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, Project,
@@ -123,16 +123,14 @@ enum WorkspaceTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     General,
-    Account,
     RolesAndPrompts,
     McpAndAgent,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 4] = [
         SettingsTab::General,
-        SettingsTab::Account,
         SettingsTab::RolesAndPrompts,
         SettingsTab::McpAndAgent,
         SettingsTab::About,
@@ -141,11 +139,68 @@ impl SettingsTab {
     fn label(self) -> &'static str {
         match self {
             SettingsTab::General => "通用",
-            SettingsTab::Account => "账号",
             SettingsTab::RolesAndPrompts => "角色与提示词",
             SettingsTab::McpAndAgent => "MCP 与本机 Agent",
             SettingsTab::About => "关于与更新",
         }
+    }
+}
+
+/// Active team display info shown in the bottom-left user card and profile popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileTeamInfo {
+    team_name: String,
+    role: String,
+}
+
+/// Resolves the active team name/role from `user.teams`, falling back to the member-role state
+/// and a sensible default role.
+fn resolve_profile_team_info(
+    me: &User,
+    active_team_id: Option<&str>,
+    fallback_role: Option<&str>,
+    is_admin: bool,
+) -> ProfileTeamInfo {
+    let active_team_id = active_team_id.map(str::trim).filter(|id| !id.is_empty());
+    let team = active_team_id
+        .and_then(|id| me.teams.iter().find(|team| team.team_id.trim() == id))
+        .or_else(|| {
+            active_team_id.and_then(|_| {
+                me.teams
+                    .iter()
+                    .find(|team| !team.team_id.trim().is_empty())
+            })
+        })
+        .or_else(|| me.teams.first());
+    let fallback_role = fallback_role
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(str::to_string);
+    if let Some(team) = team {
+        let role = if !team.role.trim().is_empty() {
+            team.role.trim().to_string()
+        } else if team.is_admin || is_admin {
+            "管理员".to_string()
+        } else {
+            fallback_role.unwrap_or_else(|| "成员".to_string())
+        };
+        let team_name = if !team.team_name.trim().is_empty() {
+            team.team_name.trim().to_string()
+        } else {
+            "当前团队".to_string()
+        };
+        return ProfileTeamInfo { team_name, role };
+    }
+    let role = if let Some(role) = fallback_role {
+        role
+    } else if is_admin {
+        "管理员".to_string()
+    } else {
+        "成员".to_string()
+    };
+    ProfileTeamInfo {
+        team_name: "未加入团队".to_string(),
+        role,
     }
 }
 
@@ -207,7 +262,6 @@ struct SettingsActions {
     theme: Option<bool>,
     cleanup_cache: bool,
     open_tutorial: bool,
-    logout: bool,
     select_role: Option<String>,
     copy: Option<(String, String)>,
     seat_toggle: Option<bool>,
@@ -218,9 +272,8 @@ struct SettingsActions {
     preset: Option<CliPreset>,
     check_update: bool,
     open_url: Option<String>,
-    pick_avatar: bool,
-    delete_avatar: bool,
-    save_nickname: bool,
+    mcp_copy: bool,
+    mcp_write: bool,
     close: bool,
 }
 
@@ -232,7 +285,85 @@ struct TutorialActions {
     complete: bool,
     select_role: Option<String>,
     copy: Option<(String, String)>,
+    mcp_copy: bool,
+    mcp_write: bool,
     pick_repo: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct McpPanelActions {
+    copy: bool,
+    write: bool,
+}
+
+/// Shared MCP configuration panel used by both Settings and the first-login tutorial.
+fn render_mcp_config_panel(
+    ui: &mut Ui<'_>,
+    client: &mut McpClient,
+    mode: &mut McpPathMode,
+    enable_channel: &mut bool,
+    server_url: &str,
+) -> McpPanelActions {
+    let mut actions = McpPanelActions::default();
+    ui.flow().w_fill().gap(4).children(|ui| {
+        for option in McpClient::ALL {
+            let active = *client == option;
+            let clicked = if active {
+                ui.button(option.label()).primary().small().clicked()
+            } else {
+                ui.button(option.label()).outline().small().clicked()
+            };
+            if clicked && !active {
+                *client = option;
+            }
+        }
+    });
+    ui.text(client.hint()).text_sm().muted();
+    ui.text("运行模式").text_sm().muted();
+    ui.segmented(mode).children(|group| {
+        group.item(McpPathMode::Native, "本机模式");
+        group.item(McpPathMode::WslLinux, "WSL (Linux) 模式");
+    });
+    let binary_path = onboarding::detect_gteam_mcp_binary(*mode);
+    let target_path = onboarding::agent_config_path(*client, *mode);
+    ui.text(format!("gteam-mcp 路径：{binary_path}"))
+        .text_sm()
+        .mono()
+        .selectable();
+    ui.text(format!("目标配置文件：{}", target_path.display()))
+        .text_sm()
+        .muted()
+        .selectable();
+    if *client == McpClient::ClaudeCode {
+        ui.checkbox(enable_channel, "启用 Channel / Events 实时推送");
+    }
+    let channel_enabled = *client == McpClient::ClaudeCode && *enable_channel;
+    let snippet =
+        onboarding::mcp_config_snippet_with_options(*client, server_url, channel_enabled);
+    ui.text("配置中仅使用 ${GTEAM_TOKEN} 占位符，不会写入真实令牌；请通过环境变量或系统凭据管理器提供 GTEAM_TOKEN。")
+        .text_sm()
+        .muted()
+        .selectable();
+    ui.column()
+        .w_fill()
+        .p(8)
+        .bg_muted()
+        .bordered()
+        .rounded_md()
+        .children(|ui| {
+            ui.scroll().w_fill().max_h(160).children(|ui| {
+                ui.text(&snippet).mono().text_sm().selectable();
+            });
+        });
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        if ui.button("复制配置").outline().small().clicked() {
+            actions.copy = true;
+        }
+        if ui.button("一键写入配置").primary().small().clicked() {
+            actions.write = true;
+        }
+    });
+    actions
 }
 
 /// A chat attachment that is being uploaded or ready to send.
@@ -314,7 +445,16 @@ const AI_TASK_STALE_TIMEOUT_MS: u64 = 120_000;
 struct LightboxImage {
     attachment_id: String,
     filename: String,
-    bitmap: cpui::Bitmap,
+    bitmap: Option<cpui::Bitmap>,
+}
+
+/// One image attachment in the chat lightbox gallery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatImageGalleryEntry {
+    project_id: String,
+    attachment_id: String,
+    filename: String,
+    url: String,
 }
 
 /// Grouping of `@` mention candidates in the picker popup.
@@ -373,8 +513,7 @@ struct ExtraDocWindowState {
     pdf_bitmap: Option<cpui::Bitmap>,
     pdf_notice: Option<String>,
     media_kind: Option<MediaKind>,
-    image_zoom: f32,
-    image_fit_mode: bool,
+    image_preview: preview::ImagePreviewState,
     status: Option<String>,
 }
 
@@ -398,8 +537,7 @@ impl ExtraDocWindowState {
             pdf_bitmap: None,
             pdf_notice: None,
             media_kind: None,
-            image_zoom: 1.0,
-            image_fit_mode: true,
+            image_preview: preview::ImagePreviewState::new(),
             status: None,
         }
     }
@@ -425,8 +563,7 @@ impl ExtraDocWindowState {
         self.office_zoom = 1.0;
         self.sheet_index = 0;
         self.pdf_page = 0;
-        self.image_zoom = 1.0;
-        self.image_fit_mode = true;
+        self.image_preview.reset_fit();
 
         let file_name = document_display_name(&document);
         let mime = document.mime_type.as_deref().unwrap_or("");
@@ -494,6 +631,229 @@ impl ExtraDocWindowState {
                 } else {
                     PreviewKind::Code
                 };
+            }
+            DocumentFileKind::Binary => {
+                self.preview_kind = PreviewKind::Binary;
+            }
+        }
+    }
+}
+
+/// 5px vertical drag handle placed on the right edge of a sidebar. Updates `width` live while
+/// dragging and returns `true` on the frame the mouse is released (caller should persist it).
+fn sidebar_resize_handle_ui(
+    ui: &mut Ui<'_>,
+    width: &mut f32,
+    drag: &mut Option<(f32, f32)>,
+    window_width: f32,
+    min_width: f32,
+    max_width: f32,
+) -> bool {
+    let theme = ui.theme();
+    let dragging = drag.is_some();
+    let (_, response) = ui
+        .column()
+        .w(5.0)
+        .h_fill()
+        .when(dragging, |style| style.bg(theme.accent.alpha(0.45)))
+        .hover(|style| style.bg(theme.accent.alpha(0.32)))
+        .children_with_response(|_| {});
+    if response.hovered() || dragging {
+        ui.set_cursor(CursorIcon::ResizeHorizontal);
+    }
+    let pointer = ui.pointer();
+    let pressed = ui.input().pressed;
+    let down = ui.input().down;
+    let released = ui.input().released;
+    if drag.is_none() && ((pressed && response.hovered()) || response.pressed()) {
+        if let Some((x, _)) = pointer {
+            *drag = Some((x, *width));
+        }
+    }
+    let mut persist = false;
+    if let Some((start_x, start_width)) = *drag {
+        if let Some((x, _)) = pointer {
+            *width = session_store::clamp_sidebar_width(
+                start_width + (x - start_x),
+                window_width,
+                min_width,
+                max_width,
+            );
+        }
+        if !down || released {
+            *drag = None;
+            persist = true;
+        }
+    }
+    *width = session_store::clamp_sidebar_width(*width, window_width, min_width, max_width);
+    persist
+}
+
+/// How a chat attachment's "打开" action should be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatAttachmentOpenRoute {
+    /// Open in the built-in attachment preview window (code/text, Markdown, HTML, SVG,
+    /// spreadsheet, Word, PPT, PDF).
+    BuiltinPreview,
+    /// Hand off to the OS default application (archives, executables, other binaries).
+    SystemOpen,
+}
+
+/// Pending open operation waiting for an attachment's bytes to download.
+#[derive(Clone)]
+struct PendingAttachmentOpen {
+    route: ChatAttachmentOpenRoute,
+    attachment: ChatAttachment,
+}
+
+/// Independent built-in preview window state for a chat attachment.
+struct ChatAttachmentPreviewState {
+    attachment: ChatAttachment,
+    filename: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+    preview_kind: PreviewKind,
+    content_text: String,
+    bitmap: Option<cpui::Bitmap>,
+    office: Option<OfficePreview>,
+    office_markdown: Option<winc_preview::markdown::Markdown>,
+    office_zoom: f32,
+    sheet_index: usize,
+    pdf_page: usize,
+    pdf_bitmap: Option<cpui::Bitmap>,
+    pdf_notice: Option<String>,
+    image_preview: preview::ImagePreviewState,
+    status: Option<String>,
+}
+
+impl ChatAttachmentPreviewState {
+    fn new(attachment: ChatAttachment, bytes: Vec<u8>) -> Self {
+        let filename = attachment.filename.trim().to_string();
+        let filename = if filename.is_empty() {
+            "附件".to_string()
+        } else {
+            filename
+        };
+        let mime_type = attachment.mime_type.clone();
+        let mut state = Self {
+            attachment,
+            filename,
+            mime_type,
+            bytes,
+            preview_kind: PreviewKind::Binary,
+            content_text: String::new(),
+            bitmap: None,
+            office: None,
+            office_markdown: None,
+            office_zoom: 1.0,
+            sheet_index: 0,
+            pdf_page: 0,
+            pdf_bitmap: None,
+            pdf_notice: None,
+            image_preview: preview::ImagePreviewState::new(),
+            status: None,
+        };
+        state.apply_content();
+        state
+    }
+
+    fn parse_office_into_state(&mut self) {
+        let parsed = office_preview::parse_office_or_pdf(&self.filename, &self.bytes);
+        if let OfficePreview::DocxMarkdown { markdown, .. }
+        | OfficePreview::HtmlSafe { markdown, .. } = &parsed
+        {
+            self.office_markdown = Some(winc_preview::markdown::parse(markdown));
+        }
+        if let OfficePreview::SvgRaster { source, .. } = &parsed {
+            self.content_text = source.clone();
+        }
+        if let OfficePreview::Pdf {
+            rendered_pages,
+            notice,
+            ..
+        } = &parsed
+        {
+            self.pdf_bitmap = rendered_pages.first().and_then(pdf_page_to_bitmap);
+            self.pdf_notice = notice.clone();
+        }
+        self.office = Some(parsed);
+        self.preview_kind = PreviewKind::Office;
+    }
+
+    fn apply_content(&mut self) {
+        self.bitmap = None;
+        self.office = None;
+        self.office_markdown = None;
+        self.office_zoom = 1.0;
+        self.sheet_index = 0;
+        self.pdf_page = 0;
+        self.pdf_bitmap = None;
+        self.pdf_notice = None;
+        self.image_preview.reset_fit();
+        self.content_text.clear();
+        self.status = Some(format!("已打开附件：{}", self.filename));
+
+        let name = self.filename.clone();
+        let mime = self.mime_type.clone();
+        let ext = attachment_extension_lower(&name);
+        if matches!(
+            ext.as_str(),
+            "docx"
+                | "docm"
+                | "dotx"
+                | "dotm"
+                | "xlsx"
+                | "xlsm"
+                | "csv"
+                | "tsv"
+                | "tab"
+                | "pptx"
+                | "pptm"
+                | "pdf"
+                | "html"
+                | "htm"
+                | "xhtml"
+                | "svg"
+                | "xls"
+                | "doc"
+                | "ppt"
+                | "epub"
+        ) {
+            self.parse_office_into_state();
+            return;
+        }
+        if is_markdown_file_name(&name) {
+            self.content_text = preview::sniff_text_content(&self.bytes)
+                .unwrap_or_else(|| String::from_utf8_lossy(&self.bytes).into_owned());
+            self.preview_kind = PreviewKind::Markdown;
+            return;
+        }
+        match preview::classify_document_file(&name, &mime, &self.bytes) {
+            DocumentFileKind::Image => match decode_attachment_image(&name, &mime, &self.bytes) {
+                Ok(bitmap) => {
+                    self.bitmap = Some(bitmap);
+                    self.preview_kind = PreviewKind::Image;
+                }
+                Err(_) => {
+                    self.preview_kind = PreviewKind::Binary;
+                    self.status = Some("图片解码失败，可用系统程序打开".into());
+                }
+            },
+            DocumentFileKind::AudioVideo => {
+                self.preview_kind = PreviewKind::Binary;
+                self.status = Some("音视频附件请用系统程序打开".into());
+            }
+            DocumentFileKind::Svg
+            | DocumentFileKind::Pdf
+            | DocumentFileKind::Office
+            | DocumentFileKind::Html => {
+                self.parse_office_into_state();
+            }
+            DocumentFileKind::Text => {
+                self.content_text = preview::decode_file_text(&name, &mime, &self.bytes)
+                    .or_else(|| preview::sniff_text_content(&self.bytes))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&self.bytes).into_owned());
+                self.preview_kind = PreviewKind::Code;
             }
             DocumentFileKind::Binary => {
                 self.preview_kind = PreviewKind::Binary;
@@ -583,6 +943,19 @@ struct GTeamApp {
     attachment_bitmaps: HashMap<String, cpui::Bitmap>,
     cached_attachment_paths: HashMap<String, PathBuf>,
     attachment_requests: HashSet<String>,
+    /// Maps composer local attachment ids to server attachment ids so late thumbnails are
+    /// never dropped after upload completion clears the pending entry.
+    pending_attachment_id_by_local: HashMap<u64, String>,
+    /// Image fetch/decode failures keyed by attachment id (never silently swallowed).
+    attachment_bitmap_errors: HashMap<String, String>,
+    /// Non-image attachment open failures keyed by attachment id.
+    attachment_open_errors: HashMap<String, String>,
+    /// Pending "打开" operations waiting for attachment bytes.
+    attachment_open_requests: HashMap<String, PendingAttachmentOpen>,
+    /// Independent built-in chat attachment preview windows keyed by attachment id.
+    chat_attachment_preview_windows: HashMap<String, ChatAttachmentPreviewState>,
+    /// Preview window keys to open/focus on the next frame (set from async events).
+    pending_chat_preview_windows: Vec<String>,
     media_downloading: HashSet<String>,
     media_cache: MediaTempCache,
     sending_message: bool,
@@ -609,11 +982,25 @@ struct GTeamApp {
     tutorial_open: bool,
     tutorial_step: TutorialStep,
     tutorial_mcp_client: McpClient,
+    tutorial_mcp_path_mode: McpPathMode,
+    tutorial_mcp_enable_channel: bool,
     tutorial_feedback: Option<(bool, String)>,
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_mcp_client: McpClient,
+    settings_mcp_path_mode: McpPathMode,
+    settings_mcp_enable_channel: bool,
     settings_feedback: Option<(bool, String)>,
+
+    // Personal profile popup (moved out of Settings to the bottom-left sidebar entry).
+    profile_open: bool,
+    profile_feedback: Option<(bool, String)>,
+
+    // Persisted sidebar / doc-tree widths + live drag state (start pointer x, start width).
+    main_sidebar_width: f32,
+    docs_tree_width: f32,
+    main_sidebar_drag: Option<(f32, f32)>,
+    docs_tree_drag: Option<(f32, f32)>,
 
     // Member modal + admin invite management.
     members_feedback: Option<(bool, String)>,
@@ -651,6 +1038,9 @@ struct GTeamApp {
     docs_selected_id: Option<String>,
     docs_current: Option<ProjectDocument>,
     docs_editing: bool,
+    /// Whether a code/config document is shown in the direct editor instead of the
+    /// default read-only syntax-highlighted preview.
+    doc_code_edit_mode: bool,
     docs_loading_content: bool,
     docs_content_error: Option<String>,
     docs_content_text: String,
@@ -671,8 +1061,8 @@ struct GTeamApp {
     docs_pdf_bitmap: Option<cpui::Bitmap>,
     docs_pdf_notice: Option<String>,
     docs_media_kind: Option<MediaKind>,
-    image_zoom: f32,
-    image_fit_mode: bool,
+    image_preview: preview::ImagePreviewState,
+    lightbox_preview: preview::ImagePreviewState,
     docs_dirty: bool,
     docs_edit_gen: u64,
     docs_saving: bool,
@@ -742,6 +1132,18 @@ impl GTeamApp {
         let dark = settings.dark_mode;
         let server_url = settings.server_url.clone();
         let email = settings.email.clone();
+        let main_sidebar_width = session_store::clamp_sidebar_width(
+            settings.main_sidebar_width(),
+            settings.window_width,
+            session_store::SIDEBAR_MIN_WIDTH,
+            session_store::SIDEBAR_MAX_WIDTH,
+        );
+        let docs_tree_width = session_store::clamp_sidebar_width(
+            settings.docs_tree_width(),
+            settings.window_width,
+            session_store::DOCS_TREE_MIN_WIDTH,
+            session_store::DOCS_TREE_MAX_WIDTH,
+        );
         Self {
             dark,
             waker: None,
@@ -806,6 +1208,12 @@ impl GTeamApp {
             attachment_bitmaps: HashMap::new(),
             cached_attachment_paths: HashMap::new(),
             attachment_requests: HashSet::new(),
+            pending_attachment_id_by_local: HashMap::new(),
+            attachment_bitmap_errors: HashMap::new(),
+            attachment_open_errors: HashMap::new(),
+            attachment_open_requests: HashMap::new(),
+            chat_attachment_preview_windows: HashMap::new(),
+            pending_chat_preview_windows: Vec::new(),
             media_downloading: HashSet::new(),
             media_cache: MediaTempCache::new(),
             sending_message: false,
@@ -828,11 +1236,21 @@ impl GTeamApp {
             tutorial_open: false,
             tutorial_step: TutorialStep::Workspace,
             tutorial_mcp_client: McpClient::ClaudeCode,
+            tutorial_mcp_path_mode: McpPathMode::Native,
+            tutorial_mcp_enable_channel: false,
             tutorial_feedback: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_mcp_client: McpClient::ClaudeCode,
+            settings_mcp_path_mode: McpPathMode::Native,
+            settings_mcp_enable_channel: false,
             settings_feedback: None,
+            profile_open: false,
+            profile_feedback: None,
+            main_sidebar_width,
+            docs_tree_width,
+            main_sidebar_drag: None,
+            docs_tree_drag: None,
             members_feedback: None,
             invites: Vec::new(),
             invite_expires_days_input: "7".to_string(),
@@ -862,6 +1280,7 @@ impl GTeamApp {
             docs_selected_id: None,
             docs_current: None,
             docs_editing: false,
+            doc_code_edit_mode: false,
             docs_loading_content: false,
             docs_content_error: None,
             docs_content_text: String::new(),
@@ -881,8 +1300,8 @@ impl GTeamApp {
             docs_pdf_bitmap: None,
             docs_pdf_notice: None,
             docs_media_kind: None,
-            image_zoom: 1.0,
-            image_fit_mode: true,
+            image_preview: preview::ImagePreviewState::new(),
+            lightbox_preview: preview::ImagePreviewState::new(),
             docs_dirty: false,
             docs_edit_gen: 0,
             docs_saving: false,
@@ -950,6 +1369,10 @@ impl GTeamApp {
 
     fn set_settings_feedback(&mut self, is_error: bool, message: impl Into<String>) {
         self.settings_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
+    }
+
+    fn set_profile_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        self.profile_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
     }
 
     fn set_members_feedback(&mut self, is_error: bool, message: impl Into<String>) {
@@ -1215,7 +1638,8 @@ impl GTeamApp {
             self.avatar_fetching.remove(url);
             self.request_avatar_fetch(url);
         }
-        self.set_settings_feedback(false, "个人资料已更新");
+        self.request_visible_avatars();
+        self.set_profile_feedback(false, "个人资料已更新");
     }
 
     fn save_nickname(&mut self) {
@@ -1223,10 +1647,10 @@ impl GTeamApp {
             Ok(name) => {
                 self.nickname_input = name.clone();
                 self.send_cmd(ClientCommand::UpdateNickname { name });
-                self.set_settings_feedback(false, "正在保存昵称…");
+                self.set_profile_feedback(false, "正在保存昵称…");
             }
             Err(error) => {
-                self.set_settings_feedback(true, format!("昵称保存失败：{error}"));
+                self.set_profile_feedback(true, format!("昵称保存失败：{error}"));
             }
         }
     }
@@ -1260,7 +1684,7 @@ impl GTeamApp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.set_settings_feedback(true, format!("读取头像失败：{error}"));
+                self.set_profile_feedback(true, format!("读取头像失败：{error}"));
                 return;
             }
         };
@@ -1271,10 +1695,10 @@ impl GTeamApp {
                     mime_type,
                     bytes,
                 });
-                self.set_settings_feedback(false, "正在上传头像…");
+                self.set_profile_feedback(false, "正在上传头像…");
             }
             Err(error) => {
-                self.set_settings_feedback(true, format!("头像校验失败：{error}"));
+                self.set_profile_feedback(true, format!("头像校验失败：{error}"));
             }
         }
     }
@@ -1380,7 +1804,56 @@ impl GTeamApp {
         self.settings_open = true;
         self.settings_tab = tab;
         self.settings_feedback = None;
-        self.nickname_input = self.user_name.clone();
+        self.request_visible_avatars();
+    }
+
+    fn active_profile_team_id(&self) -> Option<String> {
+        if let Some(selected) = self.selected_project.as_deref()
+            && let Some(team_id) = self
+                .projects
+                .iter()
+                .find(|project| project.id == selected)
+                .map(|project| project.team_id.trim().to_string())
+                .filter(|team_id| !team_id.is_empty())
+        {
+            return Some(team_id);
+        }
+        if let Some(team_id) = self
+            .member_role_team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|team_id| !team_id.is_empty())
+        {
+            return Some(team_id.to_string());
+        }
+        self.me
+            .teams
+            .iter()
+            .map(|team| team.team_id.trim())
+            .find(|team_id| !team_id.is_empty())
+            .map(str::to_string)
+    }
+
+    fn profile_team_info(&self) -> ProfileTeamInfo {
+        resolve_profile_team_info(
+            &self.me,
+            self.active_profile_team_id().as_deref(),
+            self.member_role.as_deref(),
+            self.is_admin,
+        )
+    }
+
+    fn open_profile(&mut self) {
+        self.profile_open = true;
+        self.profile_feedback = None;
+        let display_name = if !self.user_name.trim().is_empty() {
+            self.user_name.trim().to_string()
+        } else if !self.me.name.trim().is_empty() {
+            self.me.name.trim().to_string()
+        } else {
+            self.user_email.trim().to_string()
+        };
+        self.nickname_input = display_name;
         self.request_visible_avatars();
     }
 
@@ -1497,26 +1970,44 @@ impl GTeamApp {
                 height,
                 rgba,
             } => {
-                if let Some(bitmap) = cpui::Bitmap::from_rgba(width, height, rgba) {
-                    let mut bitmap = Some(bitmap);
-                    if let Some(pending) = self
-                        .pending_attachments
-                        .iter_mut()
-                        .find(|pending| pending.local_id == local_id)
-                    {
-                        pending.bitmap = bitmap.take();
-                    } else {
-                        for draft in self.project_drafts.values_mut() {
-                            if let Some(pending) = draft
-                                .pending_attachments
-                                .iter_mut()
-                                .find(|pending| pending.local_id == local_id)
-                            {
-                                pending.bitmap = bitmap.take();
-                                break;
+                let Some(bitmap) = cpui::Bitmap::from_rgba(width, height, rgba) else {
+                    if let Some(id) = self.pending_attachment_id_by_local.get(&local_id).cloned() {
+                        self.attachment_bitmap_errors
+                            .insert(id, "缩略图解码失败".to_string());
+                    }
+                    return;
+                };
+                let mut attachment_id = self.pending_attachment_id_by_local.get(&local_id).cloned();
+                if let Some(pending) = self
+                    .pending_attachments
+                    .iter_mut()
+                    .find(|pending| pending.local_id == local_id)
+                {
+                    pending.bitmap = Some(bitmap.clone());
+                    if pending.attachment_id.is_some() {
+                        attachment_id = pending.attachment_id.clone();
+                    }
+                } else {
+                    for draft in self.project_drafts.values_mut() {
+                        if let Some(pending) = draft
+                            .pending_attachments
+                            .iter_mut()
+                            .find(|pending| pending.local_id == local_id)
+                        {
+                            pending.bitmap = Some(bitmap.clone());
+                            if pending.attachment_id.is_some() {
+                                attachment_id = pending.attachment_id.clone();
                             }
+                            break;
                         }
                     }
+                }
+                // Even if upload already finished (or the composer was cleared), resolve the
+                // server attachment id and keep the decoded thumbnail available for the bubble.
+                if let Some(id) = attachment_id {
+                    self.attachment_bitmaps.insert(id.clone(), bitmap);
+                    self.attachment_bitmap_errors.remove(&id);
+                    self.pending_attachment_id_by_local.remove(&local_id);
                 }
             }
             NativeIoEvent::AttachmentCached {
@@ -1530,7 +2021,9 @@ impl GTeamApp {
             }
             NativeIoEvent::MediaTempOpened { attachment_id, path } => {
                 self.media_downloading.remove(&attachment_id);
-                let _ = native_io::open_media_file(&path);
+                self.cached_attachment_paths
+                    .insert(attachment_id.clone(), path.clone());
+                spawn_open_with_system(path);
             }
             NativeIoEvent::DocsAutosaveDue(generation) => {
                 if generation == self.docs_edit_gen && self.docs_dirty && !self.docs_saving {
@@ -1557,6 +2050,7 @@ impl GTeamApp {
     ) {
         let active = self.selected_project.as_deref() == Some(project_id);
         let mut uploaded_id: Option<String> = None;
+        let mut uploaded_local: Option<(u64, String)> = None;
         let mut bitmap_to_cache: Option<(String, cpui::Bitmap)> = None;
         if active {
             let local_id = self
@@ -1578,6 +2072,9 @@ impl GTeamApp {
                 pending.error = None;
                 pending.attachment_id = attachment_ids.first().cloned();
                 uploaded_id = pending.attachment_id.clone();
+                if let Some(id) = pending.attachment_id.clone() {
+                    uploaded_local = Some((local_id, id));
+                }
                 if let (Some(id), Some(bitmap)) =
                     (pending.attachment_id.clone(), pending.bitmap.clone())
                 {
@@ -1611,6 +2108,9 @@ impl GTeamApp {
                 pending.error = None;
                 pending.attachment_id = attachment_ids.first().cloned();
                 uploaded_id = pending.attachment_id.clone();
+                if let Some(id) = pending.attachment_id.clone() {
+                    uploaded_local = Some((local_id, id));
+                }
                 if let (Some(id), Some(bitmap)) =
                     (pending.attachment_id.clone(), pending.bitmap.clone())
                 {
@@ -1618,8 +2118,12 @@ impl GTeamApp {
                 }
             }
         }
+        if let Some((local_id, id)) = uploaded_local {
+            self.pending_attachment_id_by_local.insert(local_id, id);
+        }
         if let Some((id, bitmap)) = bitmap_to_cache {
-            self.attachment_bitmaps.entry(id).or_insert(bitmap);
+            self.attachment_bitmaps.entry(id.clone()).or_insert(bitmap);
+            self.attachment_bitmap_errors.remove(&id);
         }
         let _ = (active, uploaded_id);
     }
@@ -1742,6 +2246,8 @@ impl GTeamApp {
         self.invites_loading = false;
         self.members_feedback = None;
         self.settings_feedback = None;
+        self.profile_open = false;
+        self.profile_feedback = None;
         self.tutorial_feedback = None;
         self.save_settings();
         self.send_cmd(ClientCommand::FetchProjects);
@@ -2117,14 +2623,24 @@ impl GTeamApp {
                 bytes,
             } => {
                 self.media_downloading.remove(&attachment_id);
-                if let Ok(path) = self
+                match self
                     .media_cache
                     .write_media(&attachment_id, &filename, &bytes)
                 {
-                    let _ = self.native_tx.send(NativeIoEvent::MediaTempOpened {
-                        attachment_id,
-                        path,
-                    });
+                    Ok(path) => {
+                        self.cached_attachment_paths
+                            .insert(attachment_id.clone(), path.clone());
+                        let _ = self.native_tx.send(NativeIoEvent::MediaTempOpened {
+                            attachment_id,
+                            path,
+                        });
+                    }
+                    Err(error) => {
+                        self.attachment_open_errors.insert(
+                            attachment_id,
+                            sanitize_user_feedback(&format!("缓存附件失败：{error}")),
+                        );
+                    }
                 }
             }
             ClientEvent::MediaDownloadFailed {
@@ -2139,33 +2655,53 @@ impl GTeamApp {
                 attachment_id,
                 bytes,
             } => {
-                match preview::decode_image_bitmap(&bytes) {
-                    Ok(bitmap) => {
-                        let filename = self
-                            .chat_messages
-                            .iter()
-                            .chain(self.decision_messages.iter())
-                            .flat_map(|message| message.attachments.iter())
-                            .find(|attachment| attachment.id == attachment_id)
-                            .map(|attachment| attachment.filename.clone())
-                            .filter(|name| !name.trim().is_empty())
-                            .unwrap_or_else(|| format!("{attachment_id}.png"));
-                        let cache_dir = self.media_cache.dir().to_path_buf();
-                        let cache_project_id = project_id.clone();
-                        let cache_attachment_id = attachment_id.clone();
-                        self.launch_native_io(move |tx| {
-                            native_io::spawn_cache_attachment(
-                                cache_dir,
-                                cache_project_id,
-                                cache_attachment_id,
-                                filename,
-                                bytes,
-                                tx,
+                self.attachment_requests.remove(&attachment_id);
+                if let Some(open) = self.attachment_open_requests.remove(&attachment_id) {
+                    self.media_downloading.remove(&attachment_id);
+                    self.finish_pending_attachment_open(&open, &bytes);
+                } else {
+                    let found = self
+                        .chat_messages
+                        .iter()
+                        .chain(self.decision_messages.iter())
+                        .chain(self.chat_cache.values().flatten())
+                        .flat_map(|message| message.attachments.iter())
+                        .find(|attachment| attachment.id == attachment_id)
+                        .cloned();
+                    let filename = found
+                        .as_ref()
+                        .map(|attachment| attachment.filename.clone())
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| format!("{attachment_id}.png"));
+                    let mime = found
+                        .as_ref()
+                        .map(|attachment| attachment.mime_type.clone())
+                        .unwrap_or_default();
+                    match decode_attachment_image(&filename, &mime, &bytes) {
+                        Ok(bitmap) => {
+                            self.attachment_bitmap_errors.remove(&attachment_id);
+                            let cache_dir = self.media_cache.dir().to_path_buf();
+                            let cache_project_id = project_id.clone();
+                            let cache_attachment_id = attachment_id.clone();
+                            self.launch_native_io(move |tx| {
+                                native_io::spawn_cache_attachment(
+                                    cache_dir,
+                                    cache_project_id,
+                                    cache_attachment_id,
+                                    filename,
+                                    bytes,
+                                    tx,
+                                );
+                            });
+                            self.attachment_bitmaps.insert(attachment_id, bitmap);
+                        }
+                        Err(error) => {
+                            self.attachment_bitmap_errors.insert(
+                                attachment_id,
+                                sanitize_user_feedback(&format!("图片解码失败：{error}")),
                             );
-                        });
-                        self.attachment_bitmaps.insert(attachment_id, bitmap);
+                        }
                     }
-                    Err(_) => {}
                 }
             }
             ClientEvent::AttachmentFetchFailed {
@@ -2173,7 +2709,16 @@ impl GTeamApp {
                 attachment_id,
                 error,
             } => {
-                let _ = (project_id, attachment_id, error);
+                let _ = &project_id;
+                self.attachment_requests.remove(&attachment_id);
+                let message = sanitize_user_feedback(&format!("附件加载失败：{error}"));
+                self.attachment_bitmap_errors
+                    .insert(attachment_id.clone(), message.clone());
+                if let Some(open) = self.attachment_open_requests.remove(&attachment_id) {
+                    self.media_downloading.remove(&attachment_id);
+                    self.attachment_open_errors
+                        .insert(open.attachment.id.clone(), message);
+                }
             }
             ClientEvent::AuthExpired(message) => {
                 self.login_loading = false;
@@ -2665,7 +3210,7 @@ impl GTeamApp {
                 self.apply_profile_updated(user);
             }
             ClientEvent::ProfileUpdateFailed { error } => {
-                self.set_settings_feedback(true, format!("个人资料更新失败：{error}"));
+                self.set_profile_feedback(true, format!("个人资料更新失败：{error}"));
             }
             ClientEvent::AvatarLoaded { avatar_url, bytes } => {
                 self.avatar_fetching.remove(&avatar_url);
@@ -2695,6 +3240,8 @@ impl GTeamApp {
                     self.login_loading = false;
                     self.restoring_session = false;
                     self.set_auth_feedback(true, message);
+                } else if self.profile_open {
+                    self.set_profile_feedback(true, message);
                 } else if self.settings_open {
                     self.set_settings_feedback(true, message);
                 } else if self.member_modal_open {
@@ -2704,7 +3251,9 @@ impl GTeamApp {
                 }
             }
             ClientEvent::Info(message) => {
-                if self.settings_open {
+                if self.profile_open {
+                    self.set_profile_feedback(false, message);
+                } else if self.settings_open {
                     self.set_settings_feedback(false, message);
                 } else if self.tutorial_open {
                     self.set_tutorial_feedback(false, message);
@@ -2748,6 +3297,11 @@ impl GTeamApp {
         self.attachment_bitmaps.clear();
         self.cached_attachment_paths.clear();
         self.attachment_requests.clear();
+        self.attachment_bitmap_errors.clear();
+        self.attachment_open_errors.clear();
+        self.attachment_open_requests.clear();
+        self.chat_attachment_preview_windows.clear();
+        self.pending_chat_preview_windows.clear();
         self.media_downloading.clear();
         self.media_cache.cleanup();
         self.loading_older_messages = false;
@@ -2857,6 +3411,7 @@ impl GTeamApp {
         self.docs_selected_id = None;
         self.docs_current = None;
         self.docs_editing = false;
+        self.doc_code_edit_mode = false;
         self.docs_loading_content = false;
         self.docs_content_error = None;
         self.docs_content_text.clear();
@@ -2875,6 +3430,7 @@ impl GTeamApp {
         self.docs_saving = false;
         self.docs_save_error = None;
         self.docs_last_saved_label = None;
+        self.image_preview.reset_fit();
         self.docs_edit_gen = self.docs_edit_gen.wrapping_add(1);
     }
 
@@ -2963,6 +3519,7 @@ impl GTeamApp {
         self.docs_selected_id = Some(document.id.clone());
         self.docs_selected_folder = None;
         self.docs_editing = false;
+        self.doc_code_edit_mode = !preview::is_code_preview_file(&document_display_name(&document));
         self.docs_current = Some(document.clone());
         self.docs_loading_content = false;
         self.docs_content_error = None;
@@ -2982,8 +3539,7 @@ impl GTeamApp {
         self.docs_office_zoom = 1.0;
         self.docs_sheet_index = 0;
         self.docs_pdf_page = 0;
-        self.image_zoom = 1.0;
-        self.image_fit_mode = true;
+        self.image_preview.reset_fit();
         self.docs_preview_kind = document_preview_kind(&document);
         let is_file = document.kind.as_deref() == Some("file");
         if !is_file {
@@ -3054,6 +3610,7 @@ impl GTeamApp {
             .or_else(|| preview::decode_file_text(&file_name, mime, &content_bytes))
             .unwrap_or_default();
         self.docs_editing = false;
+        self.doc_code_edit_mode = !preview::is_code_preview_file(&file_name);
         self.docs_dirty = false;
         self.docs_save_error = None;
         self.docs_last_saved_label = None;
@@ -3062,8 +3619,7 @@ impl GTeamApp {
         self.docs_sheet_index = 0;
         self.docs_pdf_page = 0;
         self.docs_markdown_parsed_text = None;
-        self.image_zoom = 1.0;
-        self.image_fit_mode = true;
+        self.image_preview.reset_fit();
 
         let is_file = document.kind.as_deref() == Some("file");
         if !is_file {
@@ -3551,6 +4107,12 @@ impl GTeamApp {
         self.attachment_bitmaps.clear();
         self.cached_attachment_paths.clear();
         self.attachment_requests.clear();
+        self.pending_attachment_id_by_local.clear();
+        self.attachment_bitmap_errors.clear();
+        self.attachment_open_errors.clear();
+        self.attachment_open_requests.clear();
+        self.chat_attachment_preview_windows.clear();
+        self.pending_chat_preview_windows.clear();
         self.password.clear();
         self.reset_code.clear();
         self.reset_password.clear();
@@ -3575,6 +4137,16 @@ impl GTeamApp {
         self.nickname_input.clear();
         self.avatar_cache.clear();
         self.avatar_fetching.clear();
+        self.pending_attachment_id_by_local.clear();
+        self.attachment_bitmap_errors.clear();
+        self.attachment_open_errors.clear();
+        self.attachment_open_requests.clear();
+        self.chat_attachment_preview_windows.clear();
+        self.pending_chat_preview_windows.clear();
+        self.profile_open = false;
+        self.profile_feedback = None;
+        self.main_sidebar_drag = None;
+        self.docs_tree_drag = None;
         self.team_members.clear();
         self.work_roles.clear();
         self.member_role = None;
@@ -3762,6 +4334,13 @@ impl GTeamApp {
             attachment_id: attachment_id.to_string(),
             url: url.to_string(),
         });
+    }
+
+    /// Clears a failed image fetch/decode state and retries loading the attachment.
+    fn retry_attachment_fetch(&mut self, project_id: &str, attachment_id: &str, url: &str) {
+        self.attachment_bitmap_errors.remove(attachment_id);
+        self.attachment_requests.remove(attachment_id);
+        self.request_attachment_fetch(project_id, attachment_id, url);
     }
 
     fn allocate_attachment_local_id(&mut self) -> u64 {
@@ -4024,7 +4603,164 @@ impl GTeamApp {
         });
     }
 
+    fn cached_attachment_path(&self, attachment: &ChatAttachment) -> Option<PathBuf> {
+        resolve_cached_attachment_path(
+            &self.cached_attachment_paths,
+            &self.media_cache,
+            attachment,
+        )
+    }
+
+    fn open_chat_attachment_preview_window(&mut self, ui: &mut Ui<'_>, key: &str) {
+        let Some(state) = self.chat_attachment_preview_windows.get(key) else {
+            return;
+        };
+        let filename = state.filename.clone();
+        let options = Options::new(format!("GTeam · {filename}"))
+            .size(900.0, 680.0)
+            .icon(self.logo.clone());
+        ui.open_window(
+            Window::named(format!("chat-attachment-preview-{key}")),
+            options,
+        );
+    }
+
+    fn open_pending_chat_preview_windows(&mut self, ui: &mut Ui<'_>) {
+        let pending = std::mem::take(&mut self.pending_chat_preview_windows);
+        for key in pending {
+            self.open_chat_attachment_preview_window(ui, &key);
+        }
+    }
+
+    /// Opens a chat attachment's "打开" action: built-in preview or fast system open, using the
+    /// memory/disk cache first and falling back to an async fetch on a cache miss.
+    fn handle_chat_attachment_open(
+        &mut self,
+        ui: &mut Ui<'_>,
+        project_id: &str,
+        attachment: &ChatAttachment,
+    ) {
+        let id = attachment.id.trim().to_string();
+        let route = route_chat_attachment_open(attachment);
+        if id.is_empty() {
+            self.attachment_open_errors
+                .insert(id, "附件地址无效，无法打开".to_string());
+            return;
+        }
+        if let Some(path) = self.cached_attachment_path(attachment) {
+            self.cached_attachment_paths
+                .insert(id.clone(), path.clone());
+            match route {
+                ChatAttachmentOpenRoute::SystemOpen => {
+                    self.attachment_open_errors.remove(&id);
+                    spawn_open_with_system(path);
+                    return;
+                }
+                ChatAttachmentOpenRoute::BuiltinPreview => {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            self.attachment_open_errors.remove(&id);
+                            self.chat_attachment_preview_windows.insert(
+                                id.clone(),
+                                ChatAttachmentPreviewState::new(attachment.clone(), bytes),
+                            );
+                            self.open_chat_attachment_preview_window(ui, &id);
+                            return;
+                        }
+                        Err(_) => {
+                            self.cached_attachment_paths.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        let project_id = if project_id.trim().is_empty() {
+            self.selected_project.clone().unwrap_or_default()
+        } else {
+            project_id.to_string()
+        };
+        if project_id.trim().is_empty() {
+            self.attachment_open_errors
+                .insert(id, "尚未选择项目组，无法下载附件".to_string());
+            return;
+        }
+        if attachment.url.trim().is_empty() {
+            self.attachment_open_errors
+                .insert(id, "附件地址无效，无法打开".to_string());
+            return;
+        }
+        if !self.media_downloading.insert(id.clone()) {
+            return;
+        }
+        self.attachment_open_errors.remove(&id);
+        self.attachment_open_requests.insert(
+            id.clone(),
+            PendingAttachmentOpen {
+                route,
+                attachment: attachment.clone(),
+            },
+        );
+        self.attachment_requests.remove(&id);
+        self.send_cmd(ClientCommand::FetchAttachment {
+            project_id,
+            attachment_id: id,
+            url: attachment.url.clone(),
+        });
+    }
+
+    fn finish_pending_attachment_open(&mut self, open: &PendingAttachmentOpen, bytes: &[u8]) {
+        let attachment = open.attachment.clone();
+        let id = attachment.id.trim().to_string();
+        let filename = if attachment.filename.trim().is_empty() {
+            "附件".to_string()
+        } else {
+            attachment.filename.trim().to_string()
+        };
+        let path = match self.media_cache.write_media(&id, &filename, bytes) {
+            Ok(path) => path,
+            Err(error) => {
+                self.attachment_open_errors.insert(
+                    id,
+                    sanitize_user_feedback(&format!("缓存附件失败：{error}")),
+                );
+                return;
+            }
+        };
+        self.cached_attachment_paths
+            .insert(id.clone(), path.clone());
+        self.attachment_open_errors.remove(&id);
+        match open.route {
+            ChatAttachmentOpenRoute::BuiltinPreview => {
+                let key = if id.is_empty() {
+                    format!("attachment-{}", filename)
+                } else {
+                    id
+                };
+                self.chat_attachment_preview_windows.insert(
+                    key.clone(),
+                    ChatAttachmentPreviewState::new(attachment, bytes.to_vec()),
+                );
+                self.pending_chat_preview_windows.push(key);
+                if let Some(waker) = self.waker.clone() {
+                    waker.wake();
+                }
+            }
+            ChatAttachmentOpenRoute::SystemOpen => {
+                spawn_open_with_system(path);
+            }
+        }
+    }
+
     fn request_media_open(&mut self, project_id: &str, attachment: &ChatAttachment) {
+        if attachment.id.trim().is_empty() {
+            self.send_error = Some("媒体地址无效，无法打开".into());
+            return;
+        }
+        if let Some(path) = self.cached_attachment_path(attachment) {
+            self.attachment_open_errors.remove(&attachment.id);
+            spawn_open_with_system(path);
+            return;
+        }
         let project_id = if project_id.trim().is_empty() {
             self.selected_project.clone().unwrap_or_default()
         } else {
@@ -4034,7 +4770,7 @@ impl GTeamApp {
             self.send_error = Some("尚未选择项目组，无法下载媒体".into());
             return;
         }
-        if attachment.id.trim().is_empty() || attachment.url.trim().is_empty() {
+        if attachment.url.trim().is_empty() {
             self.send_error = Some("媒体地址无效，无法打开".into());
             return;
         }
@@ -4388,6 +5124,10 @@ impl GTeamApp {
         let mut toggle_members = false;
         let docs_window = Window::named("project-docs");
         let docs_options = self.docs_window_options();
+        let mut main_sidebar_width = self.main_sidebar_width;
+        let mut main_sidebar_drag = self.main_sidebar_drag;
+        let window_width = ui.window_size().0;
+        let mut persist_main_sidebar = false;
 
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
@@ -4445,7 +5185,12 @@ impl GTeamApp {
                 });
 
             ui.row().w_fill().h_fill().children(|ui| {
-                self.sidebar_ui(ui);
+                persist_main_sidebar = self.sidebar_ui(
+                    ui,
+                    &mut main_sidebar_width,
+                    &mut main_sidebar_drag,
+                    window_width,
+                );
                 ui.column()
                     .w_fill()
                     .h_fill()
@@ -4457,6 +5202,13 @@ impl GTeamApp {
                     });
             });
         });
+
+        self.main_sidebar_width = main_sidebar_width;
+        self.main_sidebar_drag = main_sidebar_drag;
+        if persist_main_sidebar {
+            self.settings.main_sidebar_width = Some(main_sidebar_width);
+            self.save_settings();
+        }
 
         if tab != self.active_tab {
             self.switch_tab(tab);
@@ -4501,6 +5253,7 @@ impl GTeamApp {
         self.member_modal_ui(ui);
         self.image_lightbox_ui(ui);
         self.settings_modal_ui(ui);
+        self.profile_modal_ui(ui);
         self.tutorial_modal_ui(ui);
     }
 
@@ -4937,15 +5690,6 @@ impl GTeamApp {
             .unwrap_or_default();
         let role_prompt = self.role_prompt.clone();
         let member_role = self.member_role.clone().unwrap_or_default();
-        let user_name = self.user_name.clone();
-        let user_email = if !self.user_email.trim().is_empty() {
-            self.user_email.clone()
-        } else if self.email.trim().is_empty() {
-            self.settings.email.clone()
-        } else {
-            self.email.clone()
-        };
-        let is_admin = self.is_admin;
         let selected_project = self.selected_project.clone();
         let bound_path = selected_project
             .as_deref()
@@ -4964,74 +5708,14 @@ impl GTeamApp {
         let update_error = self.update_error.clone();
         let update_checking = self.update_checking;
         let mut mcp_client = self.settings_mcp_client;
+        let mut mcp_path_mode = self.settings_mcp_path_mode;
+        let mut mcp_enable_channel = self.settings_mcp_enable_channel;
         let mut mode = self.runner_mode;
         let preset = self.cli_preset;
         let mut dark = self.dark;
         let version = env!("CARGO_PKG_VERSION");
-        let profile_display_name = if user_name.trim().is_empty() {
-            user_email.clone()
-        } else {
-            user_name.clone()
-        };
-        let profile_avatar_url = self
-            .me
-            .avatar_url
-            .clone()
-            .filter(|url| !url.trim().is_empty());
-        let profile_avatar_bitmap = profile_avatar_url
-            .as_deref()
-            .and_then(|url| self.avatar_cache.get(url))
-            .and_then(|bitmap| bitmap.clone());
-        let has_avatar = profile_avatar_url.is_some();
 
         ui.dialog("settings").title("设置").children(|ui| {
-            ui.row().w_fill().items_center().gap(12).children(|ui| {
-                let (_, avatar_response) = ui
-                    .column()
-                    .hover(|style| style.opacity(0.86))
-                    .children_with_response(|ui| {
-                        show_avatar(
-                            ui,
-                            profile_display_name.clone(),
-                            56.0,
-                            profile_avatar_bitmap.as_ref(),
-                            true,
-                        );
-                    });
-                if avatar_response.clicked() {
-                    actions.pick_avatar = true;
-                }
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("个人资料").font_semibold();
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text_input(&mut self.nickname_input)
-                            .placeholder("昵称（1-60 个字符）")
-                            .small()
-                            .w_fill();
-                        if ui.button("保存").primary().small().clicked() {
-                            actions.save_nickname = true;
-                        }
-                    });
-                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        if ui.button("更换头像").outline().small().clicked() {
-                            actions.pick_avatar = true;
-                        }
-                        if ui
-                            .button("恢复默认")
-                            .outline()
-                            .small()
-                            .disabled(!has_avatar)
-                            .clicked()
-                        {
-                            actions.delete_avatar = true;
-                        }
-                        ui.text("支持 PNG/JPG/WebP/GIF，≤5MB")
-                            .text_sm()
-                            .muted();
-                    });
-                });
-            });
-            ui.separator();
             ui.flow().w_fill().gap(6).children(|ui| {
                 for entry in SettingsTab::ALL {
                     let clicked = if entry == tab {
@@ -5073,24 +5757,6 @@ impl GTeamApp {
                             actions.open_tutorial = true;
                         }
                     });
-                }
-                SettingsTab::Account => {
-                    ui.text(format!("姓名：{user_name}")).selectable();
-                    ui.text(format!("邮箱：{user_email}")).selectable();
-                    let role_label = if member_role.trim().is_empty() {
-                        "未设置".to_string()
-                    } else {
-                        member_role.clone()
-                    };
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text(format!("工作角色：{role_label}")).selectable();
-                        if is_admin {
-                            ui.badge("管理员").primary();
-                        }
-                    });
-                    if ui.button("退出登录").danger().small().clicked() {
-                        actions.logout = true;
-                    }
                 }
                 SettingsTab::RolesAndPrompts => {
                     ui.text("团队角色").font_semibold();
@@ -5184,29 +5850,18 @@ impl GTeamApp {
                 }
                 SettingsTab::McpAndAgent => {
                     ui.text("MCP 接入指引").font_semibold();
-                    ui.text("配置中仅使用 ${GTEAM_TOKEN} 环境变量占位符，不会写入真实令牌。")
-                        .text_sm()
-                        .muted();
-                    ui.segmented(&mut mcp_client).children(|group| {
-                        for client in McpClient::ALL {
-                            group.item(client, client.label());
-                        }
-                    });
-                    ui.text(mcp_client.hint()).text_sm().muted();
-                    let snippet = onboarding::mcp_config_snippet(mcp_client, &server_url);
-                    ui.column()
-                        .w_fill()
-                        .p(8)
-                        .bg_muted()
-                        .bordered()
-                        .rounded_md()
-                        .children(|ui| {
-                            ui.scroll().w_fill().max_h(140).children(|ui| {
-                                ui.text(&snippet).mono().text_sm().selectable();
-                            });
-                        });
-                    if ui.button("一键复制 MCP 配置").outline().small().clicked() {
-                        actions.copy = Some(("已复制 MCP 配置".to_string(), snippet));
+                    let panel = render_mcp_config_panel(
+                        ui,
+                        &mut mcp_client,
+                        &mut mcp_path_mode,
+                        &mut mcp_enable_channel,
+                        &server_url,
+                    );
+                    if panel.copy {
+                        actions.mcp_copy = true;
+                    }
+                    if panel.write {
+                        actions.mcp_write = true;
                     }
                     ui.separator();
                     ui.text("本机 Agent 席位").font_semibold();
@@ -5385,6 +6040,12 @@ impl GTeamApp {
         if mcp_client != self.settings_mcp_client {
             self.settings_mcp_client = mcp_client;
         }
+        if mcp_path_mode != self.settings_mcp_path_mode {
+            self.settings_mcp_path_mode = mcp_path_mode;
+        }
+        if mcp_enable_channel != self.settings_mcp_enable_channel {
+            self.settings_mcp_enable_channel = mcp_enable_channel;
+        }
         if mode != self.runner_mode {
             self.runner_mode = mode;
             actions.apply_runner = true;
@@ -5422,6 +6083,44 @@ impl GTeamApp {
                 Err(error) => self.set_settings_feedback(true, format!("复制失败：{error}")),
             }
         }
+        if actions.mcp_copy || actions.mcp_write {
+            let client = self.settings_mcp_client;
+            let mode = self.settings_mcp_path_mode;
+            let channel = self.settings_mcp_enable_channel && client == McpClient::ClaudeCode;
+            if actions.mcp_copy {
+                let snippet = onboarding::mcp_config_snippet_with_options(
+                    client,
+                    &server_url,
+                    channel,
+                );
+                if let Err(error) = copy_text_to_clipboard(&snippet) {
+                    self.settings_feedback =
+                        Some((true, format!("复制失败：{error}")));
+                } else {
+                    self.settings_feedback = Some((false, "已复制 MCP 配置".to_string()));
+                }
+            }
+            if actions.mcp_write {
+                let options = onboarding::McpConfigOptions::new(server_url.clone())
+                    .with_channel(channel)
+                    .with_mode(mode);
+                let target_path = onboarding::agent_config_path(client, mode);
+                match onboarding::write_mcp_config_to_path(&target_path, client, &options) {
+                    Ok(path) => {
+                        self.settings_feedback = Some((
+                            false,
+                            format!("已写入 MCP 配置：{}", path.display()),
+                        ));
+                    }
+                    Err(error) => {
+                        self.settings_feedback = Some((
+                            true,
+                            format!("写入 MCP 配置失败：{error}"),
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(enabled) = actions.seat_toggle {
             self.update_seat(enabled);
         }
@@ -5450,25 +6149,161 @@ impl GTeamApp {
                 self.set_settings_feedback(true, format!("打开下载页失败：{error}"));
             }
         }
-        if actions.save_nickname {
-            self.save_nickname();
-        }
-        if actions.pick_avatar {
-            self.pick_avatar_file();
-        }
-        if actions.delete_avatar {
-            self.send_cmd(ClientCommand::DeleteAvatar);
-            self.set_settings_feedback(false, "正在恢复默认头像…");
-        }
-        if actions.logout {
-            self.logout();
-            ui.close_dialog("settings");
-            return;
-        }
         if actions.close {
             self.sync_runner_settings();
             self.settings_open = false;
             ui.close_dialog("settings");
+        }
+    }
+
+    fn profile_modal_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.profile_open {
+            return;
+        }
+        ui.open_dialog("profile");
+        let display_name = if !self.user_name.trim().is_empty() {
+            self.user_name.trim().to_string()
+        } else if !self.me.name.trim().is_empty() {
+            self.me.name.trim().to_string()
+        } else if !self.user_email.trim().is_empty() {
+            self.user_email.clone()
+        } else {
+            "未登录".to_string()
+        };
+        let email = if !self.user_email.trim().is_empty() {
+            self.user_email.clone()
+        } else if !self.email.trim().is_empty() {
+            self.email.clone()
+        } else {
+            self.settings.email.clone()
+        };
+        let avatar_url = self
+            .me
+            .avatar_url
+            .clone()
+            .filter(|url| !url.trim().is_empty());
+        let avatar_bitmap = avatar_url
+            .as_deref()
+            .and_then(|url| self.avatar_cache.get(url))
+            .and_then(|bitmap| bitmap.clone());
+        let has_avatar = avatar_url.is_some();
+        let team_info = self.profile_team_info();
+        let is_admin = self.is_admin;
+        let feedback = self.profile_feedback.clone();
+        let mut save_nickname = false;
+        let mut pick_avatar = false;
+        let mut delete_avatar = false;
+        let mut logout = false;
+        let mut close = false;
+
+        ui.dialog("profile").title("个人资料").children(|ui| {
+            ui.column().w(300.0).gap(10).children(|ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    let (_, avatar_response) = ui
+                        .column()
+                        .hover(|style| style.opacity(0.86))
+                        .children_with_response(|ui| {
+                            show_avatar(
+                                ui,
+                                display_name.clone(),
+                                56.0,
+                                avatar_bitmap.as_ref(),
+                                true,
+                            );
+                        });
+                    if avatar_response.clicked() {
+                        pick_avatar = true;
+                    }
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(&display_name).font_semibold().truncate();
+                        ui.row().items_center().gap(6).children(|ui| {
+                            ui.badge(&team_info.role).primary();
+                            if is_admin && team_info.role != "管理员" {
+                                ui.badge("管理员").warning();
+                            }
+                        });
+                        ui.text(format!("团队：{}", team_info.team_name))
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                    });
+                });
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text("昵称").text_sm().muted();
+                    ui.text_input(&mut self.nickname_input)
+                        .placeholder("昵称（1-60 个字符）")
+                        .small()
+                        .w_fill();
+                });
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    if ui.button("保存昵称").primary().small().clicked() {
+                        save_nickname = true;
+                    }
+                    if ui.button("更换头像").outline().small().clicked() {
+                        pick_avatar = true;
+                    }
+                    if ui
+                        .button("恢复默认")
+                        .outline()
+                        .small()
+                        .disabled(!has_avatar)
+                        .clicked()
+                    {
+                        delete_avatar = true;
+                    }
+                });
+                ui.text("头像支持 PNG/JPG/WebP/GIF，≤5MB")
+                    .text_sm()
+                    .muted();
+                ui.separator();
+                ui.text(format!("邮箱：{email}"))
+                    .text_sm()
+                    .selectable()
+                    .truncate();
+                ui.text(format!("团队角色：{}", team_info.role))
+                    .text_sm()
+                    .selectable();
+                if let Some((is_error, message)) = &feedback {
+                    if *is_error {
+                        ui.alert(message.clone()).danger();
+                    } else {
+                        ui.alert(message.clone()).success();
+                    }
+                }
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if ui.button("退出登录").danger().small().clicked() {
+                        logout = true;
+                    }
+                    ui.spacer();
+                    if ui.button("关闭").outline().small().clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if ui.dialog_dismissed("profile") {
+            close = true;
+        }
+        if save_nickname {
+            self.save_nickname();
+        }
+        if pick_avatar {
+            self.pick_avatar_file();
+        }
+        if delete_avatar {
+            self.send_cmd(ClientCommand::DeleteAvatar);
+            self.set_profile_feedback(false, "正在恢复默认头像…");
+        }
+        if logout {
+            self.profile_open = false;
+            ui.close_dialog("profile");
+            self.logout();
+            return;
+        }
+        if close {
+            self.profile_open = false;
+            ui.close_dialog("profile");
         }
     }
 
@@ -5497,6 +6332,8 @@ impl GTeamApp {
             .unwrap_or_default();
         let tutorial_feedback = self.tutorial_feedback.clone();
         let mut mcp_client = self.tutorial_mcp_client;
+        let mut mcp_path_mode = self.tutorial_mcp_path_mode;
+        let mut mcp_enable_channel = self.tutorial_mcp_enable_channel;
         let mut actions = TutorialActions::default();
 
         ui.dialog("tutorial")
@@ -5597,34 +6434,23 @@ impl GTeamApp {
                     }
                     TutorialStep::McpAndRules => {
                         ui.text("3. 接入 MCP 与项目 AI 规则").font_semibold();
-                        ui.text("复制下方零明文令牌配置到你的 AI 工具，令牌仅通过 ${GTEAM_TOKEN} 环境变量提供。")
+                        ui.text("复制或一键写入下方零明文令牌配置到你的 AI 工具，令牌仅通过 ${GTEAM_TOKEN} 环境变量提供。")
                             .text_sm()
                             .muted();
-                        ui.segmented(&mut mcp_client).children(|group| {
-                            for client in McpClient::ALL {
-                                group.item(client, client.label());
-                            }
-                        });
-                        ui.text(mcp_client.hint()).text_sm().muted();
-                        let snippet =
-                            onboarding::mcp_config_snippet(mcp_client, &server_url);
-                        ui.column()
-                            .w_fill()
-                            .p(8)
-                            .bg_muted()
-                            .bordered()
-                            .rounded_md()
-                            .children(|ui| {
-                                ui.scroll().w_fill().max_h(120).children(|ui| {
-                                    ui.text(&snippet).mono().text_sm().selectable();
-                                });
-                            });
+                        let panel = render_mcp_config_panel(
+                            ui,
+                            &mut mcp_client,
+                            &mut mcp_path_mode,
+                            &mut mcp_enable_channel,
+                            &server_url,
+                        );
+                        if panel.copy {
+                            actions.mcp_copy = true;
+                        }
+                        if panel.write {
+                            actions.mcp_write = true;
+                        }
                         ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            if ui.button("一键复制 MCP 配置").outline().small().clicked() {
-                                actions.copy =
-                                    Some(("已复制 MCP 配置".to_string(), snippet));
-                            }
-                            ui.spacer();
                             if ui
                                 .button("选择本地仓库目录")
                                 .outline()
@@ -5726,6 +6552,12 @@ impl GTeamApp {
         if mcp_client != self.tutorial_mcp_client {
             self.tutorial_mcp_client = mcp_client;
         }
+        if mcp_path_mode != self.tutorial_mcp_path_mode {
+            self.tutorial_mcp_path_mode = mcp_path_mode;
+        }
+        if mcp_enable_channel != self.tutorial_mcp_enable_channel {
+            self.tutorial_mcp_enable_channel = mcp_enable_channel;
+        }
         if let Some(role) = actions.select_role {
             self.update_member_role(role);
         }
@@ -5733,6 +6565,44 @@ impl GTeamApp {
             match copy_text_to_clipboard(&text) {
                 Ok(()) => self.set_tutorial_feedback(false, note),
                 Err(error) => self.set_tutorial_feedback(true, format!("复制失败：{error}")),
+            }
+        }
+        if actions.mcp_copy || actions.mcp_write {
+            let client = self.tutorial_mcp_client;
+            let mode = self.tutorial_mcp_path_mode;
+            let channel = self.tutorial_mcp_enable_channel && client == McpClient::ClaudeCode;
+            if actions.mcp_copy {
+                let snippet = onboarding::mcp_config_snippet_with_options(
+                    client,
+                    &server_url,
+                    channel,
+                );
+                if let Err(error) = copy_text_to_clipboard(&snippet) {
+                    self.tutorial_feedback =
+                        Some((true, format!("复制失败：{error}")));
+                } else {
+                    self.tutorial_feedback = Some((false, "已复制 MCP 配置".to_string()));
+                }
+            }
+            if actions.mcp_write {
+                let options = onboarding::McpConfigOptions::new(server_url.clone())
+                    .with_channel(channel)
+                    .with_mode(mode);
+                let target_path = onboarding::agent_config_path(client, mode);
+                match onboarding::write_mcp_config_to_path(&target_path, client, &options) {
+                    Ok(path) => {
+                        self.tutorial_feedback = Some((
+                            false,
+                            format!("已写入 MCP 配置：{}", path.display()),
+                        ));
+                    }
+                    Err(error) => {
+                        self.tutorial_feedback = Some((
+                            true,
+                            format!("写入 MCP 配置失败：{error}"),
+                        ));
+                    }
+                }
             }
         }
         if actions.pick_repo {
@@ -5795,7 +6665,13 @@ impl GTeamApp {
         }
     }
 
-    fn sidebar_ui(&mut self, ui: &mut Ui<'_>) {
+    fn sidebar_ui(
+        &mut self,
+        ui: &mut Ui<'_>,
+        width: &mut f32,
+        drag: &mut Option<(f32, f32)>,
+        window_width: f32,
+    ) -> bool {
         let theme = ui.theme();
         let projects = self.projects.clone();
         let selected = self.selected_project.clone();
@@ -5820,13 +6696,22 @@ impl GTeamApp {
             .iter()
             .find(|seat| !user_id.is_empty() && seat.owner_user_id == user_id)
             .is_some_and(|seat| seat.online);
+        let role_badge = {
+            let info = self.profile_team_info();
+            if info.role.trim().is_empty() {
+                "成员".to_string()
+            } else {
+                info.role
+            }
+        };
         let mut select_project: Option<String> = None;
         let mut refresh_projects = false;
         let mut open_settings_mcp = false;
         let mut open_settings_general = false;
+        let mut open_profile_requested = false;
 
         ui.column()
-            .w(220)
+            .w(*width)
             .h_fill()
             .p(12)
             .gap(8)
@@ -5908,11 +6793,15 @@ impl GTeamApp {
                     ui.text(message).text_sm().muted();
                 }
                 ui.separator();
-                ui.row()
+                let (_, user_entry_response) = ui
+                    .row()
                     .w_fill()
                     .items_center()
                     .gap(8)
-                    .children(|ui| {
+                    .p(6)
+                    .rounded_md()
+                    .hover(|style| style.bg(theme.surface))
+                    .children_with_response(|ui| {
                         let display_name = if user_name.trim().is_empty() {
                             "未登录".to_string()
                         } else {
@@ -5926,7 +6815,13 @@ impl GTeamApp {
                             true,
                         );
                         ui.column().w_fill().gap(2).children(|ui| {
-                            ui.text(display_name).font_medium().text_sm();
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text(display_name)
+                                    .font_medium()
+                                    .text_sm()
+                                    .truncate();
+                                ui.badge(role_badge.clone()).primary();
+                            });
                             ui.row().items_center().gap(6).children(|ui| {
                                 ui.text("●")
                                     .text_size(10.0)
@@ -5950,6 +6845,9 @@ impl GTeamApp {
                             });
                         });
                     });
+                if user_entry_response.clicked() && !open_settings_mcp {
+                    open_profile_requested = true;
+                }
                 if ui
                     .button("⚙️ 设置")
                     .outline()
@@ -5961,11 +6859,27 @@ impl GTeamApp {
                 }
             });
 
+        let persist = sidebar_resize_handle_ui(
+            ui,
+            width,
+            drag,
+            window_width,
+            session_store::SIDEBAR_MIN_WIDTH,
+            session_store::SIDEBAR_MAX_WIDTH,
+        );
         if open_settings_mcp {
             self.open_settings(SettingsTab::McpAndAgent);
         }
         if open_settings_general {
             self.open_settings(SettingsTab::General);
+        }
+        if open_profile_requested && !open_settings_mcp {
+            if self.profile_open {
+                self.profile_open = false;
+                ui.close_dialog("profile");
+            } else {
+                self.open_profile();
+            }
         }
         if refresh_projects {
             self.send_cmd(ClientCommand::FetchProjects);
@@ -5973,6 +6887,7 @@ impl GTeamApp {
         if let Some(project_id) = select_project {
             self.select_project(project_id);
         }
+        persist
     }
 
     // -----------------------------------------------------------------------
@@ -6123,8 +7038,10 @@ impl GTeamApp {
         let mut load_older_requested = false;
         let mut fetch_requests: Vec<(String, String)> = Vec::new();
         let mut open_media_request: Option<(String, ChatAttachment)> = None;
+        let mut open_chat_attachment_request: Option<ChatAttachment> = None;
         let mut open_image_request: Option<(String, String)> = None;
         let mut open_docs_requested = false;
+        let mut retry_attachment_fetches: Vec<(String, String)> = Vec::new();
         let mut toggle_task_drawer = false;
         let mut jump_mention_requested = false;
         let mut jump_target_id: Option<String> = None;
@@ -6332,6 +7249,8 @@ impl GTeamApp {
                             &self.user_id,
                             &self.user_name,
                             &self.attachment_bitmaps,
+                            &self.attachment_bitmap_errors,
+                            &self.attachment_open_errors,
                             &self.media_downloading,
                             markdown_blocks[index].as_deref(),
                             &self_mention_names,
@@ -6355,9 +7274,13 @@ impl GTeamApp {
                             open_media_request =
                                 Some((message.project_id.clone(), attachment));
                         }
+                        if let Some(attachment) = card.open_chat_attachment {
+                            open_chat_attachment_request = Some(attachment);
+                        }
                         if let Some(image) = card.open_image {
                             open_image_request = Some(image);
                         }
+                        retry_attachment_fetches.extend(card.retry_attachment_fetches);
                         if card.open_docs {
                             open_docs_requested = true;
                         }
@@ -6776,20 +7699,25 @@ impl GTeamApp {
         if let Some((media_project_id, attachment)) = open_media_request {
             self.request_media_open(&media_project_id, &attachment);
         }
+        if let Some(attachment) = open_chat_attachment_request {
+            self.handle_chat_attachment_open(ui, &project_id, &attachment);
+        }
         if let Some((attachment_id, filename)) = open_image_request
             && let Some(bitmap) = self.attachment_bitmaps.get(&attachment_id).cloned()
         {
-            self.image_zoom = 1.0;
-            self.image_fit_mode = true;
+            self.lightbox_preview.reset_fit();
             self.lightbox_image = Some(LightboxImage {
                 attachment_id,
                 filename,
-                bitmap,
+                bitmap: Some(bitmap),
             });
         }
         if open_docs_requested {
             ui.open_window(Window::named("project-docs"), self.docs_window_options());
             self.ensure_docs_loaded();
+        }
+        for (attachment_id, url) in retry_attachment_fetches {
+            self.retry_attachment_fetch(&project_id, &attachment_id, &url);
         }
         if load_older_requested
             && !self.loading_older_messages
@@ -6864,8 +7792,10 @@ impl GTeamApp {
         let mut quote_target: Option<ChatMessage> = None;
         let mut fetch_requests: Vec<(String, String)> = Vec::new();
         let mut open_media_request: Option<(String, ChatAttachment)> = None;
+        let mut open_chat_attachment_request: Option<ChatAttachment> = None;
         let mut open_image_request: Option<(String, String)> = None;
         let mut open_docs_requested = false;
+        let mut retry_attachment_fetches: Vec<(String, String)> = Vec::new();
         let mut copy_raw_text: Option<String> = None;
         let mut open_url_request: Option<String> = None;
         let mut save_attachment_request: Option<ChatAttachment> = None;
@@ -6897,6 +7827,8 @@ impl GTeamApp {
                         ui,
                         message,
                         &self.attachment_bitmaps,
+                        &self.attachment_bitmap_errors,
+                        &self.attachment_open_errors,
                         &self.media_downloading,
                         markdown_blocks[index].as_deref(),
                         &self_mention_names,
@@ -6917,9 +7849,13 @@ impl GTeamApp {
                     if let Some(attachment) = card.open_media {
                         open_media_request = Some((message.project_id.clone(), attachment));
                     }
+                    if let Some(attachment) = card.open_chat_attachment {
+                        open_chat_attachment_request = Some(attachment);
+                    }
                     if let Some(image) = card.open_image {
                         open_image_request = Some(image);
                     }
+                    retry_attachment_fetches.extend(card.retry_attachment_fetches);
                     if card.open_docs {
                         open_docs_requested = true;
                     }
@@ -6952,20 +7888,25 @@ impl GTeamApp {
         if let Some((media_project_id, attachment)) = open_media_request {
             self.request_media_open(&media_project_id, &attachment);
         }
+        if let Some(attachment) = open_chat_attachment_request {
+            self.handle_chat_attachment_open(ui, &project_id, &attachment);
+        }
         if let Some((attachment_id, filename)) = open_image_request
             && let Some(bitmap) = self.attachment_bitmaps.get(&attachment_id).cloned()
         {
-            self.image_zoom = 1.0;
-            self.image_fit_mode = true;
+            self.lightbox_preview.reset_fit();
             self.lightbox_image = Some(LightboxImage {
                 attachment_id,
                 filename,
-                bitmap,
+                bitmap: Some(bitmap),
             });
         }
         if open_docs_requested {
             ui.open_window(Window::named("project-docs"), self.docs_window_options());
             self.ensure_docs_loaded();
+        }
+        for (attachment_id, url) in retry_attachment_fetches {
+            self.retry_attachment_fetch(&project_id, &attachment_id, &url);
         }
         if filter != self.decision_filter {
             self.decision_filter = filter;
@@ -6979,10 +7920,58 @@ impl GTeamApp {
     // Image lightbox overlay
     // -----------------------------------------------------------------------
 
+    fn chat_image_gallery(&self) -> Vec<ChatImageGalleryEntry> {
+        let fallback = self.selected_project.clone().unwrap_or_default();
+        collect_chat_image_gallery(&self.chat_messages, &fallback)
+    }
+
+    fn switch_lightbox_image(&mut self, delta: isize) {
+        let Some(current) = self.lightbox_image.as_ref() else {
+            return;
+        };
+        let current_id = current.attachment_id.clone();
+        let gallery = self.chat_image_gallery();
+        if gallery.is_empty() {
+            return;
+        }
+        let current_index = gallery
+            .iter()
+            .position(|entry| entry.attachment_id == current_id)
+            .unwrap_or(0);
+        let next_index = preview::step_gallery_index(current_index, gallery.len(), delta);
+        let entry = gallery[next_index].clone();
+        let bitmap = self.attachment_bitmaps.get(&entry.attachment_id).cloned();
+        if bitmap.is_none() && !entry.url.trim().is_empty() {
+            self.attachment_bitmap_errors.remove(&entry.attachment_id);
+            self.request_attachment_fetch(&entry.project_id, &entry.attachment_id, &entry.url);
+        }
+        self.lightbox_image = Some(LightboxImage {
+            attachment_id: entry.attachment_id,
+            filename: entry.filename,
+            bitmap,
+        });
+        self.lightbox_preview.reset_fit();
+    }
+
     fn image_lightbox_ui(&mut self, ui: &mut Ui<'_>) {
         let Some(lightbox) = self.lightbox_image.clone() else {
             return;
         };
+        let gallery = self.chat_image_gallery();
+        let gallery_total = gallery.len().max(1);
+        let current_index = gallery
+            .iter()
+            .position(|entry| entry.attachment_id == lightbox.attachment_id)
+            .unwrap_or(0);
+        let live_bitmap = self
+            .attachment_bitmaps
+            .get(&lightbox.attachment_id)
+            .cloned()
+            .or_else(|| lightbox.bitmap.clone());
+        let load_error = self
+            .attachment_bitmap_errors
+            .get(&lightbox.attachment_id)
+            .cloned();
         let cached_path = self
             .cached_attachment_paths
             .get(&lightbox.attachment_id)
@@ -6991,28 +7980,16 @@ impl GTeamApp {
         let mut close = false;
         let mut open_system = false;
         let mut save_as = false;
-        let mut zoom = self.image_zoom;
-        let mut fit_mode = self.image_fit_mode;
+        let mut nav_delta: Option<isize> = None;
+        let mut preview_state = self.lightbox_preview.clone();
         let window_size = ui.window_size();
         let light_text = cpui::Color::hex(0xf4f4f5);
         let muted_text = cpui::Color::hex(0xa1a1aa);
         ui.dialog("image-lightbox")
             .title(format!("图片预览 · {}", lightbox.filename))
             .children(|ui| {
-                let (bw, bh) = lightbox.bitmap.size();
                 let avail_w = (window_size.0 - 220.0).clamp(220.0, 980.0);
                 let viewport_h = (window_size.1 - 280.0).clamp(200.0, 620.0);
-                let avail_h = (viewport_h - 16.0).max(120.0);
-                let fit_scale = if bw > 0 && bh > 0 {
-                    (avail_w / bw as f32)
-                        .min(avail_h / bh as f32)
-                        .min(1.0)
-                } else {
-                    1.0
-                };
-                let scale = if fit_mode { fit_scale } else { zoom };
-                let dw = ((bw as f32 * scale).max(1.0)).min(avail_w * 4.0);
-                let dh = ((bh as f32 * scale).max(1.0)).min(avail_h * 4.0);
                 ui.column()
                     .w_fill()
                     .p(12)
@@ -7026,69 +8003,29 @@ impl GTeamApp {
                     .rounded_lg()
                     .text_color(light_text)
                     .children(|ui| {
-                        let (_, viewport_response) = ui
-                            .scroll()
-                            .both_axes()
-                            .w_fill()
-                            .h(viewport_h)
-                            .bg(cpui::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.30,
-                            })
-                            .rounded(8)
-                            .children_with_response(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .justify_center()
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.image(&lightbox.bitmap)
-                                            .size(dw, dh)
-                                            .alt(lightbox.filename.as_str());
-                                    });
-                            });
-                        let viewport_rect = viewport_response.rect();
-                        let pointer_inside = ui.pointer().is_some_and(|(x, y)| {
-                            x >= viewport_rect.x
-                                && x <= viewport_rect.right()
-                                && y >= viewport_rect.y
-                                && y <= viewport_rect.bottom()
-                        });
-                        let wheel = ui.input().scroll;
-                        if pointer_inside && wheel != 0.0 {
-                            let factor = (1.0 + wheel * 0.0015).clamp(0.5, 2.0);
-                            let base = if fit_mode { fit_scale } else { zoom };
-                            fit_mode = false;
-                            zoom = clamp_image_zoom(base * factor);
+                        let placeholder = if let Some(error) = load_error.as_deref() {
+                            sanitize_user_feedback(error)
+                        } else {
+                            "图片加载中…".to_string()
+                        };
+                        let actions = render_image_viewer(
+                            ui,
+                            live_bitmap.as_ref(),
+                            &lightbox.filename,
+                            &mut preview_state,
+                            avail_w,
+                            viewport_h,
+                            current_index,
+                            gallery_total,
+                            true,
+                            &placeholder,
+                        );
+                        if actions.prev {
+                            nav_delta = Some(-1);
                         }
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .justify_center()
-                            .gap(6)
-                            .children(|ui| {
-                                if dark_pill_button(ui, "−", false) {
-                                    fit_mode = false;
-                                    zoom = clamp_image_zoom(zoom / 1.25);
-                                }
-                                if dark_pill_button(
-                                    ui,
-                                    &format!("{:.0}%", (zoom * 100.0).round()),
-                                    false,
-                                ) {
-                                    fit_mode = false;
-                                    zoom = 1.0;
-                                }
-                                if dark_pill_button(ui, "+", false) {
-                                    fit_mode = false;
-                                    zoom = clamp_image_zoom(zoom * 1.25);
-                                }
-                                if dark_pill_button(ui, "适应窗口", fit_mode) {
-                                    fit_mode = true;
-                                }
-                            });
+                        if actions.next {
+                            nav_delta = Some(1);
+                        }
                         ui.row()
                             .w_fill()
                             .items_center()
@@ -7109,7 +8046,9 @@ impl GTeamApp {
                                 {
                                     open_system = true;
                                 }
-                                if dark_pill_button(ui, "另存为", false) {
+                                if live_bitmap.is_some()
+                                    && dark_pill_button(ui, "另存为", false)
+                                {
                                     save_as = true;
                                 }
                                 if dark_pill_button(ui, "关闭", false) {
@@ -7118,11 +8057,23 @@ impl GTeamApp {
                             });
                     });
             });
-        self.image_zoom = clamp_image_zoom(zoom);
-        self.image_fit_mode = fit_mode;
         if ui.dialog_dismissed("image-lightbox") {
             close = true;
         }
+        if ui.take_key(Key::Escape) {
+            close = true;
+        }
+        if !close {
+            let left = ui.key_pressed(Key::Left);
+            let right = ui.key_pressed(Key::Right);
+            if left {
+                nav_delta = Some(-1);
+            }
+            if right {
+                nav_delta = Some(1);
+            }
+        }
+        self.lightbox_preview = preview_state;
         if open_system
             && let Some(path) = &cached_path
         {
@@ -7138,8 +8089,10 @@ impl GTeamApp {
                 }
             }
         }
-        if save_as {
-            let (bw, bh) = lightbox.bitmap.size();
+        if save_as
+            && let Some(bitmap) = live_bitmap.as_ref()
+        {
+            let (bw, bh) = bitmap.size();
             if let Some(path) = cached_path.clone() {
                 let filename = lightbox.filename.clone();
                 self.launch_native_io(move |tx| {
@@ -7147,7 +8100,7 @@ impl GTeamApp {
                 });
             } else {
                 let filename = lightbox.filename.clone();
-                let rgba = lightbox.bitmap.rgba().to_vec();
+                let rgba = bitmap.rgba().to_vec();
                 self.launch_native_io(move |tx| {
                     native_io::spawn_save_png_as(filename, bw, bh, rgba, tx);
                 });
@@ -7155,7 +8108,10 @@ impl GTeamApp {
         }
         if close {
             self.lightbox_image = None;
+            self.lightbox_preview.reset_fit();
             ui.close_dialog("image-lightbox");
+        } else if let Some(delta) = nav_delta {
+            self.switch_lightbox_image(delta);
         }
     }
 
@@ -7273,8 +8229,19 @@ impl GTeamApp {
         let mut link_clicks: Vec<DocLinkClick> = Vec::new();
         let mut retry = false;
         let mut close = false;
-        let mut image_zoom = state.image_zoom;
-        let mut image_fit_mode = state.image_fit_mode;
+        let mut image_preview = state.image_preview.clone();
+        let mut image_gallery_delta: Option<isize> = None;
+        let image_gallery = if state.preview_kind == PreviewKind::Image {
+            collect_doc_image_gallery(&self.doc_documents, &state.document)
+        } else {
+            Vec::new()
+        };
+        let image_gallery_index = image_gallery
+            .iter()
+            .position(|doc| doc.id == state.document.id)
+            .unwrap_or(0);
+        let image_gallery_total = image_gallery.len().max(1);
+        let document_name = document_display_name(&state.document);
         let office_zoom = state.office_zoom;
         let sheet_index = state.sheet_index;
         let pdf_page = state.pdf_page;
@@ -7290,6 +8257,14 @@ impl GTeamApp {
             .or_else(|| document_media_kind(&state.document));
         let window_size = ui.window_size();
         let right_width = (window_size.0 - 48.0).max(220.0);
+
+        if state.preview_kind == PreviewKind::Image {
+            let left = ui.key_pressed(Key::Left);
+            let right = ui.key_pressed(Key::Right);
+            if left || right {
+                image_gallery_delta = Some(if right { 1 } else { -1 });
+            }
+        }
 
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
@@ -7398,53 +8373,31 @@ impl GTeamApp {
                             }
                         }
                         PreviewKind::Code => {
-                            ui.scroll().w_fill().h_fill().children(|ui| {
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    if state.content_text.is_empty() {
-                                        ui.text("（空文件）").text_sm().muted();
-                                    }
-                                    for line in state.content_text.lines() {
-                                        ui.text(if line.is_empty() { " " } else { line })
-                                            .mono()
-                                            .text_sm()
-                                            .selectable();
-                                    }
-                                });
-                            });
+                            render_code_preview(
+                                ui,
+                                &document_name,
+                                &state.content_text,
+                                theme.is_dark(),
+                            );
                         }
                         PreviewKind::Image => {
-                            if let Some(bitmap) = state.bitmap.as_ref() {
-                                let (bw, bh) = bitmap.size();
-                                let avail_w = (right_width - 24.0).max(160.0);
-                                let avail_h = (window_size.1 - 240.0).max(160.0);
-                                let fit_scale = if bw > 0 && bh > 0 {
-                                    (avail_w / bw as f32)
-                                        .min(avail_h / bh as f32)
-                                        .min(1.0)
-                                } else {
-                                    1.0
-                                };
-                                let scale = if image_fit_mode {
-                                    fit_scale
-                                } else {
-                                    image_zoom
-                                };
-                                let dw = (bw as f32 * scale).max(1.0);
-                                let dh = (bh as f32 * scale).max(1.0);
-                                ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .justify_center()
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.image(bitmap)
-                                                .size(dw, dh)
-                                                .alt(doc_title(&state.document));
-                                        });
-                                });
-                                image_zoom_bar(ui, &mut image_zoom, &mut image_fit_mode);
-                            } else {
-                                ui.text("图片尚未加载完成。").muted();
+                            let actions = render_image_viewer(
+                                ui,
+                                state.bitmap.as_ref(),
+                                &document_name,
+                                &mut image_preview,
+                                (right_width - 24.0).max(160.0),
+                                (window_size.1 - 240.0).max(160.0),
+                                image_gallery_index,
+                                image_gallery_total,
+                                false,
+                                "图片尚未加载完成。",
+                            );
+                            if actions.prev {
+                                image_gallery_delta = Some(-1);
+                            }
+                            if actions.next {
+                                image_gallery_delta = Some(1);
                             }
                         }
                         PreviewKind::Office => {
@@ -7461,42 +8414,17 @@ impl GTeamApp {
                                         *height,
                                         rgba.clone(),
                                     ) {
-                                        let (bw, bh) = bitmap.size();
-                                        let avail_w = (right_width - 24.0).max(160.0);
-                                        let avail_h = (window_size.1 - 240.0).max(160.0);
-                                        let fit_scale = if bw > 0 && bh > 0 {
-                                            (avail_w / bw as f32)
-                                                .min(avail_h / bh as f32)
-                                                .min(1.0)
-                                        } else {
-                                            1.0
-                                        };
-                                        let scale = if image_fit_mode {
-                                            fit_scale
-                                        } else {
-                                            image_zoom
-                                        };
-                                        let dw = (bw as f32 * scale).max(1.0);
-                                        let dh = (bh as f32 * scale).max(1.0);
-                                        ui.scroll()
-                                            .both_axes()
-                                            .w_fill()
-                                            .h_fill()
-                                            .children(|ui| {
-                                                ui.row()
-                                                    .w_fill()
-                                                    .justify_center()
-                                                    .items_center()
-                                                    .children(|ui| {
-                                                        ui.image(&bitmap)
-                                                            .size(dw, dh)
-                                                            .alt("SVG 图片");
-                                                    });
-                                            });
-                                        image_zoom_bar(
+                                        let _ = render_image_viewer(
                                             ui,
-                                            &mut image_zoom,
-                                            &mut image_fit_mode,
+                                            Some(&bitmap),
+                                            "SVG 图片",
+                                            &mut image_preview,
+                                            (right_width - 24.0).max(160.0),
+                                            (window_size.1 - 240.0).max(160.0),
+                                            0,
+                                            1,
+                                            false,
+                                            "SVG 渲染中…",
                                         );
                                     } else {
                                         ui.text("SVG 渲染结果无效，可用系统浏览器打开。")
@@ -7585,8 +8513,7 @@ impl GTeamApp {
                 });
         });
 
-        state.image_zoom = clamp_image_zoom(image_zoom);
-        state.image_fit_mode = image_fit_mode;
+        state.image_preview = image_preview;
         state.office_zoom = office_zoom.clamp(0.5, 3.0);
         state.sheet_index = sheet_index;
         state.pdf_page = pdf_page;
@@ -7627,11 +8554,18 @@ impl GTeamApp {
             });
         }
         let doc_id = state.doc_id.clone();
+        let current_extra_doc = state.document.clone();
         self.extra_doc_windows
             .insert(window_name.to_string(), state);
         if close {
             ui.close_window();
             return;
+        }
+        if let Some(delta) = image_gallery_delta
+            && let Some(target) =
+                step_doc_image_gallery(&self.doc_documents, &current_extra_doc, delta)
+        {
+            self.navigate_extra_doc_window(window_name, &target.id);
         }
         if retry {
             if let Some(doc) = self.find_doc_by_id(&doc_id) {
@@ -7654,6 +8588,337 @@ impl GTeamApp {
                 Some(window_name.to_string()),
             );
         }
+    }
+
+    fn chat_attachment_preview_window_ui(&mut self, ui: &mut Ui<'_>, key: &str) {
+        let Some(mut state) = self.chat_attachment_preview_windows.remove(key) else {
+            return;
+        };
+        let theme = ui.theme();
+        ui.set_title(format!("GTeam · {}", state.filename));
+        let mut close = false;
+        let mut open_system = false;
+        let mut save_as = false;
+        let mut link_clicks: Vec<DocLinkClick> = Vec::new();
+        let mut image_preview = state.image_preview.clone();
+        let office_zoom = state.office_zoom;
+        let sheet_index = state.sheet_index;
+        let pdf_page = state.pdf_page;
+        let mut office_action: Option<OfficeViewAction> = None;
+        let mut copy_all = false;
+        let window_size = ui.window_size();
+        let right_width = (window_size.0 - 48.0).max(220.0);
+        let parsed_markdown = if state.preview_kind == PreviewKind::Markdown {
+            Some(winc_preview::markdown::parse(&state.content_text))
+        } else {
+            None
+        };
+
+        ui.column().w_fill().h_fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .gap(8)
+                .px(12)
+                .py(8)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .children(|ui| {
+                    ui.text(&state.filename).font_semibold().truncate();
+                    match state.preview_kind {
+                        PreviewKind::Markdown => {
+                            ui.badge("Markdown").success();
+                        }
+                        PreviewKind::Code => {
+                            ui.badge("代码").primary();
+                        }
+                        PreviewKind::Image => {
+                            ui.badge("图片").success();
+                        }
+                        PreviewKind::Office => {
+                            ui.badge(office_preview_label(state.office.as_ref())).primary();
+                        }
+                        PreviewKind::Media => {
+                            ui.badge("音视频").primary();
+                        }
+                        PreviewKind::Binary => {
+                            ui.badge("文件");
+                        }
+                    }
+                    ui.spacer();
+                    if matches!(
+                        state.preview_kind,
+                        PreviewKind::Code | PreviewKind::Markdown | PreviewKind::Office
+                    ) && ui
+                        .button("复制全文")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Copy)
+                        .clicked()
+                    {
+                        copy_all = true;
+                    }
+                    if ui
+                        .button("用系统程序打开")
+                        .outline()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .clicked()
+                    {
+                        open_system = true;
+                    }
+                    if ui
+                        .button("另存为")
+                        .outline()
+                        .small()
+                        .icon(IconName::Download)
+                        .clicked()
+                    {
+                        save_as = true;
+                    }
+                    if ui
+                        .button("关闭")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            if let Some(status) = state.status.as_deref().map(sanitize_user_feedback) {
+                ui.row().w_fill().px(12).py(4).children(|ui| {
+                    ui.text(status).text_sm().muted();
+                });
+            }
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .p(12)
+                .gap(8)
+                .children(|ui| match state.preview_kind {
+                    PreviewKind::Markdown => {
+                        if let Some(parsed) = parsed_markdown.as_ref() {
+                            ui.scroll().w_fill().h_fill().children(|ui| {
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    render_selectable_markdown(ui, &parsed.blocks, &mut link_clicks);
+                                });
+                            });
+                        } else {
+                            ui.text("暂无内容").muted();
+                        }
+                    }
+                    PreviewKind::Code => {
+                        render_code_preview(
+                            ui,
+                            &state.filename,
+                            &state.content_text,
+                            theme.is_dark(),
+                        );
+                    }
+                    PreviewKind::Image => {
+                        let _ = render_image_viewer(
+                            ui,
+                            state.bitmap.as_ref(),
+                            &state.filename,
+                            &mut image_preview,
+                            (right_width - 24.0).max(160.0),
+                            (window_size.1 - 240.0).max(160.0),
+                            0,
+                            1,
+                            false,
+                            "图片尚未加载完成。",
+                        );
+                    }
+                    PreviewKind::Office => {
+                        if let Some(OfficePreview::SvgRaster {
+                            width,
+                            height,
+                            rgba,
+                            ..
+                        }) = state.office.as_ref()
+                        {
+                            if let Some(bitmap) =
+                                cpui::Bitmap::from_rgba(*width, *height, rgba.clone())
+                            {
+                                let _ = render_image_viewer(
+                                    ui,
+                                    Some(&bitmap),
+                                    "SVG 图片",
+                                    &mut image_preview,
+                                    (right_width - 24.0).max(160.0),
+                                    (window_size.1 - 240.0).max(160.0),
+                                    0,
+                                    1,
+                                    false,
+                                    "SVG 渲染中…",
+                                );
+                            } else {
+                                ui.text("SVG 渲染结果无效，可用系统程序打开。").muted();
+                            }
+                        } else if let Some(preview_state) = state.office.as_ref() {
+                            if let Some(action) = render_office_preview(
+                                ui,
+                                preview_state,
+                                state.office_markdown.as_ref(),
+                                sheet_index,
+                                pdf_page,
+                                state.pdf_bitmap.as_ref(),
+                                state.pdf_notice.as_deref(),
+                                office_zoom,
+                                &mut link_clicks,
+                            ) {
+                                office_action = Some(action);
+                            }
+                        } else {
+                            ui.text("正在解析附件…").muted();
+                        }
+                    }
+                    PreviewKind::Media => {
+                        ui.column()
+                            .w_fill()
+                            .max_w(520.0)
+                            .p(16)
+                            .gap(10)
+                            .bg(theme.surface)
+                            .border(1, theme.border)
+                            .rounded_lg()
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.badge("媒体").primary();
+                                    ui.text(&state.filename).font_semibold().truncate();
+                                });
+                                if ui
+                                    .button("用系统程序打开")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .clicked()
+                                {
+                                    open_system = true;
+                                }
+                            });
+                    }
+                    PreviewKind::Binary => {
+                        ui.column()
+                            .w_fill()
+                            .max_w(560.0)
+                            .p(16)
+                            .gap(10)
+                            .bg(theme.surface)
+                            .border(1, theme.border)
+                            .rounded_lg()
+                            .children(|ui| {
+                                ui.text(format!("文件：{}", state.filename))
+                                    .text_sm()
+                                    .selectable();
+                                ui.text("该文件暂不支持内置预览，可用系统程序打开或另存为。")
+                                    .text_sm()
+                                    .muted();
+                                if ui
+                                    .button("用系统程序打开")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .clicked()
+                                {
+                                    open_system = true;
+                                }
+                            });
+                    }
+                });
+        });
+
+        state.image_preview = image_preview;
+        state.office_zoom = office_zoom.clamp(0.5, 3.0);
+        state.sheet_index = sheet_index;
+        state.pdf_page = pdf_page;
+        if let Some(action) = office_action {
+            match action {
+                OfficeViewAction::PrevPage => {
+                    if state.pdf_page > 0 {
+                        state.pdf_page -= 1;
+                        refresh_chat_preview_pdf_page(&mut state);
+                    }
+                }
+                OfficeViewAction::NextPage => {
+                    let page_count = match &state.office {
+                        Some(OfficePreview::Pdf { page_count, .. }) => *page_count,
+                        _ => 0,
+                    };
+                    if state.pdf_page + 1 < page_count {
+                        state.pdf_page += 1;
+                        refresh_chat_preview_pdf_page(&mut state);
+                    }
+                }
+                OfficeViewAction::SelectSheet(index) => {
+                    state.sheet_index = index;
+                }
+                OfficeViewAction::OpenSystem => {
+                    open_system = true;
+                }
+            }
+        }
+        if open_system {
+            let filename = state.filename.clone();
+            let id = state.attachment.id.clone();
+            let path = self.cached_attachment_path(&state.attachment).or_else(|| {
+                self.media_cache
+                    .write_media(&id, &filename, &state.bytes)
+                    .ok()
+            });
+            match path {
+                Some(path) => {
+                    self.cached_attachment_paths.insert(id, path.clone());
+                    spawn_open_with_system(path);
+                    state.status = Some(sanitize_user_feedback(&format!(
+                        "已用系统默认应用打开：{filename}"
+                    )));
+                }
+                None => {
+                    state.status = Some("打开文件失败：无法缓存附件".to_string());
+                }
+            }
+        }
+        if save_as {
+            let filename = state.filename.clone();
+            let bytes = state.bytes.clone();
+            self.launch_native_io(move |tx| {
+                native_io::spawn_save_bytes_as(filename, bytes, tx);
+            });
+            state.status = Some("正在选择保存位置…".to_string());
+        }
+        for click in link_clicks {
+            if click.target.starts_with("http://") || click.target.starts_with("https://") {
+                if let Err(error) = open::that_detached(&click.target) {
+                    state.status = Some(sanitize_user_feedback(&format!(
+                        "打开链接失败：{error}"
+                    )));
+                }
+            } else {
+                state.status = Some(sanitize_user_feedback(&format!(
+                    "该附件中的链接无法跳转：{}",
+                    click.target
+                )));
+            }
+        }
+        if copy_all {
+            let text = if let Some(preview) = state.office.as_ref() {
+                preview.plain_text()
+            } else {
+                state.content_text.clone()
+            };
+            state.status = Some(match copy_text_to_clipboard(&text) {
+                Ok(()) => "已复制全文到剪贴板".to_string(),
+                Err(error) => sanitize_user_feedback(&format!("复制失败：{error}")),
+            });
+        }
+        if close {
+            ui.close_window();
+            return;
+        }
+        self.chat_attachment_preview_windows
+            .insert(key.to_string(), state);
     }
 
     fn docs_window_ui(&mut self, ui: &mut Ui<'_>) {
@@ -7684,7 +8949,8 @@ impl GTeamApp {
         let search_query = self.docs_search.trim().to_string();
         let rows = build_doc_tree_rows(&folders, &documents, &expanded, &search_query);
         let selected_id = self.docs_selected_id.clone();
-        let current = self.docs_current.as_ref();
+        let current_owned = self.docs_current.clone();
+        let current = current_owned.as_ref();
         let loading_content = self.docs_loading_content;
         let content_error = self
             .docs_content_error
@@ -7693,17 +8959,24 @@ impl GTeamApp {
         let preview_kind = self.docs_preview_kind;
         let docs_status = self.docs_status.as_deref().map(sanitize_user_feedback);
         let docs_editing = self.docs_editing;
+        let doc_code_edit_mode = self.doc_code_edit_mode;
+        let current_file_name = current
+            .map(document_display_name)
+            .unwrap_or_default();
+        let code_preview_file =
+            preview_kind == PreviewKind::Code && preview::is_code_preview_file(&current_file_name);
+        let is_code_preview_readonly = code_preview_file && !doc_code_edit_mode;
         let can_edit = self.docs_is_editable();
         let office_source_editable =
             preview_kind == PreviewKind::Office && self.docs_office_source_editable();
         let is_readonly = current.is_some()
-            && matches!(
+            && (matches!(
                 preview_kind,
                 PreviewKind::Image
                     | PreviewKind::Office
                     | PreviewKind::Media
                     | PreviewKind::Binary
-            )
+            ) || is_code_preview_readonly)
             && !(preview_kind == PreviewKind::Office && can_edit);
         let saving_now = self.docs_saving;
         let dirty_now = self.docs_dirty;
@@ -7733,9 +9006,29 @@ impl GTeamApp {
         };
         let pdf_bitmap = self.docs_pdf_bitmap.clone();
         let pdf_notice = self.docs_pdf_notice.clone();
+        let docs_bitmap = self.docs_bitmap.clone();
+        let doc_image_gallery = if preview_kind == PreviewKind::Image {
+            current
+                .map(|doc| collect_doc_image_gallery(&documents, doc))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let doc_image_gallery_index = current
+            .and_then(|doc| {
+                doc_image_gallery
+                    .iter()
+                    .position(|item| item.id == doc.id)
+            })
+            .unwrap_or(0);
+        let doc_image_gallery_total = doc_image_gallery.len().max(1);
         let media_kind = self.docs_media_kind.or_else(|| current.and_then(document_media_kind));
         let window_size = ui.window_size();
-        let right_width = (window_size.0 - 260.0 - 48.0).max(220.0);
+        let mut docs_tree_width = self.docs_tree_width;
+        let mut docs_tree_drag = self.docs_tree_drag;
+        let mut persist_docs_tree = false;
+        let window_width = window_size.0;
+        let right_width = (window_size.0 - docs_tree_width - 48.0).max(220.0);
 
         if current.is_some()
             && !loading_content
@@ -7760,14 +9053,15 @@ impl GTeamApp {
             Vec::new()
         };
 
-        let mut image_zoom = self.image_zoom;
-        let mut image_fit_mode = self.image_fit_mode;
+        let mut image_preview = self.image_preview.clone();
         let mut office_zoom = self.docs_office_zoom;
         let sheet_index = self.docs_sheet_index;
         let pdf_page = self.docs_pdf_page;
 
         let mut fetch_docs = false;
         let mut toggle_edit = false;
+        let mut toggle_code_edit = false;
+        let mut image_gallery_delta: Option<isize> = None;
         let mut save_now = false;
         let mut retry_save = false;
         let mut retry_load = false;
@@ -7795,6 +9089,14 @@ impl GTeamApp {
         let mut live_append_paragraph = false;
         let mut live_splice: Option<(usize, usize, String)> = None;
         let mut open_new_doc_window: Option<String> = None;
+
+        if preview_kind == PreviewKind::Image && current.is_some() && !docs_editing {
+            let left = ui.key_pressed(Key::Left);
+            let right = ui.key_pressed(Key::Right);
+            if left || right {
+                image_gallery_delta = Some(if right { 1 } else { -1 });
+            }
+        }
 
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
@@ -7839,7 +9141,7 @@ impl GTeamApp {
             }
             ui.row().w_fill().h_fill().children(|ui| {
                 ui.column()
-                    .w(260)
+                    .w(docs_tree_width)
                     .h_fill()
                     .p(8)
                     .gap(4)
@@ -7898,12 +9200,14 @@ impl GTeamApp {
                                         } => {
                                             let is_selected = selected_folder.as_deref()
                                                 == Some(folder.id.as_str());
+                                            let (folder_icon, folder_color, _) =
+                                                doc_tree_icon_spec(true, *is_expanded, "");
                                             let (_, resp) = ui
                                                 .row()
                                                 .w_fill()
                                                 .items_center()
                                                 .justify_start()
-                                                .gap(4)
+                                                .gap(6)
                                                 .pl((*depth as f32) * 14.0 + 4.0)
                                                 .pr(4.0)
                                                 .py(4.0)
@@ -7919,17 +9223,9 @@ impl GTeamApp {
                                                         "▸"
                                                     };
                                                     ui.text(arrow).text_sm().muted();
-                                                    ui.icon(if *is_expanded {
-                                                        IconName::FolderOpen
-                                                    } else {
-                                                        IconName::Folder
-                                                    })
-                                                    .size(14.0)
-                                                    .text_color(if is_selected {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.muted_foreground
-                                                    });
+                                                    ui.icon(folder_icon)
+                                                        .size(15.0)
+                                                        .text_color(folder_color);
                                                     ui.text(folder.name.trim())
                                                         .text_sm()
                                                         .truncate();
@@ -7996,12 +9292,24 @@ impl GTeamApp {
                                         DocListRow::Document { doc, depth } => {
                                             let is_active = selected_id.as_deref()
                                                 == Some(doc.id.as_str());
+                                            let display_name = document_display_name(doc);
+                                            let tree_name = if doc.kind.as_deref() == Some("file") {
+                                                display_name
+                                            } else if attachment_extension_lower(&display_name)
+                                                .is_empty()
+                                            {
+                                                format!("{display_name}.md")
+                                            } else {
+                                                display_name
+                                            };
+                                            let (doc_icon, doc_color, type_badge) =
+                                                doc_tree_icon_spec(false, false, &tree_name);
                                             let (_, resp) = ui
                                                 .row()
                                                 .w_fill()
                                                 .items_center()
                                                 .justify_start()
-                                                .gap(4)
+                                                .gap(6)
                                                 .pl((*depth as f32) * 14.0 + 4.0)
                                                 .pr(4.0)
                                                 .py(4.0)
@@ -8012,22 +9320,18 @@ impl GTeamApp {
                                                 .hover(|style| style.bg(theme.muted))
                                                 .children_with_response(|ui| {
                                                     ui.text(" ").text_sm().w(10.0);
-                                                    ui.icon(if doc.kind.as_deref()
-                                                        == Some("file")
-                                                    {
-                                                        IconName::File
-                                                    } else {
-                                                        IconName::FileMarkdown
-                                                    })
-                                                    .size(14.0)
-                                                    .text_color(if is_active {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.muted_foreground
-                                                    });
+                                                    ui.icon(doc_icon)
+                                                        .size(15.0)
+                                                        .text_color(doc_color);
                                                     ui.text(doc_title(doc))
                                                         .text_sm()
                                                         .truncate();
+                                                    if let Some(badge) = type_badge {
+                                                        ui.text(badge)
+                                                            .text_size(9.0)
+                                                            .font_semibold()
+                                                            .text_color(doc_color);
+                                                    }
                                                     ui.spacer();
                                                 });
                                             if resp.clicked() {
@@ -8128,6 +9432,15 @@ impl GTeamApp {
                         });
                     });
 
+                persist_docs_tree = sidebar_resize_handle_ui(
+                    ui,
+                    &mut docs_tree_width,
+                    &mut docs_tree_drag,
+                    window_width,
+                    session_store::DOCS_TREE_MIN_WIDTH,
+                    session_store::DOCS_TREE_MAX_WIDTH,
+                );
+
                 ui.column()
                     .w_fill()
                     .h_fill()
@@ -8222,6 +9535,24 @@ impl GTeamApp {
                                 {
                                     toggle_edit = true;
                                     live_edit_exit = true;
+                                }
+                                if code_preview_file
+                                    && ui
+                                        .button(if doc_code_edit_mode {
+                                            "高亮预览"
+                                        } else {
+                                            "编辑"
+                                        })
+                                        .outline()
+                                        .small()
+                                        .icon(if doc_code_edit_mode {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::Code
+                                        })
+                                        .clicked()
+                                {
+                                    toggle_code_edit = true;
                                 }
                                 if office_source_editable
                                     && ui
@@ -8381,45 +9712,23 @@ impl GTeamApp {
                                 }
                                 match preview_kind {
                                     PreviewKind::Image => {
-                                        if let Some(bitmap) = self.docs_bitmap.as_ref() {
-                                            let (bw, bh) = bitmap.size();
-                                            let avail_w = (right_width - 24.0).max(160.0);
-                                            let avail_h =
-                                                (window_size.1 - 240.0).max(160.0);
-                                            let fit_scale = if bw > 0 && bh > 0 {
-                                                (avail_w / bw as f32)
-                                                    .min(avail_h / bh as f32)
-                                                    .min(1.0)
-                                            } else {
-                                                1.0
-                                            };
-                                            let scale = if image_fit_mode {
-                                                fit_scale
-                                            } else {
-                                                image_zoom
-                                            };
-                                            let dw = (bw as f32 * scale).max(1.0);
-                                            let dh = (bh as f32 * scale).max(1.0);
-                                            ui.scroll().both_axes().w_fill().h_fill().children(
-                                                |ui| {
-                                                    ui.row()
-                                                        .w_fill()
-                                                        .justify_center()
-                                                        .items_center()
-                                                        .children(|ui| {
-                                                            ui.image(bitmap)
-                                                                .size(dw, dh)
-                                                                .alt(doc_title(doc));
-                                                        });
-                                                },
-                                            );
-                                            image_zoom_bar(
-                                                ui,
-                                                &mut image_zoom,
-                                                &mut image_fit_mode,
-                                            );
-                                        } else {
-                                            ui.text("图片尚未加载完成。").muted();
+                                        let actions = render_image_viewer(
+                                            ui,
+                                            docs_bitmap.as_ref(),
+                                            &document_display_name(doc),
+                                            &mut image_preview,
+                                            (right_width - 24.0).max(160.0),
+                                            (window_size.1 - 240.0).max(160.0),
+                                            doc_image_gallery_index,
+                                            doc_image_gallery_total,
+                                            false,
+                                            "图片尚未加载完成。",
+                                        );
+                                        if actions.prev {
+                                            image_gallery_delta = Some(-1);
+                                        }
+                                        if actions.next {
+                                            image_gallery_delta = Some(1);
                                         }
                                     }
                                     PreviewKind::Media => {
@@ -8582,44 +9891,17 @@ impl GTeamApp {
                                                     *height,
                                                     rgba.clone(),
                                                 ) {
-                                                    let (bw, bh) = bitmap.size();
-                                                    let avail_w =
-                                                        (right_width - 24.0).max(160.0);
-                                                    let avail_h =
-                                                        (window_size.1 - 240.0).max(160.0);
-                                                    let fit_scale = if bw > 0 && bh > 0 {
-                                                        (avail_w / bw as f32)
-                                                            .min(avail_h / bh as f32)
-                                                            .min(1.0)
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    let scale = if image_fit_mode {
-                                                        fit_scale
-                                                    } else {
-                                                        image_zoom
-                                                    };
-                                                    let dw = (bw as f32 * scale).max(1.0);
-                                                    let dh = (bh as f32 * scale).max(1.0);
-                                                    ui.scroll()
-                                                        .both_axes()
-                                                        .w_fill()
-                                                        .h_fill()
-                                                        .children(|ui| {
-                                                            ui.row()
-                                                                .w_fill()
-                                                                .justify_center()
-                                                                .items_center()
-                                                                .children(|ui| {
-                                                                    ui.image(&bitmap)
-                                                                        .size(dw, dh)
-                                                                        .alt(doc_title(doc));
-                                                                });
-                                                        });
-                                                    image_zoom_bar(
+                                                    let _ = render_image_viewer(
                                                         ui,
-                                                        &mut image_zoom,
-                                                        &mut image_fit_mode,
+                                                        Some(&bitmap),
+                                                        &doc_title(doc),
+                                                        &mut image_preview,
+                                                        (right_width - 24.0).max(160.0),
+                                                        (window_size.1 - 240.0).max(160.0),
+                                                        0,
+                                                        1,
+                                                        false,
+                                                        "SVG 渲染中…",
                                                     );
                                                 } else {
                                                     ui.text("SVG 渲染结果无效，可用系统浏览器打开。")
@@ -8643,49 +9925,58 @@ impl GTeamApp {
                                         }
                                     }
                                     PreviewKind::Code => {
-                                        ui.column()
-                                            .w_fill()
-                                            .h_fill()
-                                            .gap(4)
-                                            .children(|ui| {
-                                                ui.text(format!(
-                                                    "直接编辑 · {} 行",
-                                                    self.docs_content_text
-                                                        .lines()
-                                                        .count()
-                                                        .max(1)
-                                                ))
-                                                .text_sm()
-                                                .muted();
-                                                let resp = ui
-                                                    .textarea(&mut self.docs_content_text)
-                                                    .multiline(20)
-                                                    .h_fill()
-                                                    .mono()
-                                                    .response();
-                                                if resp.changed() {
-                                                    doc_edited = true;
-                                                }
-                                                ui.context_menu(&resp).children(|ui| {
-                                                    if ui
-                                                        .menu_item("复制")
-                                                        .icon(IconName::Copy)
-                                                        .clicked()
-                                                    {
-                                                        copy_text = Some(
-                                                            self.docs_content_text.clone(),
-                                                        );
+                                        if code_preview_file && !doc_code_edit_mode {
+                                            render_code_preview(
+                                                ui,
+                                                &current_file_name,
+                                                &self.docs_content_text,
+                                                theme.is_dark(),
+                                            );
+                                        } else {
+                                            ui.column()
+                                                .w_fill()
+                                                .h_fill()
+                                                .gap(4)
+                                                .children(|ui| {
+                                                    ui.text(format!(
+                                                        "直接编辑 · {} 行",
+                                                        self.docs_content_text
+                                                            .lines()
+                                                            .count()
+                                                            .max(1)
+                                                    ))
+                                                    .text_sm()
+                                                    .muted();
+                                                    let resp = ui
+                                                        .textarea(&mut self.docs_content_text)
+                                                        .multiline(20)
+                                                        .h_fill()
+                                                        .mono()
+                                                        .response();
+                                                    if resp.changed() {
+                                                        doc_edited = true;
                                                     }
-                                                    ui.menu_separator();
-                                                    if ui
-                                                        .menu_item("刷新")
-                                                        .icon(IconName::Refresh)
-                                                        .clicked()
-                                                    {
-                                                        refresh_doc = true;
-                                                    }
+                                                    ui.context_menu(&resp).children(|ui| {
+                                                        if ui
+                                                            .menu_item("复制")
+                                                            .icon(IconName::Copy)
+                                                            .clicked()
+                                                        {
+                                                            copy_text = Some(
+                                                                self.docs_content_text.clone(),
+                                                            );
+                                                        }
+                                                        ui.menu_separator();
+                                                        if ui
+                                                            .menu_item("刷新")
+                                                            .icon(IconName::Refresh)
+                                                            .clicked()
+                                                        {
+                                                            refresh_doc = true;
+                                                        }
+                                                    });
                                                 });
-                                            });
+                                        }
                                     }
                                     PreviewKind::Markdown => {
                                         if docs_editing && can_edit {
@@ -8913,6 +10204,13 @@ impl GTeamApp {
                     });
             });
         });
+
+        self.docs_tree_width = docs_tree_width;
+        self.docs_tree_drag = docs_tree_drag;
+        if persist_docs_tree {
+            self.settings.docs_tree_width = Some(docs_tree_width);
+            self.save_settings();
+        }
 
         if let Some((mode, parent)) = create_request {
             self.docs_create_mode = Some(mode);
@@ -9209,6 +10507,8 @@ impl GTeamApp {
         if doc_edited {
             self.mark_docs_edited();
         }
+        self.image_preview = image_preview;
+        self.doc_code_edit_mode = doc_code_edit_mode;
         if toggle_edit && can_edit {
             self.docs_editing = !self.docs_editing;
             self.docs_live_editing_block = None;
@@ -9218,6 +10518,20 @@ impl GTeamApp {
                 && self.docs_office_source_editable()
             {
                 self.reparse_current_office_preview();
+            }
+        }
+        if toggle_code_edit && code_preview_file {
+            self.doc_code_edit_mode = !self.doc_code_edit_mode;
+            self.docs_live_editing_block = None;
+            self.docs_editor_buffer.clear();
+            self.image_preview.reset_fit();
+        }
+        if let Some(delta) = image_gallery_delta {
+            let next_doc = current.and_then(|doc| {
+                step_doc_image_gallery(&documents, doc, delta)
+            });
+            if let Some(doc) = next_doc {
+                select_doc = Some(doc);
             }
         }
         if let Some(folder_id) = select_folder {
@@ -9333,8 +10647,6 @@ impl GTeamApp {
             }
             None => {}
         }
-        self.image_zoom = clamp_image_zoom(image_zoom);
-        self.image_fit_mode = image_fit_mode;
         let office_zoom = office_zoom.clamp(0.5, 3.0);
         if (office_zoom - self.docs_office_zoom).abs() > f32::EPSILON {
             self.docs_office_zoom = office_zoom;
@@ -9357,7 +10669,9 @@ struct MessageCardResult {
     open_url: Option<String>,
     save_attachment: Option<ChatAttachment>,
     attachment_fetches: Vec<(String, String)>,
+    retry_attachment_fetches: Vec<(String, String)>,
     open_media: Option<ChatAttachment>,
+    open_chat_attachment: Option<ChatAttachment>,
     open_image: Option<(String, String)>,
     open_docs: bool,
 }
@@ -9370,25 +10684,256 @@ impl MessageCardResult {
             open_url: None,
             save_attachment: None,
             attachment_fetches: Vec::new(),
+            retry_attachment_fetches: Vec::new(),
             open_media: None,
+            open_chat_attachment: None,
             open_image: None,
             open_docs: false,
         }
     }
 }
 
+/// Returns the lowercased extension (without the dot) of a filename, ignoring path components.
+fn attachment_extension_lower(filename: &str) -> String {
+    let base = filename
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    base.rsplit_once('.')
+        .map(|(_, ext)| ext.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_markdown_file_name(name: &str) -> bool {
+    let ext = attachment_extension_lower(name);
+    if matches!(ext.as_str(), "md" | "mdx" | "markdown" | "mdown" | "mkd" | "mkdn") {
+        return true;
+    }
+    winc_preview::markdown::is_markdown(Path::new(name))
+}
+
+/// Maps a known raster image filename (case-insensitive) to its MIME type.
+fn raster_image_mime_for_filename(filename: &str) -> Option<&'static str> {
+    match attachment_extension_lower(filename).as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn is_raster_image_filename(filename: &str) -> bool {
+    raster_image_mime_for_filename(filename).is_some()
+}
+
+/// Decodes a chat attachment image (raster or SVG) into a bitmap.
+fn decode_attachment_image(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<cpui::Bitmap, String> {
+    let mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.contains("svg") || preview::is_svg_path(Path::new(filename)) {
+        return preview::decode_svg_bitmap(&String::from_utf8_lossy(bytes));
+    }
+    preview::decode_image_bitmap(bytes)
+}
+
+/// Classification used by the "打开" button: built-in preview window vs. OS default app.
+fn route_chat_attachment_open(attachment: &ChatAttachment) -> ChatAttachmentOpenRoute {
+    let ext = attachment_extension_lower(&attachment.filename);
+    if matches!(
+        ext.as_str(),
+        "txt" | "text"
+            | "log"
+            | "md"
+            | "mdx"
+            | "markdown"
+            | "mdown"
+            | "mkd"
+            | "mkdn"
+            | "rs"
+            | "py"
+            | "pyi"
+            | "pyw"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "cs"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "swift"
+            | "rb"
+            | "php"
+            | "lua"
+            | "dart"
+            | "scala"
+            | "vue"
+            | "svelte"
+            | "css"
+            | "scss"
+            | "less"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "ini"
+            | "env"
+            | "conf"
+            | "cfg"
+            | "properties"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "svg"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "csv"
+            | "tsv"
+            | "tab"
+            | "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "pptx"
+            | "pptm"
+            | "pdf"
+    ) {
+        return ChatAttachmentOpenRoute::BuiltinPreview;
+    }
+    // Known binary/archive/executable extensions always open with the OS application.
+    if matches!(
+        ext.as_str(),
+        "zip" | "gz"
+            | "tgz"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "exe"
+            | "msi"
+            | "dll"
+            | "bin"
+            | "so"
+            | "dylib"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "iso"
+            | "doc"
+            | "ppt"
+    ) {
+        return ChatAttachmentOpenRoute::SystemOpen;
+    }
+    let mime = attachment
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("text/")
+        || mime == "image/svg+xml"
+        || mime == "application/pdf"
+        || mime == "application/json"
+        || mime == "application/xml"
+        || mime == "application/yaml"
+        || mime == "application/x-yaml"
+        || mime == "application/toml"
+        || mime == "application/msword"
+        || mime == "application/vnd.ms-excel"
+        || mime == "application/vnd.ms-powerpoint"
+        || mime
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        || mime
+            == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        || mime
+            == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    {
+        return ChatAttachmentOpenRoute::BuiltinPreview;
+    }
+    ChatAttachmentOpenRoute::SystemOpen
+}
+
+/// Cache lookup for chat attachments: in-memory cached path first, then deterministic disk
+/// cache path under the app's media temp directory.
+fn resolve_cached_attachment_path(
+    memory: &HashMap<String, PathBuf>,
+    cache: &MediaTempCache,
+    attachment: &ChatAttachment,
+) -> Option<PathBuf> {
+    let id = attachment.id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    if let Some(path) = memory.get(id)
+        && path.is_file()
+    {
+        return Some(path.clone());
+    }
+    let candidate = cache.cached_path(id, {
+        let trimmed = attachment.filename.trim();
+        if trimmed.is_empty() { "media.bin" } else { trimmed }
+    });
+    candidate.is_file().then_some(candidate)
+}
+
+/// Opens a cached local file with the OS default app on a detached background thread so the UI
+/// thread never blocks.
+fn spawn_open_with_system(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("gteam-open-attachment".to_string())
+        .spawn(move || {
+            let _ = open::that_detached(&path);
+        });
+}
+
 fn attachment_media_kind(attachment: &ChatAttachment) -> Option<MediaKind> {
     let declared = attachment.media_kind.trim().to_ascii_lowercase();
+    let mime = attachment.mime_type.to_ascii_lowercase();
+    let mime = mime.split(';').next().unwrap_or("").trim().to_string();
+    // Bug #8: an attachment whose MIME or filename is clearly an image must always render as an
+    // image even when the server returned an unexpected or missing `mediaKind`.
+    if mime.starts_with("image/") || is_raster_image_filename(&attachment.filename) {
+        return Some(MediaKind::Image);
+    }
     // The server explicitly classifies generic attachments as `mediaKind: "file"`; always show
     // them as a Telegram-style file card instead of guessing from extension/MIME.
     if declared == "file" {
         return None;
     }
-    let mime = attachment.mime_type.to_ascii_lowercase();
-    let mime = mime.split(';').next().unwrap_or("").trim().to_string();
-    let mime_kind = if mime.starts_with("image/") {
-        Some(MediaKind::Image)
-    } else if mime.starts_with("audio/") {
+    let mime_kind = if mime.starts_with("audio/") {
         Some(MediaKind::Audio)
     } else if mime.starts_with("video/") {
         Some(MediaKind::Video)
@@ -9533,6 +11078,7 @@ fn extract_document_reference_title(content: &str) -> Option<String> {
     Some(title.to_string())
 }
 
+#[allow(dead_code)]
 fn attachment_looks_like_document(attachment: &ChatAttachment) -> bool {
     let mime = attachment
         .mime_type
@@ -9836,10 +11382,60 @@ fn render_chat_markdown(
     }
 }
 
+fn render_image_error_card(
+    ui: &mut Ui<'_>,
+    attachment: &ChatAttachment,
+    error: &str,
+    result: &mut MessageCardResult,
+    width: f32,
+    height: f32,
+) {
+    let theme = ui.theme();
+    let can_retry = !attachment.id.is_empty() && !attachment.url.is_empty();
+    ui.column()
+        .w(width)
+        .h(height)
+        .items_center()
+        .justify_center()
+        .gap(6)
+        .p(6)
+        .bg(theme.muted)
+        .border(1, theme.border)
+        .rounded(8)
+        .children(|ui| {
+            ui.text("图片加载失败")
+                .text_sm()
+                .font_medium()
+                .text_color(theme.danger);
+            let detail = sanitize_user_feedback(error);
+            if !detail.trim().is_empty() {
+                ui.text(detail).text_size(10.0).muted().truncate();
+            }
+            ui.row().items_center().gap(6).children(|ui| {
+                if ui
+                    .button("重试")
+                    .primary()
+                    .small()
+                    .disabled(!can_retry)
+                    .clicked()
+                    && can_retry
+                {
+                    result
+                        .retry_attachment_fetches
+                        .push((attachment.id.clone(), attachment.url.clone()));
+                }
+                if ui.button("保存原图").outline().small().clicked() {
+                    result.save_attachment = Some(attachment.clone());
+                }
+            });
+        });
+}
+
 fn render_images(
     ui: &mut Ui<'_>,
     images: &[&ChatAttachment],
     bitmaps: &HashMap<String, cpui::Bitmap>,
+    bitmap_errors: &HashMap<String, String>,
     result: &mut MessageCardResult,
 ) {
     let theme = ui.theme();
@@ -9851,6 +11447,7 @@ fn render_images(
             let (_, image_response) = ui
                 .column()
                 .w(dw)
+                .h(dh)
                 .rounded(8)
                 .overflow_hidden()
                 .hover(|style| style.opacity(0.9))
@@ -9863,6 +11460,8 @@ fn render_images(
                 result.open_image =
                     Some((attachment.id.clone(), attachment.filename.clone()));
             }
+        } else if let Some(error) = bitmap_errors.get(&attachment.id) {
+            render_image_error_card(ui, attachment, error, result, 250.0, 168.0);
         } else {
             ui.column()
                 .w(240.0)
@@ -9892,6 +11491,8 @@ fn render_images(
                 let (dw, dh) = telegram_grid_image_box(bw, bh);
                 let (_, image_response) = ui
                     .column()
+                    .w(dw)
+                    .h(dh)
                     .rounded(8)
                     .overflow_hidden()
                     .hover(|style| style.opacity(0.9))
@@ -9904,6 +11505,8 @@ fn render_images(
                     result.open_image =
                         Some((attachment.id.clone(), attachment.filename.clone()));
                 }
+            } else if let Some(error) = bitmap_errors.get(&attachment.id) {
+                render_image_error_card(ui, attachment, error, result, 150.0, 140.0);
             } else {
                 ui.column()
                     .w(150.0)
@@ -10081,6 +11684,91 @@ fn render_audio_card(
     }
 }
 
+/// Icon, color and optional short type badge for a folder/file in the document tree.
+fn doc_tree_icon_spec(
+    is_folder: bool,
+    expanded: bool,
+    file_name: &str,
+) -> (IconName, cpui::Color, Option<&'static str>) {
+    if is_folder {
+        let icon = if expanded {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        };
+        return (icon, cpui::Color::hex(0xd97706), None);
+    }
+    let ext = attachment_extension_lower(file_name);
+    match ext.as_str() {
+        "md" | "mdx" | "markdown" => (
+            IconName::FileMarkdown,
+            cpui::Color::hex(0x4f46e5),
+            None,
+        ),
+        "doc" | "docx" | "rtf" | "odt" => (
+            IconName::FileText,
+            cpui::Color::hex(0x2563eb),
+            Some("Word"),
+        ),
+        "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "ods" => (
+            IconName::Table,
+            cpui::Color::hex(0x16a34a),
+            None,
+        ),
+        "ppt" | "pptx" | "odp" => (
+            IconName::FileText,
+            cpui::Color::hex(0xea580c),
+            Some("PPT"),
+        ),
+        "pdf" => (
+            IconName::FileText,
+            cpui::Color::hex(0xdc2626),
+            Some("PDF"),
+        ),
+        "rs" | "py" | "pyi" | "pyw" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
+        | "go" | "java" | "kt" | "kts" | "c" | "cc" | "cpp" | "cxx" | "h" | "hh"
+        | "hpp" | "cs" | "sql" | "sh" | "bash" | "zsh" | "swift" | "rb" | "php"
+        | "lua" | "dart" | "scala" => (
+            IconName::FileCode,
+            cpui::Color::hex(0x7c3aed),
+            None,
+        ),
+        "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "env" | "conf" | "cfg"
+        | "properties" => (
+            IconName::FileCode,
+            cpui::Color::hex(0x0284c7),
+            None,
+        ),
+        "html" | "htm" | "xhtml" => (
+            IconName::Code,
+            cpui::Color::hex(0xf97316),
+            None,
+        ),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" | "bmp" => (
+            IconName::Image,
+            cpui::Color::hex(0x0d9488),
+            None,
+        ),
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac" => (
+            IconName::FileAudio,
+            cpui::Color::hex(0xdb2777),
+            None,
+        ),
+        "mp4" | "mov" | "webm" | "mkv" | "avi" => (
+            IconName::FileVideo,
+            cpui::Color::hex(0x9333ea),
+            None,
+        ),
+        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz" => (
+            IconName::Archive,
+            cpui::Color::hex(0xb45309),
+            None,
+        ),
+        "txt" | "log" => (IconName::FileText, cpui::Color::hex(0x64748b), None),
+        _ => (IconName::File, cpui::Color::hex(0x64748b), None),
+    }
+}
+
 fn file_badge_style(filename: &str, mime_type: &str) -> (cpui::Color, IconName) {
     let lower = filename.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
@@ -10110,10 +11798,11 @@ fn file_badge_style(filename: &str, mime_type: &str) -> (cpui::Color, IconName) 
 fn render_file_card(
     ui: &mut Ui<'_>,
     attachment: &ChatAttachment,
+    downloading: bool,
+    open_error: Option<&str>,
     result: &mut MessageCardResult,
 ) {
     let theme = ui.theme();
-    let is_document = attachment_looks_like_document(attachment);
     let (badge_color, icon) = file_badge_style(&attachment.filename, &attachment.mime_type);
     let mut open = false;
     let mut save = false;
@@ -10149,27 +11838,32 @@ fn render_file_card(
                         .text_sm()
                         .muted();
                     ui.spacer();
-                    if ui.button("打开").ghost().small().clicked() {
-                        open = true;
-                    }
-                    if ui.button("另存").ghost().small().clicked() {
-                        save = true;
+                    if downloading {
+                        ui.text("下载中…").text_sm().muted();
+                    } else {
+                        if ui.button("打开").ghost().small().clicked() {
+                            open = true;
+                        }
+                        if ui.button("另存").ghost().small().clicked() {
+                            save = true;
+                        }
                     }
                 });
+                if !downloading && open_error.is_some() {
+                    ui.text("打开失败，点击「打开」重试")
+                        .text_size(10.0)
+                        .text_color(theme.danger);
+                }
             });
         });
-    if card_response.clicked() && !save {
+    if card_response.clicked() && !save && !downloading {
         open = true;
     }
     if save {
         result.save_attachment = Some(attachment.clone());
     }
-    if open {
-        if is_document {
-            result.open_docs = true;
-        } else {
-            result.open_media = Some(attachment.clone());
-        }
+    if open && !downloading {
+        result.open_chat_attachment = Some(attachment.clone());
     }
 }
 
@@ -10182,11 +11876,9 @@ fn open_attachment_preview(attachment: &ChatAttachment, result: &mut MessageCard
             result.open_media = Some(attachment.clone());
         }
         None => {
-            if attachment_looks_like_document(attachment) {
-                result.open_docs = true;
-            } else {
-                result.open_media = Some(attachment.clone());
-            }
+            // Chat attachments never jump to project docs; route them to the built-in preview
+            // window or the system default app instead.
+            result.open_chat_attachment = Some(attachment.clone());
         }
     }
 }
@@ -10195,6 +11887,8 @@ fn render_message_content(
     ui: &mut Ui<'_>,
     message: &ChatMessage,
     bitmaps: &HashMap<String, cpui::Bitmap>,
+    bitmap_errors: &HashMap<String, String>,
+    open_errors: &HashMap<String, String>,
     media_downloading: &HashSet<String>,
     markdown: Option<&ChatMarkdown>,
     self_mention_names: &[String],
@@ -10229,7 +11923,7 @@ fn render_message_content(
         .collect();
     let has_content = !message.content.is_empty();
     if !images.is_empty() {
-        render_images(ui, &images, bitmaps, result);
+        render_images(ui, &images, bitmaps, bitmap_errors, result);
         // Caption text under images, if present.
         if has_content {
             render_chat_markdown(
@@ -10271,7 +11965,15 @@ fn render_message_content(
             }
             Some(MediaKind::Image) => {}
             None => {
-                render_file_card(ui, attachment, result);
+                render_file_card(
+                    ui,
+                    attachment,
+                    media_downloading.contains(&attachment.id),
+                    open_errors
+                        .get(&attachment.id)
+                        .map(|error| error.as_str()),
+                    result,
+                );
             }
         }
     }
@@ -10297,6 +11999,8 @@ fn chat_message_bubble(
     self_user_id: &str,
     self_user_name: &str,
     bitmaps: &HashMap<String, cpui::Bitmap>,
+    bitmap_errors: &HashMap<String, String>,
+    open_errors: &HashMap<String, String>,
     media_downloading: &HashSet<String>,
     markdown: Option<&ChatMarkdown>,
     self_mention_names: &[String],
@@ -10401,6 +12105,8 @@ fn chat_message_bubble(
                                     ui,
                                     message,
                                     bitmaps,
+                                    bitmap_errors,
+                                    open_errors,
                                     media_downloading,
                                     markdown,
                                     self_mention_names,
@@ -10449,6 +12155,8 @@ fn message_card(
     ui: &mut Ui<'_>,
     message: &ChatMessage,
     bitmaps: &HashMap<String, cpui::Bitmap>,
+    bitmap_errors: &HashMap<String, String>,
+    open_errors: &HashMap<String, String>,
     media_downloading: &HashSet<String>,
     markdown: Option<&ChatMarkdown>,
     self_mention_names: &[String],
@@ -10507,6 +12215,8 @@ fn message_card(
                 ui,
                 message,
                 bitmaps,
+                bitmap_errors,
+                open_errors,
                 media_downloading,
                 markdown,
                 self_mention_names,
@@ -10519,7 +12229,18 @@ fn message_card(
 
 fn upsert_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
     if let Some(existing) = messages.iter_mut().find(|existing| existing.id == message.id) {
+        // Never wipe known attachments when a partial update arrives without them.
+        let preserved_attachments = if !existing.attachments.is_empty()
+            && message.attachments.is_empty()
+        {
+            std::mem::take(&mut existing.attachments)
+        } else {
+            Vec::new()
+        };
         *existing = message;
+        if !preserved_attachments.is_empty() {
+            existing.attachments = preserved_attachments;
+        }
     } else {
         messages.push(message);
     }
@@ -11643,6 +13364,36 @@ fn refresh_extra_pdf_page(state: &mut ExtraDocWindowState) {
     }
 }
 
+fn refresh_chat_preview_pdf_page(state: &mut ChatAttachmentPreviewState) {
+    let page_count = match &state.office {
+        Some(OfficePreview::Pdf { page_count, .. }) => *page_count,
+        _ => {
+            state.pdf_bitmap = None;
+            return;
+        }
+    };
+    if page_count == 0 {
+        state.pdf_bitmap = None;
+        return;
+    }
+    state.pdf_page = state.pdf_page.min(page_count - 1);
+    let scale = 1.25 * state.office_zoom.clamp(0.4, 3.0);
+    match office_preview::render_pdf_page(&state.bytes, state.pdf_page, scale) {
+        Ok(page) => {
+            state.pdf_bitmap = pdf_page_to_bitmap(&page);
+            if state.pdf_bitmap.is_none() {
+                state.pdf_notice = Some("PDF 页面位图无效".into());
+            } else {
+                state.pdf_notice = None;
+            }
+        }
+        Err(error) => {
+            state.pdf_bitmap = None;
+            state.pdf_notice = Some(format!("无法渲染 PDF 页面：{error}"));
+        }
+    }
+}
+
 fn office_preview_label(preview: Option<&OfficePreview>) -> &'static str {
     match preview {
         Some(OfficePreview::DocxMarkdown { .. }) => "文档",
@@ -11734,6 +13485,7 @@ fn telegram_grid_image_box(orig_width: u32, orig_height: u32) -> (f32, f32) {
     )
 }
 
+#[allow(dead_code)]
 fn clamp_image_zoom(zoom: f32) -> f32 {
     if zoom.is_finite() {
         zoom.clamp(0.25, 4.0)
@@ -11763,55 +13515,6 @@ fn dark_pill_button(ui: &mut Ui<'_>, label: &str, active: bool) -> bool {
             ui.text(label).text_sm().text_color(light_text);
         });
     response.clicked()
-}
-
-fn image_zoom_bar(ui: &mut Ui<'_>, zoom: &mut f32, fit_mode: &mut bool) {
-    let percent = format!("{:.0}%", (*zoom * 100.0).round());
-    ui.row()
-        .w_fill()
-        .justify_center()
-        .items_center()
-        .gap(6)
-        .children(|ui| {
-            if ui
-                .button("−")
-                .ghost()
-                .small()
-                .tooltip("缩小")
-                .clicked()
-            {
-                *fit_mode = false;
-                *zoom = clamp_image_zoom(*zoom / 1.25);
-            }
-            if ui
-                .button(percent)
-                .ghost()
-                .small()
-                .tooltip("重置为 1:1")
-                .clicked()
-            {
-                *fit_mode = false;
-                *zoom = 1.0;
-            }
-            if ui
-                .button("+")
-                .ghost()
-                .small()
-                .tooltip("放大")
-                .clicked()
-            {
-                *fit_mode = false;
-                *zoom = clamp_image_zoom(*zoom * 1.25);
-            }
-            let fit_button = if *fit_mode {
-                ui.button("适应窗口").primary().small()
-            } else {
-                ui.button("适应窗口").outline().small()
-            };
-            if fit_button.clicked() {
-                *fit_mode = true;
-            }
-        });
 }
 
 fn markdown_inline_text(inline: &winc_preview::markdown::Inline) -> String {
@@ -12131,6 +13834,829 @@ fn office_notice_card(
         });
 }
 
+
+/// Renders a selectable, line-numbered syntax-highlighted code preview.
+fn render_code_preview(ui: &mut Ui<'_>, file_name: &str, source: &str, dark: bool) {
+    let theme = ui.theme();
+    if source.is_empty() {
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(12)
+            .gap(4)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded_md()
+            .children(|ui| {
+                ui.text(format!("{file_name} · 高亮预览")).text_sm().muted();
+                ui.text("（空文件）").text_sm().muted();
+            });
+        return;
+    }
+    let doc = preview::tokenize_code(file_name, source);
+    let line_count = doc.lines.len().max(1);
+    let digits = line_count.to_string().len().max(2);
+    let gutter_width = (digits as f32 * 8.5 + 18.0).max(42.0);
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+        ui.column()
+            .w_fill()
+            .p(8)
+            .gap(0)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded_md()
+            .children(|ui| {
+                for (index, line) in doc.lines.iter().enumerate() {
+                    let line_tokens = doc.tokens.get(index);
+                    ui.row().w_fill().items_start().children(|ui| {
+                        ui.column()
+                            .w(gutter_width)
+                            .pr(12.0)
+                            .items_end()
+                            .children(|ui| {
+                                ui.text(format!("{:>width$}", index + 1, width = digits))
+                                    .mono()
+                                    .text_size(13.0)
+                                    .text_color(muted);
+                            });
+                        ui.rich_text::<()>(|t| {
+                            if line.is_empty() {
+                                t.text(" ").mono().text_color(fg);
+                                return;
+                            }
+                            let chars: Vec<char> = line.chars().collect();
+                            let mut cursor = 0usize;
+                            if let Some(tokens) = line_tokens {
+                                for token in tokens {
+                                    let start = token.start.min(chars.len());
+                                    let end = token.end.min(chars.len());
+                                    if start > cursor {
+                                        let chunk: String =
+                                            chars[cursor..start].iter().collect();
+                                        if !chunk.is_empty() {
+                                            t.text(chunk).mono().text_color(fg);
+                                        }
+                                    }
+                                    if end > start && end > cursor {
+                                        let from = cursor.max(start);
+                                        let chunk: String =
+                                            chars[from..end].iter().collect();
+                                        if !chunk.is_empty() {
+                                            t.text(chunk).mono().text_color(
+                                                preview::token_color(token.kind, dark),
+                                            );
+                                        }
+                                        cursor = end;
+                                    }
+                                }
+                            }
+                            if cursor < chars.len() {
+                                let rest: String = chars[cursor..].iter().collect();
+                                if !rest.is_empty() {
+                                    t.text(rest).mono().text_color(fg);
+                                }
+                            }
+                        })
+                        .text_size(13.0)
+                        .line_height(20.0)
+                        .w_fill()
+                        .selectable();
+                    });
+                }
+            });
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ImageViewerActions {
+    prev: bool,
+    next: bool,
+}
+
+fn image_toolbar_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    active: bool,
+    dark_chrome: bool,
+    disabled: bool,
+) -> bool {
+    if dark_chrome {
+        let light_text = cpui::Color::hex(0xf4f4f5);
+        let (_, response) = ui
+            .row()
+            .px(10)
+            .py(4)
+            .rounded_md()
+            .when(disabled, |style| style.opacity(0.4))
+            .when(active, |style| style.bg(cpui::Color::hex(0x2563eb)))
+            .when(!active, |style| {
+                style.bg(cpui::Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.12,
+                })
+            })
+            .hover(|style| style.opacity(if disabled { 0.4 } else { 0.85 }))
+            .children_with_response(|ui| {
+                ui.text(label).text_sm().text_color(light_text);
+            });
+        !disabled && response.clicked()
+    } else if disabled {
+        ui.button(label).ghost().small().disabled(true).clicked()
+    } else if active {
+        ui.button(label).primary().small().clicked()
+    } else {
+        ui.button(label).ghost().small().clicked()
+    }
+}
+
+/// Shared image viewer used by the document window, chat attachment preview, and chat lightbox.
+///
+/// Supports left-drag panning, wheel zoom (25%..=500%), gallery prev/next + counter, and the
+/// bottom zoom toolbar.
+#[allow(clippy::too_many_arguments)]
+fn render_image_viewer(
+    ui: &mut Ui<'_>,
+    bitmap: Option<&cpui::Bitmap>,
+    filename: &str,
+    state: &mut preview::ImagePreviewState,
+    viewport_width: f32,
+    viewport_height: f32,
+    gallery_index: usize,
+    gallery_total: usize,
+    dark_chrome: bool,
+    placeholder: &str,
+) -> ImageViewerActions {
+    let theme = ui.theme();
+    let vw = viewport_width.max(120.0);
+    let vh = viewport_height.max(120.0);
+    let (bw, bh) = bitmap.map(|bitmap| bitmap.size()).unwrap_or((0, 0));
+    let fit_scale = if bw > 0 && bh > 0 {
+        (((vw - 16.0).max(64.0)) / bw as f32)
+            .min(((vh - 16.0).max(64.0)) / bh as f32)
+            .min(1.0)
+    } else {
+        1.0
+    };
+    let scale = if state.fit_to_window {
+        fit_scale
+    } else {
+        state
+            .zoom
+            .clamp(preview::IMAGE_ZOOM_MIN, preview::IMAGE_ZOOM_MAX)
+    };
+    let dw = (bw as f32 * scale).max(1.0);
+    let dh = (bh as f32 * scale).max(1.0);
+    let offset_x = ((vw - dw) / 2.0) + state.pan_x;
+    let offset_y = ((vh - dh) / 2.0) + state.pan_y;
+    let viewport_bg = if dark_chrome {
+        cpui::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.30,
+        }
+    } else {
+        theme.muted.alpha(0.45)
+    };
+    let toolbar_bg = if dark_chrome {
+        cpui::Color::hex(0x18181b)
+    } else {
+        theme.surface
+    };
+    let toolbar_border = if dark_chrome {
+        cpui::Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.12,
+        }
+    } else {
+        theme.border
+    };
+    let toolbar_text = if dark_chrome {
+        cpui::Color::hex(0xf4f4f5)
+    } else {
+        theme.foreground
+    };
+
+    let (_, viewport_response) = ui
+        .column()
+        .w_fill()
+        .h(vh)
+        .bg(viewport_bg)
+        .rounded(8)
+        .overflow_hidden()
+        .children_with_response(|ui| {
+            if let Some(bitmap) = bitmap {
+                ui.stack().w_fill().h_fill().children(|ui| {
+                    ui.image(bitmap)
+                        .size(dw, dh)
+                        .absolute()
+                        .left(offset_x)
+                        .top(offset_y)
+                        .alt(filename);
+                });
+            } else {
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        ui.text(placeholder)
+                            .text_sm()
+                            .text_color(toolbar_text);
+                    });
+            }
+        });
+
+    let rect = viewport_response.rect();
+    let pointer = ui.pointer();
+    let pointer_inside = pointer.is_some_and(|(x, y)| {
+        x >= rect.x && x <= rect.right() && y >= rect.y && y <= rect.bottom()
+    });
+    let pressed = ui.input().pressed;
+    let down = ui.input().down;
+    let released = ui.input().released;
+    let scroll = ui.input().scroll;
+    if bitmap.is_some() {
+        if pointer_inside && pressed {
+            if state.fit_to_window {
+                state.zoom = fit_scale;
+                state.fit_to_window = false;
+            }
+            if let Some((x, y)) = pointer {
+                state.begin_drag(x, y);
+            }
+        }
+        if state.dragging {
+            if let Some((x, y)) = pointer {
+                if down {
+                    state.update_drag(x, y);
+                } else {
+                    state.end_drag();
+                }
+            } else {
+                state.end_drag();
+            }
+            if released {
+                state.end_drag();
+            }
+        }
+        if pointer_inside && scroll != 0.0 {
+            if state.fit_to_window {
+                state.zoom = fit_scale;
+                state.fit_to_window = false;
+            }
+            state.zoom_wheel(-scroll);
+        }
+    }
+    if state.dragging || (pointer_inside && bitmap.is_some()) {
+        ui.set_cursor(if state.dragging {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        });
+    }
+
+    let total = gallery_total.max(1);
+    let index = gallery_index.min(total.saturating_sub(1));
+    let mut actions = ImageViewerActions::default();
+    ui.row()
+        .w_fill()
+        .justify_center()
+        .items_center()
+        .children(|ui| {
+            ui.row()
+                .items_center()
+                .gap(4)
+                .px(10)
+                .py(4)
+                .bg(toolbar_bg)
+                .border(1, toolbar_border)
+                .rounded_full()
+                .children(|ui| {
+                    if image_toolbar_button(ui, "←", false, dark_chrome, total <= 1) {
+                        actions.prev = true;
+                    }
+                    ui.text(format!("{} / {}", index + 1, total))
+                        .text_sm()
+                        .text_color(toolbar_text)
+                        .tabular_nums(true);
+                    if image_toolbar_button(ui, "→", false, dark_chrome, total <= 1) {
+                        actions.next = true;
+                    }
+                    ui.text("│").text_sm().text_color(toolbar_text);
+                    if image_toolbar_button(ui, "−", false, dark_chrome, bitmap.is_none()) {
+                        if state.fit_to_window {
+                            state.zoom = fit_scale;
+                            state.fit_to_window = false;
+                        }
+                        state.zoom_out();
+                    }
+                    ui.text(format!("{}%", state.zoom_percent()))
+                        .text_sm()
+                        .text_color(toolbar_text)
+                        .tabular_nums(true);
+                    if image_toolbar_button(ui, "+", false, dark_chrome, bitmap.is_none()) {
+                        if state.fit_to_window {
+                            state.zoom = fit_scale;
+                            state.fit_to_window = false;
+                        }
+                        state.zoom_in();
+                    }
+                    let actual_active = !state.fit_to_window
+                        && (state.zoom - 1.0).abs() <= 0.001;
+                    if image_toolbar_button(
+                        ui,
+                        "1:1",
+                        actual_active,
+                        dark_chrome,
+                        bitmap.is_none(),
+                    ) {
+                        state.reset_actual_size();
+                    }
+                    if image_toolbar_button(
+                        ui,
+                        "适应窗口",
+                        state.fit_to_window,
+                        dark_chrome,
+                        bitmap.is_none(),
+                    ) {
+                        state.reset_fit();
+                    }
+                });
+        });
+    actions
+}
+
+/// Folder key used to group image documents for gallery navigation.
+fn doc_image_folder_key(doc: &ProjectDocument) -> Option<&str> {
+    match doc.parent_type.as_deref() {
+        Some("folder") => doc
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
+/// Collects ordered image documents in the same folder as `current`, falling back to all image
+/// documents in the project when the current folder only holds one image.
+fn collect_doc_image_gallery(
+    documents: &[ProjectDocument],
+    current: &ProjectDocument,
+) -> Vec<ProjectDocument> {
+    let all_images: Vec<ProjectDocument> = documents
+        .iter()
+        .filter(|doc| document_preview_kind(doc) == PreviewKind::Image)
+        .cloned()
+        .collect();
+    let current_key = doc_image_folder_key(current);
+    let same_folder: Vec<ProjectDocument> = all_images
+        .iter()
+        .filter(|doc| doc_image_folder_key(doc) == current_key)
+        .cloned()
+        .collect();
+    let mut gallery = if same_folder.len() > 1 {
+        same_folder
+    } else if !all_images.is_empty() {
+        all_images
+    } else {
+        vec![current.clone()]
+    };
+    if !gallery.iter().any(|doc| doc.id == current.id) {
+        gallery.push(current.clone());
+    }
+    gallery
+}
+
+fn step_doc_image_gallery(
+    documents: &[ProjectDocument],
+    current: &ProjectDocument,
+    delta: isize,
+) -> Option<ProjectDocument> {
+    let gallery = collect_doc_image_gallery(documents, current);
+    if gallery.len() <= 1 {
+        return None;
+    }
+    let index = gallery
+        .iter()
+        .position(|doc| doc.id == current.id)
+        .unwrap_or(0);
+    let next = preview::step_gallery_index(index, gallery.len(), delta);
+    gallery.get(next).cloned()
+}
+
+/// Collects ordered image attachments from chat messages for the lightbox gallery.
+fn collect_chat_image_gallery(
+    messages: &[ChatMessage],
+    fallback_project_id: &str,
+) -> Vec<ChatImageGalleryEntry> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages {
+        for attachment in &message.attachments {
+            if attachment_media_kind(attachment) != Some(MediaKind::Image) {
+                continue;
+            }
+            let id = attachment.id.trim().to_string();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            let filename = if attachment.filename.trim().is_empty() {
+                "图片".to_string()
+            } else {
+                attachment.filename.clone()
+            };
+            let project_id = if message.project_id.trim().is_empty() {
+                fallback_project_id.to_string()
+            } else {
+                message.project_id.clone()
+            };
+            entries.push(ChatImageGalleryEntry {
+                project_id,
+                attachment_id: id,
+                filename,
+                url: attachment.url.clone(),
+            });
+        }
+    }
+    entries
+}
+
+fn docx_heading_display_size(level: u8) -> f32 {
+    match level.clamp(1, 6) {
+        1 => 24.0,
+        2 => 19.0,
+        3 => 16.0,
+        4 => 15.0,
+        _ => 14.5,
+    }
+}
+
+fn render_docx_table(
+    ui: &mut Ui<'_>,
+    table: &office_preview::DocxTable,
+    scale: f32,
+    paper_bg: cpui::Color,
+) {
+    if table.is_empty() {
+        return;
+    }
+    let dark = ui.theme().is_dark();
+    let border = cpui::Color::hex(office_preview::docx_table_border_color(dark));
+    let header_bg = cpui::Color::hex(office_preview::docx_table_header_color(dark));
+    let widths = table.column_widths();
+    let total_width = widths.iter().sum::<f32>() + table.columns.saturating_sub(1) as f32;
+    let rows = table.all_rows();
+    let text_size = (office_preview::DOCX_TABLE_FONT_SIZE * scale).clamp(10.0, 30.0);
+    let min_row_h = (30.0 * scale).clamp(22.0, 54.0);
+    ui.column()
+        .w(total_width.max(120.0))
+        .border(1, border)
+        .rounded_md()
+        .bg(border)
+        .gap(1)
+        .children(|ui| {
+            for (row_index, row) in rows.iter().enumerate() {
+                let is_header = table.has_header && row_index == 0;
+                let row_bg = if is_header { header_bg } else { paper_bg };
+                ui.row().w_fill().gap(1).items_stretch().children(|ui| {
+                    for col in 0..table.columns {
+                        let cell = row.get(col).map(String::as_str).unwrap_or("");
+                        let width = widths.get(col).copied().unwrap_or(120.0);
+                        let align = table
+                            .alignments
+                            .get(col)
+                            .copied()
+                            .unwrap_or(office_preview::DocxAlign::Left);
+                        ui.row()
+                            .w(width)
+                            .min_h(min_row_h)
+                            .px((10.0 * scale).clamp(6.0, 18.0))
+                            .py((6.0 * scale).clamp(4.0, 12.0))
+                            .items_center()
+                            .when(align == office_preview::DocxAlign::Center, |style| {
+                                style.justify_center()
+                            })
+                            .when(align == office_preview::DocxAlign::Right, |style| {
+                                style.justify_end()
+                            })
+                            .bg(row_bg)
+                            .children(|ui| {
+                                let shown = if cell.trim().is_empty() { " " } else { cell };
+                                ui.text(shown)
+                                    .text_size(text_size)
+                                    .line_height(text_size * 1.45)
+                                    .when(is_header, |text| text.font_semibold())
+                                    .selectable();
+                            });
+                    }
+                });
+            }
+        });
+}
+
+fn render_docx_block(
+    ui: &mut Ui<'_>,
+    block: &office_preview::DocxBlock,
+    scale: f32,
+    paper_bg: cpui::Color,
+) {
+    let theme = ui.theme();
+    let style = office_preview::docx_block_style(block);
+    let margin_top = style.margin_top * scale;
+    let margin_bottom = style.margin_bottom * scale;
+    match block {
+        office_preview::DocxBlock::Heading { level, text } => {
+            let size = docx_heading_display_size(*level) * scale;
+            ui.column()
+                .w_fill()
+                .mt(margin_top)
+                .mb(margin_bottom)
+                .children(|ui| {
+                    ui.text(text)
+                        .text_size(size)
+                        .line_height(size * 1.3)
+                        .font_bold()
+                        .text_color(theme.foreground)
+                        .selectable();
+                });
+        }
+        office_preview::DocxBlock::Paragraph { text } => {
+            let size = 14.5 * scale;
+            ui.column()
+                .w_fill()
+                .mt(margin_top)
+                .mb(margin_bottom)
+                .children(|ui| {
+                    ui.text(text)
+                        .text_size(size)
+                        .line_height(size * 1.65)
+                        .text_color(theme.foreground)
+                        .selectable();
+                });
+        }
+        office_preview::DocxBlock::ListItem { marker, text, .. } => {
+            let size = 14.5 * scale;
+            let marker = if marker.trim().is_empty() {
+                "•".to_string()
+            } else {
+                marker.clone()
+            };
+            ui.column()
+                .w_fill()
+                .pl(style.indent * scale)
+                .mt(margin_top)
+                .mb(margin_bottom)
+                .children(|ui| {
+                    ui.row().w_fill().items_start().gap(6).children(|ui| {
+                        ui.text(marker)
+                            .text_size(size)
+                            .line_height(size * 1.65)
+                            .text_color(theme.muted_foreground)
+                            .w(24.0 * scale)
+                            .selectable();
+                        ui.text(text)
+                            .text_size(size)
+                            .line_height(size * 1.65)
+                            .text_color(theme.foreground)
+                            .selectable();
+                    });
+                });
+        }
+        office_preview::DocxBlock::Table(table) => {
+            ui.column()
+                .w_fill()
+                .mt(margin_top)
+                .mb(margin_bottom)
+                .children(|ui| {
+                    render_docx_table(ui, table, scale, paper_bg);
+                });
+        }
+        office_preview::DocxBlock::Code { language, text } => {
+            let size = 13.0 * scale;
+            ui.column()
+                .w_fill()
+                .mt(margin_top)
+                .mb(margin_bottom)
+                .children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .p(10)
+                        .gap(4)
+                        .bg(theme.muted)
+                        .border(1, theme.border)
+                        .rounded_md()
+                        .children(|ui| {
+                            if !language.trim().is_empty() {
+                                ui.text(format!("代码 · {}", language.trim()))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            if text.is_empty() {
+                                ui.text("（空代码块）").text_sm().muted();
+                            } else {
+                                for line in text.lines() {
+                                    ui.text(if line.is_empty() { " " } else { line })
+                                        .mono()
+                                        .text_size(size)
+                                        .line_height(size * 1.45)
+                                        .selectable();
+                                }
+                            }
+                        });
+                });
+        }
+    }
+}
+
+/// Word reading-paper renderer shared by the document window and chat attachment preview.
+fn render_word_preview(ui: &mut Ui<'_>, blocks: &[office_preview::DocxBlock], zoom: f32) {
+    let theme = ui.theme();
+    let scale = zoom.clamp(0.5, 3.0);
+    let available = ui.available_width();
+    let paper_width = office_preview::docx_paper_width(if available > 120.0 {
+        available - 24.0
+    } else {
+        office_preview::DOCX_PAPER_MAX_WIDTH
+    });
+    let paper_width = paper_width.max(240.0);
+    ui.scroll().w_fill().h_fill().children(|ui| {
+        ui.row().w_fill().justify_center().children(|ui| {
+            ui.column()
+                .w(paper_width)
+                .max_w(office_preview::DOCX_PAPER_MAX_WIDTH)
+                .px((32.0 * scale).clamp(18.0, 56.0))
+                .py((24.0 * scale).clamp(16.0, 48.0))
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .rounded_lg()
+                .gap(0)
+                .children(|ui| {
+                    if blocks.is_empty() {
+                        ui.text("（空文档）").text_sm().muted();
+                    }
+                    for block in blocks {
+                        render_docx_block(ui, block, scale, theme.surface);
+                    }
+                });
+        });
+    });
+}
+
+/// Spreadsheet renderer shared by the document window and chat attachment preview.
+fn render_spreadsheet_preview(
+    ui: &mut Ui<'_>,
+    sheets: &[office_preview::SheetData],
+    sheet_index: usize,
+    zoom: f32,
+) -> Option<OfficeViewAction> {
+    if sheets.is_empty() {
+        ui.text("表格为空").muted();
+        return None;
+    }
+    let theme = ui.theme();
+    let dark = theme.is_dark();
+    let mut action: Option<OfficeViewAction> = None;
+    let selected = sheet_index.min(sheets.len() - 1);
+    ui.column()
+        .w_fill()
+        .h_fill()
+        .gap(8)
+        .children(|ui| {
+            ui.flow().w_fill().gap(4).children(|ui| {
+                for (index, sheet) in sheets.iter().enumerate() {
+                    let label = if sheet.name.trim().is_empty() {
+                        format!("Sheet{}", index + 1)
+                    } else {
+                        sheet.name.clone()
+                    };
+                    let active = index == selected;
+                    let clicked = if active {
+                        ui.button(label).primary().small().clicked()
+                    } else {
+                        ui.button(label).outline().small().clicked()
+                    };
+                    if clicked && !active {
+                        action = Some(OfficeViewAction::SelectSheet(index));
+                    }
+                }
+            });
+            let sheet = &sheets[selected];
+            let column_widths =
+                office_preview::compute_sheet_column_widths(&sheet.rows, 64.0, 280.0);
+            let columns = column_widths.len();
+            let has_header = office_preview::detect_header_row(&sheet.rows);
+            let row_count = sheet.rows.len();
+            let row_num_width = 46.0_f32;
+            let scale = zoom.clamp(0.5, 3.0);
+            let text_size = (13.0 * scale).clamp(10.0, 24.0);
+            let row_height = (28.0 * scale).clamp(24.0, 46.0);
+            let grid = if dark {
+                cpui::Color::hex(0x334155)
+            } else {
+                cpui::Color::hex(0xe2e8f0)
+            };
+            let header_bg = if dark {
+                cpui::Color::hex(0x1e293b)
+            } else {
+                cpui::Color::hex(0xf1f5f9)
+            };
+            let zebra_bg = if dark {
+                cpui::Color::hex(0x111827)
+            } else {
+                cpui::Color::hex(0xf8fafc)
+            };
+            let base_bg = theme.surface;
+            let row_num_bg = theme.muted;
+            let total_width = row_num_width
+                + column_widths.iter().sum::<f32>()
+                + columns as f32
+                + 1.0;
+            ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+                ui.column()
+                    .w(total_width.max(row_num_width + 2.0))
+                    .border(1, grid)
+                    .rounded_md()
+                    .bg(grid)
+                    .gap(1)
+                    .children(|ui| {
+                        if row_count == 0 {
+                            ui.row()
+                                .w_fill()
+                                .min_h(row_height)
+                                .px(12.0)
+                                .items_center()
+                                .bg(base_bg)
+                                .children(|ui| {
+                                    ui.text("（空工作表）").text_sm().muted();
+                                });
+                            return;
+                        }
+                        for row_index in 0..row_count {
+                            let is_header = has_header && row_index == 0;
+                            let data_index = if has_header {
+                                row_index.saturating_sub(1)
+                            } else {
+                                row_index
+                            };
+                            let row_bg = if is_header {
+                                header_bg
+                            } else if data_index % 2 == 1 {
+                                zebra_bg
+                            } else {
+                                base_bg
+                            };
+                            ui.row().w_fill().gap(1).items_stretch().children(|ui| {
+                                ui.row()
+                                    .w(row_num_width)
+                                    .min_h(row_height)
+                                    .px(8.0)
+                                    .items_center()
+                                    .justify_end()
+                                    .bg(row_num_bg)
+                                    .children(|ui| {
+                                        ui.text(format!("{}", sheet.row_number(row_index)))
+                                            .text_size(text_size)
+                                            .text_color(theme.muted_foreground)
+                                            .tabular_nums(true);
+                                    });
+                                for col in 0..columns {
+                                    let cell = sheet.display_cell(row_index, col);
+                                    let shown = if cell.trim().is_empty() { " " } else { cell };
+                                    let numeric = office_preview::is_numeric_cell(cell);
+                                    let width =
+                                        column_widths.get(col).copied().unwrap_or(64.0);
+                                    ui.row()
+                                        .w(width)
+                                        .min_h(row_height)
+                                        .px(10.0)
+                                        .items_center()
+                                        .when(numeric, |style| style.justify_end())
+                                        .bg(row_bg)
+                                        .children(|ui| {
+                                            ui.text(shown)
+                                                .text_size(text_size)
+                                                .when(is_header, |text| text.font_semibold())
+                                                .text_color(theme.foreground)
+                                                .selectable();
+                                        });
+                                }
+                            });
+                        }
+                    });
+            });
+        });
+    action
+}
+
 fn render_office_preview(
     ui: &mut Ui<'_>,
     preview: &OfficePreview,
@@ -12145,8 +14671,10 @@ fn render_office_preview(
     let theme = ui.theme();
     let mut action: Option<OfficeViewAction> = None;
     match preview {
-        OfficePreview::DocxMarkdown { markdown, .. }
-        | OfficePreview::HtmlSafe { markdown, .. } => {
+        OfficePreview::DocxMarkdown { blocks, .. } => {
+            render_word_preview(ui, blocks, zoom);
+        }
+        OfficePreview::HtmlSafe { markdown, .. } => {
             let fallback;
             let parsed = match office_markdown {
                 Some(parsed) => parsed,
@@ -12197,64 +14725,7 @@ fn render_office_preview(
             }
         }
         OfficePreview::Spreadsheet { sheets } => {
-            if sheets.is_empty() {
-                ui.text("表格为空").muted();
-                return None;
-            }
-            let selected = sheet_index.min(sheets.len() - 1);
-            ui.flow().w_fill().gap(4).children(|ui| {
-                for (index, sheet) in sheets.iter().enumerate() {
-                    let label = if sheet.name.trim().is_empty() {
-                        format!("Sheet{}", index + 1)
-                    } else {
-                        sheet.name.clone()
-                    };
-                    let resp = if index == selected {
-                        ui.button(label).primary().small().response()
-                    } else {
-                        ui.button(label).outline().small().response()
-                    };
-                    if resp.clicked() && index != selected {
-                        action = Some(OfficeViewAction::SelectSheet(index));
-                    }
-                }
-            });
-            let sheet = &sheets[selected];
-            ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .gap(1)
-                    .text_size(13.0 * zoom)
-                    .children(|ui| {
-                        if sheet.rows.is_empty() {
-                            ui.text("（空工作表）").text_sm().muted();
-                        }
-                        for (row_index, row) in sheet.rows.iter().enumerate() {
-                            ui.row().gap(1).children(|ui| {
-                                if row.is_empty() {
-                                    ui.text(" ").text_sm().w(120.0);
-                                    return;
-                                }
-                                for cell in row {
-                                    let shown = if cell.trim().is_empty() {
-                                        " ".to_string()
-                                    } else {
-                                        cell.clone()
-                                    };
-                                    if row_index == 0 {
-                                        ui.text(shown)
-                                            .text_sm()
-                                            .font_semibold()
-                                            .w(140.0)
-                                            .selectable();
-                                    } else {
-                                        ui.text(shown).text_sm().w(140.0).selectable();
-                                    }
-                                }
-                            });
-                        }
-                    });
-            });
+            action = render_spreadsheet_preview(ui, sheets, sheet_index, zoom);
         }
         OfficePreview::Pdf { page_count, .. } => {
             let total = *page_count;
@@ -12508,6 +14979,7 @@ impl App for GTeamApp {
         self.pump_events();
         self.pump_native_io();
         self.expire_stale_active_task(current_epoch_ms());
+        self.open_pending_chat_preview_windows(ui);
         if !self.startup_restore_done {
             self.startup_restore_done = true;
             if self.screen == Screen::Login {
@@ -12517,6 +14989,15 @@ impl App for GTeamApp {
 
         if ui.window() == Window::named("project-docs") {
             self.docs_window_ui(ui);
+            return;
+        }
+        let chat_preview_key = self
+            .chat_attachment_preview_windows
+            .keys()
+            .find(|key| Window::named(format!("chat-attachment-preview-{key}")) == ui.window())
+            .cloned();
+        if let Some(key) = chat_preview_key {
+            self.chat_attachment_preview_window_ui(ui, &key);
             return;
         }
         let extra_window_name = self
@@ -12577,6 +15058,15 @@ impl App for GTeamApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        let preview_key = self
+            .chat_attachment_preview_windows
+            .keys()
+            .find(|key| Window::named(format!("chat-attachment-preview-{key}")) == window)
+            .cloned();
+        if let Some(key) = preview_key {
+            self.chat_attachment_preview_windows.remove(&key);
+            return true;
+        }
         let extra_name = self
             .extra_doc_windows
             .keys()
@@ -12762,15 +15252,15 @@ mod tests {
         };
         assert_eq!(attachment_media_kind(&by_ext), Some(MediaKind::Image));
 
-        // An explicit server-side `mediaKind: "file"` always renders as a file card,
-        // even when the filename or MIME looks like media.
+        // Bug #8: clear image MIME/extension wins even when the server returned an
+        // unexpected `mediaKind: "file"` classification.
         let declared_file = ChatAttachment {
             media_kind: "file".into(),
             filename: "clip.png".into(),
             mime_type: "image/png".into(),
             ..ChatAttachment::default()
         };
-        assert_eq!(attachment_media_kind(&declared_file), None);
+        assert_eq!(attachment_media_kind(&declared_file), Some(MediaKind::Image));
 
         assert_eq!(attachment_media_kind(&ChatAttachment::default()), None);
     }
@@ -13166,6 +15656,7 @@ mod tests {
                 name: "新名字".into(),
                 avatar_url: Some("/api/avatars/u1".into()),
                 created_at: None,
+                teams: Vec::new(),
             },
         });
         assert_eq!(app.user_name, "新名字");
@@ -13957,5 +16448,567 @@ mod tests {
         assert_eq!(app.pending_mentions[0].label, "小明");
     }
 
+
+
+    #[test]
+    fn thumbnail_local_id_map_preserves_bitmap_across_upload_race() {
+        // Case A: thumbnail arrives before the upload response.
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        app.pending_attachments.push(PendingAttachment {
+            local_id: 5,
+            attachment_id: None,
+            filename: "PHOTO.PNG".into(),
+            is_image: true,
+            uploading: true,
+            error: None,
+            bitmap: None,
+        });
+        app.pending_upload_queue.push_back(5);
+        app.handle_native_io(NativeIoEvent::AttachmentThumbnailReady {
+            local_id: 5,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        assert!(app.pending_attachments[0].bitmap.is_some());
+        assert!(app.attachment_bitmaps.is_empty());
+        app.handle_event(ClientEvent::AttachmentUploaded {
+            project_id: "p1".into(),
+            attachment_ids: vec!["att-1".into()],
+        });
+        assert_eq!(
+            app.pending_attachment_id_by_local.get(&5).map(String::as_str),
+            Some("att-1")
+        );
+        assert!(app.attachment_bitmaps.contains_key("att-1"));
+
+        // Case B: upload finishes and composer clears before the thumbnail arrives.
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        app.pending_attachments.push(PendingAttachment {
+            local_id: 9,
+            attachment_id: None,
+            filename: "photo.jpg".into(),
+            is_image: true,
+            uploading: true,
+            error: None,
+            bitmap: None,
+        });
+        app.pending_upload_queue.push_back(9);
+        app.handle_event(ClientEvent::AttachmentUploaded {
+            project_id: "p1".into(),
+            attachment_ids: vec!["att-2".into()],
+        });
+        app.complete_message_send();
+        assert!(app.pending_attachments.is_empty());
+        assert!(app.attachment_bitmaps.is_empty());
+        app.handle_native_io(NativeIoEvent::AttachmentThumbnailReady {
+            local_id: 9,
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+        });
+        assert!(app.attachment_bitmaps.contains_key("att-2"));
+    }
+
+    #[test]
+    fn upsert_message_preserves_existing_attachments_when_update_has_none() {
+        let attachment = ChatAttachment {
+            id: "att-9".into(),
+            filename: "shot.png".into(),
+            mime_type: "image/png".into(),
+            media_kind: "image".into(),
+            ..ChatAttachment::default()
+        };
+        let mut messages = vec![ChatMessage {
+            id: "m1".into(),
+            content: "old".into(),
+            attachments: vec![attachment.clone()],
+            ..ChatMessage::default()
+        }];
+        upsert_message(
+            &mut messages,
+            ChatMessage {
+                id: "m1".into(),
+                content: "new".into(),
+                attachments: Vec::new(),
+                ..ChatMessage::default()
+            },
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "new");
+        assert_eq!(messages[0].attachments, vec![attachment.clone()]);
+
+        // A non-empty incoming attachment list still replaces the old one.
+        let replacement = ChatAttachment {
+            id: "att-10".into(),
+            filename: "next.png".into(),
+            ..ChatAttachment::default()
+        };
+        upsert_message(
+            &mut messages,
+            ChatMessage {
+                id: "m1".into(),
+                content: "newer".into(),
+                attachments: vec![replacement.clone()],
+                ..ChatMessage::default()
+            },
+        );
+        assert_eq!(messages[0].attachments, vec![replacement]);
+    }
+
+    #[test]
+    fn uppercase_image_extensions_and_media_kind_fallback_are_case_insensitive() {
+        for (name, expected_mime) in [
+            ("PHOTO.PNG", "image/png"),
+            ("Pic.JPG", "image/jpeg"),
+            ("Pic.JPEG", "image/jpeg"),
+            ("Anim.GIF", "image/gif"),
+            ("web.WEBP", "image/webp"),
+            ("scan.BMP", "image/bmp"),
+        ] {
+            let spec = native_io::validate_chat_attachment(name, None, 128).unwrap();
+            assert_eq!(spec.mime_type, expected_mime, "{name}");
+            assert_eq!(spec.media_kind, Some(MediaKind::Image), "{name}");
+            assert_eq!(native_io::chat_attachment_mime(name, None), expected_mime);
+            assert_eq!(
+                client::attachment_mime_for_name(name),
+                Some(expected_mime),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            native_io::media_spec_for("PIC.BMP", None).unwrap().mime_type,
+            "image/bmp"
+        );
+
+        // MIME or known extension wins even when the server returned mediaKind "file" or "".
+        for attachment in [
+            ChatAttachment {
+                media_kind: "file".into(),
+                filename: "PHOTO.PNG".into(),
+                mime_type: "image/png".into(),
+                ..ChatAttachment::default()
+            },
+            ChatAttachment {
+                media_kind: String::new(),
+                filename: "Pic.JPG".into(),
+                mime_type: String::new(),
+                ..ChatAttachment::default()
+            },
+            ChatAttachment {
+                media_kind: "file".into(),
+                filename: "blob".into(),
+                mime_type: "IMAGE/WEBP".into(),
+                ..ChatAttachment::default()
+            },
+            ChatAttachment {
+                media_kind: "file".into(),
+                filename: "scan.BMP".into(),
+                mime_type: "application/octet-stream".into(),
+                ..ChatAttachment::default()
+            },
+        ] {
+            assert_eq!(
+                attachment_media_kind(&attachment),
+                Some(MediaKind::Image),
+                "{:?}",
+                attachment.filename
+            );
+        }
+        let docx = ChatAttachment {
+            media_kind: "image".into(),
+            filename: "report.DOCX".into(),
+            mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(attachment_media_kind(&docx), None);
+    }
+
+    #[test]
+    fn attachment_fetch_error_state_is_recorded_and_retry_resets_it() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        app.status_message = None;
+        app.attachment_requests.insert("att-1".into());
+
+        app.handle_event(ClientEvent::AttachmentFetchFailed {
+            project_id: "p1".into(),
+            attachment_id: "att-1".into(),
+            error: "HTTP 502".into(),
+        });
+        assert!(!app.attachment_requests.contains("att-1"));
+        assert!(
+            app.attachment_bitmap_errors
+                .get("att-1")
+                .is_some_and(|error| error.contains("502"))
+        );
+        assert!(app.status_message.is_none());
+
+        // Retry clears the error and re-queues the request.
+        app.retry_attachment_fetch("p1", "att-1", "/api/attachments/att-1");
+        assert!(!app.attachment_bitmap_errors.contains_key("att-1"));
+        assert!(app.attachment_requests.contains("att-1"));
+        assert!(app.status_message.is_none());
+
+        // A decode failure on fetched bytes is also recorded instead of swallowed.
+        app.attachment_requests.insert("att-2".into());
+        app.handle_event(ClientEvent::AttachmentFetched {
+            project_id: "p1".into(),
+            attachment_id: "att-2".into(),
+            bytes: b"not an image".to_vec(),
+        });
+        assert!(!app.attachment_requests.contains("att-2"));
+        assert!(
+            app.attachment_bitmap_errors
+                .get("att-2")
+                .is_some_and(|error| error.contains("图片解码失败"))
+        );
+        assert!(!app.attachment_bitmaps.contains_key("att-2"));
+        assert!(app.status_message.is_none());
+
+        // A successful decode clears a previously recorded error.
+        app.attachment_bitmap_errors
+            .insert("att-3".into(), "旧错误".into());
+        app.attachment_requests.insert("att-3".into());
+        app.handle_event(ClientEvent::AttachmentFetched {
+            project_id: "p1".into(),
+            attachment_id: "att-3".into(),
+            bytes: LOGO_PNG.to_vec(),
+        });
+        assert!(!app.attachment_requests.contains("att-3"));
+        assert!(!app.attachment_bitmap_errors.contains_key("att-3"));
+        assert!(app.attachment_bitmaps.contains_key("att-3"));
+    }
+
+    #[test]
+    fn route_chat_attachment_open_classifies_builtin_preview_vs_system_open() {
+        let by_name = |name: &str| ChatAttachment {
+            id: "att".into(),
+            filename: name.into(),
+            ..ChatAttachment::default()
+        };
+        for name in [
+            "main.rs",
+            "README.md",
+            "notes.markdown",
+            "config.json",
+            "settings.yaml",
+            "Cargo.toml",
+            "notes.txt",
+            "report.docx",
+            "REPORT.DOCX",
+            "sheet.xlsx",
+            "legacy.xls",
+            "data.xlsm",
+            "data.csv",
+            "data.tsv",
+            "slides.pptx",
+            "paper.pdf",
+            "index.html",
+            "logo.svg",
+            "app.py",
+            "server.ts",
+        ] {
+            assert_eq!(
+                route_chat_attachment_open(&by_name(name)),
+                ChatAttachmentOpenRoute::BuiltinPreview,
+                "{name}"
+            );
+        }
+        for name in [
+            "archive.zip",
+            "setup.exe",
+            "binary.bin",
+            "bundle.tar.gz",
+            "lib.dll",
+            "legacy.doc",
+            "legacy.ppt",
+        ] {
+            assert_eq!(
+                route_chat_attachment_open(&by_name(name)),
+                ChatAttachmentOpenRoute::SystemOpen,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            route_chat_attachment_open(&ChatAttachment {
+                filename: "notes".into(),
+                mime_type: "text/plain".into(),
+                ..ChatAttachment::default()
+            }),
+            ChatAttachmentOpenRoute::BuiltinPreview
+        );
+        assert_eq!(
+            route_chat_attachment_open(&ChatAttachment {
+                filename: "blob".into(),
+                mime_type: "application/octet-stream".into(),
+                ..ChatAttachment::default()
+            }),
+            ChatAttachmentOpenRoute::SystemOpen
+        );
+    }
+
+    #[test]
+    fn attachment_cache_lookup_hits_memory_and_disk_and_misses() {
+        let dir = std::env::temp_dir().join(format!(
+            "gteam-attachment-cache-test-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = MediaTempCache::with_dir(dir.clone());
+        let disk_path = cache
+            .write_media("att-1", "report.pdf", b"%PDF-1.7 test")
+            .unwrap();
+        assert!(disk_path.is_file());
+
+        let attachment = ChatAttachment {
+            id: "att-1".into(),
+            filename: "report.pdf".into(),
+            ..ChatAttachment::default()
+        };
+        let memory = HashMap::new();
+        assert_eq!(
+            resolve_cached_attachment_path(&memory, &cache, &attachment),
+            Some(disk_path.clone())
+        );
+
+        // Memory hit takes precedence when the recorded path exists on disk.
+        let memory_path = dir.join("memory-copy.pdf");
+        std::fs::write(&memory_path, b"memory").unwrap();
+        let mut memory = HashMap::new();
+        memory.insert("att-1".into(), memory_path.clone());
+        assert_eq!(
+            resolve_cached_attachment_path(&memory, &cache, &attachment),
+            Some(memory_path)
+        );
+
+        // Stale memory entry falls back to the deterministic disk cache path.
+        let mut stale_memory = HashMap::new();
+        stale_memory.insert("att-1".into(), dir.join("missing.pdf"));
+        assert_eq!(
+            resolve_cached_attachment_path(&stale_memory, &cache, &attachment),
+            Some(disk_path)
+        );
+
+        // Unknown attachment and empty id miss.
+        let missing = ChatAttachment {
+            id: "att-2".into(),
+            filename: "report.pdf".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(
+            resolve_cached_attachment_path(&memory, &cache, &missing),
+            None
+        );
+        let empty_id = ChatAttachment {
+            id: String::new(),
+            filename: "report.pdf".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(
+            resolve_cached_attachment_path(&memory, &cache, &empty_id),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_preview_state_classifies_common_attachment_types() {
+        let state = ChatAttachmentPreviewState::new(
+            ChatAttachment {
+                id: "a1".into(),
+                filename: "notes.md".into(),
+                ..ChatAttachment::default()
+            },
+            b"# Title\n\nBody".to_vec(),
+        );
+        assert_eq!(state.preview_kind, PreviewKind::Markdown);
+
+        let state = ChatAttachmentPreviewState::new(
+            ChatAttachment {
+                id: "a2".into(),
+                filename: "data.csv".into(),
+                ..ChatAttachment::default()
+            },
+            b"name,score\nAda,10\n".to_vec(),
+        );
+        assert_eq!(state.preview_kind, PreviewKind::Office);
+        assert!(matches!(state.office, Some(OfficePreview::Spreadsheet { .. })));
+
+        let state = ChatAttachmentPreviewState::new(
+            ChatAttachment {
+                id: "a3".into(),
+                filename: "page.html".into(),
+                ..ChatAttachment::default()
+            },
+            b"<h1>Hello</h1><script>alert(1)</script>".to_vec(),
+        );
+        assert_eq!(state.preview_kind, PreviewKind::Office);
+        assert!(matches!(state.office, Some(OfficePreview::HtmlSafe { .. })));
+
+        let state = ChatAttachmentPreviewState::new(
+            ChatAttachment {
+                id: "a4".into(),
+                filename: "logo.svg".into(),
+                ..ChatAttachment::default()
+            },
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#.to_vec(),
+        );
+        assert_eq!(state.preview_kind, PreviewKind::Office);
+        assert!(matches!(state.office, Some(OfficePreview::SvgRaster { .. })));
+
+        let state = ChatAttachmentPreviewState::new(
+            ChatAttachment {
+                id: "a5".into(),
+                filename: "main.rs".into(),
+                ..ChatAttachment::default()
+            },
+            b"fn main() { println!(\"hi\"); }\n".to_vec(),
+        );
+        assert_eq!(state.preview_kind, PreviewKind::Code);
+        assert!(state.content_text.contains("fn main"));
+    }
+
+    #[test]
+    fn doc_tree_icon_spec_covers_file_categories_and_colors() {
+        let folder = doc_tree_icon_spec(true, false, "");
+        assert_eq!(folder.0, IconName::Folder);
+        assert_eq!(folder.1, cpui::Color::hex(0xd97706));
+        let open = doc_tree_icon_spec(true, true, "");
+        assert_eq!(open.0, IconName::FolderOpen);
+        assert_eq!(open.1, cpui::Color::hex(0xd97706));
+
+        let cases: [(&str, IconName, u32, Option<&str>); 16] = [
+            ("README.md", IconName::FileMarkdown, 0x4f46e5, None),
+            ("Report.DOCX", IconName::FileText, 0x2563eb, Some("Word")),
+            ("sheet.xlsx", IconName::Table, 0x16a34a, None),
+            ("data.csv", IconName::Table, 0x16a34a, None),
+            ("slides.pptx", IconName::FileText, 0xea580c, Some("PPT")),
+            ("paper.pdf", IconName::FileText, 0xdc2626, Some("PDF")),
+            ("main.rs", IconName::FileCode, 0x7c3aed, None),
+            ("config.json", IconName::FileCode, 0x0284c7, None),
+            ("settings.toml", IconName::FileCode, 0x0284c7, None),
+            ("index.html", IconName::Code, 0xf97316, None),
+            ("logo.svg", IconName::Image, 0x0d9488, None),
+            ("photo.JPG", IconName::Image, 0x0d9488, None),
+            ("voice.mp3", IconName::FileAudio, 0xdb2777, None),
+            ("clip.mp4", IconName::FileVideo, 0x9333ea, None),
+            ("bundle.zip", IconName::Archive, 0xb45309, None),
+            ("notes.txt", IconName::FileText, 0x64748b, None),
+        ];
+        for (name, icon, color, badge) in cases {
+            let spec = doc_tree_icon_spec(false, false, name);
+            assert_eq!(spec.0, icon, "{name}");
+            assert_eq!(spec.1, cpui::Color::hex(color), "{name}");
+            assert_eq!(spec.2, badge, "{name}");
+        }
+        let unknown = doc_tree_icon_spec(false, false, "LICENSE");
+        assert_eq!(unknown.0, IconName::File);
+        assert_eq!(unknown.1, cpui::Color::hex(0x64748b));
+        assert_eq!(unknown.2, None);
+    }
+
+    #[test]
+    fn profile_team_info_resolves_active_team_and_fallbacks() {
+        let me = User {
+            id: "u1".into(),
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+            teams: vec![
+                crate::protocol::UserTeamRole {
+                    team_id: "t1".into(),
+                    team_name: "设计组".into(),
+                    role: "设计师".into(),
+                    is_admin: false,
+                },
+                crate::protocol::UserTeamRole {
+                    team_id: "t2".into(),
+                    team_name: "研发组".into(),
+                    role: String::new(),
+                    is_admin: true,
+                },
+            ],
+            ..User::default()
+        };
+        let active = resolve_profile_team_info(&me, Some("t2"), None, false);
+        assert_eq!(active.team_name, "研发组");
+        assert_eq!(active.role, "管理员");
+        let fallback_team = resolve_profile_team_info(&me, Some("unknown"), None, false);
+        assert_eq!(fallback_team.team_name, "设计组");
+        assert_eq!(fallback_team.role, "设计师");
+
+        let empty = User::default();
+        let fallback = resolve_profile_team_info(&empty, None, Some("成员"), false);
+        assert_eq!(fallback.team_name, "未加入团队");
+        assert_eq!(fallback.role, "成员");
+        let admin = resolve_profile_team_info(&empty, None, None, true);
+        assert_eq!(admin.role, "管理员");
+    }
+
+    #[test]
+    fn profile_feedback_stays_isolated_from_global_status_message() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.status_message = None;
+        app.settings_feedback = None;
+        app.nickname_input = "新昵称".into();
+        app.save_nickname();
+        assert_eq!(
+            app.profile_feedback,
+            Some((false, "正在保存昵称…".to_string()))
+        );
+        assert!(app.settings_feedback.is_none());
+        assert!(app.status_message.is_none());
+
+        app.nickname_input = "   ".into();
+        app.save_nickname();
+        assert!(
+            app.profile_feedback
+                .as_ref()
+                .is_some_and(|(is_error, message)| *is_error && message.contains("昵称保存失败"))
+        );
+        assert!(app.status_message.is_none());
+
+        app.profile_feedback = None;
+        app.handle_event(ClientEvent::ProfileUpdateFailed {
+            error: "服务器拒绝".into(),
+        });
+        assert!(
+            app.profile_feedback
+                .as_ref()
+                .is_some_and(|(is_error, message)| *is_error && message.contains("个人资料更新失败"))
+        );
+        assert!(app.settings_feedback.is_none());
+        assert!(app.status_message.is_none());
+    }
+
+    #[test]
+    fn sidebar_widths_initialize_clamped_from_session_settings() {
+        let defaults = GTeamApp::with_settings(AppSettings::default());
+        assert_eq!(defaults.main_sidebar_width, 236.0);
+        assert_eq!(defaults.docs_tree_width, 260.0);
+
+        let custom = GTeamApp::with_settings(AppSettings {
+            window_width: 1180.0,
+            main_sidebar_width: Some(300.0),
+            docs_tree_width: Some(120.0),
+            ..AppSettings::default()
+        });
+        assert_eq!(custom.main_sidebar_width, 300.0);
+        assert_eq!(custom.docs_tree_width, 180.0);
+
+        let capped = GTeamApp::with_settings(AppSettings {
+            window_width: 600.0,
+            main_sidebar_width: Some(400.0),
+            docs_tree_width: Some(400.0),
+            ..AppSettings::default()
+        });
+        // 45% of 600 = 270.
+        assert_eq!(capped.main_sidebar_width, 270.0);
+        assert_eq!(capped.docs_tree_width, 270.0);
+    }
 
 }
