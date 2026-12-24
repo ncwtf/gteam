@@ -91,6 +91,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261224_005_user_profile_avatar',
     description: 'Add users.avatar_storage_key, users.avatar_mime_type and users.avatar_updated_at'
+  },
+  {
+    version: '20261225_006_personal_bot_reactions_topics',
+    description: 'Add personal bot seat flags, chat_message_reactions, runner task decision/output fields, and chat_topics'
   }
 ];
 
@@ -806,6 +810,64 @@ export const initDatabase = async () => {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_storage_key VARCHAR(255);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime_type VARCHAR(120);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMP WITH TIME ZONE;
+    `);
+
+    // 个人 Bot 席位、静默反应、任务产出/拍板与 #话题（无损幂等迁移）
+    await client.query(`
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS is_personal_bot BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS handle VARCHAR(120);
+      ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS topics_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS summary TEXT;
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS result_markdown TEXT;
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS result_doc_id UUID REFERENCES documents(id) ON DELETE SET NULL;
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS claimed_by VARCHAR(64);
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP WITH TIME ZONE;
+      ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS decision_status VARCHAR(24) NOT NULL DEFAULT 'pending_claim';
+
+      CREATE TABLE IF NOT EXISTS chat_message_reactions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        actor_type VARCHAR(16) NOT NULL DEFAULT 'user',
+        actor_user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        actor_seat_id UUID REFERENCES project_agent_seats(id) ON DELETE CASCADE,
+        actor_name VARCHAR(120) NOT NULL DEFAULT '',
+        emoji VARCHAR(32) NOT NULL,
+        code VARCHAR(32) NOT NULL DEFAULT 'custom',
+        label VARCHAR(64) NOT NULL DEFAULT '',
+        task_id UUID REFERENCES agent_runner_tasks(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_message_reactions_project_msg
+        ON chat_message_reactions(project_id, message_id);
+      CREATE INDEX IF NOT EXISTS idx_chat_message_reactions_seat
+        ON chat_message_reactions(actor_seat_id);
+
+      CREATE TABLE IF NOT EXISTS chat_topics (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        name VARCHAR(64) NOT NULL,
+        normalized_name VARCHAR(64) NOT NULL,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(project_id, normalized_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_topics_project_last_used
+        ON chat_topics(project_id, last_used_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chat_message_topics (
+        message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        topic_id UUID NOT NULL REFERENCES chat_topics(id) ON DELETE CASCADE,
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        PRIMARY KEY (message_id, topic_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_message_topics_project_topic
+        ON chat_message_topics(project_id, topic_id);
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据

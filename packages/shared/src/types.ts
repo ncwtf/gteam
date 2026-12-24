@@ -379,6 +379,7 @@ export enum WSEventType {
 
   // 项目聊天 / Agent 席位 / Runner 任务事件
   ChatMessageCreated = 'chat:message_created',
+  ChatReactionUpdated = 'chat:reaction_updated',
   AgentSeatPresence = 'agent_seat:presence',
   RunnerTaskUpdated = 'runner:task_updated',
   RunnerTaskAssigned = 'runner:task_assigned',
@@ -444,4 +445,62 @@ export interface Invite {
   maxUses?: number;
   currentUses: number;
   createdAt: Date;
+}
+
+// ============ 个人 Bot、静默反应与 #话题 (v0.6.2) ============
+
+export type BotTaskDecisionStatus =
+  | 'pending_claim'
+  | 'in_progress'
+  | 'ready_for_review'
+  | 'approved'
+  | 'dismissed';
+
+export interface ChatMessageReaction {
+  id?: string;
+  messageId: string;
+  emoji: string;
+  code: string;
+  label: string;
+  actorType: 'user' | 'agent_seat';
+  actorUserId?: string | null;
+  actorSeatId?: string | null;
+  actorName: string;
+  taskId?: string | null;
+  createdAt?: string | null;
+}
+
+export interface ChatTopic {
+  id: string;
+  projectId: string;
+  name: string;
+  messageCount: number;
+  lastUsedAt: string | null;
+  createdAt: string | null;
+}
+
+export interface PersonalBotTask {
+  id: string;
+  taskId: string;
+  projectId: string;
+  projectName?: string | null;
+  teamId: string;
+  seatId: string;
+  seatDisplayName?: string | null;
+  seatHandle?: string | null;
+  ownerUserId: string;
+  triggerMessageId: string;
+  triggerContent?: string | null;
+  triggerSenderName?: string | null;
+  triggerTopics?: string[];
+  status: string;
+  decisionStatus: BotTaskDecisionStatus;
+  summary: string | null;
+  resultMarkdown: string | null;
+  resultDocId: string | null;
+  claimedBy: string | null;
+  claimedAt: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
 }

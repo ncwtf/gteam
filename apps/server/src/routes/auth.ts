@@ -1,3 +1,4 @@
+import { syncUserPersonalBotName } from '../personalBots';
 import { Router } from 'express';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
@@ -391,6 +392,13 @@ async function handleUpdateMe(req: any, res: any) {
     if (!normalized.ok) {
       return res.status(400).json({ success: false, error: normalized.error });
     }
+    let previousName = '';
+    try {
+      const prev = await query('SELECT name FROM users WHERE id = $1', [userId]);
+      previousName = String(prev?.rows?.[0]?.name || '');
+    } catch {
+      previousName = '';
+    }
     const updated = await query(
       `UPDATE users
        SET name = $1, updated_at = CURRENT_TIMESTAMP
@@ -400,6 +408,9 @@ async function handleUpdateMe(req: any, res: any) {
     );
     if (updated.rows.length === 0) {
       return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    if (previousName && previousName !== normalized.name) {
+      await syncUserPersonalBotName(userId, previousName, normalized.name);
     }
     return res.json({ success: true, data: mapUser(updated.rows[0]) });
   } catch (error) {

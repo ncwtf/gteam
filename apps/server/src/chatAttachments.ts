@@ -97,12 +97,13 @@ const MP4_VIDEO_BRANDS = new Set([
 function hasDangerousMarkup(buffer: Buffer): boolean {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) return false;
   const lowered = buffer.toString('latin1').toLowerCase();
+  // 允许真实 PNG/JPEG/WebP 内的 XMP 元数据（<?xml / <?xpacket），但仍严格拒绝 HTML/SVG/Script 多态载荷
+  // （以 <?xml 开头的纯 XML 文件已由下方 headText.startsWith('<?xml') 拦截）
   return (
     lowered.includes('<html') ||
     lowered.includes('<script') ||
     lowered.includes('<svg') ||
-    lowered.includes('<!doctype') ||
-    lowered.includes('<?xml')
+    lowered.includes('<!doctype')
   );
 }
 
@@ -196,6 +197,19 @@ export function detectChatMediaType(
     !hasDangerousMarkup(header)
   ) {
     return { mimeType: 'image/webp', ext: '.webp', mediaKind: 'image', maxBytes: MAX_CHAT_IMAGE_BYTES };
+  }
+
+  // BMP: 'BM' (42 4D) + 合法 DIB 头长度（Windows 常见截屏/画图位图）
+  if (
+    header.length >= 26 &&
+    header[0] === 0x42 &&
+    header[1] === 0x4d &&
+    !hasDangerousMarkup(header)
+  ) {
+    const dibSize = header.readUInt32LE(14);
+    if (dibSize === 12 || dibSize === 40 || dibSize === 52 || dibSize === 56 || dibSize === 108 || dibSize === 124) {
+      return { mimeType: 'image/bmp', ext: '.bmp', mediaKind: 'image', maxBytes: MAX_CHAT_IMAGE_BYTES };
+    }
   }
 
   // ---------- Audio ----------
