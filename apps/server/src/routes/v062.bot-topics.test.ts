@@ -2,7 +2,7 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../db';
-import { pushToUsers } from '../websocket';
+import { broadcastEvent, pushToUsers } from '../websocket';
 import { setupRoutes } from './index';
 import { detectChatAttachmentType } from '../chatAttachments';
 import { extractTopicsFromText, mergeTopics } from '../chatTopics';
@@ -445,17 +445,30 @@ describe('v0.6.2 HTTP 接口：#1a 个人 Bot 静默反应/认领/产出/拍板�
       actorName: 'Bob_bot'
     });
 
-    // P1 回归：服务端应定向 pushToUsers 给任务 owner 发送 runner:task_dispatch（含 payload.taskId）
+    // P1/P3 回归：服务端应先定向 pushToUsers 发送 runner:task_dispatch（含完整 topics / seatHandle），再广播 runner:task_updated
     const mockPushToUsers = pushToUsers as jest.MockedFunction<typeof pushToUsers>;
+    const mockBroadcastEvent = broadcastEvent as jest.MockedFunction<typeof broadcastEvent>;
     expect(mockPushToUsers).toHaveBeenCalledWith(
       [USER_B],
       expect.objectContaining({
         type: 'runner:task_dispatch',
         payload: expect.objectContaining({
           ownerUserId: USER_B,
+          seatHandle: 'Bob_bot',
           topics: ['接口对齐']
         })
       })
+    );
+    const dispatchIdx = mockPushToUsers.mock.calls.findIndex(
+      ([, evt]) => (evt as { type?: string })?.type === 'runner:task_dispatch'
+    );
+    const taskUpdatedIdx = mockBroadcastEvent.mock.calls.findIndex(
+      ([evt]) => (evt as { type?: string })?.type === 'runner:task_updated'
+    );
+    expect(dispatchIdx).toBeGreaterThanOrEqual(0);
+    expect(taskUpdatedIdx).toBeGreaterThanOrEqual(0);
+    expect(mockPushToUsers.mock.invocationCallOrder[dispatchIdx]).toBeLessThan(
+      mockBroadcastEvent.mock.invocationCallOrder[taskUpdatedIdx]
     );
 
     // P0 回归：按 #话题 筛选聊天消息必须使用合法 $2 参数占位符并返回匹配消息

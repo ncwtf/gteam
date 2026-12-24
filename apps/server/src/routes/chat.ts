@@ -1073,7 +1073,8 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
             timestamp: new Date()
           });
         }
-        emitTaskUpdated(projectId, access.teamId, currentTask);
+        // 先定向推送携带完整 topics / seatHandle 元数据的 runner:task_dispatch，
+        // 再广播 runner:task_updated，确保 MCP 侧按 taskId 去重时保留完整元数据。
         const taskOwnerUserId = String(currentTask.owner_user_id ?? '');
         if (taskOwnerUserId) {
           try {
@@ -1102,6 +1103,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
             // 忽略推送异常，不影响消息发送成功
           }
         }
+        emitTaskUpdated(projectId, access.teamId, currentTask);
       }
     }
 
