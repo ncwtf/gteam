@@ -165,7 +165,9 @@ export function getEventLabel(type: WSEventType): string {
     [WSEventType.AgentSeatPresence]: 'AI 席位在线状态',
     [WSEventType.RunnerTaskUpdated]: 'Runner 任务更新',
     [WSEventType.RunnerTaskAssigned]: 'Runner 任务分配',
-    [WSEventType.RunnerCancel]: 'Runner 任务取消'
+    [WSEventType.RunnerCancel]: 'Runner 任务取消',
+    [WSEventType.ChatReactionUpdated]: '群聊消息反应',
+    [WSEventType.RunnerTaskDispatch]: '个人 Bot 任务派发'
   };
   return labels[type] || type;
 }
