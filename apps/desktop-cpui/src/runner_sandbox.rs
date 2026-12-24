@@ -317,6 +317,7 @@ fn resolve_confined_path(canonical_root: &Path, rel: &str) -> Result<(PathBuf, P
 /// Resolves a relative path against `repo_root` for read-only access, rejecting absolute paths,
 /// `..` traversal, symlink escapes and sensitive credential files (`.env`, keys, secrets, ...).
 /// The target must already exist as a regular file inside the repository.
+#[allow(dead_code)]
 pub fn resolve_safe_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {

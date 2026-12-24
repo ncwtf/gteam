@@ -1,11 +1,10 @@
 //! Native file pickers, clipboard screenshot paste and media temp-cache helpers.
 //!
-//! All dialogs and clipboard reads run on short-lived background threads so the CPUI UI thread
+//! All dialogs and clipboard reads run on short-lived background threads so the UI thread
 //! is never blocked. Results are delivered back through the `NativeIoEvent` channel; the UI
 //! pumps that channel in its frame loop and wakes the window when a new event arrives.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,15 +62,24 @@ pub struct MediaSpec {
 }
 
 /// Events produced by background native I/O tasks.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeIoEvent {
     AttachmentFilePicked(PathBuf),
-    RepoFolderPicked(PathBuf),
-    PreviewFilePicked(PathBuf),
     ClipboardImageReady {
         filename: String,
         mime_type: String,
         bytes: Vec<u8>,
+        thumbnail: cpui::Bitmap,
+    },
+    AttachmentThumbnailReady {
+        local_id: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    AttachmentCached {
+        project_id: String,
+        attachment_id: String,
+        path: PathBuf,
     },
     MediaTempOpened {
         attachment_id: String,
@@ -112,80 +120,99 @@ pub fn spawn_pick_attachment_file(tx: Sender<NativeIoEvent>) {
     });
 }
 
-/// Opens a native folder picker for binding a local repository root.
-pub fn spawn_pick_repo_folder(tx: Sender<NativeIoEvent>) {
-    spawn_io_thread("gteam-pick-repo-folder", tx, |tx| {
-        let picked = rfd::FileDialog::new()
-            .set_title("选择本地仓库目录")
-            .pick_folder();
-        if let Some(path) = picked {
-            let _ = tx.send(NativeIoEvent::RepoFolderPicked(path));
-        }
-    });
-}
-
-/// Opens a native file picker for Winc preview/editor files.
-pub fn spawn_pick_preview_file(tx: Sender<NativeIoEvent>) {
-    spawn_io_thread("gteam-pick-preview-file", tx, |tx| {
-        let picked = rfd::FileDialog::new()
-            .set_title("选择预览文件")
-            .add_filter(
-                "Markdown / 文本 (Markdown / Text)",
-                &["md", "markdown", "mdx", "txt"],
-            )
-            .add_filter(
-                "代码 (Code)",
-                &[
-                    "rs", "ts", "tsx", "js", "jsx", "json", "toml", "yaml", "yml", "py", "go",
-                    "java", "kt", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "sql",
-                    "html", "css", "xml", "vue", "svelte",
-                ],
-            )
-            .add_filter(
-                "图片 (Images)",
-                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"],
-            )
-            .add_filter("所有文件 (All Files)", &["*"])
-            .pick_file();
-        if let Some(path) = picked {
-            let _ = tx.send(NativeIoEvent::PreviewFilePicked(path));
-        }
-    });
-}
-
 /// Reads an image from the system clipboard, encodes it as PNG and reports the result.
-pub fn spawn_read_clipboard_image(tx: Sender<NativeIoEvent>) {
-    spawn_io_thread("gteam-read-clipboard", tx, |tx| {
+///
+/// When the clipboard holds no image and `report_missing` is `false`, no event is sent so that a
+/// plain text paste is never interrupted with an error banner.
+pub fn spawn_read_clipboard_image(tx: Sender<NativeIoEvent>, report_missing: bool) {
+    spawn_io_thread("gteam-read-clipboard", tx, move |tx| {
         let event = match read_clipboard_image_payload() {
-            Ok((filename, bytes)) => NativeIoEvent::ClipboardImageReady {
+            Ok((filename, bytes, thumbnail)) => Some(NativeIoEvent::ClipboardImageReady {
                 filename,
                 mime_type: "image/png".to_string(),
                 bytes,
-            },
-            Err(error) => NativeIoEvent::Error(error),
+                thumbnail,
+            }),
+            Err(ClipboardReadError::NoImage) => report_missing.then(|| {
+                NativeIoEvent::Error("剪贴板中没有图片，请先截图或复制一张图片".to_string())
+            }),
+            Err(ClipboardReadError::Other(error)) => Some(NativeIoEvent::Error(error)),
         };
-        let _ = tx.send(event);
+        if let Some(event) = event {
+            let _ = tx.send(event);
+        }
     });
 }
 
-fn read_clipboard_image_payload() -> Result<(String, Vec<u8>), String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("无法访问系统剪贴板（剪贴板不可用）：{error}"))?;
-    let image = match clipboard.get_image() {
-        Ok(image) => image,
-        Err(arboard::Error::ContentNotAvailable) => {
-            return Err("剪贴板中没有图片，请先截图或复制一张图片".to_string());
+/// Writes fetched image bytes into the temp cache off the UI thread so the lightbox can hand
+/// the cached file to the system default application.
+pub fn spawn_cache_attachment(
+    dir: PathBuf,
+    project_id: String,
+    attachment_id: String,
+    filename: String,
+    bytes: Vec<u8>,
+    tx: Sender<NativeIoEvent>,
+) {
+    spawn_io_thread("gteam-cache-attachment", tx, move |tx| {
+        if let Ok(path) = write_media_to_dir(&dir, &attachment_id, &filename, &bytes) {
+            let _ = tx.send(NativeIoEvent::AttachmentCached {
+                project_id,
+                attachment_id,
+                path,
+            });
         }
-        Err(error) => {
-            return Err(format!(
-                "无法读取剪贴板图片（剪贴板不可用或不包含图片）：{error}"
-            ));
-        }
-    };
-    let png_bytes = encode_rgba_to_png(image.width, image.height, image.bytes.as_ref())?;
-    validate_clipboard_png_size(&png_bytes)?;
+    });
+}
+
+/// Builds a thumbnail for a local image attachment entirely off the UI thread.
+pub fn spawn_attachment_thumbnail(
+    path: PathBuf,
+    local_id: u64,
+    tx: Sender<NativeIoEvent>,
+) {
+    spawn_io_thread("gteam-attachment-thumbnail", tx, move |tx| {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(pixels) = winc_preview::image::decode_bytes(&bytes) else {
+            return;
+        };
+        let _ = tx.send(NativeIoEvent::AttachmentThumbnailReady {
+            local_id,
+            width: pixels.width,
+            height: pixels.height,
+            rgba: pixels.rgba,
+        });
+    });
+}
+
+enum ClipboardReadError {
+    NoImage,
+    Other(String),
+}
+
+fn read_clipboard_image_payload(
+) -> Result<(String, Vec<u8>, cpui::Bitmap), ClipboardReadError> {
+    let image = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_image())
+        .map_err(|error| match error {
+            arboard::Error::ContentNotAvailable => ClipboardReadError::NoImage,
+            other => ClipboardReadError::Other(format!(
+                "无法读取剪贴板图片（剪贴板不可用或不包含图片）：{other}"
+            )),
+        })?;
+    let png_bytes = encode_rgba_to_png(image.width, image.height, image.bytes.as_ref())
+        .map_err(ClipboardReadError::Other)?;
+    validate_clipboard_png_size(&png_bytes).map_err(ClipboardReadError::Other)?;
+    let width = u32::try_from(image.width)
+        .map_err(|_| ClipboardReadError::Other("剪贴板图片宽度超出范围".to_string()))?;
+    let height = u32::try_from(image.height)
+        .map_err(|_| ClipboardReadError::Other("剪贴板图片高度超出范围".to_string()))?;
+    let thumbnail = cpui::Bitmap::from_rgba(width, height, image.bytes.into_owned())
+        .ok_or_else(|| ClipboardReadError::Other("剪贴板图片数据无效".to_string()))?;
     let filename = clipboard_png_filename(SystemTime::now());
-    Ok((filename, png_bytes))
+    Ok((filename, png_bytes, thumbnail))
 }
 
 /// Encodes raw RGBA pixels into PNG bytes.
@@ -384,6 +411,7 @@ pub fn validate_media_bytes(
 }
 
 /// Validates a local attachment file path (images/audio/video) before upload.
+#[allow(dead_code)]
 pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u64), String> {
     let filename = path
         .file_name()
@@ -460,26 +488,28 @@ fn looks_like_jwt(value: &str) -> bool {
         })
 }
 
-/// Keeps only a strictly safe filename component; strips paths, traversal, control chars and
-/// JWT-like values. Never used to store credentials — only local attachment ids/names.
+/// Keeps a readable, strictly safe filename component: preserves Unicode/CJK characters while
+/// stripping path separators, Windows reserved characters (`<>:"/\|?*`), control chars and
+/// `..` traversal, plus JWT-like values. Never used to store credentials — only local
+/// attachment ids/names.
 fn sanitize_component(raw: &str, fallback: &str, max_len: usize) -> String {
     let base = raw.rsplit(|ch| ch == '/' || ch == '\\').next().unwrap_or(raw);
     let mut out: String = base
         .chars()
         .filter(|ch| !ch.is_control())
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
                 '_'
+            } else {
+                ch
             }
         })
         .collect();
-    // Remove traversal sequences and leading dots so hidden files are never created.
+    // Remove traversal sequences and leading/trailing dots so hidden files are never created.
     while out.contains("..") {
         out = out.replace("..", "_");
     }
-    out = out.trim_matches('.').to_string();
+    out = out.trim_matches('.').trim().to_string();
     if looks_like_jwt(&out) || out.contains("eyJ") && out.len() > 40 {
         out = fallback.to_string();
     }
@@ -502,16 +532,37 @@ fn sanitize_component(raw: &str, fallback: &str, max_len: usize) -> String {
             None => out.chars().take(max_len).collect(),
         };
     }
-    if out.is_empty() {
+    if out.is_empty() || out.chars().all(|ch| ch == '_' || ch == '.') {
         fallback.to_string()
     } else {
         out
     }
 }
 
+fn write_media_to_dir(
+    dir: &Path,
+    attachment_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.is_empty() {
+        return Err("下载的媒体内容为空".into());
+    }
+    let safe_id = sanitize_component(attachment_id, "media", 64);
+    let safe_name = sanitize_component(filename, "media.bin", 96);
+    let file_name = format!("{safe_id}_{safe_name}");
+    std::fs::create_dir_all(dir).map_err(|error| format!("创建媒体缓存目录失败：{error}"))?;
+    let path = dir.join(&file_name);
+    if path.parent() != Some(dir) {
+        return Err("媒体缓存路径非法".into());
+    }
+    std::fs::write(&path, bytes).map_err(|error| format!("写入媒体缓存失败：{error}"))?;
+    Ok(path)
+}
+
 /// App-owned temporary cache for downloaded audio/video attachments.
 ///
-/// Files are written under `std::env::temp_dir()/gteam-cpui-media-<pid>` with strictly sanitized
+/// Files are written under `std::env::temp_dir()/gteam-media-<pid>` with strictly sanitized
 /// filenames (`<safe_id>_<safe_name>`). No credentials or JWTs are ever written into paths.
 #[derive(Debug, Clone)]
 pub struct MediaTempCache {
@@ -527,7 +578,7 @@ impl Default for MediaTempCache {
 impl MediaTempCache {
     pub fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "gteam-cpui-media-{}",
+            "gteam-media-{}",
             std::process::id()
         ));
         Self { dir }
@@ -550,20 +601,7 @@ impl MediaTempCache {
         filename: &str,
         bytes: &[u8],
     ) -> Result<PathBuf, String> {
-        if bytes.is_empty() {
-            return Err("下载的媒体内容为空".into());
-        }
-        let safe_id = sanitize_component(attachment_id, "media", 64);
-        let safe_name = sanitize_component(filename, "media.bin", 96);
-        let file_name = format!("{safe_id}_{safe_name}");
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|error| format!("创建媒体缓存目录失败：{error}"))?;
-        let path = self.dir.join(&file_name);
-        if path.parent() != Some(self.dir.as_path()) {
-            return Err("媒体缓存路径非法".into());
-        }
-        std::fs::write(&path, bytes).map_err(|error| format!("写入媒体缓存失败：{error}"))?;
-        Ok(path)
+        write_media_to_dir(&self.dir, attachment_id, filename, bytes)
     }
 
     /// Removes the temp dir and all cached files. Safe to call repeatedly.
@@ -578,37 +616,21 @@ impl Drop for MediaTempCache {
     }
 }
 
-/// Opens a locally cached media file with the OS default player. Passes only the local path
-/// (never URLs or credentials) as a direct argv entry, without a shell.
+/// Opens a locally cached media file with the OS default player. Uses the `open` crate so
+/// paths containing `&`, spaces or other shell metacharacters are passed safely without a shell.
 pub fn open_media_file(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("媒体缓存文件不存在".into());
     }
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(path);
-        command
-    };
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]).arg(path);
-        command
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(path);
-        command
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("无法呼出系统打开程序：{error}"))?;
-    Ok(())
+    open::that_detached(path).map_err(|error| format!("无法呼出系统打开程序：{error}"))
+}
+
+/// Opens any local file with the OS default application.
+pub fn open_with_system(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("文件不存在".into());
+    }
+    open::that_detached(path).map_err(|error| format!("无法呼出系统打开程序：{error}"))
 }
 
 #[cfg(test)]
@@ -779,6 +801,47 @@ mod tests {
         assert!(!path.to_string_lossy().contains(jwt));
         cache.cleanup();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn sanitize_component_preserves_unicode_and_strips_windows_reserved_chars() {
+        assert_eq!(
+            sanitize_component("会议纪要-2026年.md", "fallback", 96),
+            "会议纪要-2026年.md"
+        );
+        assert_eq!(
+            sanitize_component("日本語ファイル.txt", "fallback", 96),
+            "日本語ファイル.txt"
+        );
+        // Windows reserved characters are replaced, path separators are never kept.
+        assert_eq!(
+            sanitize_component("a<b>c:d\"e|f?g*h.txt", "fallback", 96),
+            "a_b_c_d_e_f_g_h.txt"
+        );
+        let stripped = sanitize_component("../../etc/passwd", "fallback", 96);
+        assert!(!stripped.contains(".."));
+        assert!(!stripped.contains('/'));
+        assert!(!stripped.contains('\\'));
+        // Control characters are dropped.
+        assert_eq!(
+            sanitize_component("a\u{0000}b\nc\u{001f}d.txt", "fallback", 96),
+            "abcd.txt"
+        );
+        // Empty/only-dots input falls back.
+        assert_eq!(sanitize_component("...", "fallback", 96), "fallback");
+    }
+
+    #[test]
+    fn media_temp_cache_uses_gteam_media_prefix() {
+        let cache = MediaTempCache::new();
+        let name = cache
+            .dir()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("gteam-media-"), "unexpected cache dir {name}");
+        assert!(!name.contains("gteam-cpui-"));
     }
 
     #[test]

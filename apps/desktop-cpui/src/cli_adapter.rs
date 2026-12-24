@@ -1,4 +1,4 @@
-//! Generic external CLI adapter (CPUI-M2-3).
+//! Generic external CLI adapter (M2-3).
 //!
 //! Runs a user-configured local CLI program inside the bound repository root, feeding the task
 //! prompt on stdin and reading the answer from stdout. Security properties:
@@ -203,7 +203,8 @@ fn is_shell_wrapper(name: &str) -> bool {
     )
 }
 
-/// Validates the CLI program, explicitly rejecting shell wrappers to prevent shell injection.
+/// Validates the CLI program, explicitly rejecting shell wrappers and shell metacharacters
+/// while allowing spaces in legitimate install paths such as `C:\Program Files\...\claude.exe`.
 pub fn validate_cli_program(program: &str) -> Result<(), String> {
     let trimmed = program.trim();
     if trimmed.is_empty() {
@@ -212,21 +213,54 @@ pub fn validate_cli_program(program: &str) -> Result<(), String> {
     if trimmed.contains('\0') || trimmed.chars().any(|ch| ch.is_control()) {
         return Err("外部 CLI 程序名包含非法字符".into());
     }
-    if trimmed.chars().any(char::is_whitespace) {
-        return Err("外部 CLI 程序名不能包含空白字符（请分别填写程序与参数）".into());
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '&' | '|' | ';' | '<' | '>' | '`' | '$'))
+    {
+        return Err("外部 CLI 程序名包含非法 Shell 元字符".into());
     }
     let base = trimmed
         .rsplit(|ch| ch == '/' || ch == '\\')
         .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    if base.is_empty() {
+        .unwrap_or(trimmed);
+    if base.trim().is_empty() {
         return Err("外部 CLI 程序名无效".into());
     }
-    if is_shell_wrapper(&base) {
-        return Err(format!(
-            "出于安全考虑，禁止将 Shell 包装器（{base}）作为外部 CLI 程序"
-        ));
+    let lower = base.to_ascii_lowercase();
+    let has_executable_ext = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    // A filename component containing whitespace is only accepted when it ends with a real
+    // executable extension (e.g. `my tool.exe`). Otherwise something like `cmd /C dir` has its
+    // `/C` treated as a path separator and produces base `"C dir"`.
+    if base.chars().any(char::is_whitespace) && !has_executable_ext {
+        return Err("外部 CLI 程序名包含空白字符（请填写完整安装路径，或分别填写程序与参数）".into());
+    }
+    let first_token = base
+        .split_whitespace()
+        .next()
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    // Also inspect the first whitespace-separated token of the whole string, including its
+    // basename, so `cmd /C dir` and `C:\Windows\System32\cmd.exe /c dir` are rejected.
+    let first_full_token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let first_full_lower = first_full_token.to_ascii_lowercase();
+    let first_full_base = first_full_token
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(first_full_token);
+    let first_full_base_lower = first_full_base.to_ascii_lowercase();
+    for candidate in [
+        lower.as_str(),
+        first_token.as_str(),
+        first_full_lower.as_str(),
+        first_full_base_lower.as_str(),
+    ] {
+        if is_shell_wrapper(candidate) {
+            return Err(format!(
+                "出于安全考虑，禁止将 Shell 包装器（{candidate}）作为外部 CLI 程序"
+            ));
+        }
     }
     Ok(())
 }
@@ -249,6 +283,7 @@ pub fn build_safe_env() -> Vec<(String, String)> {
         "USERPROFILE",
         "APPDATA",
         "LOCALAPPDATA",
+        "PATHEXT",
     ];
     let mut env = Vec::new();
     for key in WHITELIST {
@@ -333,6 +368,91 @@ fn read_capped<R: Read>(reader: Option<R>, cap: usize) -> Vec<u8> {
     out
 }
 
+/// Orders and normalizes `PATHEXT` extensions, preferring native `.exe` over `.cmd`/`.bat`
+/// shims. Falls back to the standard Windows defaults when unset.
+#[cfg(any(windows, test))]
+fn ordered_pathext_extensions(pathext: Option<&str>) -> Vec<String> {
+    let source = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut extensions: Vec<String> = source
+        .split(';')
+        .map(|ext| ext.trim().to_ascii_lowercase())
+        .filter(|ext| ext.starts_with('.') && ext.len() > 1)
+        .collect();
+    extensions.sort_by_key(|ext| match ext.as_str() {
+        ".exe" => 0,
+        ".com" => 1,
+        ".cmd" => 2,
+        ".bat" => 3,
+        _ => 4,
+    });
+    extensions.dedup();
+    extensions
+}
+
+#[cfg(not(windows))]
+fn resolve_program(program: &str) -> String {
+    program.trim().to_string()
+}
+
+#[cfg(windows)]
+fn resolve_program(program: &str) -> String {
+    let trimmed = program.trim();
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return trimmed.to_string();
+    }
+    let path_var = match std::env::var_os("PATH") {
+        Some(value) => value,
+        None => return trimmed.to_string(),
+    };
+    let has_extension = Path::new(trimmed).extension().is_some();
+    let extensions: Vec<String> = if has_extension {
+        if let Some(found) = search_path_dirs(&path_var, trimmed, &[]) {
+            return found;
+        }
+        return trimmed.to_string();
+    } else {
+        ordered_pathext_extensions(std::env::var("PATHEXT").ok().as_deref())
+    };
+    search_path_dirs(&path_var, trimmed, &extensions).unwrap_or_else(|| trimmed.to_string())
+}
+
+#[cfg(windows)]
+fn search_path_dirs(path_var: &std::ffi::OsStr, name: &str, extensions: &[String]) -> Option<String> {
+    for dir in std::env::split_paths(path_var) {
+        if extensions.is_empty() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        } else {
+            for ext in extensions {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort process-tree kill on timeout/cancel: `taskkill /F /T /PID` on Windows, direct
+/// child kill on Unix.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", pid.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn truncate_char_boundary(mut text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
@@ -348,7 +468,7 @@ fn truncate_char_boundary(mut text: String, max_bytes: usize) -> String {
 /// Executes a configured external CLI inside the canonical repository root.
 ///
 /// Writes `prompt_stdin` to stdin (then closes it), polls for completion with timeout and
-/// cooperative cancellation (`child.kill()` + `child.wait()` immediately on timeout/cancel),
+/// cooperative cancellation (best-effort process-tree kill immediately on timeout/cancel),
 /// caps output to 256KB and redacts secrets before returning.
 pub fn execute_cli_adapter(
     config: &CliAdapterConfig,
@@ -363,7 +483,7 @@ pub fn execute_cli_adapter(
         return Err("仓库根目录不是目录".into());
     }
 
-    let mut child = Command::new(config.program.trim())
+    let mut child = Command::new(resolve_program(config.program.trim()))
         .args(&config.args)
         .current_dir(&canonical_repo)
         .env_clear()
@@ -408,8 +528,7 @@ pub fn execute_cli_adapter(
     let started = Instant::now();
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             // Return promptly without joining threads: killing the child closes the pipes and
             // the detached readers will exit on their own.
             return Err("外部 CLI 执行已取消".into());
@@ -418,8 +537,7 @@ pub fn execute_cli_adapter(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     return Err(format!(
                         "外部 CLI 执行超时（{} 秒）",
                         timeout.as_secs()
@@ -428,8 +546,7 @@ pub fn execute_cli_adapter(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 return Err(format!("等待外部 CLI 结束失败：{error}"));
             }
         }
@@ -555,7 +672,15 @@ mod tests {
                 "{program} must be rejected"
             );
         }
-        for program in ["claude", "codex", "/usr/bin/git", "my-cli"] {
+        for program in [
+            "claude",
+            "codex",
+            "/usr/bin/git",
+            "my-cli",
+            "C:\\Program Files\\Claude\\claude.exe",
+            "C:\\Program Files\\nodejs\\claude.cmd",
+            "/opt/My Tools/bin/codex",
+        ] {
             assert!(
                 validate_cli_program(program).is_ok(),
                 "{program} should be accepted"
@@ -563,6 +688,38 @@ mod tests {
         }
         assert!(validate_cli_program("").is_err());
         assert!(validate_cli_program("bash -c").is_err());
+        for program in [
+            "claude && whoami",
+            "claude | cat",
+            "claude; rm -rf /",
+            "claude < input",
+            "claude > out.txt",
+            "claude `id`",
+            "claude $(id)",
+            "claude $HOME",
+            "claude\nwhoami",
+            "claude\rwhoami",
+            "cmd /C dir",
+            "powershell -Command whoami",
+        ] {
+            assert!(
+                validate_cli_program(program).is_err(),
+                "{program:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pathext_ordering_prefers_native_executables() {
+        assert_eq!(
+            ordered_pathext_extensions(None),
+            vec![".exe", ".com", ".cmd", ".bat"]
+        );
+        assert_eq!(
+            ordered_pathext_extensions(Some(".CMD;.EXE;.BAT")),
+            vec![".exe", ".cmd", ".bat"]
+        );
+        assert!(ordered_pathext_extensions(Some("")).is_empty());
     }
 
     #[test]
@@ -591,7 +748,7 @@ mod tests {
 
     #[test]
     fn build_safe_env_strips_secrets_and_only_keeps_baseline() {
-        let secret_key = "GTEAM_TEST_SECRET_JWT_TOKEN_CPUI";
+        let secret_key = "GTEAM_TEST_SECRET_JWT_TOKEN_LOCAL";
         let secret_value = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
         // SAFETY: unique test-only env var name, removed before returning.
         unsafe { std::env::set_var(secret_key, secret_value) };
@@ -613,6 +770,7 @@ mod tests {
             "USERPROFILE",
             "APPDATA",
             "LOCALAPPDATA",
+            "PATHEXT",
         ];
         for (key, value) in &env {
             assert!(whitelist.contains(&key.as_str()), "unexpected env key {key}");

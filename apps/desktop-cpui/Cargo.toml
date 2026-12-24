@@ -1,13 +1,13 @@
 [package]
 name = "gteam-desktop-cpui"
-version = "0.3.2"
+version = "0.6.0-beta.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "GTeam v0.6 CPUI native desktop client Phase 1 PoC"
+description = "GTeam native desktop client"
 publish = false
 
 [[bin]]
-name = "gteam-cpui"
+name = "gteam"
 path = "src/main.rs"
 
 [workspace]
@@ -34,6 +34,11 @@ url = "2"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 arboard = { version = "3", features = ["wayland-data-control", "image-data"] }
 png = "0.18"
+keyring = "2.3"
+open = { version = "5", features = ["shellexecute-on-windows"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.dev.package."*"]
 opt-level = 2

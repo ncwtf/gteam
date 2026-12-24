@@ -145,6 +145,171 @@ impl ChatMention {
             label: label.into(),
         }
     }
+
+    /// Human-user mention. The server treats any non-`agent` mention kind as a non-agent
+    /// mention, so a human mention carries `kind = "user"`, the user's id and display label.
+    #[allow(dead_code)]
+    pub fn user(user_id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        Self {
+            kind: "user".to_string(),
+            id: user_id.into(),
+            label: display_name.into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch 2 REST DTOs (team members / library folders & documents / work roles)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/teams/:teamId/members` entry (`mapTeamMember`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMember {
+    #[serde(default, alias = "user_id", alias = "id", deserialize_with = "null_to_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default, alias = "is_admin")]
+    pub is_admin: bool,
+    #[serde(default, alias = "is_agent")]
+    pub is_agent: bool,
+}
+
+/// `GET /api/projects/:projectId/folders` entry (`mapProjectFolder`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFolder {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, alias = "project_id", deserialize_with = "null_to_default")]
+    pub project_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+    #[serde(default, alias = "parent_type", deserialize_with = "null_to_default")]
+    pub parent_type: String,
+    #[serde(default, alias = "parent_id", deserialize_with = "null_to_default")]
+    pub parent_id: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+}
+
+/// `GET /api/documents` entry (`mapDocument`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDocument {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, alias = "project_id", deserialize_with = "null_to_default")]
+    pub project_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub content: String,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default, alias = "parent_type", deserialize_with = "null_to_default")]
+    pub parent_type: String,
+    #[serde(default, alias = "parent_id", deserialize_with = "null_to_default")]
+    pub parent_id: String,
+    #[serde(default, alias = "file_name", deserialize_with = "null_to_default")]
+    pub file_name: String,
+    #[serde(default, alias = "mime_type", deserialize_with = "null_to_default")]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default, alias = "updated_at", deserialize_with = "null_to_default")]
+    pub updated_at: String,
+    #[serde(default, alias = "content_url", deserialize_with = "null_to_default")]
+    pub content_url: String,
+}
+
+/// `GET /api/teams/:teamId/work-roles` role entry.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRole {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default, alias = "team_id")]
+    pub team_id: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+    #[serde(default, alias = "sort_order")]
+    pub sort_order: Option<i32>,
+}
+
+/// `data` of `GET /api/teams/:teamId/work-roles`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRolesPayload {
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub roles: Vec<WorkRole>,
+}
+
+/// `data` of `GET`/`PUT /api/auth/member-role`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberRolePayload {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default, alias = "team_id")]
+    pub team_id: Option<String>,
+    #[serde(default, alias = "is_admin")]
+    pub is_admin: bool,
+}
+
+/// `data` of `GET /api/projects/:projectId/role-prompt`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RolePromptResponse {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub prompt: String,
+}
+
+/// `data` of `GET /api/projects/:projectId/agent-rules`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRulesResponse {
+    #[serde(default, alias = "project_id")]
+    pub project_id: Option<String>,
+    #[serde(default, alias = "project_name")]
+    pub project_name: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub version: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub markdown: String,
+}
+
+/// Result of checking GitHub releases for a newer desktop build.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UpdateCheckInfo {
+    #[serde(alias = "latestVersion")]
+    pub latest_version: String,
+    #[serde(alias = "releaseUrl")]
+    pub release_url: String,
+    pub notes: String,
 }
 
 /// `data` of `POST /api/projects/:projectId/chat/attachments`.
@@ -758,5 +923,148 @@ mod tests {
         assert_eq!(data.messages[0].attachments[0].thumb_url, "");
         assert_eq!(data.messages[1].attachments[0].media_kind, "video");
         assert_eq!(data.messages[1].attachments[0].thumb_url, "");
+    }
+
+    #[test]
+    fn team_member_parses_camel_snake_and_legacy_id() {
+        let server = r#"{
+            "userId": "u1", "name": "Ada", "role": "产品", "kind": "human",
+            "isAdmin": true, "isAgent": false, "email": "ada@example.com"
+        }"#;
+        let member: TeamMember = serde_json::from_str(server).unwrap();
+        assert_eq!(member.user_id, "u1");
+        assert_eq!(member.name, "Ada");
+        assert_eq!(member.email.as_deref(), Some("ada@example.com"));
+        assert_eq!(member.role.as_deref(), Some("产品"));
+        assert_eq!(member.kind.as_deref(), Some("human"));
+        assert!(member.is_admin);
+        assert!(!member.is_agent);
+
+        let snake = r#"{"user_id":"u2","is_admin":true,"is_agent":true,"kind":"agent"}"#;
+        let member: TeamMember = serde_json::from_str(snake).unwrap();
+        assert_eq!(member.user_id, "u2");
+        assert!(member.is_admin);
+        assert!(member.is_agent);
+
+        let legacy: TeamMember = serde_json::from_str(r#"{"id":"u3","name":"Bob"}"#).unwrap();
+        assert_eq!(legacy.user_id, "u3");
+        assert_eq!(legacy.name, "Bob");
+    }
+
+    #[test]
+    fn project_folder_parses_server_camel_case_and_snake_case() {
+        let camel: ProjectFolder = serde_json::from_str(
+            r#"{"id":"f1","projectId":"p1","name":"文档","parentType":"project","parentId":null,"stage":null}"#,
+        )
+        .unwrap();
+        assert_eq!(camel.id, "f1");
+        assert_eq!(camel.project_id, "p1");
+        assert_eq!(camel.parent_type, "project");
+        assert_eq!(camel.parent_id, "");
+        assert_eq!(camel.stage, None);
+
+        let snake: ProjectFolder = serde_json::from_str(
+            r#"{"id":"f2","project_id":"p2","name":"阶段","parent_type":"stage","parent_id":"s1","stage":"需求"}"#,
+        )
+        .unwrap();
+        assert_eq!(snake.parent_type, "stage");
+        assert_eq!(snake.parent_id, "s1");
+        assert_eq!(snake.stage.as_deref(), Some("需求"));
+    }
+
+    #[test]
+    fn project_document_parses_text_and_file_shapes() {
+        let text: ProjectDocument = serde_json::from_str(
+            r##"{
+                "id": "d1", "projectId": "p1", "title": "方案", "content": "# hello",
+                "partition": "docs", "kind": "text", "parentType": "folder", "parentId": "f1",
+                "fileName": null, "mimeType": null, "size": null,
+                "updatedAt": "2026-01-01T00:00:00.000Z", "contentUrl": "/api/documents/d1/content"
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(text.id, "d1");
+        assert_eq!(text.project_id, "p1");
+        assert_eq!(text.title, "方案");
+        assert_eq!(text.content, "# hello");
+        assert_eq!(text.kind.as_deref(), Some("text"));
+        assert_eq!(text.parent_type, "folder");
+        assert_eq!(text.parent_id, "f1");
+        assert_eq!(text.file_name, "");
+        assert_eq!(text.mime_type, "");
+        assert_eq!(text.size, None);
+        assert_eq!(text.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(text.content_url, "/api/documents/d1/content");
+
+        let file: ProjectDocument = serde_json::from_str(
+            r#"{
+                "id": "d2", "project_id": "p2", "title": "report.pdf", "kind": "file",
+                "parent_type": "project", "parent_id": "p2", "file_name": "report.pdf",
+                "mime_type": "application/pdf", "size": 2048, "updated_at": "2026-02-02",
+                "content_url": "/api/documents/d2/content"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(file.content, "");
+        assert_eq!(file.kind.as_deref(), Some("file"));
+        assert_eq!(file.file_name, "report.pdf");
+        assert_eq!(file.mime_type, "application/pdf");
+        assert_eq!(file.size, Some(2048));
+    }
+
+    #[test]
+    fn work_roles_payload_parses_default_and_custom_shapes() {
+        let default_payload: WorkRolesPayload = serde_json::from_str(
+            r#"{"custom":false,"roles":[{"id":null,"teamId":"t1","name":"管理员","sortOrder":0}]}"#,
+        )
+        .unwrap();
+        assert!(!default_payload.custom);
+        assert_eq!(default_payload.roles.len(), 1);
+        assert_eq!(default_payload.roles[0].id, None);
+        assert_eq!(default_payload.roles[0].team_id.as_deref(), Some("t1"));
+        assert_eq!(default_payload.roles[0].name, "管理员");
+        assert_eq!(default_payload.roles[0].sort_order, Some(0));
+
+        let snake: WorkRolesPayload = serde_json::from_str(
+            r#"{"custom":true,"roles":[{"id":"r1","team_id":"t1","name":"研发","sort_order":2}]}"#,
+        )
+        .unwrap();
+        assert!(snake.custom);
+        assert_eq!(snake.roles[0].sort_order, Some(2));
+    }
+
+    #[test]
+    fn agent_rules_response_parses_server_shape() {
+        let rules: AgentRulesResponse = serde_json::from_str(
+            r##"{
+                "projectId": "p1", "projectName": "GTeam", "version": "v0.6-m2",
+                "targets": ["AGENTS.md", "CLAUDE.md"], "markdown": "# Rules"
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(rules.project_id.as_deref(), Some("p1"));
+        assert_eq!(rules.project_name.as_deref(), Some("GTeam"));
+        assert_eq!(rules.version, "v0.6-m2");
+        assert_eq!(rules.targets, vec!["AGENTS.md", "CLAUDE.md"]);
+        assert_eq!(rules.markdown, "# Rules");
+
+        let alias: AgentRulesResponse = serde_json::from_str(
+            r#"{"project_id":"p2","project_name":"X","version":"v1","targets":[],"markdown":"m"}"#,
+        )
+        .unwrap();
+        assert_eq!(alias.project_id.as_deref(), Some("p2"));
+        assert_eq!(alias.project_name.as_deref(), Some("X"));
+    }
+
+    #[test]
+    fn chat_mention_user_marks_human_non_agent_mention() {
+        let mention = ChatMention::user("u1", "Ada");
+        assert_eq!(mention.kind, "user");
+        assert_eq!(mention.id, "u1");
+        assert_eq!(mention.label, "Ada");
+        let value = serde_json::to_value(&mention).unwrap();
+        assert_eq!(value["kind"], "user");
+        assert_eq!(value["id"], "u1");
+        assert_eq!(value["label"], "Ada");
     }
 }
