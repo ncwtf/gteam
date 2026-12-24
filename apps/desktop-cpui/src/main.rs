@@ -984,6 +984,7 @@ impl GTeamApp {
                 self.screen = Screen::Login;
                 self.tutorial_open = false;
                 self.settings_open = false;
+                let _ = session_store::delete_token(&self.server_url);
                 self.clear_session_state();
             }
             ClientEvent::MessageSent {
@@ -2824,7 +2825,7 @@ impl GTeamApp {
                         }
                     });
 
-                ui.scroll().w_fill().max_h(260).gap(4).children(|ui| {
+                ui.scroll().w_fill().h_fill().gap(4).children(|ui| {
                     if projects.is_empty() {
                         ui.text("暂无项目组").text_sm().muted();
                     }
