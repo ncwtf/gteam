@@ -1,12 +1,12 @@
 //! Async client worker: REST calls, WebSocket realtime connection and Runner dispatch.
 //!
-//! The CPUI UI thread communicates with this worker only through `std::sync::mpsc` channels:
+//! The UI thread communicates with this worker only through `std::sync::mpsc` channels:
 //! it sends [`ClientCommand`] values and receives [`ClientEvent`] values. Internally the worker
 //! runs a Tokio multi-thread runtime; a small bridge thread forwards the std command receiver
-//! into a Tokio channel. Every emitted event wakes the CPUI window through the [`Waker`].
+//! into a Tokio channel. Every emitted event wakes the UI window through the [`Waker`].
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
@@ -21,12 +21,13 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::cli_adapter::{self, CliAdapterConfig, RunnerMode};
 use crate::native_io;
 use crate::protocol::{
-    AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse, ChatMention,
-    ChatMessage, LoginRequest, LoginResponse, MessagesData, Project, RunnerCancelPayload,
-    RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, UpdateSeatRequest, User,
-    WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
-    WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
-    auth_message, runner_hello_message_with_mode, runner_task_status_message,
+    AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
+    ChatMention, ChatMessage, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
+    Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload, RunnerTask,
+    RunnerTaskAssignedPayload, SendMessageRequest, TeamMember, UpdateCheckInfo, UpdateSeatRequest,
+    User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS,
+    WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED,
+    WsServerEvent, auth_message, runner_hello_message_with_mode, runner_task_status_message,
 };
 use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, redact_secrets};
 
@@ -36,6 +37,12 @@ pub enum ClientCommand {
         server_url: String,
         email: String,
         password: String,
+    },
+    /// Restores a saved session by validating the stored Bearer token with `GET /api/auth/me`.
+    #[allow(dead_code)]
+    RestoreSession {
+        server_url: String,
+        token: String,
     },
     FetchProjects,
     FetchMessages {
@@ -53,6 +60,7 @@ pub enum ClientCommand {
         attachment_ids: Vec<String>,
     },
     /// Uploads a local media/image file as a `multipart/form-data` chat attachment.
+    #[allow(dead_code)]
     UploadAttachment {
         project_id: String,
         file_path: String,
@@ -100,11 +108,76 @@ pub enum ClientCommand {
     },
     /// Bind (or unbind with `None`) a local repository for a project. The worker updates the
     /// Runner and announces `runner:hello` so the server can dispatch queued tasks.
-    SetRepoBinding {
+    SetProjectRepoRoot {
         project_id: String,
         repo_root: Option<String>,
     },
-    Shutdown,
+    /// Clears the current in-memory session and stops the realtime connection.
+    Logout,
+    /// Marks which project the UI currently has open, used for reconnect catch-up.
+    #[allow(dead_code)]
+    SelectProject {
+        project_id: String,
+    },
+    /// Loads an older page of chat messages before `before_id`.
+    #[allow(dead_code)]
+    FetchOlderMessages {
+        project_id: String,
+        before_id: String,
+    },
+    /// Reads a local attachment from disk asynchronously and uploads it.
+    #[allow(dead_code)]
+    UploadAttachmentFromPath {
+        project_id: String,
+        path: PathBuf,
+    },
+    /// Reads a local preview/document file asynchronously without blocking the UI thread.
+    #[allow(dead_code)]
+    ReadLocalFile {
+        path: PathBuf,
+    },
+    #[allow(dead_code)]
+    FetchTeamMembers {
+        team_id: String,
+    },
+    #[allow(dead_code)]
+    FetchProjectDocs {
+        project_id: String,
+    },
+    #[allow(dead_code)]
+    FetchDocumentContent {
+        document: ProjectDocument,
+    },
+    #[allow(dead_code)]
+    SaveDocumentContent {
+        document_id: String,
+        title: String,
+        content: String,
+    },
+    #[allow(dead_code)]
+    FetchWorkRoles {
+        team_id: String,
+    },
+    #[allow(dead_code)]
+    FetchMemberRole {
+        team_id: Option<String>,
+    },
+    #[allow(dead_code)]
+    UpdateMemberRole {
+        team_id: Option<String>,
+        role: String,
+    },
+    #[allow(dead_code)]
+    FetchRolePrompt {
+        project_id: String,
+        role: String,
+    },
+    #[allow(dead_code)]
+    FetchAgentRules {
+        project_id: String,
+    },
+    /// Checks the GitHub releases API for the latest desktop build.
+    CheckForUpdates,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +210,9 @@ pub enum ClientEvent {
         server_url: String,
     },
     LoginFailed(String),
+    /// Emitted when the server rejects the current token (HTTP 401 or WS `auth_error`).
+    #[allow(dead_code)]
+    AuthExpired(String),
     ProjectsLoaded(Vec<Project>),
     MessagesLoaded {
         project_id: String,
@@ -146,6 +222,22 @@ pub enum ClientEvent {
         has_more: bool,
     },
     MessageCreated(ChatMessage),
+    #[allow(dead_code)]
+    MessageSent {
+        project_id: String,
+        message: ChatMessage,
+    },
+    #[allow(dead_code)]
+    MessageSendFailed {
+        project_id: String,
+        error: String,
+    },
+    #[allow(dead_code)]
+    OlderMessagesLoaded {
+        project_id: String,
+        messages: Vec<ChatMessage>,
+        has_more: bool,
+    },
     SeatsLoaded {
         project_id: String,
         seats: Vec<AgentSeat>,
@@ -171,6 +263,10 @@ pub enum ClientEvent {
         project_id: String,
         attachment_ids: Vec<String>,
     },
+    AttachmentUploadFailed {
+        project_id: String,
+        error: String,
+    },
     MediaDownloaded {
         attachment_id: String,
         filename: String,
@@ -190,6 +286,61 @@ pub enum ClientEvent {
         attachment_id: String,
         error: String,
     },
+    #[allow(dead_code)]
+    LocalFileRead {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    #[allow(dead_code)]
+    TeamMembersLoaded {
+        team_id: String,
+        members: Vec<TeamMember>,
+    },
+    #[allow(dead_code)]
+    ProjectDocsLoaded {
+        project_id: String,
+        folders: Vec<ProjectFolder>,
+        documents: Vec<ProjectDocument>,
+    },
+    #[allow(dead_code)]
+    DocumentContentLoaded {
+        document: ProjectDocument,
+        content_bytes: Vec<u8>,
+        text_content: Option<String>,
+    },
+    #[allow(dead_code)]
+    DocumentSaved {
+        document: ProjectDocument,
+    },
+    #[allow(dead_code)]
+    WorkRolesLoaded {
+        team_id: String,
+        roles: Vec<WorkRole>,
+    },
+    #[allow(dead_code)]
+    MemberRoleLoaded {
+        role: Option<String>,
+        team_id: Option<String>,
+        is_admin: bool,
+    },
+    #[allow(dead_code)]
+    MemberRoleUpdated {
+        role: String,
+        team_id: Option<String>,
+    },
+    #[allow(dead_code)]
+    RolePromptLoaded {
+        project_id: String,
+        role: String,
+        prompt: String,
+    },
+    #[allow(dead_code)]
+    AgentRulesLoaded {
+        project_id: String,
+        rules: AgentRulesResponse,
+    },
+    #[allow(dead_code)]
+    UpdateCheckCompleted(Result<UpdateCheckInfo, String>),
     WsStatus(WsStatus),
     Error(String),
     Info(String),
@@ -228,8 +379,7 @@ pub fn spawn(waker: cpui::Waker) -> ClientHandle {
                 .name("gteam-client-bridge".to_string())
                 .spawn(move || {
                     while let Ok(command) = cmd_rx.recv() {
-                        let shutdown = matches!(command, ClientCommand::Shutdown);
-                        if async_tx.send(command).is_err() || shutdown {
+                        if async_tx.send(command).is_err() {
                             break;
                         }
                     }
@@ -263,10 +413,60 @@ impl EventSink {
     }
 }
 
+/// User-facing message used whenever the server rejects the current credentials.
+const AUTH_EXPIRED_MESSAGE: &str = "登录已过期，请重新登录";
+/// Hard cap for local files read asynchronously on behalf of the UI (50 MB).
+const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
 #[derive(Clone)]
 struct AuthState {
     server_url: String,
     token: String,
+    #[allow(dead_code)]
+    user: User,
+}
+
+/// Shared in-memory auth state plus the event sink, so HTTP/WS workers can clear the token and
+/// emit `ClientEvent::AuthExpired` exactly once per expiry.
+#[derive(Clone)]
+struct AuthContext {
+    state: Arc<Mutex<Option<AuthState>>>,
+    expired_notified: Arc<AtomicBool>,
+    sink: EventSink,
+}
+
+impl AuthContext {
+    fn new(sink: EventSink) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+            expired_notified: Arc::new(AtomicBool::new(false)),
+            sink,
+        }
+    }
+
+    fn current(&self) -> Option<AuthState> {
+        self.state.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn set(&self, state: Option<AuthState>) {
+        let authenticated = state.is_some();
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = state;
+        }
+        if authenticated {
+            self.expired_notified.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn expire(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+        if !self.expired_notified.swap(true, Ordering::SeqCst) {
+            self.sink
+                .emit(ClientEvent::AuthExpired(AUTH_EXPIRED_MESSAGE.to_string()));
+        }
+    }
 }
 
 enum WsControl {
@@ -370,6 +570,7 @@ pub fn attachment_mime_for_name(filename: &str) -> Option<&'static str> {
 }
 
 /// Client-side pre-validation of a chat attachment: images <=10MB, audio <=25MB, video <=50MB.
+#[allow(dead_code)]
 pub fn validate_attachment_path(path: &Path) -> Result<(String, &'static str, u64), String> {
     native_io::validate_attachment_path(path)
 }
@@ -444,12 +645,21 @@ fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str)
     }
 }
 
+fn check_unauthorized(status: reqwest::StatusCode, auth: &AuthContext) -> Result<(), String> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        auth.expire();
+        return Err(AUTH_EXPIRED_MESSAGE.to_string());
+    }
+    Ok(())
+}
+
 async fn api_request<T: DeserializeOwned>(
     client: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
     token: Option<&str>,
     body: Option<&Value>,
+    auth: Option<&AuthContext>,
 ) -> Result<T, String> {
     let mut request = client.request(method, url);
     if let Some(token) = token {
@@ -463,6 +673,9 @@ async fn api_request<T: DeserializeOwned>(
         .await
         .map_err(|error| format!("网络请求失败：{error}"))?;
     let status = response.status();
+    if let Some(auth) = auth {
+        check_unauthorized(status, auth)?;
+    }
     let text = response
         .text()
         .await
@@ -477,6 +690,7 @@ fn sanitize_for_status(name: &str) -> String {
 async fn upload_attachment_bytes(
     http: &reqwest::Client,
     state: &AuthState,
+    auth: &AuthContext,
     project_id: &str,
     filename: &str,
     mime: &str,
@@ -503,6 +717,9 @@ async fn upload_attachment_bytes(
         .await
         .map_err(|error| format!("上传附件失败：{error}"))?;
     let status = response.status();
+    if let Err(error) = check_unauthorized(status, auth) {
+        return Err(format!("上传附件失败：{error}"));
+    }
     let text = response
         .text()
         .await
@@ -514,6 +731,189 @@ async fn upload_attachment_bytes(
         return Err("服务器未返回附件 ID".into());
     }
     Ok(attachment_ids)
+}
+
+async fn validate_attachment_path_async(
+    path: &Path,
+) -> Result<(String, &'static str, u64), String> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if filename.trim().is_empty() || path.as_os_str().is_empty() {
+        return Err("请输入附件文件路径".into());
+    }
+    let spec = native_io::media_spec_for(&filename, None)?;
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("读取文件失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err("附件必须是有效文件".into());
+    }
+    let size = metadata.len();
+    if size > MAX_LOCAL_FILE_BYTES {
+        return Err("附件超过 50MB 限制".into());
+    }
+    native_io::validate_media_size(&spec, size)?;
+    Ok((filename, spec.mime_type, size))
+}
+
+async fn upload_attachment_from_path(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    project_id: &str,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    let (filename, mime, _size) = validate_attachment_path_async(path)
+        .await
+        .map_err(|error| format!("附件校验失败：{error}"))?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("读取附件失败：{error}"))?;
+    validate_attachment_bytes(&filename, mime, &bytes)
+        .map_err(|error| format!("附件校验失败：{error}"))?;
+    upload_attachment_bytes(http, state, auth, project_id, &filename, mime, &bytes).await
+}
+
+fn looks_textual_mime(mime: &str, bytes: &[u8]) -> bool {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() {
+        return std::str::from_utf8(bytes).is_ok();
+    }
+    mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/toml"
+                | "image/svg+xml"
+        )
+}
+
+async fn fetch_document_content(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    mut document: ProjectDocument,
+) -> Result<(ProjectDocument, Vec<u8>, Option<String>), String> {
+    if document.id.trim().is_empty() {
+        return Err("文档 ID 无效".into());
+    }
+    let needs_detail = document.kind.is_none() || document.content_url.trim().is_empty();
+    if needs_detail {
+        let detail_url = api_url(
+            &state.server_url,
+            &format!("/api/documents/{}", percent_encode_segment(&document.id)),
+        );
+        match api_request::<ProjectDocument>(
+            http,
+            reqwest::Method::GET,
+            &detail_url,
+            Some(&state.token),
+            None,
+            Some(auth),
+        )
+        .await
+        {
+            Ok(detail) => document = detail,
+            Err(error) if error == AUTH_EXPIRED_MESSAGE => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let is_file = document.kind.as_deref() == Some("file");
+    let should_fetch = is_file
+        || (document.content.is_empty() && !document.content_url.trim().is_empty());
+    let content_bytes = if should_fetch {
+        let content_url = if !document.content_url.trim().is_empty() {
+            resolve_same_origin_attachment_url(&state.server_url, document.content_url.trim())
+                .ok_or_else(|| "文档内容地址与服务器不同源，已拒绝加载".to_string())?
+        } else {
+            api_url(
+                &state.server_url,
+                &format!(
+                    "/api/documents/{}/content",
+                    percent_encode_segment(&document.id)
+                ),
+            )
+        };
+        let response = http
+            .get(&content_url)
+            .bearer_auth(&state.token)
+            .send()
+            .await
+            .map_err(|error| format!("请求文档内容失败：{error}"))?;
+        let status = response.status();
+        check_unauthorized(status, auth)?;
+        if !status.is_success() {
+            return Err(format!("获取文档内容失败（HTTP {}）", status.as_u16()));
+        }
+        response
+            .bytes()
+            .await
+            .map_err(|error| format!("读取文档内容失败：{error}"))?
+            .to_vec()
+    } else {
+        document.content.as_bytes().to_vec()
+    };
+    let text_content = if is_file {
+        if looks_textual_mime(&document.mime_type, &content_bytes) {
+            String::from_utf8(content_bytes.clone()).ok()
+        } else {
+            None
+        }
+    } else {
+        Some(String::from_utf8_lossy(&content_bytes).into_owned())
+    };
+    Ok((document, content_bytes, text_content))
+}
+
+fn parse_update_check_info(value: &Value) -> Result<UpdateCheckInfo, String> {
+    let latest_version = value
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if latest_version.is_empty() {
+        return Err("更新信息缺少版本号".into());
+    }
+    let release_url = value
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let notes = value
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok(UpdateCheckInfo {
+        latest_version,
+        release_url,
+        notes,
+    })
+}
+
+fn is_ws_unauthorized_error(error: &tokio_tungstenite::tungstenite::Error) -> bool {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            response.status().as_u16() == 401
+        }
+        other => {
+            let text = other.to_string();
+            text.contains("401") && text.to_ascii_lowercase().contains("unauthorized")
+        }
+    }
 }
 
 fn current_hello_message(
@@ -573,6 +973,7 @@ fn clear_cli_cancel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_cli_reply(
     http: &reqwest::Client,
     server_url: &str,
@@ -582,6 +983,7 @@ async fn post_cli_reply(
     task_id: &str,
     reply_to: Option<&str>,
     content: &str,
+    auth: &AuthContext,
 ) -> Result<(), String> {
     let url = api_url(
         server_url,
@@ -607,6 +1009,7 @@ async fn post_cli_reply(
         .await
         .map_err(|error| format!("Runner 回复入群请求失败：{error}"))?;
     let status = response.status();
+    check_unauthorized(status, auth)?;
     if !status.is_success() {
         let snippet: String = response
             .text()
@@ -635,6 +1038,7 @@ fn dispatch_external_cli_task(
     cli_cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     repo_lock: &Arc<tokio::sync::Mutex<()>>,
     ws_tx: &UnboundedSender<String>,
+    auth: &AuthContext,
 ) {
     let Ok(payload) = event.payload_as::<RunnerTaskAssignedPayload>() else {
         return;
@@ -663,6 +1067,7 @@ fn dispatch_external_cli_task(
     let cli_cancels = Arc::clone(cli_cancels);
     let repo_lock = Arc::clone(repo_lock);
     let ws_tx = ws_tx.clone();
+    let auth = auth.clone();
 
     tokio::spawn(async move {
         let _ = ws_tx.send(runner_task_status_message(&task_id, "running", None));
@@ -728,6 +1133,7 @@ fn dispatch_external_cli_task(
                     &task_id,
                     reply_to.as_deref(),
                     &content,
+                    &auth,
                 )
                 .await
                 {
@@ -758,6 +1164,113 @@ fn dispatch_external_cli_task(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_realtime_session(
+    base: &str,
+    token: &str,
+    http: &reqwest::Client,
+    sink: &EventSink,
+    auth: &AuthContext,
+    repo_roots: &Arc<RwLock<HashMap<String, String>>>,
+    runner_mode: &Arc<RwLock<RunnerModeState>>,
+    cli_cancels: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    cli_repo_lock: &Arc<tokio::sync::Mutex<()>>,
+    active_project: &Arc<Mutex<Option<String>>>,
+    ws_control: &mut Option<UnboundedSender<WsControl>>,
+) -> AgentRunnerEngine {
+    if let Some(control) = ws_control.take() {
+        let _ = control.send(WsControl::Close);
+    }
+    if let Ok(mut roots) = repo_roots.write() {
+        roots.clear();
+    }
+    if let Ok(mut state) = runner_mode.write() {
+        *state = RunnerModeState::default();
+    }
+    if let Ok(mut cancels) = cli_cancels.lock() {
+        cancels.clear();
+    }
+    if let Ok(mut active) = active_project.lock() {
+        *active = None;
+    }
+    let (out_tx, out_rx) = unbounded_channel::<String>();
+    let (control_tx, control_rx) = unbounded_channel::<WsControl>();
+    let runner = AgentRunnerEngine::new(
+        RunnerConfig::new(base, token),
+        Arc::clone(repo_roots),
+        out_tx.clone(),
+    );
+    let ws_engine = runner.clone();
+    let ws_sink = sink.clone();
+    let ws_auth = auth.clone();
+    let ws_base = base.to_string();
+    let ws_token = token.to_string();
+    let ws_roots = Arc::clone(repo_roots);
+    let ws_mode = Arc::clone(runner_mode);
+    let ws_cancels = Arc::clone(cli_cancels);
+    let ws_repo_lock = Arc::clone(cli_repo_lock);
+    let ws_active = Arc::clone(active_project);
+    let ws_tx = out_tx.clone();
+    let ws_http = http.clone();
+    tokio::spawn(async move {
+        ws_session(
+            ws_base, ws_token, control_rx, out_rx, ws_engine, ws_roots, ws_mode, ws_cancels,
+            ws_repo_lock, ws_active, ws_tx, ws_http, ws_sink, ws_auth,
+        )
+        .await;
+    });
+    // Keep the original sender alive through the engine and ws_session.
+    drop(out_tx);
+    *ws_control = Some(control_tx);
+    runner
+}
+
+async fn catch_up_active_project(
+    http: &reqwest::Client,
+    server_url: &str,
+    token: &str,
+    active_project: &Arc<Mutex<Option<String>>>,
+    auth: &AuthContext,
+    sink: &EventSink,
+) {
+    let Some(project_id) = active_project
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        return;
+    };
+    let url = api_url(
+        server_url,
+        &format!(
+            "/api/projects/{}/chat/messages?filter=all",
+            percent_encode_segment(&project_id)
+        ),
+    );
+    match api_request::<MessagesData>(
+        http,
+        reqwest::Method::GET,
+        &url,
+        Some(token),
+        None,
+        Some(auth),
+    )
+    .await
+    {
+        Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
+            project_id,
+            filter: "all".to_string(),
+            messages: data.messages,
+            has_more: data.has_more,
+        }),
+        Err(error) => {
+            if error != AUTH_EXPIRED_MESSAGE {
+                sink.emit(ClientEvent::Info(format!("重连后同步消息失败：{error}")));
+            }
+        }
+    }
+}
+
 async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: EventSink) {
     let http = reqwest::Client::builder()
         .build()
@@ -768,7 +1281,8 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
     let cli_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let cli_repo_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
-    let mut auth: Option<AuthState> = None;
+    let auth = AuthContext::new(sink.clone());
+    let active_project: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut engine: Option<AgentRunnerEngine> = None;
     let mut ws_control: Option<UnboundedSender<WsControl>> = None;
 
@@ -795,54 +1309,30 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &api_url(&base, "/api/auth/login"),
                     None,
                     Some(&body),
+                    None,
                 )
                 .await
                 {
                     Ok(login) => {
-                        if let Some(control) = ws_control.take() {
-                            let _ = control.send(WsControl::Close);
-                        }
-                        if let Ok(mut roots) = repo_roots.write() {
-                            roots.clear();
-                        }
-                        if let Ok(mut state) = runner_mode.write() {
-                            *state = RunnerModeState::default();
-                        }
-                        if let Ok(mut cancels) = cli_cancels.lock() {
-                            cancels.clear();
-                        }
-                        let (out_tx, out_rx) = unbounded_channel::<String>();
-                        let (control_tx, control_rx) = unbounded_channel::<WsControl>();
-                        let runner = AgentRunnerEngine::new(
-                            RunnerConfig::new(&base, &login.token),
-                            Arc::clone(&repo_roots),
-                            out_tx.clone(),
+                        let runner = start_realtime_session(
+                            &base,
+                            &login.token,
+                            &http,
+                            &sink,
+                            &auth,
+                            &repo_roots,
+                            &runner_mode,
+                            &cli_cancels,
+                            &cli_repo_lock,
+                            &active_project,
+                            &mut ws_control,
                         );
-                        let ws_engine = runner.clone();
-                        let ws_sink = sink.clone();
-                        let ws_base = base.clone();
-                        let ws_token = login.token.clone();
-                        let ws_roots = Arc::clone(&repo_roots);
-                        let ws_mode = Arc::clone(&runner_mode);
-                        let ws_cancels = Arc::clone(&cli_cancels);
-                        let ws_repo_lock = Arc::clone(&cli_repo_lock);
-                        let ws_tx = out_tx.clone();
-                        let ws_http = http.clone();
-                        tokio::spawn(async move {
-                            ws_session(
-                                ws_base, ws_token, control_rx, out_rx, ws_engine, ws_roots, ws_mode,
-                                ws_cancels, ws_repo_lock, ws_tx, ws_http, ws_sink,
-                            )
-                            .await;
-                        });
-                        // Keep the original sender alive through the engine and ws_session.
-                        drop(out_tx);
                         engine = Some(runner);
-                        ws_control = Some(control_tx);
-                        auth = Some(AuthState {
+                        auth.set(Some(AuthState {
                             server_url: base.clone(),
                             token: login.token.clone(),
-                        });
+                            user: login.user.clone(),
+                        }));
                         sink.emit(ClientEvent::LoginSuccess {
                             user: login.user,
                             token: login.token,
@@ -853,8 +1343,62 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     Err(error) => sink.emit(ClientEvent::LoginFailed(error)),
                 }
             }
+            ClientCommand::RestoreSession { server_url, token } => {
+                let base = normalize_server_url(&server_url);
+                if base.is_empty() {
+                    sink.emit(ClientEvent::LoginFailed("服务器地址不能为空".into()));
+                    continue;
+                }
+                let token = token.trim().to_string();
+                if token.is_empty() {
+                    auth.expire();
+                    continue;
+                }
+                match api_request::<User>(
+                    &http,
+                    reqwest::Method::GET,
+                    &api_url(&base, "/api/auth/me"),
+                    Some(&token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(user) => {
+                        let runner = start_realtime_session(
+                            &base,
+                            &token,
+                            &http,
+                            &sink,
+                            &auth,
+                            &repo_roots,
+                            &runner_mode,
+                            &cli_cancels,
+                            &cli_repo_lock,
+                            &active_project,
+                            &mut ws_control,
+                        );
+                        engine = Some(runner);
+                        auth.set(Some(AuthState {
+                            server_url: base.clone(),
+                            token: token.clone(),
+                            user: user.clone(),
+                        }));
+                        sink.emit(ClientEvent::LoginSuccess {
+                            user,
+                            token,
+                            server_url: base,
+                        });
+                        sink.emit(ClientEvent::WsStatus(WsStatus::Connecting));
+                    }
+                    Err(error) if error == AUTH_EXPIRED_MESSAGE => {
+                        // `api_request` already cleared the token and emitted AuthExpired.
+                    }
+                    Err(error) => sink.emit(ClientEvent::LoginFailed(error)),
+                }
+            }
             ClientCommand::FetchProjects => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -864,6 +1408,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &api_url(&state.server_url, "/api/projects"),
                     Some(&state.token),
                     None,
+                    Some(&auth),
                 )
                 .await
                 {
@@ -872,7 +1417,10 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 }
             }
             ClientCommand::FetchMessages { project_id, filter } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                if let Ok(mut active) = active_project.lock() {
+                    *active = Some(project_id.clone());
+                }
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -885,7 +1433,8 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &state.server_url,
                     &format!(
                         "/api/projects/{}/chat/messages?filter={}",
-                        project_id, filter
+                        percent_encode_segment(&project_id),
+                        filter
                     ),
                 );
                 match api_request::<MessagesData>(
@@ -894,6 +1443,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &url,
                     Some(&state.token),
                     None,
+                    Some(&auth),
                 )
                 .await
                 {
@@ -906,6 +1456,47 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     Err(error) => sink.emit(ClientEvent::Error(format!("获取聊天消息失败：{error}"))),
                 }
             }
+            ClientCommand::SelectProject { project_id } => {
+                if let Ok(mut active) = active_project.lock() {
+                    *active = Some(project_id);
+                }
+            }
+            ClientCommand::FetchOlderMessages {
+                project_id,
+                before_id,
+            } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/projects/{}/chat/messages?before={}&limit=50",
+                        percent_encode_segment(&project_id),
+                        percent_encode_segment(&before_id)
+                    ),
+                );
+                match api_request::<MessagesData>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(data) => sink.emit(ClientEvent::OlderMessagesLoaded {
+                        project_id,
+                        messages: data.messages,
+                        has_more: data.has_more,
+                    }),
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("获取更早消息失败：{error}")))
+                    }
+                }
+            }
             ClientCommand::SendMessage {
                 project_id,
                 content,
@@ -916,7 +1507,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 mentions,
                 attachment_ids,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -942,7 +1533,10 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 };
                 let url = api_url(
                     &state.server_url,
-                    &format!("/api/projects/{project_id}/chat/messages"),
+                    &format!(
+                        "/api/projects/{}/chat/messages",
+                        percent_encode_segment(&project_id)
+                    ),
                 );
                 match api_request::<ChatMessage>(
                     &http,
@@ -950,50 +1544,88 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &url,
                     Some(&state.token),
                     Some(&body),
+                    Some(&auth),
                 )
                 .await
                 {
-                    Ok(message) => sink.emit(ClientEvent::MessageCreated(message)),
-                    Err(error) => sink.emit(ClientEvent::Error(format!("发送消息失败：{error}"))),
+                    Ok(message) => {
+                        sink.emit(ClientEvent::MessageCreated(message.clone()));
+                        sink.emit(ClientEvent::MessageSent {
+                            project_id,
+                            message,
+                        });
+                    }
+                    Err(error) => sink.emit(ClientEvent::MessageSendFailed {
+                        project_id,
+                        error: format!("发送消息失败：{error}"),
+                    }),
                 }
             }
             ClientCommand::UploadAttachment {
                 project_id,
                 file_path,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error: "尚未登录".into(),
+                    });
                     continue;
                 };
-                let path = std::path::PathBuf::from(file_path.trim());
-                let (filename, mime, _size) = match validate_attachment_path(&path) {
-                    Ok(validated) => validated,
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
-                        continue;
-                    }
-                };
-                let bytes = match std::fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("读取附件失败：{error}")));
-                        continue;
-                    }
-                };
-                if let Err(error) = validate_attachment_bytes(&filename, mime, &bytes) {
-                    sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
-                    continue;
-                }
-                match upload_attachment_bytes(
-                    &http, &state, &project_id, &filename, mime, &bytes,
-                )
-                .await
-                {
+                let path = PathBuf::from(file_path.trim());
+                match upload_attachment_from_path(&http, &state, &auth, &project_id, &path).await {
                     Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
                         project_id,
                         attachment_ids,
                     }),
-                    Err(error) => sink.emit(ClientEvent::Error(error)),
+                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error,
+                    }),
+                }
+            }
+            ClientCommand::UploadAttachmentFromPath { project_id, path } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error: "尚未登录".into(),
+                    });
+                    continue;
+                };
+                match upload_attachment_from_path(&http, &state, &auth, &project_id, &path).await {
+                    Ok(attachment_ids) => sink.emit(ClientEvent::AttachmentUploaded {
+                        project_id,
+                        attachment_ids,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error,
+                    }),
+                }
+            }
+            ClientCommand::ReadLocalFile { path } => {
+                let metadata = match tokio::fs::metadata(&path).await {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}")));
+                        continue;
+                    }
+                };
+                if !metadata.is_file() {
+                    sink.emit(ClientEvent::Error("读取本地文件失败：不是有效文件".into()));
+                    continue;
+                }
+                if metadata.len() > MAX_LOCAL_FILE_BYTES {
+                    sink.emit(ClientEvent::Error(
+                        "读取本地文件失败：文件超过 50MB 限制".into(),
+                    ));
+                    continue;
+                }
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => sink.emit(ClientEvent::LocalFileRead { path, bytes }),
+                    Err(error) => {
+                        sink.emit(ClientEvent::Error(format!("读取本地文件失败：{error}")))
+                    }
                 }
             }
             ClientCommand::UploadAttachmentBytes {
@@ -1002,19 +1634,31 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 mime_type,
                 bytes,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
-                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error: "尚未登录".into(),
+                    });
                     continue;
                 };
                 let spec = match validate_attachment_bytes(&filename, &mime_type, &bytes) {
                     Ok(spec) => spec,
                     Err(error) => {
-                        sink.emit(ClientEvent::Error(format!("附件校验失败：{error}")));
+                        sink.emit(ClientEvent::AttachmentUploadFailed {
+                            project_id,
+                            error: format!("附件校验失败：{error}"),
+                        });
                         continue;
                     }
                 };
                 match upload_attachment_bytes(
-                    &http, &state, &project_id, &filename, spec.mime_type, &bytes,
+                    &http,
+                    &state,
+                    &auth,
+                    &project_id,
+                    &filename,
+                    spec.mime_type,
+                    &bytes,
                 )
                 .await
                 {
@@ -1022,7 +1666,10 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         project_id,
                         attachment_ids,
                     }),
-                    Err(error) => sink.emit(ClientEvent::Error(error)),
+                    Err(error) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                        project_id,
+                        error,
+                    }),
                 }
             }
             ClientCommand::FetchAttachment {
@@ -1030,7 +1677,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 attachment_id,
                 url,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -1060,6 +1707,14 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     }
                 };
                 let status = response.status();
+                if let Err(error) = check_unauthorized(status, &auth) {
+                    sink.emit(ClientEvent::AttachmentFetchFailed {
+                        project_id,
+                        attachment_id,
+                        error,
+                    });
+                    continue;
+                }
                 if !status.is_success() {
                     sink.emit(ClientEvent::AttachmentFetchFailed {
                         project_id,
@@ -1100,7 +1755,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 url,
             } => {
                 let _ = project_id;
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::MediaDownloadFailed {
                         attachment_id,
                         error: "尚未登录".into(),
@@ -1134,6 +1789,13 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     }
                 };
                 let status = response.status();
+                if let Err(error) = check_unauthorized(status, &auth) {
+                    sink.emit(ClientEvent::MediaDownloadFailed {
+                        attachment_id,
+                        error,
+                    });
+                    continue;
+                }
                 if !status.is_success() {
                     sink.emit(ClientEvent::MediaDownloadFailed {
                         attachment_id,
@@ -1200,7 +1862,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 }
             }
             ClientCommand::FetchAgentSeats { project_id } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -1214,6 +1876,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &url,
                     Some(&state.token),
                     None,
+                    Some(&auth),
                 )
                 .await
                 {
@@ -1228,7 +1891,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 runner_mode,
                 enabled,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -1253,6 +1916,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &url,
                     Some(&state.token),
                     Some(&body),
+                    Some(&auth),
                 )
                 .await
                 {
@@ -1264,7 +1928,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 project_id,
                 task_id,
             } => {
-                let Some(state) = auth.as_ref().cloned() else {
+                let Some(state) = auth.current() else {
                     sink.emit(ClientEvent::Error("尚未登录".into()));
                     continue;
                 };
@@ -1286,6 +1950,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     &url,
                     Some(&state.token),
                     Some(&json!({})),
+                    Some(&auth),
                 )
                 .await
                 {
@@ -1304,7 +1969,7 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     }),
                 }
             }
-            ClientCommand::SetRepoBinding {
+            ClientCommand::SetProjectRepoRoot {
                 project_id,
                 repo_root,
             } => {
@@ -1340,19 +2005,339 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                     project_ids,
                 });
             }
-            ClientCommand::Shutdown => {
-                if let Ok(cancels) = cli_cancels.lock() {
-                    for flag in cancels.values() {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+            ClientCommand::FetchTeamMembers { team_id } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let url = api_url(
+                    &state.server_url,
+                    &format!("/api/teams/{}/members", percent_encode_segment(&team_id)),
+                );
+                match api_request::<Vec<TeamMember>>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(members) => sink.emit(ClientEvent::TeamMembersLoaded { team_id, members }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取团队成员失败：{error}"
+                    ))),
                 }
+            }
+            ClientCommand::FetchProjectDocs { project_id } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let folders_url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/projects/{}/folders",
+                        percent_encode_segment(&project_id)
+                    ),
+                );
+                let documents_url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/documents?projectId={}",
+                        percent_encode_segment(&project_id)
+                    ),
+                );
+                let (folders_result, documents_result) = tokio::join!(
+                    api_request::<Vec<ProjectFolder>>(
+                        &http,
+                        reqwest::Method::GET,
+                        &folders_url,
+                        Some(&state.token),
+                        None,
+                        Some(&auth),
+                    ),
+                    api_request::<Vec<ProjectDocument>>(
+                        &http,
+                        reqwest::Method::GET,
+                        &documents_url,
+                        Some(&state.token),
+                        None,
+                        Some(&auth),
+                    ),
+                );
+                match (folders_result, documents_result) {
+                    (Ok(folders), Ok(documents)) => {
+                        sink.emit(ClientEvent::ProjectDocsLoaded {
+                            project_id,
+                            folders,
+                            documents,
+                        })
+                    }
+                    (Err(error), _) => sink.emit(ClientEvent::Error(format!(
+                        "获取项目文件夹失败：{error}"
+                    ))),
+                    (_, Err(error)) => sink.emit(ClientEvent::Error(format!(
+                        "获取项目文档失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::FetchDocumentContent { document } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                match fetch_document_content(&http, &state, &auth, document).await {
+                    Ok((document, content_bytes, text_content)) => {
+                        sink.emit(ClientEvent::DocumentContentLoaded {
+                            document,
+                            content_bytes,
+                            text_content,
+                        })
+                    }
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取文档内容失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::SaveDocumentContent {
+                document_id,
+                title,
+                content,
+            } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let body = json!({ "title": title, "content": content });
+                let url = api_url(
+                    &state.server_url,
+                    &format!("/api/documents/{}", percent_encode_segment(&document_id)),
+                );
+                match api_request::<ProjectDocument>(
+                    &http,
+                    reqwest::Method::PUT,
+                    &url,
+                    Some(&state.token),
+                    Some(&body),
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(document) => sink.emit(ClientEvent::DocumentSaved { document }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "保存文档失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::FetchWorkRoles { team_id } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/teams/{}/work-roles",
+                        percent_encode_segment(&team_id)
+                    ),
+                );
+                match api_request::<WorkRolesPayload>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(payload) => sink.emit(ClientEvent::WorkRolesLoaded {
+                        team_id,
+                        roles: payload.roles,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取工作角色失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::FetchMemberRole { team_id } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let path = match team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    Some(id) => format!(
+                        "/api/auth/member-role?teamId={}",
+                        percent_encode_segment(id)
+                    ),
+                    None => "/api/auth/member-role".to_string(),
+                };
+                let url = api_url(&state.server_url, &path);
+                match api_request::<MemberRolePayload>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(payload) => sink.emit(ClientEvent::MemberRoleLoaded {
+                        role: payload.role,
+                        team_id: payload.team_id.or_else(|| team_id.clone()),
+                        is_admin: payload.is_admin,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取成员角色失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::UpdateMemberRole { team_id, role } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let mut body = json!({ "role": role.clone() });
+                if let Some(team_id) = team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    body["teamId"] = json!(team_id);
+                }
+                let url = api_url(&state.server_url, "/api/auth/member-role");
+                match api_request::<MemberRolePayload>(
+                    &http,
+                    reqwest::Method::PUT,
+                    &url,
+                    Some(&state.token),
+                    Some(&body),
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(payload) => sink.emit(ClientEvent::MemberRoleUpdated {
+                        role: payload.role.unwrap_or(role),
+                        team_id: payload.team_id.or(team_id),
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "更新成员角色失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::FetchRolePrompt { project_id, role } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/projects/{}/role-prompt?role={}",
+                        percent_encode_segment(&project_id),
+                        percent_encode_segment(&role)
+                    ),
+                );
+                match api_request::<RolePromptResponse>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(response) => sink.emit(ClientEvent::RolePromptLoaded {
+                        project_id,
+                        role,
+                        prompt: response.prompt,
+                    }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取角色提示词失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::FetchAgentRules { project_id } => {
+                let Some(state) = auth.current() else {
+                    sink.emit(ClientEvent::Error("尚未登录".into()));
+                    continue;
+                };
+                let url = api_url(
+                    &state.server_url,
+                    &format!(
+                        "/api/projects/{}/agent-rules",
+                        percent_encode_segment(&project_id)
+                    ),
+                );
+                match api_request::<AgentRulesResponse>(
+                    &http,
+                    reqwest::Method::GET,
+                    &url,
+                    Some(&state.token),
+                    None,
+                    Some(&auth),
+                )
+                .await
+                {
+                    Ok(rules) => sink.emit(ClientEvent::AgentRulesLoaded { project_id, rules }),
+                    Err(error) => sink.emit(ClientEvent::Error(format!(
+                        "获取 Agent 规则失败：{error}"
+                    ))),
+                }
+            }
+            ClientCommand::Logout => {
+                auth.set(None);
                 if let Some(control) = ws_control.take() {
                     let _ = control.send(WsControl::Close);
                 }
                 if let Some(runner) = engine.take() {
                     runner.dispose();
                 }
-                break;
+                if let Ok(mut roots) = repo_roots.write() {
+                    roots.clear();
+                }
+                if let Ok(mut state) = runner_mode.write() {
+                    *state = RunnerModeState::default();
+                }
+                if let Ok(mut cancels) = cli_cancels.lock() {
+                    cancels.clear();
+                }
+                if let Ok(mut active) = active_project.lock() {
+                    *active = None;
+                }
+                sink.emit(ClientEvent::WsStatus(WsStatus::Disconnected));
+                sink.emit(ClientEvent::Info("已退出登录".into()));
+            }
+            ClientCommand::CheckForUpdates => {
+                let result = match http
+                    .get("https://api.github.com/repos/ncwtf/gteam/releases/latest")
+                    .header(reqwest::header::USER_AGENT, "GTeam-Desktop")
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .send()
+                    .await
+                {
+                    Ok(response) => {
+                        let status = response.status();
+                        if !status.is_success() {
+                            Err(format!("检查更新失败（HTTP {}）", status.as_u16()))
+                        } else {
+                            match response.json::<Value>().await {
+                                Ok(value) => parse_update_check_info(&value),
+                                Err(error) => Err(format!("解析更新信息失败：{error}")),
+                            }
+                        }
+                    }
+                    Err(error) => Err(format!("检查更新网络失败：{error}")),
+                };
+                sink.emit(ClientEvent::UpdateCheckCompleted(result));
             }
         }
     }
@@ -1369,22 +2354,34 @@ async fn ws_session(
     runner_mode: Arc<RwLock<RunnerModeState>>,
     cli_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     cli_repo_lock: Arc<tokio::sync::Mutex<()>>,
+    active_project: Arc<Mutex<Option<String>>>,
     ws_tx: UnboundedSender<String>,
     http: reqwest::Client,
     sink: EventSink,
+    auth: AuthContext,
 ) {
     let ws_url = to_ws_url(&server_url);
     let mut control_open = true;
+    let mut connected_once = false;
+    let mut connect_attempts = 0usize;
 
     loop {
         if !control_open {
             break;
         }
+        connect_attempts += 1;
         sink.emit(ClientEvent::WsStatus(WsStatus::Connecting));
         let connect_result = connect_async(ws_url.as_str()).await;
         let socket = match connect_result {
             Ok((socket, _response)) => socket,
             Err(error) => {
+                if is_ws_unauthorized_error(&error) {
+                    sink.emit(ClientEvent::WsStatus(WsStatus::Error(
+                        AUTH_EXPIRED_MESSAGE.to_string(),
+                    )));
+                    auth.expire();
+                    break;
+                }
                 sink.emit(ClientEvent::WsStatus(WsStatus::Disconnected));
                 sink.emit(ClientEvent::Info(format!("实时连接失败：{error}")));
                 tokio::select! {
@@ -1417,6 +2414,8 @@ async fn ws_session(
         let mut out_open = true;
         let mut pending_out: VecDeque<String> = VecDeque::new();
         let mut auth_failed = false;
+        let mut session_is_reconnect = false;
+        let mut caught_up_this_session = false;
 
         'session: loop {
             tokio::select! {
@@ -1435,6 +2434,8 @@ async fn ws_session(
                             match event_type.as_str() {
                                 WS_AUTH_SUCCESS => {
                                     authed = true;
+                                    session_is_reconnect = connected_once;
+                                    connected_once = true;
                                     sink.emit(ClientEvent::WsStatus(WsStatus::Authenticated));
                                     while let Some(pending) = pending_out.pop_front() {
                                         if write.send(Message::text(pending)).await.is_err() {
@@ -1449,6 +2450,18 @@ async fn ws_session(
                                     {
                                         break 'session;
                                     }
+                                    if session_is_reconnect && !caught_up_this_session {
+                                        caught_up_this_session = true;
+                                        catch_up_active_project(
+                                            &http,
+                                            &server_url,
+                                            &token,
+                                            &active_project,
+                                            &auth,
+                                            &sink,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 WS_AUTH_ERROR => {
                                     let error = value
@@ -1457,8 +2470,25 @@ async fn ws_session(
                                         .unwrap_or("实时连接认证失败")
                                         .to_string();
                                     sink.emit(ClientEvent::WsStatus(WsStatus::Error(error)));
+                                    auth.expire();
                                     auth_failed = true;
                                     break 'session;
+                                }
+                                "hello_ok" => {
+                                    if (session_is_reconnect || connect_attempts > 1)
+                                        && !caught_up_this_session
+                                    {
+                                        caught_up_this_session = true;
+                                        catch_up_active_project(
+                                            &http,
+                                            &server_url,
+                                            &token,
+                                            &active_project,
+                                            &auth,
+                                            &sink,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 "" => {}
                                 _ => {
@@ -1486,6 +2516,7 @@ async fn ws_session(
                                                         &cli_cancels,
                                                         &cli_repo_lock,
                                                         &ws_tx,
+                                                        &auth,
                                                     ),
                                                     None => {
                                                         let _ = engine.handle_ws_message(&event);

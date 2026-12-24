@@ -1,4 +1,4 @@
-//! Winc-powered Preview + Editor engine.
+//! Native Preview + Editor engine.
 //!
 //! - Markdown parsing and heading outline via `winc_preview::markdown`.
 //! - Markdown typesetting via `winc_typeset` (`Cx`, `LaidBlock`, `Memo`, `Colors`) measured with
@@ -32,7 +32,7 @@ pub struct OutlineEntry {
     pub block_index: usize,
 }
 
-/// Palette extracted from the active CPUI theme for typesetting and painting.
+/// Palette extracted from the active UI theme for typesetting and painting.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewPalette {
     pub text: Color,
@@ -187,6 +187,7 @@ impl PreviewEngine {
         &self.parsed
     }
 
+    #[allow(dead_code)]
     pub fn outline(&self) -> &[OutlineEntry] {
         &self.outline
     }
@@ -206,6 +207,7 @@ impl PreviewEngine {
     }
 
     /// Top offset in logical pixels of the top-level block at `index`.
+    #[allow(dead_code)]
     pub fn block_top(&self, index: usize) -> f32 {
         self.tops.get(index).copied().unwrap_or(0.0)
     }
@@ -353,7 +355,7 @@ impl PreviewEngine {
         self.last_key = Some(key);
     }
 
-    /// Paints all laid-out blocks onto a CPUI painter. `origin` is the content inset inside the
+    /// Paints all laid-out blocks onto a UI painter. `origin` is the content inset inside the
     /// canvas (left, top).
     pub fn paint(&self, painter: &mut Painter<'_>, origin: (f32, f32)) {
         let Some(font_system) = self.font_system.as_ref() else {
@@ -376,7 +378,7 @@ fn text_baseline_offset(font_system: &FontSystem, font: Font) -> f32 {
     }
 }
 
-/// Paints `winc_typeset::Item` values onto a CPUI canvas painter.
+/// Paints `winc_typeset::Item` values onto a canvas painter.
 fn paint_items(
     painter: &mut Painter<'_>,
     font_system: &FontSystem,
@@ -514,6 +516,7 @@ fn paint_items(
 pub struct CodeDoc {
     #[allow(dead_code)]
     pub language: String,
+    #[allow(dead_code)]
     pub language_name: String,
     pub lines: Vec<String>,
     pub tokens: Vec<Vec<Token>>,
@@ -538,7 +541,7 @@ pub fn tokenize_code(file_name: &str, source: &str) -> CodeDoc {
     }
 }
 
-/// Paints a highlighted code document onto a CPUI canvas painter.
+/// Paints a highlighted code document onto a canvas painter.
 pub fn paint_code(painter: &mut Painter<'_>, doc: &CodeDoc, origin: (f32, f32)) {
     let theme = *painter.theme();
     let (width, height) = painter.size();
@@ -598,10 +601,10 @@ pub fn code_doc_height(doc: &CodeDoc) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Image decoding (winc_preview::image::decode_bytes -> cpui::Bitmap)
+// Image decoding (image bytes -> cpui::Bitmap)
 // ---------------------------------------------------------------------------
 
-/// Decodes PNG/JPEG/GIF/WebP/BMP/ICO bytes into a CPUI bitmap.
+/// Decodes PNG/JPEG/GIF/WebP/BMP/ICO bytes into a bitmap.
 pub fn decode_image_bitmap(bytes: &[u8]) -> Result<Bitmap, String> {
     let pixels = decode_image_bytes(bytes)?;
     Bitmap::from_rgba(pixels.width, pixels.height, pixels.rgba)
@@ -609,7 +612,7 @@ pub fn decode_image_bitmap(bytes: &[u8]) -> Result<Bitmap, String> {
 }
 
 
-/// Decodes SVG text into a CPUI bitmap by rasterizing at its intrinsic size (capped for safety).
+/// Decodes SVG text into a bitmap by rasterizing at its intrinsic size (capped for safety).
 pub fn decode_svg_bitmap(text: &str) -> Result<Bitmap, String> {
     let picture = winc_preview::svg::load(text, None, None)?;
     let width = picture.width.clamp(1, 2048);
@@ -650,22 +653,26 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Winc chat collaboration helpers (CPUI-M2-4)
+// Chat collaboration helpers (M2-4)
 // ---------------------------------------------------------------------------
 
 /// Maximum number of repository file references surfaced on a chat message card.
+#[allow(dead_code)]
 pub const MAX_REPO_FILE_REFS: usize = 4;
 
+#[allow(dead_code)]
 fn collab_token_re() -> &'static Regex {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     TOKEN.get_or_init(|| Regex::new(r"[A-Za-z0-9_.\-/]+").expect("valid path token regex"))
 }
 
+#[allow(dead_code)]
 fn collab_backtick_re() -> &'static Regex {
     static BACKTICK: OnceLock<Regex> = OnceLock::new();
     BACKTICK.get_or_init(|| Regex::new(r"`([^`\r\n]{1,200})`").expect("valid backtick regex"))
 }
 
+#[allow(dead_code)]
 fn trim_path_candidate(raw: &str) -> Option<String> {
     let mut candidate = raw.trim().trim_matches(|ch: char| {
         matches!(
@@ -717,6 +724,7 @@ fn trim_path_candidate(raw: &str) -> Option<String> {
 /// validated through the read-only sandbox (`resolve_safe_path`), so `..` traversal, absolute
 /// paths, symlink escapes and sensitive files (`.env`, keys, secrets) are rejected. Results are
 /// deduplicated in message order and capped at [`MAX_REPO_FILE_REFS`].
+#[allow(dead_code)]
 pub fn extract_repo_file_refs(content: &str, repo_root: &std::path::Path) -> Vec<String> {
     if content.trim().is_empty() {
         return Vec::new();
@@ -767,9 +775,10 @@ pub fn extract_repo_file_refs(content: &str, repo_root: &std::path::Path) -> Vec
     refs
 }
 
-/// Formats Winc preview/editor content as a Markdown quote snippet suitable for pasting into
+/// Formats preview/editor content as a Markdown quote snippet suitable for pasting into
 /// the chat composer. Secrets are redacted via `runner_engine::redact_secrets` before any
 /// truncation, and long content is cleanly clipped on a character boundary.
+#[allow(dead_code)]
 pub fn format_winc_snippet_for_chat(title: &str, content: &str, max_chars: usize) -> String {
     let safe_title = crate::runner_engine::redact_secrets(title.trim());
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
@@ -788,9 +797,9 @@ pub fn format_winc_snippet_for_chat(title: &str, content: &str, max_chars: usize
     };
 
     let mut out = if safe_title.is_empty() {
-        "> 【Winc 引用】".to_string()
+        "> 【文档引用】".to_string()
     } else {
-        format!("> 【Winc 引用】{safe_title}")
+        format!("> 【文档引用】{safe_title}")
     };
     if !excerpt.is_empty() {
         for line in excerpt.split('\n') {
@@ -1043,7 +1052,7 @@ graph TD
     fn format_winc_snippet_redacts_secrets_and_truncates_cleanly() {
         let content = "API_KEY=supersecretvalue123\n第二行内容比较长需要被截断处理";
         let snippet = format_winc_snippet_for_chat("README.md", content, 30);
-        assert!(snippet.contains("【Winc 引用】README.md"));
+        assert!(snippet.contains("【文档引用】README.md"));
         assert!(!snippet.contains("supersecretvalue123"));
         assert!(snippet.contains("[REDACTED]"));
         assert!(snippet.contains('…'));
@@ -1056,8 +1065,8 @@ graph TD
         assert!(title_secret.contains("[REDACTED]"));
 
         let short = format_winc_snippet_for_chat("a.md", "hello", 100);
-        assert_eq!(short, "> 【Winc 引用】a.md\n> hello");
-        assert_eq!(format_winc_snippet_for_chat("", "", 10), "> 【Winc 引用】");
+        assert_eq!(short, "> 【文档引用】a.md\n> hello");
+        assert_eq!(format_winc_snippet_for_chat("", "", 10), "> 【文档引用】");
     }
 
     #[test]

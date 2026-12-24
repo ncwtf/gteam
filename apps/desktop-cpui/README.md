@@ -1,8 +1,7 @@
-# GTeam v0.6 CPUI Native Client (Phase 1 PoC)
+# GTeam Desktop Client
 
-A standalone native desktop client PoC for GTeam built with [CPUI](https://cpui.io) 0.4.3,
-rendered entirely on the CPU, and powered by the [Winc](https://github.com/DEEIX-AI/Winc)
-preview/typesetting/syntax crates. Licensed under GPL-3.0-or-later (see `LICENSE`).
+The native desktop client for GTeam, rendered on the CPU with a self-contained Rust UI.
+The application binary is `gteam`. Licensed under GPL-3.0-or-later (see `LICENSE`).
 
 This crate is completely standalone: its `Cargo.toml` declares its own `[workspace]` and has
 zero path dependencies on anything outside `apps/desktop-cpui`.
@@ -11,12 +10,16 @@ zero path dependencies on anything outside `apps/desktop-cpui`.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/protocol.rs` | Native Rust DTOs for the M1-0 server REST & WebSocket contracts (`LoginResponse`, `Project`, `ChatMessage`, `AgentSeat`, `RunnerTask`, `WsServerEvent`, `RunnerTaskAssignedPayload`, `RunnerCancelPayload`, …). |
-| `src/runner_sandbox.rs` | Pure-Rust read-only sandbox (no Tauri): `runner_list_files`, `runner_read_file`, `runner_grep`, `runner_git_log_diff`. Enforces repo-root confinement, symlink escape rejection, sensitive path denylist, binary detection and git rev validation. |
+| `src/protocol.rs` | Native Rust DTOs for the GTeam server REST & WebSocket contracts (`LoginResponse`, `Project`, `ChatMessage`, `AgentSeat`, `RunnerTask`, `TeamMember`, `ProjectFolder`, `ProjectDocument`, `WorkRole`, `AgentRulesResponse`, …). |
+| `src/session_store.rs` | Platform-standard configuration persistence (`settings.json` with atomic writes), legacy UI-prefs migration, and OS keyring token helpers matching the 0.3.8 `com.gteam.desktop` service. Non-secret settings only; tokens live in the system keyring. |
+| `src/onboarding.rs` | Four-step first-login tutorial state (`TutorialStep`) and zero-plaintext-token MCP configuration snippets for Claude Code, Cursor and Codex using `${GTEAM_TOKEN}` placeholders. |
+| `src/runner_sandbox.rs` | Pure-Rust read-only sandbox: `runner_list_files`, `runner_read_file`, `runner_grep`, `runner_git_log_diff`. Enforces repo-root confinement, symlink escape rejection, sensitive path denylist, binary detection and git rev validation. |
 | `src/runner_engine.rs` | Built-in read-only Agent Runner: secret redaction, `AgentRunnerEngine` handling `runner:task_assigned` / `runner:cancel`, hard 3-round cap, idempotency dedupe, `AtomicBool` cancellation, OpenAI-compatible tool-calling loop against `/api/ai/chat/completions`, same-origin Bearer image fetch with SSRF guard, and redacted chat reply posting with `asAgentSeatId` + `runnerTaskId`. |
-| `src/preview.rs` | Winc-powered Preview + Editor engine: Markdown parse + heading outline, `winc_typeset` layout (`Cx` / `LaidBlock` / `Memo` / `Colors`) measured through an offscreen `cpui_render::Renderer` and painted onto `cpui::Painter` canvas items, `winc_syntax` code highlighting, and `winc_preview::image::decode_bytes` → `cpui::Bitmap::from_rgba`. |
-| `src/client.rs` | Tokio background worker communicating with the UI via `std::sync::mpsc` (`ClientCommand` / `ClientEvent`): login, projects, chat messages, agent seats, task cancel, and the authenticated `/ws` WebSocket with `runner:hello`, event forwarding, and Runner dispatch. |
-| `src/main.rs` | Native CPUI app: login form + Offline Preview Demo mode, authenticated workspace with sidebar (projects, Agent seat presence, local repo binding), 3-view tabs (群聊 / 待我拍板·产出 / 预览与编辑), chat feed + active Runner task strip + composer, and the Winc split/preview/edit Markdown editor with clickable outline, code and image preview. |
+| `src/cli_adapter.rs` | Generic external CLI adapter with argv-only execution, shell-wrapper rejection, sanitized environment whitelist, repo-root confinement, timeout/cancel and process-tree cleanup. |
+| `src/preview.rs` | Native Preview + Editor engine: Markdown parse + heading outline, layout measurement and painting, syntax highlighting, and image decoding → native bitmap. |
+| `src/native_io.rs` | Native file/folder pickers, clipboard screenshot paste and app-owned media temp cache helpers. |
+| `src/client.rs` | Tokio background worker communicating with the UI via `std::sync::mpsc` (`ClientCommand` / `ClientEvent`): login/session restore/logout, projects, chat messages, agent seats, tasks, team members, documents, work roles, updates, and the authenticated `/ws` WebSocket with `runner:hello`, reconnect catch-up, event forwarding, and Runner dispatch. |
+| `src/main.rs` | Native GTeam desktop app: persistent login + auto session restore, minimal sidebar, 群聊 / 待我拍板 tabs, chat feed + Runner task strip + composer, independent 「项目文档」 window (folder tree, search, Markdown/code preview + edit/save, image view, binary open, quote to chat), five-tab 「设置」 modal, four-step first-login tutorial, and GTeam branding/logo. |
 
 ## Build & Run
 
@@ -28,6 +31,10 @@ PATH="/home/box/.cargo/bin:$PATH" cargo build
 PATH="/home/box/.cargo/bin:$PATH" cargo run
 ```
 
+On Windows the build embeds `../desktop/src-tauri/icons/icon.ico` and the `gteam.exe` version
+metadata. `installer/gteam-setup.nsi` is the NSIS installer script and installs to
+`%LOCALAPPDATA%\gteam` while preserving 0.3.8 WebView2 and keyring data on upgrade.
+
 ## Test
 
 ```bash
@@ -38,14 +45,8 @@ PATH="/home/box/.cargo/bin:$PATH" cargo test
 Tests cover:
 
 - Protocol DTO de/serialization against server shapes.
+- Settings persistence, legacy migration, canonical server URL normalization and keyring helpers.
+- First-login tutorial auto-open rules and zero-plaintext-token MCP snippet generation.
 - Sandbox confinement, symlink escape, sensitive file denylist, binary detection, grep, git rev validation and grant checks.
 - Secret redaction patterns, SSRF attachment URL guard, read-only tool execution, round hard cap, idempotency dedupe and cancellation primitive.
-- Markdown outline extraction, `winc_typeset` layout with headings/math/Mermaid/Rust code, `winc_syntax` Rust tokenization and minimal PNG decoding via `winc_preview::image::decode_bytes`.
-
-## Offline Preview Demo
-
-Click **离线预览演示（无需服务器）** on the login screen to immediately open the Winc
-Preview + Editor tab. It ships with a built-in Markdown sample containing headings, inline and
-block math, a Mermaid diagram and a Rust code block. Edit the source textarea to see live
-typeset updates, click outline entries to jump, or load a local Markdown/code/image file by
-absolute path.
+- Markdown outline extraction, layout with headings/math/Mermaid/Rust code, syntax tokenization and minimal PNG decoding.
