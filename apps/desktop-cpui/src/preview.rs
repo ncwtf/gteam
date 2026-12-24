@@ -24,6 +24,8 @@ use winc_typeset::{
     Colors, Cx, Env, ImageSlot, Item, LaidBlock, Memo, margins, shift as shift_stroke,
 };
 
+use crate::protocol::{ProjectDocument, ProjectFolder};
+
 /// Heading outline entry extracted from parsed Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEntry {
@@ -667,6 +669,8 @@ pub enum DocumentFileKind {
     Image,
     /// SVG markup (previewable as an image and editable as text).
     Svg,
+    /// HTML markup (safe structural preview and editable as source).
+    Html,
     /// Audio or video container.
     AudioVideo,
     /// PDF document.
@@ -693,6 +697,7 @@ fn classify_extension(ext: &str) -> Option<DocumentFileKind> {
             Some(DocumentFileKind::Image)
         }
         "svg" => Some(DocumentFileKind::Svg),
+        "html" | "htm" | "xhtml" => Some(DocumentFileKind::Html),
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "mp4" | "webm" | "mov" | "mkv"
         | "avi" => Some(DocumentFileKind::AudioVideo),
         "pdf" => Some(DocumentFileKind::Pdf),
@@ -733,6 +738,9 @@ fn classify_mime(mime: &str) -> Option<DocumentFileKind> {
     }
     if mime == "image/svg+xml" {
         return Some(DocumentFileKind::Svg);
+    }
+    if mime == "text/html" || mime == "application/xhtml+xml" {
+        return Some(DocumentFileKind::Html);
     }
     if mime.starts_with("image/") {
         return Some(DocumentFileKind::Image);
@@ -807,7 +815,9 @@ pub fn classify_document_file(
 /// or `None` for binary formats.
 pub fn decode_file_text(file_name: &str, mime_type: &str, bytes: &[u8]) -> Option<String> {
     match classify_document_file(file_name, mime_type, bytes) {
-        DocumentFileKind::Text | DocumentFileKind::Svg => sniff_text_content(bytes),
+        DocumentFileKind::Text | DocumentFileKind::Svg | DocumentFileKind::Html => {
+            sniff_text_content(bytes)
+        }
         _ => None,
     }
 }
@@ -972,6 +982,234 @@ pub fn format_winc_snippet_for_chat(title: &str, content: &str, max_chars: usize
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Markdown internal document link resolution
+// ---------------------------------------------------------------------------
+
+/// Result of resolving a link target clicked inside a project document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocLinkTarget {
+    /// External `http://` or `https://` URL to open in the system browser.
+    External(String),
+    /// A project document matched by id, relative path, filename or title.
+    ProjectDoc(String),
+    /// No project document matched the target.
+    Unresolved(String),
+}
+
+fn link_hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn link_percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) =
+                (link_hex_value(bytes[i + 1]), link_hex_value(bytes[i + 2]))
+            {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn strip_markdown_extension(name: &str) -> &str {
+    for suffix in [".markdown", ".md"] {
+        if name.len() > suffix.len()
+            && name
+                .get(name.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
+}
+
+fn document_matches_link_name(doc: &ProjectDocument, target_name: &str) -> bool {
+    let target = target_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let target_lower = target.to_lowercase();
+    let target_stem = strip_markdown_extension(&target_lower);
+    let mut candidates: Vec<String> = Vec::new();
+    if !doc.title.trim().is_empty() {
+        candidates.push(doc.title.trim().to_lowercase());
+    }
+    if let Some(file_name) = doc
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        candidates.push(file_name.to_lowercase());
+    }
+    candidates.iter().any(|candidate| {
+        candidate == &target_lower || strip_markdown_extension(candidate) == target_stem
+    })
+}
+
+fn doc_folder_components(
+    doc: &ProjectDocument,
+    folder_map: &HashMap<&str, &ProjectFolder>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = if matches!(
+        doc.parent_type.as_deref(),
+        None | Some("") | Some("folder")
+    ) {
+        doc.parent_id.as_deref()
+    } else {
+        None
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    while let Some(id) = current {
+        let id = id.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            break;
+        }
+        let Some(folder) = folder_map.get(id) else {
+            break;
+        };
+        out.push(folder.name.trim().to_lowercase());
+        current = if matches!(
+            folder.parent_type.as_deref(),
+            None | Some("") | Some("folder")
+        ) {
+            folder.parent_id.as_deref()
+        } else {
+            None
+        };
+    }
+    out.reverse();
+    out
+}
+
+fn components_match_ignore_case(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Resolves a Markdown link target against the current project document tree.
+///
+/// - `http://` / `https://` targets resolve to [`DocLinkTarget::External`].
+/// - Relative targets (`./foo.md`, `../bar.md`, `sub/baz.md`, bare `foo.md` / `foo`) are resolved
+///   against the current document's folder path first, then fall back to matching any project
+///   document by `file_name`, `title` (with or without `.md`) or exact document id.
+/// - Optional `#anchor` / `?query` suffixes are stripped for relative targets.
+pub fn resolve_doc_link(
+    target: &str,
+    current_doc: Option<&ProjectDocument>,
+    docs: &[ProjectDocument],
+    folders: &[ProjectFolder],
+) -> DocLinkTarget {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return DocLinkTarget::Unresolved(String::new());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return DocLinkTarget::External(trimmed.to_string());
+    }
+    // Exact document id (unmodified target first, then the stripped path).
+    if let Some(doc) = docs
+        .iter()
+        .find(|doc| !doc.id.is_empty() && doc.id == trimmed)
+    {
+        return DocLinkTarget::ProjectDoc(doc.id.clone());
+    }
+    if let Some(doc) = current_doc.filter(|doc| !doc.id.is_empty() && doc.id == trimmed) {
+        return DocLinkTarget::ProjectDoc(doc.id.clone());
+    }
+    let base = trimmed.split(['#', '?']).next().unwrap_or("");
+    let decoded = link_percent_decode(base);
+    let decoded = decoded.trim();
+    if decoded.is_empty() {
+        if let Some(doc) = current_doc {
+            return DocLinkTarget::ProjectDoc(doc.id.clone());
+        }
+        return DocLinkTarget::Unresolved(trimmed.to_string());
+    }
+    if let Some(doc) = docs
+        .iter()
+        .find(|doc| !doc.id.is_empty() && doc.id == decoded)
+    {
+        return DocLinkTarget::ProjectDoc(doc.id.clone());
+    }
+    if let Some(doc) = current_doc.filter(|doc| !doc.id.is_empty() && doc.id == decoded) {
+        return DocLinkTarget::ProjectDoc(doc.id.clone());
+    }
+
+    let cleaned = decoded.replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches('/');
+    let segments: Vec<&str> = cleaned
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return DocLinkTarget::Unresolved(trimmed.to_string());
+    }
+
+    let folder_map: HashMap<&str, &ProjectFolder> = folders
+        .iter()
+        .filter(|folder| !folder.id.is_empty())
+        .map(|folder| (folder.id.as_str(), folder))
+        .collect();
+    let current_folders = current_doc
+        .map(|doc| doc_folder_components(doc, &folder_map))
+        .unwrap_or_default();
+    let mut resolved: Vec<String> = current_folders;
+    let mut escaped_root = false;
+    for segment in &segments {
+        match *segment {
+            "." => {}
+            ".." => {
+                if resolved.pop().is_none() {
+                    escaped_root = true;
+                }
+            }
+            other => resolved.push(other.to_lowercase()),
+        }
+    }
+    if !escaped_root && !resolved.is_empty() {
+        let file_name = resolved.last().map(String::as_str).unwrap_or("");
+        let folder_part = &resolved[..resolved.len() - 1];
+        for doc in docs {
+            let doc_folders = doc_folder_components(doc, &folder_map);
+            if components_match_ignore_case(&doc_folders, folder_part)
+                && document_matches_link_name(doc, file_name)
+            {
+                return DocLinkTarget::ProjectDoc(doc.id.clone());
+            }
+        }
+    }
+    // Fallback: match any document by filename/title anywhere in the project.
+    let bare_name = segments.last().copied().unwrap_or("");
+    for doc in docs {
+        if document_matches_link_name(doc, bare_name) {
+            return DocLinkTarget::ProjectDoc(doc.id.clone());
+        }
+    }
+    DocLinkTarget::Unresolved(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -1298,6 +1536,24 @@ graph TD
             DocumentFileKind::Image
         );
         assert_eq!(
+            classify_document_file("page.html", "application/octet-stream", b"<html></html>"),
+            DocumentFileKind::Html
+        );
+        assert_eq!(
+            classify_document_file("page.htm", "text/html; charset=utf-8", b"<p>x</p>"),
+            DocumentFileKind::Html
+        );
+        assert_eq!(
+            decode_file_text("page.html", "text/html", b"<p>hello</p>").as_deref(),
+            Some("<p>hello</p>")
+        );
+        assert!(decode_file_text(
+            "icon.svg",
+            "image/svg+xml",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        )
+        .is_some());
+        assert_eq!(
             classify_document_file("photo.jpeg", "", b""),
             DocumentFileKind::Image
         );
@@ -1336,6 +1592,114 @@ graph TD
         assert_eq!(
             classify_document_file("voice.mp3", "audio/mpeg", &[0, 0, 0, 1]),
             DocumentFileKind::AudioVideo
+        );
+    }
+
+    #[test]
+    fn resolve_doc_link_handles_external_relative_title_id_and_unresolved() {
+        let folders = vec![
+            ProjectFolder {
+                id: "f-docs".into(),
+                project_id: "p1".into(),
+                name: "docs".into(),
+                ..ProjectFolder::default()
+            },
+            ProjectFolder {
+                id: "f-sub".into(),
+                project_id: "p1".into(),
+                name: "sub".into(),
+                parent_type: Some("folder".into()),
+                parent_id: Some("f-docs".into()),
+                ..ProjectFolder::default()
+            },
+        ];
+        let documents = vec![
+            ProjectDocument {
+                id: "doc-main".into(),
+                project_id: "p1".into(),
+                title: "指南".into(),
+                parent_type: Some("folder".into()),
+                parent_id: Some("f-docs".into()),
+                file_name: Some("guide.md".into()),
+                ..ProjectDocument::default()
+            },
+            ProjectDocument {
+                id: "doc-foo".into(),
+                project_id: "p1".into(),
+                title: "Foo".into(),
+                parent_type: Some("folder".into()),
+                parent_id: Some("f-docs".into()),
+                file_name: Some("foo.md".into()),
+                ..ProjectDocument::default()
+            },
+            ProjectDocument {
+                id: "doc-bar".into(),
+                project_id: "p1".into(),
+                title: "Bar 文档".into(),
+                file_name: Some("bar.md".into()),
+                ..ProjectDocument::default()
+            },
+            ProjectDocument {
+                id: "6f1c8c2a-1b2c-4d5e-9f00-123456789abc".into(),
+                project_id: "p1".into(),
+                title: "深层".into(),
+                parent_type: Some("folder".into()),
+                parent_id: Some("f-sub".into()),
+                file_name: Some("deep.md".into()),
+                ..ProjectDocument::default()
+            },
+        ];
+        let current = &documents[0];
+
+        assert_eq!(
+            resolve_doc_link(
+                "https://example.com/a?b=1#c",
+                Some(current),
+                &documents,
+                &folders
+            ),
+            DocLinkTarget::External("https://example.com/a?b=1#c".into())
+        );
+        assert_eq!(
+            resolve_doc_link("http://example.com", Some(current), &documents, &folders),
+            DocLinkTarget::External("http://example.com".into())
+        );
+        assert_eq!(
+            resolve_doc_link("./foo.md#section", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("doc-foo".into())
+        );
+        assert_eq!(
+            resolve_doc_link("../bar.md?x=1", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("doc-bar".into())
+        );
+        assert_eq!(
+            resolve_doc_link("sub/deep.md", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("6f1c8c2a-1b2c-4d5e-9f00-123456789abc".into())
+        );
+        assert_eq!(
+            resolve_doc_link("foo", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("doc-foo".into())
+        );
+        assert_eq!(
+            resolve_doc_link("BAR.MD", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("doc-bar".into())
+        );
+        assert_eq!(
+            resolve_doc_link("指南", Some(current), &documents, &folders),
+            DocLinkTarget::ProjectDoc("doc-main".into())
+        );
+        assert_eq!(
+            resolve_doc_link(
+                "6f1c8c2a-1b2c-4d5e-9f00-123456789abc",
+                Some(current),
+                &documents,
+                &folders
+            ),
+            DocLinkTarget::ProjectDoc("6f1c8c2a-1b2c-4d5e-9f00-123456789abc".into())
+        );
+        assert_eq!(
+            resolve_doc_link("missing.md", Some(current), &documents, &folders),
+            DocLinkTarget::Unresolved("missing.md".into())
         );
     }
 }

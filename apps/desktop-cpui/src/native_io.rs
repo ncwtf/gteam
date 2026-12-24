@@ -17,8 +17,8 @@ pub const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum accepted clipboard PNG size (10 MB), matching chat image attachment limits.
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 10 * 1024 * 1024;
-/// Maximum accepted generic chat attachment size (all file types, 50 MB).
-pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = MAX_VIDEO_BYTES;
+/// Maximum accepted generic chat attachment size (all file types, 50 MiB).
+pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// High-level media category for an attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

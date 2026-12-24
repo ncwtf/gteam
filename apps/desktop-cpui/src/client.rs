@@ -22,12 +22,13 @@ use crate::cli_adapter::{self, CliAdapterConfig, RunnerMode};
 use crate::native_io;
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
-    ChatMention, ChatMessage, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
-    Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload, RunnerTask,
-    RunnerTaskAssignedPayload, SendMessageRequest, TeamMember, UpdateCheckInfo, UpdateSeatRequest,
-    User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS,
-    WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED,
-    WsServerEvent, auth_message, runner_hello_message_with_mode, runner_task_status_message,
+    ChatMention, ChatMessage, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload,
+    MessagesData, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
+    RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
+    UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE,
+    WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL,
+    WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent, auth_message,
+    runner_hello_message_with_mode, runner_task_status_message,
 };
 use crate::preview;
 use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, RunnerProgress, redact_secrets};
@@ -257,6 +258,32 @@ pub enum ClientCommand {
     /// Fetches an avatar image with the user's Bearer token.
     FetchAvatar {
         avatar_url: String,
+    },
+    /// Creates a team invite link (`POST /api/auth/create-invite`, admin only).
+    #[allow(dead_code)]
+    CreateInvite {
+        team_id: String,
+        expires_in_days: Option<u32>,
+        max_uses: Option<u32>,
+    },
+    /// Lists a team's invite links (`GET /api/auth/invites?teamId=...`).
+    #[allow(dead_code)]
+    FetchInvites {
+        team_id: String,
+    },
+    /// Revokes one invite link (`DELETE /api/auth/invites/:inviteId`).
+    #[allow(dead_code)]
+    DeleteInvite {
+        invite_id: String,
+    },
+    /// Joins a team with an invite code (no Bearer token) and starts an authenticated session.
+    #[allow(dead_code)]
+    JoinInvite {
+        server_url: String,
+        invite_code: String,
+        email: String,
+        password: String,
+        name: Option<String>,
     },
 }
 
@@ -502,6 +529,47 @@ pub enum ClientEvent {
         adapter_or_name: String,
         progress: RunnerProgress,
     },
+    /// An authenticated session was established (login restore or teammate invite join).
+    Connected {
+        user: User,
+        token: String,
+        server_url: String,
+        #[allow(dead_code)]
+        team_id: Option<String>,
+        #[allow(dead_code)]
+        team_name: Option<String>,
+        is_admin: bool,
+    },
+    /// A team invite join succeeded after `Connected`.
+    #[allow(dead_code)]
+    InviteJoined {
+        user: User,
+        server_url: String,
+        team_id: String,
+        team_name: String,
+        is_admin: bool,
+    },
+    /// Joining a team through an invite link failed.
+    #[allow(dead_code)]
+    InviteJoinFailed {
+        error: String,
+    },
+    /// A new team invite link was created.
+    #[allow(dead_code)]
+    InviteCreated(TeamInvite),
+    /// A team's invite list was loaded.
+    #[allow(dead_code)]
+    InvitesLoaded(Vec<TeamInvite>),
+    /// A team invite link was revoked.
+    #[allow(dead_code)]
+    InviteDeleted {
+        invite_id: String,
+    },
+    /// Creating, listing, or revoking team invites failed.
+    #[allow(dead_code)]
+    InviteActionFailed {
+        error: String,
+    },
     WsStatus(WsStatus),
     Error(String),
     Info(String),
@@ -640,8 +708,8 @@ impl AuthContext {
     }
 }
 
-/// Maximum accepted avatar image size (2 MB).
-pub const MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum accepted avatar image size (5 MB).
+pub const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Returns `true` when `msg` mentions the signed-in user (never on own messages).
 ///
@@ -714,15 +782,15 @@ pub fn message_mentions_user(msg: &ChatMessage, me: &User) -> bool {
     false
 }
 
-/// Validates a nickname: trimmed length must be 1..=40 Unicode scalar values.
+/// Validates a nickname: trimmed length must be 1..=60 Unicode scalar values.
 pub fn validate_nickname(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     let count = trimmed.chars().count();
     if count == 0 {
         return Err("昵称不能为空".into());
     }
-    if count > 40 {
-        return Err("昵称长度不能超过 40 个字符".into());
+    if count > 60 {
+        return Err("昵称长度不能超过 60 个字符".into());
     }
     if trimmed.chars().any(|ch| ch.is_control()) {
         return Err("昵称不能包含控制字符".into());
@@ -749,7 +817,7 @@ pub fn validate_avatar_upload(
         return Err("头像文件内容为空".into());
     }
     if bytes.len() as u64 > MAX_AVATAR_BYTES {
-        return Err("头像图片不能超过 2MB".into());
+        return Err("头像图片不能超过 5MB".into());
     }
     let mime = mime_type
         .split(';')
@@ -974,6 +1042,87 @@ pub fn to_ws_url(server_url: &str) -> String {
 
 fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
+}
+
+/// Project document list URL with `includeContent=false` so large text bodies are loaded on
+/// demand when a document is opened instead of with every project load.
+pub(crate) fn project_docs_list_url(server_url: &str, project_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/documents?projectId={}&includeContent=false",
+            percent_encode_segment(project_id)
+        ),
+    )
+}
+
+/// Document detail URL returning JSON metadata + `content`.
+pub(crate) fn document_detail_url(server_url: &str, document_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    )
+}
+
+/// Raw document content URL for binary (`kind == "file"`) documents.
+pub(crate) fn document_content_url(server_url: &str, document_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/documents/{}/content",
+            percent_encode_segment(document_id)
+        ),
+    )
+}
+
+/// Team invite creation URL (`POST /api/auth/create-invite`).
+pub(crate) fn create_invite_url(server_url: &str) -> String {
+    api_url(server_url, "/api/auth/create-invite")
+}
+
+/// Team invite list URL (`GET /api/auth/invites?teamId=...`).
+pub(crate) fn invites_list_url(server_url: &str, team_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/auth/invites?teamId={}",
+            percent_encode_segment(team_id)
+        ),
+    )
+}
+
+/// Single team invite URL (`DELETE /api/auth/invites/:inviteId`).
+pub(crate) fn invite_delete_url(server_url: &str, invite_id: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/auth/invites/{}",
+            percent_encode_segment(invite_id)
+        ),
+    )
+}
+
+/// Invite redemption URL (`POST /api/auth/join-invite`, no Bearer auth).
+pub(crate) fn join_invite_url(server_url: &str) -> String {
+    api_url(server_url, "/api/auth/join-invite")
+}
+
+/// How a document's content is fetched on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentFetchMode {
+    /// Text documents load JSON detail (`GET /api/documents/:id`) and read `content`.
+    DetailJson,
+    /// Binary library files stream raw bytes from (`GET /api/documents/:id/content`).
+    ContentBytes,
+}
+
+/// Chooses the on-demand fetch strategy for a document `kind`.
+pub(crate) fn document_fetch_mode(kind: Option<&str>) -> DocumentFetchMode {
+    if kind == Some("file") {
+        DocumentFetchMode::ContentBytes
+    } else {
+        DocumentFetchMode::DetailJson
+    }
 }
 
 /// Image attachment limit (10 MB); kept for existing image-fetch callers.
@@ -1275,25 +1424,11 @@ async fn fetch_document_content(
     if document.id.trim().is_empty() {
         return Err("文档 ID 无效".into());
     }
-    let is_file = document.kind.as_deref() == Some("file");
-    if !is_file && !document.content.is_empty() {
-        let bytes = document.content.as_bytes().to_vec();
-        let text = document.content.clone();
-        return Ok((document, bytes, Some(text)));
-    }
-    let content_url_empty = document
-        .content_url
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty();
-    let needs_detail = document.kind.is_none() || (is_file && content_url_empty);
-    if needs_detail {
-        let detail_url = api_url(
-            &state.server_url,
-            &format!("/api/documents/{}", percent_encode_segment(&document.id)),
-        );
-        match api_request::<ProjectDocument>(
+    // Text documents (or documents with unknown kind) are loaded on demand from the JSON detail
+    // endpoint because the project document list requests `includeContent=false`.
+    if document_fetch_mode(document.kind.as_deref()) == DocumentFetchMode::DetailJson {
+        let detail_url = document_detail_url(&state.server_url, &document.id);
+        let detail = api_request::<ProjectDocument>(
             http,
             reqwest::Method::GET,
             &detail_url,
@@ -1301,65 +1436,69 @@ async fn fetch_document_content(
             None,
             Some(auth),
         )
-        .await
-        {
-            Ok(detail) => document = detail,
-            Err(error) if error == AUTH_EXPIRED_MESSAGE => return Err(error),
-            Err(_) => {}
+        .await?;
+        let mut merged = detail;
+        if merged.id.trim().is_empty() {
+            // Content-only response: keep the metadata we already have.
+            let content = std::mem::take(&mut merged.content);
+            let mut base = document;
+            base.content = content;
+            document = base;
+        } else {
+            if merged.project_id.trim().is_empty() {
+                merged.project_id = document.project_id.clone();
+            }
+            if merged.kind.is_none() {
+                merged.kind = document.kind.clone();
+            }
+            if merged.content_url.is_none() {
+                merged.content_url = document.content_url.clone();
+            }
+            document = merged;
+        }
+        if document.kind.as_deref() != Some("file") {
+            let content = document.content.clone();
+            let bytes = content.as_bytes().to_vec();
+            return Ok((document, bytes, Some(content)));
         }
     }
-    let is_file = document.kind.as_deref() == Some("file");
+    // Binary library file: fetch raw bytes from the content endpoint.
     let content_url = document
         .content_url
         .as_deref()
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let should_fetch = is_file || (document.content.is_empty() && !content_url.is_empty());
-    let content_bytes = if should_fetch {
-        let content_url = if !content_url.is_empty() {
-            resolve_same_origin_attachment_url(&state.server_url, &content_url)
-                .ok_or_else(|| "文档内容地址与服务器不同源，已拒绝加载".to_string())?
-        } else {
-            api_url(
-                &state.server_url,
-                &format!(
-                    "/api/documents/{}/content",
-                    percent_encode_segment(&document.id)
-                ),
-            )
-        };
-        let response = http
-            .get(&content_url)
-            .bearer_auth(&state.token)
-            .send()
-            .await
-            .map_err(|error| format!("请求文档内容失败：{error}"))?;
-        let status = response.status();
-        check_unauthorized(status, auth)?;
-        if !status.is_success() {
-            return Err(format!("获取文档内容失败（HTTP {}）", status.as_u16()));
-        }
-        response
-            .bytes()
-            .await
-            .map_err(|error| format!("读取文档内容失败：{error}"))?
-            .to_vec()
+    let target_url = if !content_url.is_empty() {
+        resolve_same_origin_attachment_url(&state.server_url, &content_url)
+            .ok_or_else(|| "文档内容地址与服务器不同源，已拒绝加载".to_string())?
     } else {
-        document.content.as_bytes().to_vec()
+        document_content_url(&state.server_url, &document.id)
     };
-    let text_content = if is_file {
-        let file_name = document
-            .file_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(document.title.trim());
-        let mime = document.mime_type.as_deref().unwrap_or("");
-        preview::decode_file_text(file_name, mime, &content_bytes)
-    } else {
-        Some(String::from_utf8_lossy(&content_bytes).into_owned())
-    };
+    let response = http
+        .get(&target_url)
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("请求文档内容失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    if !status.is_success() {
+        return Err(format!("获取文档内容失败（HTTP {}）", status.as_u16()));
+    }
+    let content_bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取文档内容失败：{error}"))?
+        .to_vec();
+    let file_name = document
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(document.title.trim());
+    let mime = document.mime_type.as_deref().unwrap_or("");
+    let text_content = preview::decode_file_text(file_name, mime, &content_bytes);
     Ok((document, content_bytes, text_content))
 }
 
@@ -2557,7 +2696,7 @@ async fn fetch_avatar_bytes(
         .await
         .map_err(|error| format!("读取头像失败：{error}"))?;
     if bytes.is_empty() || bytes.len() as u64 > MAX_AVATAR_BYTES {
-        return Err("头像内容为空或超过 2MB 限制".into());
+        return Err("头像内容为空或超过 5MB 限制".into());
     }
     Ok(bytes.to_vec())
 }
@@ -2568,12 +2707,141 @@ fn spawn_async_command(command: ClientCommand, shared: ClientShared) {
     });
 }
 
+fn parse_invites_payload(value: Value) -> Result<Vec<TeamInvite>, String> {
+    let payload = if value.is_array() {
+        value
+    } else if let Some(invites) = value.get("invites") {
+        invites.clone()
+    } else if let Some(invites) = value.get("data").and_then(|data| data.get("invites")) {
+        invites.clone()
+    } else if value.is_null() {
+        Value::Array(Vec::new())
+    } else {
+        return Err("解析邀请列表失败：响应格式无效".to_string());
+    };
+    serde_json::from_value::<Vec<TeamInvite>>(payload)
+        .map_err(|error| format!("解析邀请列表失败：{error}"))
+}
+
+/// Parses a `POST /api/auth/join-invite` response from either an envelope (`{ success, data }`)
+/// or a top-level payload (`{ user, token, teamId, teamName, isAdmin }`).
+pub(crate) fn parse_join_invite_response(
+    status: reqwest::StatusCode,
+    text: &str,
+) -> Result<JoinInviteResponse, String> {
+    let value = serde_json::from_str::<Value>(text)
+        .map_err(|error| format!("解析加入团队响应失败：{error}"))?;
+    let success_flag = value.get("success").and_then(Value::as_bool);
+    let data = value.get("data").filter(|data| data.is_object());
+    if !status.is_success() || success_flag == Some(false) {
+        return Err(response_error_text(&value, status));
+    }
+    let payload = data.cloned().unwrap_or(value);
+    let joined: JoinInviteResponse = serde_json::from_value(payload)
+        .map_err(|error| format!("解析加入团队响应失败：{error}"))?;
+    if joined.token.trim().is_empty() {
+        return Err("服务器未返回登录凭证".into());
+    }
+    Ok(joined)
+}
+
+async fn create_invite_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    team_id: &str,
+    expires_in_days: Option<u32>,
+    max_uses: Option<u32>,
+) -> Result<TeamInvite, String> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Err("缺少团队 ID".into());
+    }
+    let mut body = json!({ "teamId": team_id });
+    if let Some(days) = expires_in_days {
+        body["expiresInDays"] = json!(days);
+    }
+    if let Some(max_uses) = max_uses {
+        body["maxUses"] = json!(max_uses);
+    }
+    api_request::<TeamInvite>(
+        http,
+        reqwest::Method::POST,
+        &create_invite_url(&state.server_url),
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn fetch_invites_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    team_id: &str,
+) -> Result<Vec<TeamInvite>, String> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Err("缺少团队 ID".into());
+    }
+    let value = api_request::<Value>(
+        http,
+        reqwest::Method::GET,
+        &invites_list_url(&state.server_url, team_id),
+        Some(&state.token),
+        None,
+        Some(auth),
+    )
+    .await?;
+    parse_invites_payload(value)
+}
+
+async fn delete_invite_request(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    invite_id: &str,
+) -> Result<(), String> {
+    let invite_id = invite_id.trim();
+    if invite_id.is_empty() {
+        return Err("缺少邀请 ID".into());
+    }
+    let response = http
+        .delete(&invite_delete_url(&state.server_url, invite_id))
+        .bearer_auth(&state.token)
+        .send()
+        .await
+        .map_err(|error| format!("撤销邀请请求失败：{error}"))?;
+    let status = response.status();
+    check_unauthorized(status, auth)?;
+    let text = response.text().await.unwrap_or_default();
+    if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(&text) {
+        if !envelope.success {
+            return Err(envelope
+                .error
+                .or(envelope.message)
+                .unwrap_or_else(|| format!("撤销邀请失败（HTTP {}）", status.as_u16())));
+        }
+        if status.is_success() {
+            return Ok(());
+        }
+    }
+    if status.is_success() {
+        Ok(())
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        Err(format!("撤销邀请失败（HTTP {}）：{}", status.as_u16(), snippet))
+    }
+}
+
 async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
     let sink = shared.sink.clone();
     let auth = shared.auth.clone();
     match command {
         ClientCommand::Login { .. }
         | ClientCommand::RestoreSession { .. }
+        | ClientCommand::JoinInvite { .. }
         | ClientCommand::ConfigureRunnerMode { .. }
         | ClientCommand::CancelTask { .. }
         | ClientCommand::SetProjectRepoRoot { .. }
@@ -3141,13 +3409,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                     percent_encode_segment(&project_id)
                 ),
             );
-            let documents_url = api_url(
-                &state.server_url,
-                &format!(
-                    "/api/documents?projectId={}",
-                    percent_encode_segment(&project_id)
-                ),
-            );
+            let documents_url = project_docs_list_url(&state.server_url, &project_id);
             let (folders_result, documents_result) = tokio::join!(
                 api_request::<Vec<ProjectFolder>>(
                     &shared.http,
@@ -3755,6 +4017,61 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 }),
             }
         }
+        ClientCommand::CreateInvite {
+            team_id,
+            expires_in_days,
+            max_uses,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match create_invite_request(
+                &shared.http,
+                &state,
+                &auth,
+                &team_id,
+                expires_in_days,
+                max_uses,
+            )
+            .await
+            {
+                Ok(invite) => sink.emit(ClientEvent::InviteCreated(invite)),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("创建邀请失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::FetchInvites { team_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match fetch_invites_request(&shared.http, &state, &auth, &team_id).await {
+                Ok(invites) => sink.emit(ClientEvent::InvitesLoaded(invites)),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("获取邀请列表失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::DeleteInvite { invite_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::InviteActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            match delete_invite_request(&shared.http, &state, &auth, &invite_id).await {
+                Ok(()) => sink.emit(ClientEvent::InviteDeleted { invite_id }),
+                Err(error) => sink.emit(ClientEvent::InviteActionFailed {
+                    error: format!("撤销邀请失败：{error}"),
+                }),
+            }
+        }
     }
 }
 
@@ -3900,6 +4217,117 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                         // `api_request` already cleared the token and emitted AuthExpired.
                     }
                     Err(error) => sink.emit(ClientEvent::LoginFailed(error)),
+                }
+            }
+            ClientCommand::JoinInvite {
+                server_url,
+                invite_code,
+                email,
+                password,
+                name,
+            } => {
+                let base = normalize_server_url(&server_url);
+                if base.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "服务器地址不能为空".into(),
+                    });
+                    continue;
+                }
+                let invite_code = invite_code.trim().to_string();
+                let email = email.trim().to_string();
+                if invite_code.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "邀请码不能为空".into(),
+                    });
+                    continue;
+                }
+                if email.is_empty() || password.is_empty() {
+                    sink.emit(ClientEvent::InviteJoinFailed {
+                        error: "请输入邮箱和密码".into(),
+                    });
+                    continue;
+                }
+                let display_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let body = json!({
+                    "inviteCode": invite_code,
+                    "email": email,
+                    "password": password,
+                    "name": display_name,
+                });
+                // Invite redemption is unauthenticated: never attach the current Bearer token.
+                let response = match http
+                    .post(&join_invite_url(&base))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        sink.emit(ClientEvent::InviteJoinFailed {
+                            error: format!("网络请求失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                let status = response.status();
+                let text = match response.text().await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        sink.emit(ClientEvent::InviteJoinFailed {
+                            error: format!("读取响应失败：{error}"),
+                        });
+                        continue;
+                    }
+                };
+                match parse_join_invite_response(status, &text) {
+                    Ok(joined) => {
+                        let token = joined.token.trim().to_string();
+                        let user = joined.user;
+                        let team_id = joined.team_id.trim().to_string();
+                        let team_name = joined.team_name.trim().to_string();
+                        let runner = start_realtime_session(
+                            &base,
+                            &token,
+                            &http,
+                            &sink,
+                            &auth,
+                            &repo_roots,
+                            &runner_mode,
+                            &cli_cancels,
+                            &cli_repo_lock,
+                            &active_project,
+                            &active_generation,
+                            &mut ws_control,
+                        );
+                        engine = Some(runner);
+                        auth.set(Some(AuthState {
+                            server_url: base.clone(),
+                            token: token.clone(),
+                            user: user.clone(),
+                        }));
+                        let team_id_opt = (!team_id.is_empty()).then(|| team_id.clone());
+                        let team_name_opt = (!team_name.is_empty()).then(|| team_name.clone());
+                        sink.emit(ClientEvent::Connected {
+                            user: user.clone(),
+                            token,
+                            server_url: base.clone(),
+                            team_id: team_id_opt,
+                            team_name: team_name_opt,
+                            is_admin: joined.is_admin,
+                        });
+                        sink.emit(ClientEvent::InviteJoined {
+                            user,
+                            server_url: base,
+                            team_id,
+                            team_name,
+                            is_admin: joined.is_admin,
+                        });
+                        sink.emit(ClientEvent::WsStatus(WsStatus::Connecting));
+                    }
+                    Err(error) => sink.emit(ClientEvent::InviteJoinFailed { error }),
                 }
             }
             ClientCommand::ConfigureRunnerMode {
@@ -4630,10 +5058,11 @@ mod tests {
         assert_eq!(validate_nickname("  小明  ").unwrap(), "小明");
         assert!(validate_nickname("").is_err());
         assert!(validate_nickname("   ").is_err());
-        assert!(validate_nickname(&"a".repeat(40)).is_ok());
-        assert!(validate_nickname(&"a".repeat(41)).is_err());
+        assert!(validate_nickname(&"a".repeat(60)).is_ok());
+        assert!(validate_nickname(&"a".repeat(61)).is_err());
         assert!(validate_nickname("bad\nname").is_err());
 
+        assert_eq!(MAX_AVATAR_BYTES, 5 * 1024 * 1024);
         assert_eq!(
             validate_avatar_upload("a.PNG", "", b"img").unwrap(),
             ("a.PNG".to_string(), "image/png".to_string())
@@ -4652,8 +5081,158 @@ mod tests {
         );
         assert!(validate_avatar_upload("doc.pdf", "application/pdf", b"pdf").is_err());
         assert!(validate_avatar_upload("a.png", "image/png", b"").is_err());
+        let at_limit = vec![0_u8; MAX_AVATAR_BYTES as usize];
+        assert!(validate_avatar_upload("a.png", "image/png", &at_limit).is_ok());
         let oversized = vec![0_u8; (MAX_AVATAR_BYTES + 1) as usize];
         assert!(validate_avatar_upload("a.png", "image/png", &oversized).is_err());
+    }
+
+    #[test]
+    fn document_urls_request_metadata_list_and_on_demand_detail_content() {
+        let base = "https://team.example.com";
+        assert_eq!(
+            project_docs_list_url(base, "proj-1"),
+            "https://team.example.com/api/documents?projectId=proj-1&includeContent=false"
+        );
+        assert_eq!(
+            document_detail_url(base, "doc-1"),
+            "https://team.example.com/api/documents/doc-1"
+        );
+        assert_eq!(
+            document_content_url(base, "doc-1"),
+            "https://team.example.com/api/documents/doc-1/content"
+        );
+
+        // The detail endpoint supplies the text content that the list omitted.
+        assert_eq!(
+            document_fetch_mode(Some("text")),
+            DocumentFetchMode::DetailJson
+        );
+        assert_eq!(document_fetch_mode(None), DocumentFetchMode::DetailJson);
+        assert_eq!(
+            document_fetch_mode(Some("file")),
+            DocumentFetchMode::ContentBytes
+        );
+        let detail = r##"{
+            "success": true,
+            "data": {
+                "id": "doc-1", "projectId": "proj-1", "title": "设计文档",
+                "content": "# 标题\n\n正文", "kind": "text"
+            }
+        }"##;
+        let doc: ProjectDocument =
+            decode_envelope(reqwest::StatusCode::OK, detail).unwrap();
+        assert_eq!(doc.id, "doc-1");
+        assert_eq!(doc.content, "# 标题\n\n正文");
+        assert!(!doc.is_file());
+
+        // A list entry without content still deserializes cleanly.
+        let list = r#"[{"id":"doc-1","projectId":"proj-1","title":"设计文档","kind":"text"}]"#;
+        let docs: Vec<ProjectDocument> =
+            decode_envelope(reqwest::StatusCode::OK, list).unwrap();
+        assert_eq!(docs[0].content, "");
+    }
+
+    #[test]
+    fn invite_urls_and_join_response_parsing_follow_server_contract() {
+        let base = "https://team.example.com/";
+        assert_eq!(
+            create_invite_url(base),
+            "https://team.example.com/api/auth/create-invite"
+        );
+        assert_eq!(
+            invites_list_url(base, "team-1"),
+            "https://team.example.com/api/auth/invites?teamId=team-1"
+        );
+        assert_eq!(
+            invite_delete_url(base, "inv-1"),
+            "https://team.example.com/api/auth/invites/inv-1"
+        );
+        assert_eq!(
+            join_invite_url(base),
+            "https://team.example.com/api/auth/join-invite"
+        );
+
+        let envelope = r#"{
+            "success": true,
+            "data": {
+                "user": { "id": "u1", "email": "a@b.c", "name": "Ada" },
+                "token": "tok-1",
+                "teamId": "t1",
+                "teamName": "GTeam",
+                "isAdmin": true
+            }
+        }"#;
+        let joined =
+            parse_join_invite_response(reqwest::StatusCode::OK, envelope).unwrap();
+        assert_eq!(joined.user.id, "u1");
+        assert_eq!(joined.token, "tok-1");
+        assert_eq!(joined.team_id, "t1");
+        assert_eq!(joined.team_name, "GTeam");
+        assert!(joined.is_admin);
+
+        // Top-level payload shape (no envelope).
+        let top_level = r#"{
+            "user": { "id": "u2", "email": "b@b.c", "name": "Bob" },
+            "token": "tok-2",
+            "teamId": "t2",
+            "teamName": "Other",
+            "isAdmin": false
+        }"#;
+        let joined =
+            parse_join_invite_response(reqwest::StatusCode::OK, top_level).unwrap();
+        assert_eq!(joined.user.name, "Bob");
+        assert_eq!(joined.token, "tok-2");
+        assert!(!joined.is_admin);
+
+        let error = r#"{"success": false, "error": "邀请码已过期"}"#;
+        let err =
+            parse_join_invite_response(reqwest::StatusCode::BAD_REQUEST, error).unwrap_err();
+        assert!(err.contains("邀请码已过期"), "unexpected error: {err}");
+
+        let missing_token = r#"{"success": true, "data": {"user": {"id":"u3"}}}"#;
+        assert!(parse_join_invite_response(reqwest::StatusCode::OK, missing_token).is_err());
+    }
+
+    #[test]
+    fn parse_invites_payload_accepts_array_and_wrapped_shapes() {
+        let array = json!([
+            { "id": "i1", "teamId": "t1", "code": "abc", "teamName": "GTeam", "isActive": true }
+        ]);
+        let invites = parse_invites_payload(array).unwrap();
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].code, "abc");
+
+        let wrapped = json!({
+            "invites": [
+                { "id": "i2", "teamId": "t1", "code": "def", "teamName": "GTeam" }
+            ]
+        });
+        let invites = parse_invites_payload(wrapped).unwrap();
+        assert_eq!(invites[0].id, "i2");
+    }
+
+    #[test]
+    fn chat_attachment_limit_is_50_mib_and_media_kind_file_stays_file() {
+        assert_eq!(native_io::MAX_CHAT_ATTACHMENT_BYTES, 50 * 1024 * 1024);
+        assert_eq!(MAX_LOCAL_FILE_BYTES, 50 * 1024 * 1024);
+        let dir = std::env::temp_dir().join(format!("gteam-cpui-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at_limit = dir.join("limit.docx");
+        let file = std::fs::File::create(&at_limit).unwrap();
+        file.set_len(50 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&at_limit).is_ok());
+        let over = dir.join("over.docx");
+        let file = std::fs::File::create(&over).unwrap();
+        file.set_len(50 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(validate_attachment_path(&over).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let spec = validate_attachment_bytes("notes.bin", "", b"data").unwrap();
+        assert_eq!(spec.mime_type, "application/octet-stream");
+        assert_eq!(spec.media_kind, None);
     }
 
     #[test]

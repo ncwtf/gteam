@@ -56,6 +56,19 @@ pub enum OfficePreview {
         markdown: String,
         plain_text: String,
     },
+    /// Safely converted HTML markup (`.html` / `.htm`): scripts/styles/inline event payloads are
+    /// stripped and only structural rich text is emitted as Markdown.
+    HtmlSafe {
+        markdown: String,
+        plain_text: String,
+    },
+    /// Safely rasterized SVG image plus the original source for code editing.
+    SvgRaster {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        source: String,
+    },
     Spreadsheet {
         sheets: Vec<SheetData>,
     },
@@ -81,6 +94,19 @@ impl OfficePreview {
     pub fn plain_text(&self) -> String {
         match self {
             OfficePreview::DocxMarkdown { plain_text, .. } => plain_text.clone(),
+            OfficePreview::HtmlSafe { plain_text, .. } => plain_text.clone(),
+            OfficePreview::SvgRaster {
+                width,
+                height,
+                source,
+                ..
+            } => {
+                if source.trim().is_empty() {
+                    format!("SVG 图片（{width}×{height}）")
+                } else {
+                    source.clone()
+                }
+            }
             OfficePreview::Spreadsheet { sheets } => sheets
                 .iter()
                 .map(|sheet| {
@@ -109,6 +135,34 @@ impl OfficePreview {
     }
 }
 
+/// Returns `true` when the file extension has a built-in preview parser in this module
+/// (Office containers, spreadsheets, PDF, HTML and SVG).
+pub fn is_office_or_pdf_extension(file_name: &str) -> bool {
+    matches!(
+        file_extension(file_name).as_str(),
+        "docx"
+            | "docm"
+            | "dotx"
+            | "dotm"
+            | "epub"
+            | "xlsx"
+            | "xlsm"
+            | "csv"
+            | "tsv"
+            | "tab"
+            | "pdf"
+            | "pptx"
+            | "pptm"
+            | "doc"
+            | "xls"
+            | "ppt"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "svg"
+    )
+}
+
 /// Parse an Office or PDF file by extension.
 ///
 /// Never panics; corrupted or unsupported inputs map to [`OfficePreview::Unsupported`].
@@ -117,6 +171,8 @@ pub fn parse_office_or_pdf(file_name: &str, bytes: &[u8]) -> OfficePreview {
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => parse_docx(bytes),
         "epub" => parse_epub(bytes),
+        "html" | "htm" | "xhtml" => parse_html_safe(bytes),
+        "svg" => parse_svg_raster(bytes),
         "xlsx" | "xlsm" => match winc_preview::table::read_workbook(bytes) {
             Ok(table) => spreadsheet_preview(file_name, &table),
             Err(error) => OfficePreview::Unsupported {
@@ -633,6 +689,1089 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Safe HTML -> Markdown conversion
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth kept while converting untrusted HTML.
+const MAX_HTML_DEPTH: usize = 128;
+/// Maximum rendered SVG side length (matches the image preview clamp).
+const MAX_SVG_RENDER_SIDE: u32 = 2048;
+
+/// Tags whose entire subtree (including inner text) is discarded.
+const HTML_STRIP_CONTENT_TAGS: &[&str] = &[
+    "script", "style", "noscript", "iframe", "object", "embed", "template", "head", "title",
+    "meta", "link", "base", "frameset",
+];
+
+/// HTML void elements that never have children.
+const HTML_VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+#[derive(Debug, Clone)]
+enum HtmlNode {
+    Element {
+        name: String,
+        attrs: Vec<(String, String)>,
+        children: Vec<HtmlNode>,
+    },
+    Text(String),
+}
+
+enum HtmlToken {
+    Start {
+        name: String,
+        attrs: Vec<(String, String)>,
+        self_closing: bool,
+    },
+    End {
+        name: String,
+    },
+    Text(String),
+}
+
+fn decode_named_entity(name: &str) -> Option<&'static str> {
+    let value = match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "hellip" => "…",
+        "mdash" => "—",
+        "ndash" => "–",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "times" => "×",
+        "divide" => "÷",
+        "middot" => "·",
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// Decodes common named entities plus decimal and hexadecimal numeric character references.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let semi = rest.find(';').filter(|&idx| idx > 0 && idx <= 12);
+        if let Some(idx) = semi {
+            let entity = &rest[..idx];
+            if let Some(decoded) = decode_named_entity(entity) {
+                out.push_str(decoded);
+                rest = &rest[idx + 1..];
+                continue;
+            }
+            if let Some(number) = entity.strip_prefix('#') {
+                let code = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    number.parse::<u32>().ok()
+                };
+                if let Some(ch) = code.and_then(char::from_u32) {
+                    out.push(ch);
+                    rest = &rest[idx + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_closing_tag(haystack: &str, name: &str) -> Option<usize> {
+    let lower = haystack.to_ascii_lowercase();
+    let needle = format!("</{name}");
+    let mut from = 0usize;
+    while let Some(at) = lower[from..].find(&needle) {
+        let pos = from + at;
+        let after = pos + needle.len();
+        let boundary = lower
+            .as_bytes()
+            .get(after)
+            .is_none_or(|byte| byte.is_ascii_whitespace() || *byte == b'>');
+        if boundary {
+            return match haystack[after..].find('>') {
+                Some(gt) => Some(after + gt + 1),
+                None => Some(haystack.len()),
+            };
+        }
+        from = pos + 2;
+    }
+    None
+}
+
+fn tokenize_html(input: &str) -> Vec<HtmlToken> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'<' {
+            let end = input[i..].find('<').map(|at| i + at).unwrap_or(len);
+            let text = decode_html_entities(&input[i..end]);
+            if !text.is_empty() {
+                tokens.push(HtmlToken::Text(text));
+            }
+            i = end;
+            continue;
+        }
+        if input[i..].starts_with("<!--") {
+            i += 4;
+            i = match input[i..].find("-->") {
+                Some(at) => i + at + 3,
+                None => len,
+            };
+            continue;
+        }
+        if input[i..].starts_with("<![CDATA[") {
+            i += 9;
+            match input[i..].find("]]>") {
+                Some(at) => {
+                    let text = decode_html_entities(&input[i..i + at]);
+                    if !text.is_empty() {
+                        tokens.push(HtmlToken::Text(text));
+                    }
+                    i += at + 3;
+                }
+                None => i = len,
+            }
+            continue;
+        }
+        if input[i..].starts_with("<!") || input[i..].starts_with("<?") {
+            i = match input[i..].find('>') {
+                Some(at) => i + at + 1,
+                None => len,
+            };
+            continue;
+        }
+        if input[i..].starts_with("</") {
+            let start = i + 2;
+            match input[start..].find('>') {
+                Some(at) => {
+                    let name = input[start..start + at].trim().to_ascii_lowercase();
+                    if !name.is_empty() {
+                        tokens.push(HtmlToken::End { name });
+                    }
+                    i = start + at + 1;
+                }
+                None => break,
+            }
+            continue;
+        }
+        let next = i + 1;
+        if next >= len || !bytes[next].is_ascii_alphabetic() {
+            tokens.push(HtmlToken::Text("<".to_string()));
+            i += 1;
+            continue;
+        }
+        let mut j = next;
+        while j < len
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':' | b'_'))
+        {
+            j += 1;
+        }
+        let name = input[next..j].to_ascii_lowercase();
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        let mut self_closing = false;
+        let mut closed = false;
+        while j < len {
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len {
+                break;
+            }
+            if bytes[j] == b'>' {
+                j += 1;
+                closed = true;
+                break;
+            }
+            if bytes[j] == b'/' {
+                if j + 1 < len && bytes[j + 1] == b'>' {
+                    self_closing = true;
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            let attr_start = j;
+            while j < len
+                && !bytes[j].is_ascii_whitespace()
+                && !matches!(bytes[j], b'=' | b'>' | b'/')
+            {
+                j += 1;
+            }
+            if j == attr_start {
+                j += 1;
+                continue;
+            }
+            let attr_name = input[attr_start..j].to_ascii_lowercase();
+            let mut k = j;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut value = String::new();
+            if k < len && bytes[k] == b'=' {
+                k += 1;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                    let quote = bytes[k];
+                    k += 1;
+                    let value_start = k;
+                    while k < len && bytes[k] != quote {
+                        k += 1;
+                    }
+                    value = decode_html_entities(&input[value_start..k]);
+                    if k < len {
+                        k += 1;
+                    }
+                } else {
+                    let value_start = k;
+                    while k < len && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' {
+                        k += 1;
+                    }
+                    value = decode_html_entities(&input[value_start..k]);
+                }
+            }
+            attrs.push((attr_name, value));
+            j = k;
+        }
+        if !closed {
+            break;
+        }
+        i = j;
+        if HTML_VOID_TAGS.contains(&name.as_str()) {
+            tokens.push(HtmlToken::Start {
+                name,
+                attrs,
+                self_closing: true,
+            });
+            continue;
+        }
+        if !self_closing && HTML_STRIP_CONTENT_TAGS.contains(&name.as_str()) {
+            i = match find_closing_tag(&input[i..], &name) {
+                Some(consumed) => i + consumed,
+                None => len,
+            };
+            continue;
+        }
+        tokens.push(HtmlToken::Start {
+            name,
+            attrs,
+            self_closing,
+        });
+    }
+    tokens
+}
+
+type OpenHtmlElement = (String, Vec<(String, String)>, Vec<HtmlNode>);
+
+fn html_push_node(stack: &mut Vec<OpenHtmlElement>, roots: &mut Vec<HtmlNode>, node: HtmlNode) {
+    if let Some(top) = stack.last_mut() {
+        top.2.push(node);
+    } else {
+        roots.push(node);
+    }
+}
+
+fn html_close_top(stack: &mut Vec<OpenHtmlElement>, roots: &mut Vec<HtmlNode>) {
+    if let Some((name, attrs, children)) = stack.pop() {
+        html_push_node(
+            stack,
+            roots,
+            HtmlNode::Element {
+                name,
+                attrs,
+                children,
+            },
+        );
+    }
+}
+
+fn html_close_named(stack: &mut Vec<OpenHtmlElement>, roots: &mut Vec<HtmlNode>, name: &str) {
+    let Some(position) = stack.iter().rposition(|(open, _, _)| open == name) else {
+        return;
+    };
+    while stack.len() > position {
+        html_close_top(stack, roots);
+    }
+}
+
+fn html_auto_close_for_open(stack: &mut Vec<OpenHtmlElement>, roots: &mut Vec<HtmlNode>, name: &str) {
+    const P_CLOSING_TAGS: &[&str] = &[
+        "address", "article", "aside", "blockquote", "div", "dl", "fieldset", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "nav", "ol", "p", "pre",
+        "section", "table", "ul",
+    ];
+    if P_CLOSING_TAGS.contains(&name) {
+        while stack.last().is_some_and(|(open, _, _)| open == "p") {
+            html_close_top(stack, roots);
+        }
+    }
+    if name == "li" {
+        if let Some(position) = stack.iter().rposition(|(open, _, _)| open == "li") {
+            let nested_list_above = stack[position + 1..]
+                .iter()
+                .any(|(open, _, _)| open == "ul" || open == "ol");
+            if !nested_list_above {
+                while stack.len() > position {
+                    html_close_top(stack, roots);
+                }
+            }
+        }
+    }
+    if matches!(name, "td" | "th") {
+        while stack
+            .last()
+            .is_some_and(|(open, _, _)| open == "td" || open == "th")
+        {
+            html_close_top(stack, roots);
+        }
+    }
+    if name == "tr" {
+        while stack
+            .last()
+            .is_some_and(|(open, _, _)| matches!(open.as_str(), "td" | "th" | "tr"))
+        {
+            html_close_top(stack, roots);
+        }
+    }
+    if matches!(name, "thead" | "tbody" | "tfoot") {
+        while stack.last().is_some_and(|(open, _, _)| {
+            matches!(open.as_str(), "tr" | "td" | "th" | "thead" | "tbody" | "tfoot")
+        }) {
+            html_close_top(stack, roots);
+        }
+    }
+    if name == "dt" || name == "dd" {
+        while stack
+            .last()
+            .is_some_and(|(open, _, _)| open == "dt" || open == "dd")
+        {
+            html_close_top(stack, roots);
+        }
+    }
+}
+
+fn parse_html_tree(input: &str) -> Vec<HtmlNode> {
+    let tokens = tokenize_html(input);
+    let mut roots: Vec<HtmlNode> = Vec::new();
+    let mut stack: Vec<OpenHtmlElement> = Vec::new();
+    let mut ignored_depth = 0usize;
+
+    for token in tokens {
+        match token {
+            HtmlToken::Text(text) => {
+                html_push_node(&mut stack, &mut roots, HtmlNode::Text(text));
+            }
+            HtmlToken::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                if ignored_depth > 0 {
+                    if !self_closing {
+                        ignored_depth += 1;
+                    }
+                    continue;
+                }
+                if stack.len() >= MAX_HTML_DEPTH {
+                    if !self_closing {
+                        ignored_depth += 1;
+                    }
+                    continue;
+                }
+                html_auto_close_for_open(&mut stack, &mut roots, &name);
+                if self_closing {
+                    html_push_node(
+                        &mut stack,
+                        &mut roots,
+                        HtmlNode::Element {
+                            name,
+                            attrs,
+                            children: Vec::new(),
+                        },
+                    );
+                } else {
+                    stack.push((name, attrs, Vec::new()));
+                }
+            }
+            HtmlToken::End { name } => {
+                if ignored_depth > 0 {
+                    ignored_depth -= 1;
+                    continue;
+                }
+                html_close_named(&mut stack, &mut roots, &name);
+            }
+        }
+    }
+    while !stack.is_empty() {
+        html_close_top(&mut stack, &mut roots);
+    }
+    roots
+}
+
+fn is_stripped_html_tag(name: &str) -> bool {
+    HTML_STRIP_CONTENT_TAGS.contains(&name)
+}
+
+fn is_block_html_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "body"
+            | "blockquote"
+            | "caption"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "legend"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "p"
+            | "pre"
+            | "section"
+            | "select"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+fn append_collapsed_text(out: &mut String, text: &str) {
+    let mut last_space = out.chars().last().is_some_and(char::is_whitespace);
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+}
+
+fn normalize_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        match ch {
+            '\n' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+                prev_space = false;
+            }
+            ' ' | '\t' | '\r' => {
+                if !prev_space && !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                prev_space = true;
+            }
+            _ => {
+                out.push(ch);
+                prev_space = false;
+            }
+        }
+    }
+    out
+}
+
+fn collect_pre_text(nodes: &[HtmlNode]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            HtmlNode::Text(text) => out.push_str(text),
+            HtmlNode::Element {
+                name, children, ..
+            } => match name.as_str() {
+                "br" => out.push('\n'),
+                other if is_stripped_html_tag(other) => {}
+                _ => out.push_str(&collect_pre_text(children)),
+            },
+        }
+    }
+    out
+}
+
+fn sanitize_html_href(href: &str) -> Option<String> {
+    let cleaned: String = href
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let rest = lower.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn markdown_link_url(url: &str) -> String {
+    url.chars()
+        .filter_map(|ch| match ch {
+            ' ' => Some("%20".to_string()),
+            '(' => Some("%28".to_string()),
+            ')' => Some("%29".to_string()),
+            '\n' | '\r' => None,
+            other => Some(other.to_string()),
+        })
+        .collect()
+}
+
+fn wrap_emphasis(inner: String, marker: &str) -> String {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return inner;
+    }
+    format!("{marker}{trimmed}{marker}")
+}
+
+fn inline_code(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let longest = cleaned.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    if cleaned.starts_with('`')
+        || cleaned.ends_with('`')
+        || (cleaned.starts_with(' ') && cleaned.ends_with(' '))
+    {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
+fn pre_language(attrs: &[(String, String)], children: &[HtmlNode]) -> String {
+    let mut candidates: Vec<&str> = Vec::new();
+    for (key, value) in attrs {
+        if key == "class" {
+            candidates.push(value.as_str());
+        }
+    }
+    for child in children {
+        if let HtmlNode::Element {
+            name,
+            attrs: child_attrs,
+            ..
+        } = child
+            && name == "code"
+        {
+            for (key, value) in child_attrs {
+                if key == "class" {
+                    candidates.push(value.as_str());
+                }
+            }
+        }
+    }
+    for classes in candidates {
+        for class in classes.split_whitespace() {
+            let lower = class.to_ascii_lowercase();
+            let lang = lower
+                .strip_prefix("language-")
+                .or_else(|| lower.strip_prefix("lang-"));
+            if let Some(lang) = lang {
+                let sanitized: String = lang
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '#' | '_' | '-'))
+                    .collect();
+                if !sanitized.is_empty() {
+                    return sanitized;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn render_inline_element(
+    name: &str,
+    attrs: &[(String, String)],
+    children: &[HtmlNode],
+    depth: usize,
+) -> String {
+    if depth > MAX_HTML_DEPTH || is_stripped_html_tag(name) {
+        return String::new();
+    }
+    match name {
+        "br" => "\n".to_string(),
+        "strong" | "b" => wrap_emphasis(render_inline_nodes(children, depth + 1), "**"),
+        "em" | "i" | "cite" | "dfn" | "var" => {
+            wrap_emphasis(render_inline_nodes(children, depth + 1), "*")
+        }
+        "del" | "s" | "strike" => {
+            wrap_emphasis(render_inline_nodes(children, depth + 1), "~~")
+        }
+        "code" | "kbd" | "samp" | "tt" => inline_code(&collect_pre_text(children)),
+        "a" => {
+            let text = render_inline_nodes(children, depth + 1);
+            let label = text.trim();
+            let href = attrs
+                .iter()
+                .find(|(key, _)| key == "href")
+                .map(|(_, value)| value.as_str())
+                .and_then(sanitize_html_href);
+            match (href, label.is_empty()) {
+                (Some(url), false) => {
+                    let escaped_label = label.replace(']', "\\]");
+                    format!("[{escaped_label}]({})", markdown_link_url(&url))
+                }
+                _ => text,
+            }
+        }
+        "img" => attrs
+            .iter()
+            .find(|(key, _)| key == "alt")
+            .map(|(_, value)| normalize_inline(value))
+            .unwrap_or_default(),
+        _ => render_inline_nodes(children, depth + 1),
+    }
+}
+
+fn render_inline_nodes(nodes: &[HtmlNode], depth: usize) -> String {
+    if depth > MAX_HTML_DEPTH {
+        return String::new();
+    }
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            HtmlNode::Text(text) => append_collapsed_text(&mut out, text),
+            HtmlNode::Element {
+                name,
+                attrs,
+                children,
+            } => {
+                if is_stripped_html_tag(name) {
+                    continue;
+                }
+                if is_block_html_tag(name) {
+                    let mut blocks = Vec::new();
+                    render_block_element(name, attrs, children, depth + 1, &mut blocks);
+                    let joined = normalize_inline(&blocks.join(" "));
+                    if !joined.trim().is_empty() {
+                        if !out.is_empty()
+                            && !out.ends_with(char::is_whitespace)
+                            && !joined.starts_with(char::is_whitespace)
+                        {
+                            out.push(' ');
+                        }
+                        out.push_str(&joined);
+                    }
+                } else {
+                    out.push_str(&render_inline_element(name, attrs, children, depth + 1));
+                }
+            }
+        }
+    }
+    normalize_inline(&out)
+}
+
+fn render_list(
+    ordered: bool,
+    attrs: &[(String, String)],
+    children: &[HtmlNode],
+    depth: usize,
+) -> String {
+    if depth > MAX_HTML_DEPTH {
+        return String::new();
+    }
+    let start: u64 = if ordered {
+        attrs
+            .iter()
+            .find(|(key, _)| key == "start")
+            .and_then(|(_, value)| value.trim().parse().ok())
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let mut items: Vec<String> = Vec::new();
+    let mut index = start;
+    for child in children {
+        match child {
+            HtmlNode::Text(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let marker = if ordered {
+                        format!("{index}. ")
+                    } else {
+                        "- ".to_string()
+                    };
+                    items.push(format!("{marker}{trimmed}"));
+                    if ordered {
+                        index += 1;
+                    }
+                }
+            }
+            HtmlNode::Element {
+                name,
+                attrs: child_attrs,
+                children: li_children,
+            } => {
+                if name == "li" {
+                    let blocks = render_blocks(li_children, depth + 1);
+                    if blocks.is_empty() {
+                        if ordered {
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    let marker = if ordered {
+                        format!("{index}. ")
+                    } else {
+                        "- ".to_string()
+                    };
+                    let indent = " ".repeat(marker.len());
+                    let mut lines: Vec<String> = Vec::new();
+                    for (block_index, block) in blocks.iter().enumerate() {
+                        for (line_index, line) in block.lines().enumerate() {
+                            if block_index == 0 && line_index == 0 {
+                                lines.push(format!("{marker}{line}"));
+                            } else if line.trim().is_empty() {
+                                lines.push(String::new());
+                            } else {
+                                lines.push(format!("{indent}{line}"));
+                            }
+                        }
+                    }
+                    items.push(lines.join("\n"));
+                    if ordered {
+                        index += 1;
+                    }
+                } else if name == "ul" || name == "ol" {
+                    let nested = render_list(name == "ol", child_attrs, li_children, depth + 1);
+                    if !nested.is_empty() {
+                        items.push(nested);
+                    }
+                } else {
+                    let mut blocks = Vec::new();
+                    render_block_element(name, child_attrs, li_children, depth + 1, &mut blocks);
+                    if !blocks.is_empty() {
+                        let marker = if ordered {
+                            format!("{index}. ")
+                        } else {
+                            "- ".to_string()
+                        };
+                        let indent = " ".repeat(marker.len());
+                        let mut lines: Vec<String> = Vec::new();
+                        for (block_index, block) in blocks.iter().enumerate() {
+                            for (line_index, line) in block.lines().enumerate() {
+                                if block_index == 0 && line_index == 0 {
+                                    lines.push(format!("{marker}{line}"));
+                                } else if line.trim().is_empty() {
+                                    lines.push(String::new());
+                                } else {
+                                    lines.push(format!("{indent}{line}"));
+                                }
+                            }
+                        }
+                        items.push(lines.join("\n"));
+                        if ordered {
+                            index += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items.join("\n")
+}
+
+fn collect_table_rows(nodes: &[HtmlNode], rows: &mut Vec<Vec<String>>, depth: usize) {
+    if depth > MAX_HTML_DEPTH {
+        return;
+    }
+    for node in nodes {
+        if let HtmlNode::Element {
+            name, children, ..
+        } = node
+        {
+            if name == "tr" {
+                let mut cells = Vec::new();
+                for cell in children {
+                    if let HtmlNode::Element {
+                        name: cell_name,
+                        children: cell_children,
+                        ..
+                    } = cell
+                        && (cell_name == "td" || cell_name == "th")
+                    {
+                        let text = render_inline_nodes(cell_children, depth + 1);
+                        let text = text.trim().replace('\n', " ").replace('|', "\\|");
+                        cells.push(text);
+                    }
+                }
+                if !cells.is_empty() {
+                    rows.push(cells);
+                }
+            } else if !is_stripped_html_tag(name) {
+                collect_table_rows(children, rows, depth + 1);
+            }
+        }
+    }
+}
+
+fn render_table(children: &[HtmlNode], depth: usize) -> Option<String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    collect_table_rows(children, &mut rows, depth);
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        out.push('|');
+        for col in 0..columns {
+            out.push(' ');
+            out.push_str(row.get(col).map_or("", String::as_str));
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if index == 0 {
+            out.push('|');
+            for _ in 0..columns {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+        }
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn render_block_element(
+    name: &str,
+    attrs: &[(String, String)],
+    children: &[HtmlNode],
+    depth: usize,
+    blocks: &mut Vec<String>,
+) {
+    if depth > MAX_HTML_DEPTH || is_stripped_html_tag(name) {
+        return;
+    }
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let level = usize::from(name.as_bytes()[1] - b'0');
+            let text = render_inline_nodes(children, depth + 1);
+            let text = text.replace('\n', " ");
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                blocks.push(format!("{} {trimmed}", "#".repeat(level)));
+            }
+        }
+        "ul" | "ol" | "menu" => {
+            let list = render_list(name == "ol", attrs, children, depth + 1);
+            if !list.is_empty() {
+                blocks.push(list);
+            }
+        }
+        "blockquote" => {
+            let inner = render_blocks(children, depth + 1);
+            if !inner.is_empty() {
+                let text = inner.join("\n\n");
+                let quoted = text
+                    .lines()
+                    .map(|line| {
+                        if line.trim().is_empty() {
+                            ">".to_string()
+                        } else {
+                            format!("> {line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                blocks.push(quoted);
+            }
+        }
+        "pre" => {
+            let text = collect_pre_text(children);
+            let text = text.trim_matches('\n');
+            if !text.is_empty() {
+                let longest = text
+                    .split(|ch| ch != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat((longest + 1).max(3));
+                let lang = pre_language(attrs, children);
+                blocks.push(format!("{fence}{lang}\n{text}\n{fence}"));
+            }
+        }
+        "table" => {
+            if let Some(table) = render_table(children, depth + 1) {
+                blocks.push(table);
+            }
+        }
+        "hr" => blocks.push("---".to_string()),
+        _ => {
+            let mut inner = render_blocks(children, depth + 1);
+            blocks.append(&mut inner);
+        }
+    }
+}
+
+fn render_blocks(nodes: &[HtmlNode], depth: usize) -> Vec<String> {
+    if depth > MAX_HTML_DEPTH {
+        return Vec::new();
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    let mut inline = String::new();
+    let flush_inline = |blocks: &mut Vec<String>, inline: &mut String| {
+        let text = normalize_inline(inline);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            blocks.push(trimmed.to_string());
+        }
+        inline.clear();
+    };
+    for node in nodes {
+        match node {
+            HtmlNode::Text(text) => append_collapsed_text(&mut inline, text),
+            HtmlNode::Element {
+                name,
+                attrs,
+                children,
+            } => {
+                if is_stripped_html_tag(name) {
+                    continue;
+                }
+                if is_block_html_tag(name) {
+                    flush_inline(&mut blocks, &mut inline);
+                    render_block_element(name, attrs, children, depth + 1, &mut blocks);
+                } else {
+                    inline.push_str(&render_inline_element(name, attrs, children, depth + 1));
+                }
+            }
+        }
+    }
+    flush_inline(&mut blocks, &mut inline);
+    blocks
+}
+
+fn html_to_markdown(html: &str) -> String {
+    let nodes = parse_html_tree(html);
+    let blocks = render_blocks(&nodes, 0);
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let mut out = blocks.join("\n\n");
+    out.push('\n');
+    out
+}
+
+fn parse_html_safe(bytes: &[u8]) -> OfficePreview {
+    let html = decode_text(bytes);
+    let markdown = html_to_markdown(&html);
+    let plain_text = markdown_to_plain_text(&markdown);
+    OfficePreview::HtmlSafe {
+        markdown,
+        plain_text,
+    }
+}
+
+fn parse_svg_raster(bytes: &[u8]) -> OfficePreview {
+    let source = decode_text(bytes);
+    match winc_preview::svg::load(&source, None, None) {
+        Ok(picture) => {
+            let width = picture.width.clamp(1, MAX_SVG_RENDER_SIDE);
+            let height = picture.height.clamp(1, MAX_SVG_RENDER_SIDE);
+            let pixels = picture.render(width, height);
+            let expected = (pixels.width as usize)
+                .checked_mul(pixels.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if pixels.width == 0
+                || pixels.height == 0
+                || expected != Some(pixels.rgba.len())
+            {
+                return OfficePreview::Unsupported {
+                    error: "SVG 渲染结果无效".to_string(),
+                };
+            }
+            OfficePreview::SvgRaster {
+                width: pixels.width,
+                height: pixels.height,
+                rgba: pixels.rgba,
+                source,
+            }
+        }
+        Err(error) => OfficePreview::Unsupported {
+            error: format!("无法解析 SVG 文件：{error}"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +2016,142 @@ mod tests {
         let safe = sanitize_preview_file_name(&long);
         assert!(safe.chars().count() <= 120);
         assert!(safe.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn html_preview_strips_scripts_and_converts_structure_safely() {
+        let html = r#"<!DOCTYPE html>
+<html><head><title>Page</title><style>body{color:red}</style></head>
+<body>
+<script>alert(1)</script>
+<h1>Hello &amp; Welcome</h1>
+<p>Line one<br>Line two &lt;tag&gt; &#39;quoted&#39; &nbsp;end</p>
+<p><strong>bold</strong> and <em>italic</em> and <a href="https://example.com/a?x=1">safe link</a></p>
+<p><a href="javascript:alert(2)">bad link</a> <a href="data:text/html,<script>">data link</a></p>
+<ul><li>First</li><li>Second</li></ul>
+<ol><li>One</li><li>Two</li></ol>
+<blockquote>Quote text</blockquote>
+<pre><code class="language-rust">fn main() { let x = 1; }</code></pre>
+<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+<noscript>NO SCRIPT</noscript>
+<iframe src="https://evil.example"></iframe>
+<object data="x">OBJECT TEXT</object>
+<embed src="x">
+</body></html>"#;
+        let preview = parse_office_or_pdf("page.html", html.as_bytes());
+        match preview {
+            OfficePreview::HtmlSafe {
+                markdown,
+                plain_text,
+            } => {
+                assert!(!markdown.contains("alert(1)"), "markdown: {markdown}");
+                assert!(!markdown.contains("alert(2)"), "markdown: {markdown}");
+                assert!(!markdown.contains("body{color:red}"));
+                assert!(!markdown.contains("NO SCRIPT"));
+                assert!(!markdown.contains("OBJECT TEXT"));
+                assert!(!markdown.contains("javascript:"));
+                assert!(!markdown.contains("data:text/html"));
+                assert!(!markdown.contains("&lt;"));
+                assert!(!markdown.contains("&amp;"));
+                assert!(!markdown.contains("Page"));
+                assert!(markdown.contains("# Hello & Welcome"), "markdown: {markdown}");
+                assert!(
+                    markdown.contains("Line one\nLine two <tag> 'quoted' end"),
+                    "markdown: {markdown}"
+                );
+                assert!(markdown.contains("**bold**"), "markdown: {markdown}");
+                assert!(markdown.contains("*italic*"), "markdown: {markdown}");
+                assert!(
+                    markdown.contains("[safe link](https://example.com/a?x=1)"),
+                    "markdown: {markdown}"
+                );
+                assert!(markdown.contains("- First\n- Second"), "markdown: {markdown}");
+                assert!(markdown.contains("1. One\n2. Two"), "markdown: {markdown}");
+                assert!(markdown.contains("> Quote text"), "markdown: {markdown}");
+                assert!(markdown.contains("```rust"), "markdown: {markdown}");
+                assert!(markdown.contains("fn main() { let x = 1; }"));
+                assert!(markdown.contains("| A | B |"), "markdown: {markdown}");
+                assert!(markdown.contains("| --- | --- |"), "markdown: {markdown}");
+                assert!(markdown.contains("| 1 | 2 |"), "markdown: {markdown}");
+                assert!(markdown.contains("bad link"));
+                assert!(plain_text.contains("Hello & Welcome"));
+                assert!(!plain_text.contains("alert"));
+                assert!(!plain_text.contains("NO SCRIPT"));
+                assert!(!plain_text.contains("Winc"));
+                assert!(!plain_text.contains("CPUI"));
+            }
+            other => panic!("expected HtmlSafe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn html_preview_handles_unclosed_tags_and_numeric_entities() {
+        let html = "<div><p>Alpha<p>Beta &amp; &#x4E2D;&#25991;</div><br>Gamma";
+        let preview = parse_office_or_pdf("/tmp/notes.HTM", html.as_bytes());
+        match preview {
+            OfficePreview::HtmlSafe {
+                markdown,
+                plain_text,
+            } => {
+                assert!(markdown.contains("Alpha"), "markdown: {markdown}");
+                assert!(markdown.contains("Beta & 中文"), "markdown: {markdown}");
+                assert!(markdown.contains("Gamma"), "markdown: {markdown}");
+                assert!(plain_text.contains("中文"));
+            }
+            other => panic!("expected HtmlSafe, got {other:?}"),
+        }
+        assert!(is_office_or_pdf_extension("page.html"));
+        assert!(is_office_or_pdf_extension("page.HTM"));
+        assert!(is_office_or_pdf_extension("icon.svg"));
+        assert!(is_office_or_pdf_extension("report.docx"));
+        assert!(!is_office_or_pdf_extension("archive.zip"));
+    }
+
+    #[test]
+    fn svg_preview_rasterizes_safely_and_preserves_source() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><script>alert(1)</script><rect width="2" height="2" fill="#ff0000"/></svg>"##;
+        let preview = parse_office_or_pdf("icon.svg", svg.as_bytes());
+        match preview {
+            OfficePreview::SvgRaster {
+                width,
+                height,
+                rgba,
+                source,
+            } => {
+                assert_eq!((width, height), (2, 2));
+                assert_eq!(rgba.len(), 2 * 2 * 4);
+                assert_eq!(source, svg);
+                assert!(rgba[0] > 200, "pixel={:?}", &rgba[..4]);
+                assert!(rgba[3] > 200, "pixel={:?}", &rgba[..4]);
+            }
+            other => panic!("expected SvgRaster, got {other:?}"),
+        }
+        let broken = parse_office_or_pdf("broken.svg", b"<not-svg>");
+        assert!(matches!(broken, OfficePreview::Unsupported { .. }));
+        let unparsable = parse_office_or_pdf("broken.svg", b"not xml at all");
+        assert!(matches!(unparsable, OfficePreview::Unsupported { .. }));
+    }
+
+    #[test]
+    fn html_and_svg_preview_plain_text_variants() {
+        let html = OfficePreview::HtmlSafe {
+            markdown: "# Title\n\nBody".into(),
+            plain_text: "Title\n\nBody".into(),
+        };
+        assert_eq!(html.plain_text(), "Title\n\nBody");
+        let svg = OfficePreview::SvgRaster {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+            source: "<svg/>".into(),
+        };
+        assert_eq!(svg.plain_text(), "<svg/>");
+        let empty_svg = OfficePreview::SvgRaster {
+            width: 3,
+            height: 4,
+            rgba: Vec::new(),
+            source: "  ".into(),
+        };
+        assert!(empty_svg.plain_text().contains("3×4"));
     }
 }

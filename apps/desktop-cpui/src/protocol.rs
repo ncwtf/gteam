@@ -283,6 +283,137 @@ pub struct ProjectDocument {
     pub content_url: Option<String>,
 }
 
+impl ProjectDocument {
+    /// Whether this document is a stored library file (binary content) rather than text.
+    #[allow(dead_code)]
+    pub fn is_file(&self) -> bool {
+        self.kind.as_deref() == Some("file")
+    }
+}
+
+/// Team invite entry returned by `POST /api/auth/create-invite` and
+/// `GET /api/auth/invites`. Accepts both camelCase and snake_case wire shapes.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInvite {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
+    pub team_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub code: String,
+    #[serde(default, alias = "created_by", deserialize_with = "null_to_default")]
+    pub created_by: String,
+    #[serde(default, alias = "created_by_name", deserialize_with = "null_to_default")]
+    pub created_by_name: String,
+    #[serde(default, alias = "team_name", deserialize_with = "null_to_default")]
+    pub team_name: String,
+    #[serde(default, alias = "expires_at")]
+    pub expires_at: Option<String>,
+    #[serde(default, alias = "max_uses")]
+    pub max_uses: Option<u32>,
+    #[serde(default, alias = "current_uses", deserialize_with = "null_to_default")]
+    pub current_uses: u32,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default, alias = "invite_url", deserialize_with = "null_to_default")]
+    pub invite_url: String,
+    #[serde(default, alias = "is_expired", deserialize_with = "null_to_default")]
+    pub is_expired: bool,
+    #[serde(default, alias = "is_exhausted", deserialize_with = "null_to_default")]
+    pub is_exhausted: bool,
+    #[serde(default, alias = "is_active", deserialize_with = "null_to_default")]
+    pub is_active: bool,
+}
+
+impl TeamInvite {
+    /// Whether the invite can still be redeemed (not expired and not exhausted).
+    #[allow(dead_code)]
+    pub fn is_usable(&self) -> bool {
+        self.is_active && !self.is_expired && !self.is_exhausted
+    }
+}
+
+/// `data` of `POST /api/auth/join-invite`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinInviteResponse {
+    #[serde(default)]
+    pub user: User,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub token: String,
+    #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
+    pub team_id: String,
+    #[serde(default, alias = "team_name", deserialize_with = "null_to_default")]
+    pub team_name: String,
+    #[serde(default, alias = "is_admin", deserialize_with = "null_to_default")]
+    pub is_admin: bool,
+}
+
+/// Parses a GTeam invite link or a bare invite code into `(server_url, invite_code)`.
+///
+/// Accepted forms:
+/// - `gteam://join?server=<url>&invite=<code>` (URL-decoded, returns `Some((Some(server), code))`)
+/// - `https://host/join?server=<url>&invite=<code>` (same query contract, also accepts an
+///   explicit `http://` join link)
+/// - a plain invite code (trimmed, non-empty, no whitespace) returning `Some((None, code))`
+///
+/// Any other scheme (for example `javascript:` or `data:`) and malformed links are rejected.
+#[allow(dead_code)]
+pub fn parse_gteam_invite_link(raw: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(trimmed) {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme != "gteam" && scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let path_matches_join = url
+            .path()
+            .trim_matches('/')
+            .eq_ignore_ascii_case("join");
+        let is_join = if scheme == "gteam" {
+            url.host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("join"))
+                || path_matches_join
+        } else {
+            path_matches_join
+        };
+        let mut server: Option<String> = None;
+        let mut invite: Option<String> = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "invite" | "code" if invite.is_none() => invite = Some(value.into_owned()),
+                "server" if server.is_none() => server = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        if !is_join {
+            return None;
+        }
+        let code = invite?.trim().to_string();
+        if code.is_empty() || code.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let server = server
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        return Some((server, code));
+    }
+    // A bare invite code: no whitespace and no URL-ish punctuation.
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("://")
+        || trimmed.contains(['/', '?', '#', '=', '&'])
+    {
+        return None;
+    }
+    Some((None, trimmed.to_string()))
+}
+
 /// `GET /api/teams/:teamId/work-roles` role entry.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -1234,6 +1365,7 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert_eq!(msg.sender_name, "Ada");
         assert_eq!(msg.sender_avatar_url.as_deref(), Some("/av/u1"));
 
         let msg_alias: ChatMessage = serde_json::from_str(
@@ -1292,5 +1424,135 @@ mod tests {
         let nested: AttachmentUploadResponse =
             serde_json::from_str(r#"{"attachment":{"id":"a4"}}"#).unwrap();
         assert_eq!(nested.ids(), vec!["a4"]);
+    }
+
+    #[test]
+    fn parse_gteam_invite_link_accepts_links_and_plain_codes() {
+        let (server, code) =
+            parse_gteam_invite_link("gteam://join?server=https%3A%2F%2Fteam.example.com&invite=abc123")
+                .unwrap();
+        assert_eq!(server.as_deref(), Some("https://team.example.com"));
+        assert_eq!(code, "abc123");
+
+        // Query parameters are URL-decoded by the URL parser (server with port + path).
+        let (server, code) = parse_gteam_invite_link(
+            "gteam://join?server=https%3A%2F%2Fteam.example.com%3A8443%2Fgteam&invite=code%2Dxyz",
+        )
+        .unwrap();
+        assert_eq!(server.as_deref(), Some("https://team.example.com:8443/gteam"));
+        assert_eq!(code, "code-xyz");
+
+        // Invite link without an explicit server parameter.
+        let (server, code) =
+            parse_gteam_invite_link("gteam://join?invite=onlycode").unwrap();
+        assert_eq!(server, None);
+        assert_eq!(code, "onlycode");
+
+        // HTTPS join links share the same query contract.
+        let (server, code) = parse_gteam_invite_link(
+            "https://app.example.com/join?server=https%3A%2F%2Fapi.example.com&invite=https-code",
+        )
+        .unwrap();
+        assert_eq!(server.as_deref(), Some("https://api.example.com"));
+        assert_eq!(code, "https-code");
+
+        // Plain invite code is trimmed.
+        assert_eq!(
+            parse_gteam_invite_link("  abc123  "),
+            Some((None, "abc123".to_string()))
+        );
+
+        // Invalid/empty/unsafe inputs are rejected.
+        assert_eq!(parse_gteam_invite_link(""), None);
+        assert_eq!(parse_gteam_invite_link("   "), None);
+        assert_eq!(parse_gteam_invite_link("two words"), None);
+        assert_eq!(parse_gteam_invite_link("gteam://join?invite="), None);
+        assert_eq!(parse_gteam_invite_link("gteam://join?server=https://x"), None);
+        assert_eq!(parse_gteam_invite_link("javascript:alert(1)"), None);
+        assert_eq!(parse_gteam_invite_link("data:text/html,<script>"), None);
+        assert_eq!(parse_gteam_invite_link("https://example.com/other?invite=x"), None);
+    }
+
+    #[test]
+    fn team_invite_parses_camel_snake_and_missing_fields() {
+        let camel: TeamInvite = serde_json::from_str(
+            r#"{
+                "id": "inv1", "teamId": "t1", "code": "abc123", "createdBy": "u1",
+                "createdByName": "Ada", "teamName": "GTeam", "expiresAt": "2026-02-01T00:00:00.000Z",
+                "maxUses": 5, "currentUses": 2, "createdAt": "2026-01-01T00:00:00.000Z",
+                "inviteUrl": "gteam://join?server=https%3A%2F%2Fx&invite=abc123",
+                "isExpired": false, "isExhausted": false, "isActive": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(camel.id, "inv1");
+        assert_eq!(camel.team_id, "t1");
+        assert_eq!(camel.code, "abc123");
+        assert_eq!(camel.created_by, "u1");
+        assert_eq!(camel.created_by_name, "Ada");
+        assert_eq!(camel.team_name, "GTeam");
+        assert_eq!(camel.max_uses, Some(5));
+        assert_eq!(camel.current_uses, 2);
+        assert_eq!(camel.expires_at.as_deref(), Some("2026-02-01T00:00:00.000Z"));
+        assert_eq!(camel.invite_url, "gteam://join?server=https%3A%2F%2Fx&invite=abc123");
+        assert!(!camel.is_expired);
+        assert!(!camel.is_exhausted);
+        assert!(camel.is_active);
+        assert!(camel.is_usable());
+
+        let snake: TeamInvite = serde_json::from_str(
+            r#"{
+                "id": "inv2", "team_id": "t2", "code": "s2", "created_by": "u2",
+                "created_by_name": "Bob", "team_name": "Team", "expires_at": null,
+                "max_uses": null, "current_uses": null, "created_at": null,
+                "invite_url": "gteam://join?invite=s2",
+                "is_expired": true, "is_exhausted": false, "is_active": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snake.team_id, "t2");
+        assert_eq!(snake.created_by_name, "Bob");
+        assert!(snake.is_expired);
+        assert!(!snake.is_usable());
+        assert!(!snake.code.is_empty());
+    }
+
+    #[test]
+    fn join_invite_response_parses_envelope_data() {
+        let env: ApiEnvelope<JoinInviteResponse> = serde_json::from_str(
+            r#"{
+                "success": true,
+                "data": {
+                    "user": { "id": "u1", "email": "a@b.c", "name": "Ada" },
+                    "token": "tok",
+                    "teamId": "t1",
+                    "teamName": "GTeam",
+                    "isAdmin": false
+                }
+            }"#,
+        )
+        .unwrap();
+        let joined = env.data.unwrap();
+        assert_eq!(joined.user.name, "Ada");
+        assert_eq!(joined.token, "tok");
+        assert_eq!(joined.team_id, "t1");
+        assert_eq!(joined.team_name, "GTeam");
+        assert!(!joined.is_admin);
+    }
+
+    #[test]
+    fn project_document_without_content_is_treated_as_unloaded() {
+        let doc: ProjectDocument = serde_json::from_str(
+            r#"{"id":"d1","projectId":"p1","title":"notes","kind":"text"}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.content, "");
+        assert!(!doc.is_file());
+        let file: ProjectDocument = serde_json::from_str(
+            r#"{"id":"d2","projectId":"p1","title":"a.pdf","kind":"file","content":null}"#,
+        )
+        .unwrap();
+        assert_eq!(file.content, "");
+        assert!(file.is_file());
     }
 }

@@ -4,6 +4,7 @@
 mod chat_markdown;
 mod cli_adapter;
 mod client;
+mod live_markdown;
 mod native_io;
 mod office_preview;
 mod onboarding;
@@ -31,12 +32,14 @@ use crate::client::{
     ClientCommand, ClientEvent, ClientHandle, WsStatus, message_mentions_user,
 };
 use crate::native_io::{MediaKind, MediaTempCache, NativeIoEvent};
+use crate::live_markdown::{split_markdown_blocks, splice_markdown_block};
 use crate::office_preview::OfficePreview;
 use crate::onboarding::{McpClient, TutorialStep};
-use crate::preview::{DocumentFileKind, PreviewEngine};
+use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, Project,
-    ProjectDocument, ProjectFolder, RunnerTask, TeamMember, UpdateCheckInfo, User, WorkRole,
+    ProjectDocument, ProjectFolder, RunnerTask, TeamInvite, TeamMember, UpdateCheckInfo, User,
+    WorkRole, parse_gteam_invite_link,
 };
 use crate::runner_engine::RunnerProgress;
 use crate::session_store::AppSettings;
@@ -101,6 +104,7 @@ enum Screen {
 enum LoginView {
     Login,
     ForgotPassword,
+    JoinInvite,
 }
 
 /// A folder or document target for the docs tree's rename/delete dialogs.
@@ -175,6 +179,13 @@ enum PreviewKind {
     Office,
     Media,
     Binary,
+}
+
+/// A document link activation captured while rendering Markdown/Office content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocLinkClick {
+    target: String,
+    new_window: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +355,153 @@ struct MemberRowData {
     mention: ChatMention,
 }
 
+/// State for a secondary project-document window (`project-doc-<doc_id>`).
+struct ExtraDocWindowState {
+    doc_id: String,
+    document: ProjectDocument,
+    loading: bool,
+    error: Option<String>,
+    content_text: String,
+    content_bytes: Vec<u8>,
+    preview_kind: PreviewKind,
+    bitmap: Option<cpui::Bitmap>,
+    office: Option<OfficePreview>,
+    office_markdown: Option<(String, winc_preview::markdown::Markdown)>,
+    office_zoom: f32,
+    sheet_index: usize,
+    pdf_page: usize,
+    pdf_bitmap: Option<cpui::Bitmap>,
+    pdf_notice: Option<String>,
+    media_kind: Option<MediaKind>,
+    image_zoom: f32,
+    image_fit_mode: bool,
+    status: Option<String>,
+}
+
+impl ExtraDocWindowState {
+    fn new(document: ProjectDocument) -> Self {
+        let preview_kind = document_preview_kind(&document);
+        Self {
+            doc_id: document.id.clone(),
+            document,
+            loading: true,
+            error: None,
+            content_text: String::new(),
+            content_bytes: Vec::new(),
+            preview_kind,
+            bitmap: None,
+            office: None,
+            office_markdown: None,
+            office_zoom: 1.0,
+            sheet_index: 0,
+            pdf_page: 0,
+            pdf_bitmap: None,
+            pdf_notice: None,
+            media_kind: None,
+            image_zoom: 1.0,
+            image_fit_mode: true,
+            status: None,
+        }
+    }
+
+    fn apply_content(
+        &mut self,
+        document: ProjectDocument,
+        content_bytes: Vec<u8>,
+        text_content: Option<String>,
+    ) {
+        self.loading = false;
+        self.error = None;
+        self.doc_id = document.id.clone();
+        self.document = document.clone();
+        self.content_bytes = content_bytes.clone();
+        self.content_text = text_content.clone().unwrap_or_default();
+        self.bitmap = None;
+        self.office = None;
+        self.office_markdown = None;
+        self.pdf_bitmap = None;
+        self.pdf_notice = None;
+        self.media_kind = None;
+        self.office_zoom = 1.0;
+        self.sheet_index = 0;
+        self.pdf_page = 0;
+        self.image_zoom = 1.0;
+        self.image_fit_mode = true;
+
+        let file_name = document_display_name(&document);
+        let mime = document.mime_type.as_deref().unwrap_or("");
+        let is_file = document.kind.as_deref() == Some("file");
+        if !is_file {
+            let text = text_content.unwrap_or_else(|| {
+                preview::sniff_text_content(&content_bytes)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&content_bytes).into_owned())
+            });
+            self.content_text = text;
+            self.preview_kind = if is_markdown_document(&document) {
+                PreviewKind::Markdown
+            } else {
+                PreviewKind::Code
+            };
+            self.status = Some(format!("已打开文档：{}", doc_title(&document)));
+            return;
+        }
+        match preview::classify_document_file(&file_name, mime, &content_bytes) {
+            DocumentFileKind::Image => {
+                if let Some(bitmap) = decode_document_image(&document, &content_bytes) {
+                    self.preview_kind = PreviewKind::Image;
+                    self.bitmap = Some(bitmap);
+                } else {
+                    self.preview_kind = PreviewKind::Binary;
+                    self.status = Some("图片解码失败，可用系统默认应用打开".into());
+                }
+            }
+            DocumentFileKind::Svg
+            | DocumentFileKind::Pdf
+            | DocumentFileKind::Office
+            | DocumentFileKind::Html => {
+                let parsed = office_preview::parse_office_or_pdf(&file_name, &content_bytes);
+                self.preview_kind = PreviewKind::Office;
+                if let OfficePreview::DocxMarkdown { markdown, .. }
+                | OfficePreview::HtmlSafe { markdown, .. } = &parsed
+                {
+                    self.office_markdown =
+                        Some((document.id.clone(), winc_preview::markdown::parse(markdown)));
+                }
+                if let OfficePreview::Pdf {
+                    rendered_pages,
+                    notice,
+                    ..
+                } = &parsed
+                {
+                    self.pdf_bitmap = rendered_pages
+                        .first()
+                        .and_then(|page| pdf_page_to_bitmap(page));
+                    self.pdf_notice = notice.clone();
+                }
+                self.office = Some(parsed);
+            }
+            DocumentFileKind::AudioVideo => {
+                self.preview_kind = PreviewKind::Media;
+                self.media_kind = document_media_kind(&document);
+            }
+            DocumentFileKind::Text => {
+                let text = text_content
+                    .or_else(|| preview::sniff_text_content(&content_bytes))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&content_bytes).into_owned());
+                self.content_text = text;
+                self.preview_kind = if is_markdown_document(&document) {
+                    PreviewKind::Markdown
+                } else {
+                    PreviewKind::Code
+                };
+            }
+            DocumentFileKind::Binary => {
+                self.preview_kind = PreviewKind::Binary;
+            }
+        }
+    }
+}
+
 struct GTeamApp {
     dark: bool,
     waker: Option<Waker>,
@@ -360,8 +518,8 @@ struct GTeamApp {
     server_url: String,
     email: String,
     password: String,
-    login_error: Option<String>,
-    login_notice: Option<String>,
+    /// Isolated feedback for the login / forgot-password / invite-join cards.
+    auth_feedback: Option<(bool, String)>,
     login_loading: bool,
     login_view: LoginView,
     reset_code: String,
@@ -370,8 +528,9 @@ struct GTeamApp {
     reset_sending_code: bool,
     reset_submitting: bool,
     reset_cooldown_until_ms: u64,
-    reset_error: Option<String>,
-    reset_notice: Option<String>,
+    join_invite_input: String,
+    join_name: String,
+    join_password: String,
 
     // Auth/session.
     me: User,
@@ -450,9 +609,18 @@ struct GTeamApp {
     tutorial_open: bool,
     tutorial_step: TutorialStep,
     tutorial_mcp_client: McpClient,
+    tutorial_feedback: Option<(bool, String)>,
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_mcp_client: McpClient,
+    settings_feedback: Option<(bool, String)>,
+
+    // Member modal + admin invite management.
+    members_feedback: Option<(bool, String)>,
+    invites: Vec<TeamInvite>,
+    invite_expires_days_input: String,
+    invite_max_uses_input: String,
+    invites_loading: bool,
 
     // Team roles / prompts / rules / updates.
     team_members: Vec<TeamMember>,
@@ -494,6 +662,8 @@ struct GTeamApp {
     docs_markdown_parsed_text: Option<String>,
     docs_office: Option<OfficePreview>,
     docs_office_cache: HashMap<String, OfficePreview>,
+    /// On-demand loaded text document contents keyed by document id.
+    docs_text_cache: HashMap<String, String>,
     docs_office_markdown: Option<(String, winc_preview::markdown::Markdown)>,
     docs_office_zoom: f32,
     docs_sheet_index: usize,
@@ -517,6 +687,12 @@ struct GTeamApp {
     docs_rename_input: String,
     docs_rename_error: Option<String>,
     docs_delete_target: Option<DocsManageTarget>,
+    /// Block index currently expanded for in-place live editing (WYSIWYG Markdown view).
+    docs_live_editing_block: Option<usize>,
+    /// Text buffer bound to the currently edited Markdown block.
+    docs_editor_buffer: String,
+    /// Secondary document windows keyed by window name (`project-doc-<doc_id>`).
+    extra_doc_windows: HashMap<String, ExtraDocWindowState>,
 
     // Runner mode + external CLI adapter config.
     runner_mode: RunnerMode,
@@ -578,8 +754,7 @@ impl GTeamApp {
             server_url,
             email,
             password: String::new(),
-            login_error: None,
-            login_notice: None,
+            auth_feedback: None,
             login_loading: false,
             login_view: LoginView::Login,
             reset_code: String::new(),
@@ -588,8 +763,9 @@ impl GTeamApp {
             reset_sending_code: false,
             reset_submitting: false,
             reset_cooldown_until_ms: 0,
-            reset_error: None,
-            reset_notice: None,
+            join_invite_input: String::new(),
+            join_name: String::new(),
+            join_password: String::new(),
             me: User::default(),
             user_id: String::new(),
             user_name: String::new(),
@@ -652,9 +828,16 @@ impl GTeamApp {
             tutorial_open: false,
             tutorial_step: TutorialStep::Workspace,
             tutorial_mcp_client: McpClient::ClaudeCode,
+            tutorial_feedback: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_mcp_client: McpClient::ClaudeCode,
+            settings_feedback: None,
+            members_feedback: None,
+            invites: Vec::new(),
+            invite_expires_days_input: "7".to_string(),
+            invite_max_uses_input: "20".to_string(),
+            invites_loading: false,
             team_members: Vec::new(),
             work_roles: Vec::new(),
             member_role: None,
@@ -690,6 +873,7 @@ impl GTeamApp {
             docs_markdown_parsed_text: None,
             docs_office: None,
             docs_office_cache: HashMap::new(),
+            docs_text_cache: HashMap::new(),
             docs_office_markdown: None,
             docs_office_zoom: 1.0,
             docs_sheet_index: 0,
@@ -713,6 +897,9 @@ impl GTeamApp {
             docs_rename_input: String::new(),
             docs_rename_error: None,
             docs_delete_target: None,
+            docs_live_editing_block: None,
+            docs_editor_buffer: String::new(),
+            extra_doc_windows: HashMap::new(),
             runner_mode,
             cli_preset,
             cli_adapter_name,
@@ -738,7 +925,7 @@ impl GTeamApp {
                 if self.ensure_client() {
                     self.restoring_session = true;
                     self.login_loading = false;
-                    self.login_error = None;
+                    self.auth_feedback = None;
                     self.send_cmd(ClientCommand::RestoreSession { server_url, token });
                 }
             }
@@ -751,6 +938,33 @@ impl GTeamApp {
 
     fn save_settings(&mut self) {
         let _ = session_store::save_settings(&self.settings);
+    }
+
+    fn set_status(&mut self, message: impl Into<String>) {
+        self.status_message = Some(sanitize_user_feedback(&message.into()));
+    }
+
+    fn set_auth_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        self.auth_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
+    }
+
+    fn set_settings_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        self.settings_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
+    }
+
+    fn set_members_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        self.members_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
+    }
+
+    fn set_tutorial_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        self.tutorial_feedback = Some((is_error, sanitize_user_feedback(&message.into())));
+    }
+
+    fn can_manage_invites(&self) -> bool {
+        self.is_admin
+            || self.team_members.iter().any(|member| {
+                member.user_id == self.user_id && (member.is_owner || member.is_admin)
+            })
     }
 
     // -----------------------------------------------------------------------
@@ -1001,7 +1215,7 @@ impl GTeamApp {
             self.avatar_fetching.remove(url);
             self.request_avatar_fetch(url);
         }
-        self.status_message = Some("个人资料已更新".into());
+        self.set_settings_feedback(false, "个人资料已更新");
     }
 
     fn save_nickname(&mut self) {
@@ -1009,10 +1223,10 @@ impl GTeamApp {
             Ok(name) => {
                 self.nickname_input = name.clone();
                 self.send_cmd(ClientCommand::UpdateNickname { name });
-                self.status_message = Some("正在保存昵称…".into());
+                self.set_settings_feedback(false, "正在保存昵称…");
             }
             Err(error) => {
-                self.status_message = Some(format!("昵称保存失败：{error}"));
+                self.set_settings_feedback(true, format!("昵称保存失败：{error}"));
             }
         }
     }
@@ -1046,7 +1260,7 @@ impl GTeamApp {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.status_message = Some(format!("读取头像失败：{error}"));
+                self.set_settings_feedback(true, format!("读取头像失败：{error}"));
                 return;
             }
         };
@@ -1057,10 +1271,10 @@ impl GTeamApp {
                     mime_type,
                     bytes,
                 });
-                self.status_message = Some("正在上传头像…".into());
+                self.set_settings_feedback(false, "正在上传头像…");
             }
             Err(error) => {
-                self.status_message = Some(format!("头像校验失败：{error}"));
+                self.set_settings_feedback(true, format!("头像校验失败：{error}"));
             }
         }
     }
@@ -1091,9 +1305,6 @@ impl GTeamApp {
         if wrong_project || stale {
             self.active_runner_task = None;
             self.ai_task_drawer_open = false;
-            if stale {
-                self.status_message = Some("AI 助手任务状态已超时，已清理".into());
-            }
         }
     }
 
@@ -1109,20 +1320,7 @@ impl GTeamApp {
             if active_match {
                 self.clear_active_task(None);
             }
-            if active_match || same_project {
-                match progress.status.as_str() {
-                    "completed" => self.status_message = Some("AI 助手已完成任务".into()),
-                    "canceled" => self.status_message = Some("已取消 AI 助手任务".into()),
-                    _ => {
-                        self.status_message = Some(format!(
-                            "AI 助手任务失败：{}",
-                            progress
-                                .output_summary
-                                .unwrap_or_else(|| "处理失败".into())
-                        ))
-                    }
-                }
-            }
+            let _ = same_project;
             return;
         }
         let existing = self
@@ -1181,6 +1379,7 @@ impl GTeamApp {
     fn open_settings(&mut self, tab: SettingsTab) {
         self.settings_open = true;
         self.settings_tab = tab;
+        self.settings_feedback = None;
         self.nickname_input = self.user_name.clone();
         self.request_visible_avatars();
     }
@@ -1188,6 +1387,7 @@ impl GTeamApp {
     fn open_tutorial(&mut self) {
         self.tutorial_open = true;
         self.tutorial_step = TutorialStep::Workspace;
+        self.tutorial_feedback = None;
         self.settings_open = false;
         self.request_tutorial_context();
     }
@@ -1330,15 +1530,7 @@ impl GTeamApp {
             }
             NativeIoEvent::MediaTempOpened { attachment_id, path } => {
                 self.media_downloading.remove(&attachment_id);
-                match native_io::open_media_file(&path) {
-                    Ok(()) => {
-                        self.status_message =
-                            Some(format!("已用系统播放器打开：{}", path.display()));
-                    }
-                    Err(error) => {
-                        self.status_message = Some(format!("打开媒体文件失败：{error}"));
-                    }
-                }
+                let _ = native_io::open_media_file(&path);
             }
             NativeIoEvent::DocsAutosaveDue(generation) => {
                 if generation == self.docs_edit_gen && self.docs_dirty && !self.docs_saving {
@@ -1346,11 +1538,14 @@ impl GTeamApp {
                 }
             }
             NativeIoEvent::FileSaved { path } => {
-                self.status_message = Some(format!("已保存到本地：{}", path.display()));
-                self.docs_status = Some(format!("已保存到本地：{}", path.display()));
+                self.set_status(format!("已保存到本地：{}", path.display()));
+                self.docs_status = Some(sanitize_user_feedback(&format!(
+                    "已保存到本地：{}",
+                    path.display()
+                )));
             }
             NativeIoEvent::Error(message) => {
-                self.status_message = Some(message);
+                self.set_status(message);
             }
         }
     }
@@ -1426,9 +1621,7 @@ impl GTeamApp {
         if let Some((id, bitmap)) = bitmap_to_cache {
             self.attachment_bitmaps.entry(id).or_insert(bitmap);
         }
-        if active && uploaded_id.is_some() {
-            self.status_message = Some("附件已上传，发送消息时将一并提交".into());
-        }
+        let _ = (active, uploaded_id);
     }
 
     fn apply_attachment_upload_failed_for_project(&mut self, project_id: &str, error: &str) {
@@ -1453,7 +1646,6 @@ impl GTeamApp {
                 pending.error = Some(error.to_string());
             }
             let message = format!("附件上传失败：{error}；草稿和已选附件已保留");
-            self.status_message = Some(message.clone());
             self.send_error = Some(message);
         } else if self.project_drafts.contains_key(project_id) {
             let local_id = self
@@ -1487,6 +1679,78 @@ impl GTeamApp {
         }
     }
 
+    fn apply_authenticated_session(&mut self, user: User, token: &str, server_url: &str) {
+        self.login_loading = false;
+        self.restoring_session = false;
+        self.auth_feedback = None;
+        self.login_view = LoginView::Login;
+        self.reset_code.clear();
+        self.reset_password.clear();
+        self.reset_confirm.clear();
+        self.reset_sending_code = false;
+        self.reset_submitting = false;
+        self.join_invite_input.clear();
+        self.join_name.clear();
+        self.join_password.clear();
+        self.screen = Screen::Workspace;
+        let display_name = if user.name.trim().is_empty() {
+            user.email.clone()
+        } else {
+            user.name.trim().to_string()
+        };
+        self.me = user.clone();
+        self.user_id = user.id.clone();
+        self.user_name = display_name.clone();
+        self.user_email = user.email.clone();
+        self.nickname_input = display_name;
+        self.chat_cache.clear();
+        self.chat_has_more_cache.clear();
+        self.project_drafts.clear();
+        self.project_draft_extras.clear();
+        self.unread_counts.clear();
+        self.unread_mentions.clear();
+        self.new_messages_divider_before_id = None;
+        self.pending_unread_divider = false;
+        self.pending_unread_divider_from = None;
+        self.active_unread_mention_ids.clear();
+        self.avatar_cache.clear();
+        self.avatar_fetching.clear();
+        self.active_runner_task = None;
+        self.ai_task_drawer_open = false;
+        if let Some(url) = user
+            .avatar_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            self.request_avatar_fetch(url);
+        }
+        let normalized_server = session_store::canonical_server_url(server_url);
+        self.server_url = normalized_server.clone();
+        self.settings.server_url = normalized_server.clone();
+        if !user.email.trim().is_empty() {
+            self.settings.email = user.email.trim().to_string();
+            self.email = self.settings.email.clone();
+        } else if !self.email.trim().is_empty() {
+            self.settings.email = self.email.trim().to_string();
+        }
+        let _ = session_store::save_token(&normalized_server, token);
+        // B-11: never keep the password in memory after a successful login.
+        self.password.clear();
+        self.join_password.clear();
+        self.invites.clear();
+        self.invites_loading = false;
+        self.members_feedback = None;
+        self.settings_feedback = None;
+        self.tutorial_feedback = None;
+        self.save_settings();
+        self.send_cmd(ClientCommand::FetchProjects);
+        self.send_cmd(ClientCommand::FetchMemberRole { team_id: None });
+        if onboarding::should_auto_open(&self.settings) {
+            self.open_tutorial();
+        }
+    }
+
     fn handle_event(&mut self, event: ClientEvent) {
         match event {
             ClientEvent::LoginSuccess {
@@ -1494,86 +1758,90 @@ impl GTeamApp {
                 token,
                 server_url,
             } => {
+                self.apply_authenticated_session(user, &token, &server_url);
+            }
+            ClientEvent::Connected {
+                user,
+                token,
+                server_url,
+                team_id,
+                team_name: _,
+                is_admin,
+            } => {
+                self.apply_authenticated_session(user, &token, &server_url);
+                self.is_admin = is_admin;
+                if let Some(team_id) = team_id.filter(|id| !id.trim().is_empty()) {
+                    self.member_role_team_id = Some(team_id.clone());
+                    self.send_cmd(ClientCommand::FetchMemberRole {
+                        team_id: Some(team_id),
+                    });
+                }
+            }
+            ClientEvent::InviteJoined {
+                user: _,
+                server_url: _,
+                team_id,
+                team_name: _,
+                is_admin,
+            } => {
+                self.is_admin = is_admin;
+                if self.screen == Screen::Login {
+                    self.login_loading = false;
+                }
+                if !team_id.trim().is_empty() {
+                    self.member_role_team_id = Some(team_id.clone());
+                    self.send_cmd(ClientCommand::FetchMemberRole {
+                        team_id: Some(team_id),
+                    });
+                }
+            }
+            ClientEvent::InviteJoinFailed { error } => {
                 self.login_loading = false;
-                self.restoring_session = false;
-                self.login_error = None;
-                self.login_notice = None;
-                self.login_view = LoginView::Login;
-                self.reset_code.clear();
-                self.reset_password.clear();
-                self.reset_confirm.clear();
-                self.reset_sending_code = false;
-                self.reset_submitting = false;
-                self.reset_error = None;
-                self.reset_notice = None;
-                self.screen = Screen::Workspace;
-                let display_name = if user.name.trim().is_empty() {
-                    user.email.clone()
+                if self.screen == Screen::Login {
+                    self.set_auth_feedback(true, error);
+                }
+            }
+            ClientEvent::InviteCreated(invite) => {
+                if !invite.id.trim().is_empty() {
+                    self.invites.retain(|existing| existing.id != invite.id);
+                }
+                let code = invite.code.clone();
+                let url = invite.invite_url.clone();
+                self.invites.insert(0, invite);
+                self.invites_loading = false;
+                if url.trim().is_empty() {
+                    self.set_members_feedback(false, format!("已生成邀请码：{code}"));
                 } else {
-                    user.name.trim().to_string()
-                };
-                self.me = user.clone();
-                self.user_id = user.id.clone();
-                self.user_name = display_name.clone();
-                self.user_email = user.email.clone();
-                self.nickname_input = display_name;
-                self.chat_cache.clear();
-                self.chat_has_more_cache.clear();
-                self.project_drafts.clear();
-                self.project_draft_extras.clear();
-                self.unread_counts.clear();
-                self.unread_mentions.clear();
-                self.new_messages_divider_before_id = None;
-                self.pending_unread_divider = false;
-                self.pending_unread_divider_from = None;
-                self.active_unread_mention_ids.clear();
-                self.avatar_cache.clear();
-                self.avatar_fetching.clear();
-                self.active_runner_task = None;
-                self.ai_task_drawer_open = false;
-                if let Some(url) = user
-                    .avatar_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                {
-                    self.request_avatar_fetch(url);
+                    self.set_members_feedback(false, format!("已生成邀请链接：{url}"));
                 }
-                let normalized_server = session_store::canonical_server_url(&server_url);
-                self.server_url = normalized_server.clone();
-                self.settings.server_url = normalized_server.clone();
-                if !user.email.trim().is_empty() {
-                    self.settings.email = user.email.trim().to_string();
-                    self.email = self.settings.email.clone();
-                } else if !self.email.trim().is_empty() {
-                    self.settings.email = self.email.trim().to_string();
-                }
-                let _ = session_store::save_token(&normalized_server, &token);
-                // B-11: never keep the password in memory after a successful login.
-                self.password.clear();
-                self.save_settings();
-                self.status_message = Some("登录成功，正在加载项目组…".into());
-                self.send_cmd(ClientCommand::FetchProjects);
-                self.send_cmd(ClientCommand::FetchMemberRole { team_id: None });
-                if onboarding::should_auto_open(&self.settings) {
-                    self.open_tutorial();
-                }
+            }
+            ClientEvent::InvitesLoaded(invites) => {
+                self.invites = invites;
+                self.invites_loading = false;
+                self.set_members_feedback(false, format!("已加载 {} 个邀请码", self.invites.len()));
+            }
+            ClientEvent::InviteDeleted { invite_id } => {
+                self.invites.retain(|invite| invite.id != invite_id);
+                self.invites_loading = false;
+                self.set_members_feedback(false, "邀请码已撤销");
+            }
+            ClientEvent::InviteActionFailed { error } => {
+                self.invites_loading = false;
+                self.set_members_feedback(true, error);
             }
             ClientEvent::LoginFailed(error) => {
                 self.login_loading = false;
                 self.restoring_session = false;
-                self.login_error = Some(error);
+                self.set_auth_feedback(true, error);
             }
             ClientEvent::PasswordResetCodeSent {
                 message,
                 cooldown_seconds,
             } => {
                 self.reset_sending_code = false;
-                self.reset_error = None;
-                self.reset_notice = Some(message.clone());
+                self.set_auth_feedback(false, message);
                 self.reset_cooldown_until_ms = current_epoch_ms()
                     .saturating_add(cooldown_seconds.max(1).saturating_mul(1000));
-                self.status_message = Some(message);
             }
             ClientEvent::PasswordResetFailed {
                 error,
@@ -1581,28 +1849,21 @@ impl GTeamApp {
             } => {
                 self.reset_sending_code = false;
                 self.reset_submitting = false;
-                self.reset_error = Some(error.clone());
+                self.set_auth_feedback(true, error);
                 if let Some(seconds) = retry_after_seconds.filter(|seconds| *seconds > 0) {
                     self.reset_cooldown_until_ms =
                         current_epoch_ms().saturating_add(seconds.saturating_mul(1000));
                 }
-                if self.login_view == LoginView::Login {
-                    self.login_error = Some(error.clone());
-                }
-                self.status_message = Some(error);
             }
-            ClientEvent::PasswordResetSucceeded { message } => {
-                self.login_error = None;
-                self.reset_error = None;
-                self.reset_notice = None;
+            ClientEvent::PasswordResetSucceeded { message: _ } => {
+                self.auth_feedback = None;
                 self.reset_submitting = false;
                 self.reset_sending_code = false;
                 self.reset_code.clear();
                 self.reset_password.clear();
                 self.reset_confirm.clear();
                 self.login_view = LoginView::Login;
-                self.login_notice = Some("密码已重置，请使用新密码登录。".into());
-                self.status_message = Some(message);
+                self.set_auth_feedback(false, "密码已重置，请使用新密码登录。");
             }
             ClientEvent::ProjectsLoaded(projects) => {
                 self.projects = projects;
@@ -1797,19 +2058,7 @@ impl GTeamApp {
                             active.last_update_ms = current_epoch_ms();
                         }
                     } else {
-                        let failed = task.status == "failed";
-                        let error = task.error_message.clone();
                         self.clear_active_task(Some(&task.id));
-                        if failed {
-                            self.status_message = Some(format!(
-                                "AI 助手任务失败：{}",
-                                error.unwrap_or_else(|| "处理失败".into())
-                            ));
-                        } else if task.status == "canceled" {
-                            self.status_message = Some("已取消 AI 助手任务".into());
-                        } else {
-                            self.status_message = Some("AI 助手已完成任务".into());
-                        }
                     }
                 }
                 // Server-pushed active tasks that are not running locally are intentionally
@@ -1820,14 +2069,9 @@ impl GTeamApp {
                 ok,
                 error,
             } => {
+                let _ = (ok, error);
                 // Clear local state immediately regardless of HTTP outcome (404/409 included).
                 self.clear_active_task(Some(&task_id));
-                if ok {
-                    self.status_message = Some("已取消 AI 助手任务".into());
-                } else {
-                    let _ = error;
-                    self.status_message = Some("取消请求未完成（任务可能已结束），已清理本地任务状态".into());
-                }
             }
             ClientEvent::RepoBindingUpdated {
                 project_id,
@@ -1840,10 +2084,15 @@ impl GTeamApp {
                         self.repo_root_input = root;
                     }
                 }
-                self.status_message = Some(format!(
+                let message = format!(
                     "AI 助手已就绪，本地仓库项目数：{}",
                     project_ids.len()
-                ));
+                );
+                if self.settings_open {
+                    self.set_settings_feedback(false, message);
+                } else if self.tutorial_open {
+                    self.set_tutorial_feedback(false, message);
+                }
             }
             ClientEvent::AttachmentUploaded {
                 project_id,
@@ -1868,36 +2117,28 @@ impl GTeamApp {
                 bytes,
             } => {
                 self.media_downloading.remove(&attachment_id);
-                match self
+                if let Ok(path) = self
                     .media_cache
                     .write_media(&attachment_id, &filename, &bytes)
                 {
-                    Ok(path) => {
-                        self.status_message =
-                            Some(format!("媒体已缓存，正在打开：{filename}"));
-                        let _ = self.native_tx.send(NativeIoEvent::MediaTempOpened {
-                            attachment_id,
-                            path,
-                        });
-                    }
-                    Err(error) => {
-                        self.status_message = Some(format!("媒体缓存失败：{error}"));
-                    }
+                    let _ = self.native_tx.send(NativeIoEvent::MediaTempOpened {
+                        attachment_id,
+                        path,
+                    });
                 }
             }
             ClientEvent::MediaDownloadFailed {
                 attachment_id,
                 error,
             } => {
+                let _ = error;
                 self.media_downloading.remove(&attachment_id);
-                self.status_message = Some(format!("加载媒体失败：{error}"));
             }
             ClientEvent::AttachmentFetched {
                 project_id,
                 attachment_id,
                 bytes,
             } => {
-                let active = self.selected_project.as_deref() == Some(project_id.as_str());
                 match preview::decode_image_bitmap(&bytes) {
                     Ok(bitmap) => {
                         let filename = self
@@ -1923,15 +2164,8 @@ impl GTeamApp {
                             );
                         });
                         self.attachment_bitmaps.insert(attachment_id, bitmap);
-                        if active {
-                            self.status_message = Some("图片缩略图已加载".into());
-                        }
                     }
-                    Err(error) => {
-                        if active {
-                            self.status_message = Some(format!("图片解码失败：{error}"));
-                        }
-                    }
+                    Err(_) => {}
                 }
             }
             ClientEvent::AttachmentFetchFailed {
@@ -1939,19 +2173,19 @@ impl GTeamApp {
                 attachment_id,
                 error,
             } => {
-                let _ = &attachment_id;
-                if self.selected_project.as_deref() == Some(project_id.as_str()) {
-                    self.status_message = Some(format!("加载图片附件失败：{error}"));
-                }
+                let _ = (project_id, attachment_id, error);
             }
             ClientEvent::AuthExpired(message) => {
                 self.login_loading = false;
                 self.restoring_session = false;
-                self.login_error = Some(if message.trim().is_empty() {
-                    "登录已过期，请重新登录".into()
-                } else {
-                    message.clone()
-                });
+                self.set_auth_feedback(
+                    true,
+                    if message.trim().is_empty() {
+                        "登录已过期，请重新登录".to_string()
+                    } else {
+                        message.clone()
+                    },
+                );
                 self.status_message = None;
                 self.screen = Screen::Login;
                 self.tutorial_open = false;
@@ -1978,7 +2212,6 @@ impl GTeamApp {
                     self.active_unread_mention_ids.clear();
                     if self.sending_message {
                         self.complete_message_send();
-                        self.status_message = Some("消息已发送".into());
                     }
                 } else {
                     if let Some(cache) = self.chat_cache.get_mut(&project_id) {
@@ -2000,11 +2233,10 @@ impl GTeamApp {
             ClientEvent::MessageSendFailed { project_id, error } => {
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
                     self.sending_message = false;
-                    self.status_message = Some(error.clone());
-                    self.send_error = Some(error);
+                    self.send_error = Some(sanitize_user_feedback(&error));
                 } else if let Some(extras) = self.project_draft_extras.get_mut(&project_id) {
                     extras.sending = false;
-                    extras.send_error = Some(error);
+                    extras.send_error = Some(sanitize_user_feedback(&error));
                 }
             }
             ClientEvent::OlderMessagesLoaded {
@@ -2024,13 +2256,7 @@ impl GTeamApp {
                     self.chat_has_more_cache.insert(project_id, has_more);
                 }
             }
-            ClientEvent::LocalFileRead { path, bytes } => {
-                self.status_message = Some(format!(
-                    "已读取本地文件：{}（{} 字节）",
-                    path.display(),
-                    bytes.len()
-                ));
-            }
+            ClientEvent::LocalFileRead { path: _, bytes: _ } => {}
             ClientEvent::TeamMembersLoaded { team_id, members } => {
                 let _ = team_id;
                 self.team_members = members;
@@ -2081,7 +2307,12 @@ impl GTeamApp {
                 content_bytes,
                 text_content,
             } => {
-                self.apply_document_content(document, content_bytes, text_content);
+                self.apply_document_content(
+                    document.clone(),
+                    content_bytes.clone(),
+                    text_content.clone(),
+                );
+                self.apply_extra_doc_content(document, content_bytes, text_content);
             }
             ClientEvent::FolderCreated {
                 project_id,
@@ -2137,6 +2368,10 @@ impl GTeamApp {
                         .find(|existing| existing.id == document.id)
                         .cloned()
                         .unwrap_or(document);
+                    if created.kind.as_deref() != Some("file") {
+                        self.docs_text_cache
+                            .insert(created.id.clone(), created.content.clone());
+                    }
                     self.docs_status = Some(format!("已创建文档：{}", doc_title(&created)));
                     self.select_document(created);
                 } else {
@@ -2151,15 +2386,34 @@ impl GTeamApp {
                     || self.docs_selected_id.is_none()
                 {
                     self.docs_loading_content = false;
-                    self.docs_content_error = Some(error.clone());
-                    self.docs_status = Some(format!("获取文档内容失败：{error}"));
+                    self.docs_content_error = Some(sanitize_user_feedback(&error));
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "获取文档内容失败：{error}"
+                    )));
                 }
-                self.status_message = Some(format!("获取文档内容失败：{error}"));
+                for state in self.extra_doc_windows.values_mut() {
+                    if state.doc_id == document_id {
+                        state.loading = false;
+                        state.error = Some(sanitize_user_feedback(&error));
+                    }
+                }
             }
             ClientEvent::DocumentSaved {
                 document,
                 replaced_id,
             } => {
+                if document.kind.as_deref() == Some("file") {
+                    if let Some(old_id) = replaced_id.as_deref() {
+                        self.docs_text_cache.remove(old_id);
+                    }
+                } else {
+                    let cached = if document.content.is_empty() {
+                        self.docs_content_text.clone()
+                    } else {
+                        document.content.clone()
+                    };
+                    self.docs_text_cache.insert(document.id.clone(), cached);
+                }
                 if let Some(old_id) = replaced_id.as_deref() {
                     if let Some(existing) = self
                         .doc_documents
@@ -2211,7 +2465,12 @@ impl GTeamApp {
                 if self.docs_dirty && !self.docs_saving {
                     self.schedule_docs_autosave(self.docs_edit_gen);
                 }
-                self.status_message = Some(format!("文档已保存：{}", document.title));
+                for state in self.extra_doc_windows.values_mut() {
+                    if state.doc_id == document.id || replaced_id == Some(state.doc_id.clone()) {
+                        state.doc_id = document.id.clone();
+                        state.document = document.clone();
+                    }
+                }
             }
             ClientEvent::DocumentSaveFailed { document_id, error } => {
                 self.docs_saving = false;
@@ -2221,10 +2480,9 @@ impl GTeamApp {
                     .is_some_and(|doc| doc.id == document_id);
                 if current_matches {
                     self.docs_dirty = true;
-                    self.docs_save_error = Some(error.clone());
+                    self.docs_save_error = Some(sanitize_user_feedback(&error));
                     self.docs_status = Some("保存失败 · 点击重试".into());
                 }
-                self.status_message = Some(format!("保存文档失败：{error}"));
             }
             ClientEvent::FolderUpdated(folder) => {
                 if let Some(existing) = self
@@ -2236,8 +2494,10 @@ impl GTeamApp {
                 } else {
                     self.doc_folders.push(folder.clone());
                 }
-                self.docs_status = Some(format!("已重命名文件夹：{}", folder.name));
-                self.status_message = Some(format!("文件夹已重命名：{}", folder.name));
+                self.docs_status = Some(sanitize_user_feedback(&format!(
+                    "已重命名文件夹：{}",
+                    folder.name
+                )));
             }
             ClientEvent::FolderDeleted {
                 project_id,
@@ -2289,7 +2549,6 @@ impl GTeamApp {
                         self.reset_docs_selection();
                     }
                     self.docs_status = Some("已删除文件夹".into());
-                    self.status_message = Some("文件夹已删除".into());
                 }
             }
             ClientEvent::DocumentUpdated(document) => {
@@ -2314,8 +2573,10 @@ impl GTeamApp {
                         current.updated_at = document.updated_at.clone();
                     }
                 }
-                self.docs_status = Some(format!("已重命名文档：{}", document.title));
-                self.status_message = Some(format!("文档已重命名：{}", document.title));
+                self.docs_status = Some(sanitize_user_feedback(&format!(
+                    "已重命名文档：{}",
+                    document.title
+                )));
             }
             ClientEvent::DocumentDeleted {
                 project_id,
@@ -2324,21 +2585,22 @@ impl GTeamApp {
                 let active = self.selected_project.as_deref() == Some(project_id.as_str());
                 if active || self.selected_project.is_none() {
                     self.doc_documents.retain(|doc| doc.id != document_id);
+                    self.docs_text_cache.remove(&document_id);
                     if self.docs_selected_id.as_deref() == Some(document_id.as_str()) {
                         self.reset_docs_selection();
                     }
                     self.docs_status = Some("已删除文档".into());
-                    self.status_message = Some("文档已删除".into());
+                    self.extra_doc_windows
+                        .retain(|_, state| state.doc_id != document_id);
                 }
             }
             ClientEvent::AttachmentSaveReady { filename, bytes } => {
-                self.status_message = Some(format!("正在保存附件：{filename}"));
                 self.launch_native_io(move |tx| {
                     native_io::spawn_save_bytes_as(filename, bytes, tx);
                 });
             }
             ClientEvent::AttachmentSaveFailed { error } => {
-                self.status_message = Some(error);
+                self.send_error = Some(sanitize_user_feedback(&error));
             }
             ClientEvent::WorkRolesLoaded { team_id, roles } => {
                 let _ = team_id;
@@ -2363,7 +2625,7 @@ impl GTeamApp {
                 if team_id.is_some() {
                     self.member_role_team_id = team_id;
                 }
-                self.status_message = Some(format!("已更新工作角色：{role}"));
+                self.set_settings_feedback(false, format!("已更新工作角色：{role}"));
                 if let Some(project_id) = self.selected_project.clone() {
                     self.send_cmd(ClientCommand::FetchRolePrompt {
                         project_id,
@@ -2390,15 +2652,12 @@ impl GTeamApp {
                 self.update_checking = false;
                 match result {
                     Ok(info) => {
-                        self.status_message =
-                            Some(format!("发现新版本：{}", info.latest_version));
                         self.update_error = None;
                         self.update_info = Some(info);
                     }
                     Err(error) => {
-                        self.status_message = Some(error.clone());
                         self.update_info = None;
-                        self.update_error = Some(error);
+                        self.update_error = Some(sanitize_user_feedback(&error));
                     }
                 }
             }
@@ -2406,7 +2665,7 @@ impl GTeamApp {
                 self.apply_profile_updated(user);
             }
             ClientEvent::ProfileUpdateFailed { error } => {
-                self.status_message = Some(format!("个人资料更新失败：{error}"));
+                self.set_settings_feedback(true, format!("个人资料更新失败：{error}"));
             }
             ClientEvent::AvatarLoaded { avatar_url, bytes } => {
                 self.avatar_fetching.remove(&avatar_url);
@@ -2428,19 +2687,28 @@ impl GTeamApp {
                 self.ws_status = status;
                 if reset_task && self.active_runner_task.is_some() {
                     self.clear_active_task(None);
-                    self.status_message = Some("实时连接已重置，已清理本地任务状态".into());
                 }
             }
             ClientEvent::Error(message) => {
                 self.loading_older_messages = false;
-                self.status_message = Some(message.clone());
-                if self.login_loading {
+                if self.login_loading || self.restoring_session {
                     self.login_loading = false;
-                    self.login_error = Some(message);
+                    self.restoring_session = false;
+                    self.set_auth_feedback(true, message);
+                } else if self.settings_open {
+                    self.set_settings_feedback(true, message);
+                } else if self.member_modal_open {
+                    self.set_members_feedback(true, message);
+                } else if self.tutorial_open {
+                    self.set_tutorial_feedback(true, message);
                 }
             }
             ClientEvent::Info(message) => {
-                self.status_message = Some(message);
+                if self.settings_open {
+                    self.set_settings_feedback(false, message);
+                } else if self.tutorial_open {
+                    self.set_tutorial_feedback(false, message);
+                }
             }
         }
         self.expire_stale_active_task(current_epoch_ms());
@@ -2601,6 +2869,8 @@ impl GTeamApp {
         self.docs_media_kind = None;
         self.docs_preview_kind = PreviewKind::Markdown;
         self.docs_markdown_parsed_text = None;
+        self.docs_live_editing_block = None;
+        self.docs_editor_buffer.clear();
         self.docs_dirty = false;
         self.docs_saving = false;
         self.docs_save_error = None;
@@ -2615,6 +2885,7 @@ impl GTeamApp {
         self.expanded_folders.clear();
         self.docs_selected_folder = None;
         self.docs_office_cache.clear();
+        self.docs_text_cache.clear();
         self.docs_rename_target = None;
         self.docs_rename_input.clear();
         self.docs_rename_error = None;
@@ -2637,10 +2908,52 @@ impl GTeamApp {
         self.docs_current.is_some()
             && !self.docs_loading_content
             && self.docs_content_error.is_none()
-            && matches!(
+            && (matches!(
                 self.docs_preview_kind,
                 PreviewKind::Markdown | PreviewKind::Code
-            )
+            ) || (self.docs_preview_kind == PreviewKind::Office
+                && self.docs_office_source_editable()))
+    }
+
+    fn docs_office_source_editable(&self) -> bool {
+        let Some(doc) = self.docs_current.as_ref() else {
+            return false;
+        };
+        if doc.kind.as_deref() != Some("file") {
+            return false;
+        }
+        let name = document_display_name(doc);
+        let mime = doc.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(ext.as_str(), "html" | "htm" | "xhtml" | "svg")
+            || mime.starts_with("text/html")
+            || mime == "image/svg+xml"
+    }
+
+    fn reparse_current_office_preview(&mut self) {
+        let Some(doc) = self.docs_current.clone() else {
+            return;
+        };
+        if doc.kind.as_deref() != Some("file") {
+            return;
+        }
+        let file_name = document_display_name(&doc);
+        let bytes = if self.docs_content_text.is_empty() {
+            self.docs_content_bytes.clone()
+        } else {
+            self.docs_content_text.as_bytes().to_vec()
+        };
+        self.docs_office_cache.remove(&doc.id);
+        let parsed = office_preview::parse_office_or_pdf(&file_name, &bytes);
+        self.docs_office_cache.insert(doc.id.clone(), parsed.clone());
+        self.docs_office = Some(parsed);
+        self.docs_office_markdown = None;
+        self.docs_content_bytes = bytes;
+        self.sync_pdf_state_from_preview();
     }
 
     fn select_document(&mut self, document: ProjectDocument) {
@@ -2660,6 +2973,8 @@ impl GTeamApp {
         self.docs_pdf_notice = None;
         self.docs_media_kind = None;
         self.docs_markdown_parsed_text = None;
+        self.docs_live_editing_block = None;
+        self.docs_editor_buffer.clear();
         self.docs_dirty = false;
         self.docs_save_error = None;
         self.docs_last_saved_label = None;
@@ -2671,13 +2986,23 @@ impl GTeamApp {
         self.image_fit_mode = true;
         self.docs_preview_kind = document_preview_kind(&document);
         let is_file = document.kind.as_deref() == Some("file");
-        let has_content = !document.content.trim().is_empty();
-        if !is_file && has_content {
-            // Collaborative text document: render immediately without an extra HTTP fetch.
-            self.docs_preview_kind = PreviewKind::Markdown;
-            self.docs_content_text = document.content.clone();
-            self.docs_content_bytes = document.content.as_bytes().to_vec();
-            self.docs_status = Some(format!("已打开文档：{}", doc_title(&document)));
+        if !is_file {
+            if let Some(text) = self.docs_text_cache.get(&document.id).cloned() {
+                // Already loaded on demand: render from cache (including intentionally empty docs).
+                self.docs_preview_kind = if is_markdown_document(&document) {
+                    PreviewKind::Markdown
+                } else {
+                    PreviewKind::Code
+                };
+                self.docs_content_text = text.clone();
+                self.docs_content_bytes = text.into_bytes();
+                self.docs_status = Some(format!("已打开文档：{}", doc_title(&document)));
+            } else {
+                self.docs_loading_content = true;
+                self.docs_content_text.clear();
+                self.docs_status = Some(format!("正在加载文档：{}", document.title));
+                self.send_cmd(ClientCommand::FetchDocumentContent { document });
+            }
         } else {
             self.docs_loading_content = true;
             self.docs_content_text.clear();
@@ -2720,7 +3045,14 @@ impl GTeamApp {
         self.docs_pdf_bitmap = None;
         self.docs_pdf_notice = None;
         self.docs_media_kind = None;
-        self.docs_content_text.clear();
+        self.docs_live_editing_block = None;
+        self.docs_editor_buffer.clear();
+        let file_name = document_display_name(&document);
+        let mime = document.mime_type.as_deref().unwrap_or("");
+        self.docs_content_text = text_content
+            .clone()
+            .or_else(|| preview::decode_file_text(&file_name, mime, &content_bytes))
+            .unwrap_or_default();
         self.docs_editing = false;
         self.docs_dirty = false;
         self.docs_save_error = None;
@@ -2733,21 +3065,24 @@ impl GTeamApp {
         self.image_zoom = 1.0;
         self.image_fit_mode = true;
 
-        let file_name = document_display_name(&document);
-        let mime = document.mime_type.as_deref().unwrap_or("");
         let is_file = document.kind.as_deref() == Some("file");
         if !is_file {
             let text = text_content.unwrap_or_else(|| {
                 preview::sniff_text_content(&content_bytes)
                     .unwrap_or_else(|| String::from_utf8_lossy(&content_bytes).into_owned())
             });
+            self.docs_text_cache.insert(document.id.clone(), text.clone());
             self.docs_content_text = text;
-            self.docs_preview_kind = PreviewKind::Markdown;
+            self.docs_preview_kind = if is_markdown_document(&document) {
+                PreviewKind::Markdown
+            } else {
+                PreviewKind::Code
+            };
             self.docs_status = Some(format!("已加载文档：{}", doc_title(&document)));
             return;
         }
         match preview::classify_document_file(&file_name, mime, &content_bytes) {
-            DocumentFileKind::Image | DocumentFileKind::Svg => {
+            DocumentFileKind::Image => {
                 if let Some(bitmap) = decode_document_image(&document, &content_bytes) {
                     self.docs_preview_kind = PreviewKind::Image;
                     self.docs_bitmap = Some(bitmap);
@@ -2762,7 +3097,10 @@ impl GTeamApp {
                 self.docs_media_kind = document_media_kind(&document);
                 self.docs_status = Some(format!("已加载媒体文件：{}", doc_title(&document)));
             }
-            DocumentFileKind::Pdf | DocumentFileKind::Office => {
+            DocumentFileKind::Svg
+            | DocumentFileKind::Pdf
+            | DocumentFileKind::Office
+            | DocumentFileKind::Html => {
                 self.docs_preview_kind = PreviewKind::Office;
                 let parsed = match self.docs_office_cache.get(&document.id) {
                     Some(cached) => cached.clone(),
@@ -2774,6 +3112,11 @@ impl GTeamApp {
                         parsed
                     }
                 };
+                if let OfficePreview::SvgRaster { source, .. } = &parsed
+                    && self.docs_content_text.trim().is_empty()
+                {
+                    self.docs_content_text = source.clone();
+                }
                 self.docs_office = Some(parsed);
                 self.sync_pdf_state_from_preview();
                 self.docs_status = Some(format!("已加载预览：{}", doc_title(&document)));
@@ -2782,6 +3125,7 @@ impl GTeamApp {
                 let text = text_content
                     .or_else(|| preview::sniff_text_content(&content_bytes))
                     .unwrap_or_else(|| String::from_utf8_lossy(&content_bytes).into_owned());
+                self.docs_text_cache.insert(document.id.clone(), text.clone());
                 self.docs_content_text = text;
                 self.docs_preview_kind = if is_markdown_document(&document) {
                     PreviewKind::Markdown
@@ -2793,6 +3137,19 @@ impl GTeamApp {
             DocumentFileKind::Binary => {
                 self.docs_preview_kind = PreviewKind::Binary;
                 self.docs_status = Some("该文件为二进制格式，可用系统默认应用打开".into());
+            }
+        }
+    }
+
+    fn apply_extra_doc_content(
+        &mut self,
+        document: ProjectDocument,
+        content_bytes: Vec<u8>,
+        text_content: Option<String>,
+    ) {
+        for state in self.extra_doc_windows.values_mut() {
+            if state.doc_id == document.id {
+                state.apply_content(document.clone(), content_bytes.clone(), text_content.clone());
             }
         }
     }
@@ -2920,12 +3277,25 @@ impl GTeamApp {
             return;
         };
         let filename = document_display_name(&doc);
-        match office_preview::open_bytes_with_system_app(&filename, &self.docs_content_bytes) {
+        let bytes = if self.docs_preview_kind == PreviewKind::Office
+            && self.docs_office_source_editable()
+            && self.docs_editing
+            && !self.docs_content_text.is_empty()
+        {
+            self.docs_content_text.as_bytes().to_vec()
+        } else {
+            self.docs_content_bytes.clone()
+        };
+        match office_preview::open_bytes_with_system_app(&filename, &bytes) {
             Ok(_) => {
-                self.docs_status = Some(format!("已用系统默认应用打开：{filename}"));
+                self.docs_status = Some(sanitize_user_feedback(&format!(
+                    "已用系统默认应用打开：{filename}"
+                )));
             }
             Err(error) => {
-                self.docs_status = Some(format!("打开文件失败：{error}"));
+                self.docs_status = Some(sanitize_user_feedback(&format!(
+                    "打开文件失败：{error}"
+                )));
             }
         }
     }
@@ -3003,20 +3373,20 @@ impl GTeamApp {
         let server = self.server_url.trim().to_string();
         let email = self.email.trim().to_string();
         if server.is_empty() {
-            self.login_error = Some("服务器地址不能为空".into());
+            self.set_auth_feedback(true, "服务器地址不能为空");
             return;
         }
         if email.is_empty() || self.password.is_empty() {
-            self.login_error = Some("请输入邮箱和密码".into());
+            self.set_auth_feedback(true, "请输入邮箱和密码");
             return;
         }
         if !self.ensure_client() {
-            self.login_error = Some("客户端线程尚未就绪".into());
+            self.set_auth_feedback(true, "客户端线程尚未就绪");
             return;
         }
         self.login_loading = true;
         self.restoring_session = false;
-        self.login_error = None;
+        self.auth_feedback = None;
         self.send_cmd(ClientCommand::Login {
             server_url: server,
             email,
@@ -3024,26 +3394,80 @@ impl GTeamApp {
         });
     }
 
+    fn submit_join_invite(&mut self) {
+        if self.login_loading {
+            return;
+        }
+        let mut server = self.server_url.trim().to_string();
+        let raw_invite = self.join_invite_input.trim().to_string();
+        let invite_code = match parse_gteam_invite_link(&raw_invite) {
+            Some((link_server, code)) => {
+                if let Some(link_server) = link_server.filter(|value| !value.trim().is_empty()) {
+                    server = link_server;
+                    self.server_url = server.clone();
+                }
+                code
+            }
+            None => {
+                if raw_invite.is_empty() {
+                    self.set_auth_feedback(true, "请输入邀请码或邀请链接");
+                } else {
+                    self.set_auth_feedback(true, "邀请码或邀请链接格式无效");
+                }
+                return;
+            }
+        };
+        if server.is_empty() {
+            self.set_auth_feedback(true, "服务器地址不能为空");
+            return;
+        }
+        let email = self.email.trim().to_string();
+        if email.is_empty() {
+            self.set_auth_feedback(true, "请输入邮箱");
+            return;
+        }
+        if self.join_password.chars().count() < 8 {
+            self.set_auth_feedback(true, "密码长度至少 8 位");
+            return;
+        }
+        if !self.ensure_client() {
+            self.set_auth_feedback(true, "客户端线程尚未就绪");
+            return;
+        }
+        let name = self.join_name.trim();
+        let name = (!name.is_empty()).then(|| name.to_string());
+        self.login_loading = true;
+        self.restoring_session = false;
+        self.auth_feedback = None;
+        self.join_invite_input = invite_code.clone();
+        self.send_cmd(ClientCommand::JoinInvite {
+            server_url: server,
+            invite_code,
+            email,
+            password: self.join_password.clone(),
+            name,
+        });
+    }
+
     fn request_password_reset_code(&mut self) {
         let server = self.server_url.trim().to_string();
         let email = self.email.trim().to_string();
         if server.is_empty() {
-            self.reset_error = Some("服务器地址不能为空".into());
+            self.set_auth_feedback(true, "服务器地址不能为空");
             return;
         }
         if email.is_empty() {
-            self.reset_error = Some("请输入注册邮箱".into());
+            self.set_auth_feedback(true, "请输入注册邮箱");
             return;
         }
         if self.reset_sending_code {
             return;
         }
         if !self.ensure_client() {
-            self.reset_error = Some("客户端线程尚未就绪".into());
+            self.set_auth_feedback(true, "客户端线程尚未就绪");
             return;
         }
-        self.reset_error = None;
-        self.reset_notice = None;
+        self.auth_feedback = None;
         self.reset_sending_code = true;
         self.send_cmd(ClientCommand::RequestPasswordResetCode {
             server_url: server,
@@ -3059,11 +3483,11 @@ impl GTeamApp {
         let email = self.email.trim().to_string();
         let code = self.reset_code.trim().to_string();
         if server.is_empty() {
-            self.reset_error = Some("服务器地址不能为空".into());
+            self.set_auth_feedback(true, "服务器地址不能为空");
             return;
         }
         if let Err(error) = validate_reset_passwords(&self.reset_password, &self.reset_confirm) {
-            self.reset_error = Some(error);
+            self.set_auth_feedback(true, error);
             return;
         }
         if let Err(error) = client::validate_reset_password_input(
@@ -3071,15 +3495,14 @@ impl GTeamApp {
             &code,
             &self.reset_password,
         ) {
-            self.reset_error = Some(error);
+            self.set_auth_feedback(true, error);
             return;
         }
         if !self.ensure_client() {
-            self.reset_error = Some("客户端线程尚未就绪".into());
+            self.set_auth_feedback(true, "客户端线程尚未就绪");
             return;
         }
-        self.reset_error = None;
-        self.reset_notice = None;
+        self.auth_feedback = None;
         self.reset_submitting = true;
         self.send_cmd(ClientCommand::SubmitPasswordReset {
             server_url: server,
@@ -3135,8 +3558,10 @@ impl GTeamApp {
         self.reset_sending_code = false;
         self.reset_submitting = false;
         self.reset_cooldown_until_ms = 0;
-        self.reset_error = None;
-        self.reset_notice = None;
+        self.join_password.clear();
+        self.members_feedback = None;
+        self.invites.clear();
+        self.invites_loading = false;
         self.member_modal_open = false;
         self.chat_markdown_cache.clear();
         self.chat_tail_id = None;
@@ -3161,6 +3586,7 @@ impl GTeamApp {
         self.update_error = None;
         self.update_checking = false;
         self.reset_docs_project_state();
+        self.extra_doc_windows.clear();
         self.repo_root_input.clear();
         self.repo_enabled = false;
         self.repo_bound = false;
@@ -3172,13 +3598,14 @@ impl GTeamApp {
         self.send_cmd(ClientCommand::Logout);
         self.screen = Screen::Login;
         self.login_view = LoginView::Login;
-        self.login_error = None;
-        self.login_notice = None;
+        self.auth_feedback = None;
         self.login_loading = false;
         self.restoring_session = false;
         self.tutorial_open = false;
         self.settings_open = false;
         self.status_message = None;
+        self.settings_feedback = None;
+        self.tutorial_feedback = None;
         self.clear_session_state();
     }
 
@@ -3238,7 +3665,7 @@ impl GTeamApp {
             match self.build_cli_config() {
                 Ok(config) => Some(config),
                 Err(error) => {
-                    self.status_message = Some(format!("外部 CLI 配置无效：{error}"));
+                    self.set_settings_feedback(true, format!("外部 CLI 配置无效：{error}"));
                     return false;
                 }
             }
@@ -3275,12 +3702,12 @@ impl GTeamApp {
 
     fn apply_repo_binding(&mut self) {
         let Some(project_id) = self.selected_project.clone() else {
-            self.status_message = Some("请先选择项目组".into());
+            self.set_panel_feedback(true, "请先选择项目组");
             return;
         };
         let path = self.repo_root_input.trim().to_string();
         if self.repo_enabled && path.is_empty() {
-            self.status_message = Some("请填写本地仓库的绝对路径".into());
+            self.set_panel_feedback(true, "请填写本地仓库的绝对路径");
             return;
         }
         if self.repo_enabled {
@@ -3293,7 +3720,7 @@ impl GTeamApp {
                 project_id,
                 repo_root: Some(path.clone()),
             });
-            self.status_message = Some(format!("已绑定本地仓库：{path}"));
+            self.set_panel_feedback(false, format!("已绑定本地仓库：{path}"));
         } else {
             self.settings.repo_roots.remove(&project_id);
             self.repo_bound = false;
@@ -3302,7 +3729,15 @@ impl GTeamApp {
                 project_id,
                 repo_root: None,
             });
-            self.status_message = Some("已解除本地仓库绑定".into());
+            self.set_panel_feedback(false, "已解除本地仓库绑定");
+        }
+    }
+
+    fn set_panel_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        if self.settings_open {
+            self.set_settings_feedback(is_error, message);
+        } else if self.tutorial_open {
+            self.set_tutorial_feedback(is_error, message);
         }
     }
 
@@ -3343,13 +3778,13 @@ impl GTeamApp {
         thumbnail: Option<cpui::Bitmap>,
     ) {
         let Some(project_id) = self.selected_project.clone() else {
-            self.status_message = Some("请先选择项目组再上传附件".into());
+            self.send_error = Some("请先选择项目组再上传附件".into());
             return;
         };
         let spec = match client::validate_attachment_bytes(&filename, &mime_type, &bytes) {
             Ok(spec) => spec,
             Err(error) => {
-                self.status_message = Some(format!("附件校验失败：{error}"));
+                self.send_error = Some(sanitize_user_feedback(&format!("附件校验失败：{error}")));
                 return;
             }
         };
@@ -3380,7 +3815,6 @@ impl GTeamApp {
             bytes,
         });
         self.pump_attachment_uploads();
-        self.status_message = Some(format!("正在上传附件：{filename}"));
     }
 
     fn pump_attachment_uploads(&mut self) {
@@ -3433,7 +3867,7 @@ impl GTeamApp {
 
     fn start_upload_from_path(&mut self, path: &Path) {
         let Some(project_id) = self.selected_project.clone() else {
-            self.status_message = Some("请先选择项目组再上传附件".into());
+            self.send_error = Some("请先选择项目组再上传附件".into());
             return;
         };
         let filename = path
@@ -3442,24 +3876,25 @@ impl GTeamApp {
             .unwrap_or("")
             .to_string();
         if filename.trim().is_empty() {
-            self.status_message = Some("附件校验失败：文件名无效".into());
+            self.send_error = Some("附件校验失败：文件名无效".into());
             return;
         }
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => metadata,
             Ok(_) => {
-                self.status_message = Some("附件校验失败：附件必须是有效文件".into());
+                self.send_error = Some("附件校验失败：附件必须是有效文件".into());
                 return;
             }
             Err(error) => {
-                self.status_message = Some(format!("附件校验失败：读取文件失败：{error}"));
+                self.send_error =
+                    Some(sanitize_user_feedback(&format!("附件校验失败：读取文件失败：{error}")));
                 return;
             }
         };
         let spec = match native_io::validate_chat_attachment(&filename, None, metadata.len()) {
             Ok(spec) => spec,
             Err(error) => {
-                self.status_message = Some(format!("附件校验失败：{error}"));
+                self.send_error = Some(sanitize_user_feedback(&format!("附件校验失败：{error}")));
                 return;
             }
         };
@@ -3487,7 +3922,6 @@ impl GTeamApp {
             path: path.to_path_buf(),
         });
         self.pump_attachment_uploads();
-        self.status_message = Some(format!("正在上传附件：{filename}"));
     }
 
     fn send_chat_message(&mut self) {
@@ -3498,7 +3932,7 @@ impl GTeamApp {
             return;
         };
         if self.pending_attachments.iter().any(|pending| pending.uploading) {
-            self.status_message = Some("附件仍在上传中，请稍候再发送".into());
+            self.send_error = Some("附件仍在上传中，请稍候再发送".into());
             return;
         }
         if self
@@ -3507,8 +3941,7 @@ impl GTeamApp {
             .any(|pending| pending.error.is_some() || pending.attachment_id.is_none())
         {
             let message = "有附件上传失败，已取消发送；草稿和附件已保留".to_string();
-            self.send_error = Some(message.clone());
-            self.status_message = Some(message);
+            self.send_error = Some(message);
             return;
         }
         let content = self.message_input.trim().to_string();
@@ -3519,8 +3952,7 @@ impl GTeamApp {
             .collect();
         if attachment_ids.len() != self.pending_attachments.len() {
             let message = "附件尚未就绪，已取消发送；草稿和附件已保留".to_string();
-            self.send_error = Some(message.clone());
-            self.status_message = Some(message);
+            self.send_error = Some(message);
             return;
         }
         if content.is_empty() && attachment_ids.is_empty() {
@@ -3547,7 +3979,6 @@ impl GTeamApp {
         self.pending_unread_divider = false;
         self.pending_unread_divider_from = None;
         self.active_unread_mention_ids.clear();
-        self.status_message = Some("正在发送消息…".into());
     }
 
     /// Clears the composer only after the server confirms the message was sent.
@@ -3581,11 +4012,10 @@ impl GTeamApp {
 
     fn save_chat_attachment(&mut self, attachment: &ChatAttachment) {
         if attachment.id.trim().is_empty() || attachment.url.trim().is_empty() {
-            self.status_message = Some("附件地址无效，无法保存".into());
+            self.send_error = Some("附件地址无效，无法保存".into());
             return;
         }
         let project_id = self.selected_project.clone().unwrap_or_default();
-        self.status_message = Some(format!("正在准备保存附件：{}", attachment.filename));
         self.send_cmd(ClientCommand::DownloadAttachmentToSave {
             project_id,
             attachment_id: attachment.id.clone(),
@@ -3601,11 +4031,11 @@ impl GTeamApp {
             project_id.to_string()
         };
         if project_id.trim().is_empty() {
-            self.status_message = Some("尚未选择项目组，无法下载媒体".into());
+            self.send_error = Some("尚未选择项目组，无法下载媒体".into());
             return;
         }
         if attachment.id.trim().is_empty() || attachment.url.trim().is_empty() {
-            self.status_message = Some("媒体地址无效，无法打开".into());
+            self.send_error = Some("媒体地址无效，无法打开".into());
             return;
         }
         if !self.media_downloading.insert(attachment.id.clone()) {
@@ -3617,7 +4047,6 @@ impl GTeamApp {
             filename: attachment.filename.clone(),
             url: attachment.url.clone(),
         });
-        self.status_message = Some(format!("正在下载并缓存媒体：{}", attachment.filename));
     }
 
     fn quote_document_to_chat(&mut self) {
@@ -3644,7 +4073,7 @@ impl GTeamApp {
             .push_str(&format!("> 【文档引用】《{title}》\n"));
         self.active_tab = WorkspaceTab::Chat;
         self.focus_chat_input_at_end();
-        self.status_message = Some("已将文档引用插入到群聊输入框（未发送）".into());
+        self.set_status("已将文档引用插入到群聊输入框（未发送）");
     }
 
     // -----------------------------------------------------------------------
@@ -3652,12 +4081,9 @@ impl GTeamApp {
     // -----------------------------------------------------------------------
 
     fn login_ui(&mut self, ui: &mut Ui<'_>) {
-        let login_error = self.login_error.clone();
-        let login_notice = self.login_notice.clone();
+        let auth_feedback = self.auth_feedback.clone();
         let login_loading = self.login_loading;
         let restoring = self.restoring_session;
-        let reset_error = self.reset_error.clone();
-        let reset_notice = self.reset_notice.clone();
         let reset_sending = self.reset_sending_code;
         let reset_submitting = self.reset_submitting;
         let view = self.login_view;
@@ -3665,11 +4091,13 @@ impl GTeamApp {
         let cooldown_remaining_ms = self.reset_cooldown_until_ms.saturating_sub(now_ms);
         let cooldown_secs = (cooldown_remaining_ms + 999) / 1000;
         let mut request_login = false;
+        let mut request_join = false;
         let mut toggle_theme = false;
         let mut request_reset_code = false;
         let mut submit_reset = false;
         let mut open_forgot = false;
         let mut back_to_login = false;
+        let mut switch_to_join = false;
 
         ui.column().w_fill().h_fill().center().p(24).children(|ui| {
             ui.column()
@@ -3707,16 +4135,37 @@ impl GTeamApp {
                                 toggle_theme = true;
                             }
                         });
+                    if view != LoginView::ForgotPassword {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            let login_clicked = if view == LoginView::Login {
+                                ui.button("已有账号登录").primary().small().w_fill().clicked()
+                            } else {
+                                ui.button("已有账号登录").outline().small().w_fill().clicked()
+                            };
+                            if login_clicked && view != LoginView::Login {
+                                back_to_login = true;
+                            }
+                            let join_clicked = if view == LoginView::JoinInvite {
+                                ui.button("凭邀请码加入").primary().small().w_fill().clicked()
+                            } else {
+                                ui.button("凭邀请码加入").outline().small().w_fill().clicked()
+                            };
+                            if join_clicked && view != LoginView::JoinInvite {
+                                switch_to_join = true;
+                            }
+                        });
+                    }
+                    if let Some((is_error, message)) = &auth_feedback {
+                        if *is_error {
+                            ui.alert(message.clone()).danger();
+                        } else {
+                            ui.alert(message.clone()).success();
+                        }
+                    }
                     match view {
                         LoginView::Login => {
                             if restoring {
                                 ui.alert("正在恢复登录态…").warning();
-                            }
-                            if let Some(notice) = &login_notice {
-                                ui.alert(notice.clone()).success();
-                            }
-                            if let Some(error) = &login_error {
-                                ui.alert(error.clone()).danger();
                             }
                             ui.text("服务器地址").text_sm().muted();
                             ui.text_input(&mut self.server_url)
@@ -3758,12 +4207,6 @@ impl GTeamApp {
                                 }
                             });
                             ui.text("通过注册邮箱验证码重置密码").text_sm().muted();
-                            if let Some(notice) = &reset_notice {
-                                ui.alert(notice.clone()).success();
-                            }
-                            if let Some(error) = &reset_error {
-                                ui.alert(error.clone()).danger();
-                            }
                             ui.text("服务器地址").text_sm().muted();
                             ui.text_input(&mut self.server_url)
                                 .placeholder("https://gteam.example.com");
@@ -3817,6 +4260,67 @@ impl GTeamApp {
                                 back_to_login = true;
                             }
                         }
+                        LoginView::JoinInvite => {
+                            ui.text("凭邀请码加入团队").font_semibold();
+                            ui.text("粘贴邀请链接或输入邀请码，将自动识别服务器地址。")
+                                .text_sm()
+                                .muted();
+                            ui.text("服务器地址").text_sm().muted();
+                            ui.text_input(&mut self.server_url)
+                                .placeholder("https://gteam.example.com");
+                            ui.text("邀请码 / 邀请链接").text_sm().muted();
+                            let invite_changed = ui
+                                .text_input(&mut self.join_invite_input)
+                                .placeholder("gteam://join?server=...&invite=... 或邀请码")
+                                .changed();
+                            if invite_changed
+                                && let Some((link_server, code)) =
+                                    parse_gteam_invite_link(self.join_invite_input.trim())
+                            {
+                                if let Some(link_server) =
+                                    link_server.filter(|value| !value.trim().is_empty())
+                                {
+                                    self.server_url = link_server;
+                                }
+                                if self.join_invite_input.trim() != code {
+                                    self.join_invite_input = code;
+                                }
+                            }
+                            ui.text("姓名（可选）").text_sm().muted();
+                            ui.text_input(&mut self.join_name).placeholder("你的姓名");
+                            ui.text("邮箱").text_sm().muted();
+                            ui.text_input(&mut self.email).placeholder("you@example.com");
+                            ui.text("密码（至少 8 位）").text_sm().muted();
+                            let join_submitted = ui
+                                .text_input(&mut self.join_password)
+                                .password()
+                                .placeholder("至少 8 位")
+                                .submitted();
+                            let can_join = !self.join_invite_input.trim().is_empty()
+                                && !self.email.trim().is_empty()
+                                && self.join_password.chars().count() >= 8
+                                && !login_loading;
+                            if ui
+                                .button(if login_loading {
+                                    "加入中…"
+                                } else {
+                                    "加入团队并登录"
+                                })
+                                .primary()
+                                .w_fill()
+                                .loading(login_loading)
+                                .disabled(!can_join)
+                                .clicked()
+                                || join_submitted
+                            {
+                                request_join = true;
+                            }
+                            ui.row().w_fill().justify_end().children(|ui| {
+                                if ui.button("返回已有账号登录").link().small().clicked() {
+                                    back_to_login = true;
+                                }
+                            });
+                        }
                     }
                 });
         });
@@ -3830,24 +4334,24 @@ impl GTeamApp {
         }
         if open_forgot {
             self.login_view = LoginView::ForgotPassword;
-            self.login_error = None;
-            self.login_notice = None;
+            self.auth_feedback = None;
             self.reset_code.clear();
             self.reset_password.clear();
             self.reset_confirm.clear();
-            self.reset_error = None;
-            self.reset_notice = None;
             self.reset_sending_code = false;
             self.reset_submitting = false;
             self.reset_cooldown_until_ms = 0;
         }
+        if switch_to_join {
+            self.login_view = LoginView::JoinInvite;
+            self.auth_feedback = None;
+        }
         if back_to_login {
             self.login_view = LoginView::Login;
+            self.auth_feedback = None;
             self.reset_code.clear();
             self.reset_password.clear();
             self.reset_confirm.clear();
-            self.reset_error = None;
-            self.reset_notice = None;
             self.reset_sending_code = false;
             self.reset_submitting = false;
         }
@@ -3856,6 +4360,9 @@ impl GTeamApp {
         }
         if submit_reset {
             self.submit_password_reset();
+        }
+        if request_join {
+            self.submit_join_invite();
         }
         if request_login {
             self.begin_login();
@@ -3963,7 +4470,11 @@ impl GTeamApp {
         if toggle_members {
             self.member_modal_open = !self.member_modal_open;
             if self.member_modal_open {
+                self.members_feedback = None;
                 self.refresh_member_list();
+                if self.can_manage_invites() {
+                    self.fetch_invites();
+                }
             }
         }
         if ui.files_hovering()
@@ -4016,6 +4527,15 @@ impl GTeamApp {
         if let Some(project_id) = project_id {
             self.send_cmd(ClientCommand::FetchAgentSeats { project_id });
         }
+    }
+
+    fn fetch_invites(&mut self) {
+        let Some(team_id) = self.current_team_id() else {
+            self.set_members_feedback(true, "未找到当前团队");
+            return;
+        };
+        self.invites_loading = true;
+        self.send_cmd(ClientCommand::FetchInvites { team_id });
     }
 
     fn member_modal_ui(&mut self, ui: &mut Ui<'_>) {
@@ -4132,8 +4652,17 @@ impl GTeamApp {
         }
 
         let total = human_rows.len() + ai_rows.len();
+        let can_manage = self.can_manage_invites();
+        let members_feedback = self.members_feedback.clone();
+        let invites = self.invites.clone();
+        let mut expires_input = std::mem::take(&mut self.invite_expires_days_input);
+        let mut max_uses_input = std::mem::take(&mut self.invite_max_uses_input);
         let mut close = false;
         let mut refresh = false;
+        let mut refresh_invites = false;
+        let mut create_invite = false;
+        let mut delete_invite: Option<String> = None;
+        let mut copy_invite: Option<(String, String)> = None;
         let mut picked: Option<(String, ChatMention)> = None;
         ui.open_dialog("members");
         ui.dialog("members").title("成员").children(|ui| {
@@ -4170,7 +4699,14 @@ impl GTeamApp {
                         }
                     });
                 });
-            ui.scroll().w_fill().max_h(420.0).children(|ui| {
+            if let Some((is_error, message)) = &members_feedback {
+                if *is_error {
+                    ui.alert(message.clone()).danger();
+                } else {
+                    ui.alert(message.clone()).success();
+                }
+            }
+            ui.scroll().w_fill().max_h(520.0).children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
                     member_rows_section(
                         ui,
@@ -4187,14 +4723,193 @@ impl GTeamApp {
                         &self.avatar_cache,
                         &mut picked,
                     );
+                    if can_manage {
+                        ui.separator();
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("邀请新成员").font_semibold();
+                            ui.spacer();
+                            if ui
+                                .button("刷新")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Refresh)
+                                .tooltip("刷新邀请列表")
+                                .clicked()
+                            {
+                                refresh_invites = true;
+                            }
+                        });
+                        ui.text("生成的邀请码可发给新成员，对方在登录页选择「凭邀请码加入」即可加入团队。")
+                            .text_sm()
+                            .muted();
+                        ui.row().w_fill().items_end().gap(8).children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("有效期(天)").text_sm().muted();
+                                ui.text_input(&mut expires_input)
+                                    .small()
+                                    .w(90.0)
+                                    .placeholder("7");
+                            });
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("最大使用次数").text_sm().muted();
+                                ui.text_input(&mut max_uses_input)
+                                    .small()
+                                    .w(110.0)
+                                    .placeholder("20");
+                            });
+                            if ui
+                                .button("生成邀请")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .clicked()
+                            {
+                                create_invite = true;
+                            }
+                        });
+                        if invites.is_empty() {
+                            ui.text("暂无邀请记录").text_sm().muted();
+                        }
+                        for invite in &invites {
+                            let status = invite_status_label(invite);
+                            let usage = match invite.max_uses {
+                                Some(limit) => format!(
+                                    "已用 {} / {}",
+                                    invite.current_uses, limit
+                                ),
+                                None => format!("已用 {} / 不限", invite.current_uses),
+                            };
+                            let expiry = format_invite_expiry(invite.expires_at.as_deref());
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(6)
+                                .bg_muted()
+                                .bordered()
+                                .rounded_md()
+                                .children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text(if invite.code.trim().is_empty() {
+                                                "（无邀请码）".to_string()
+                                            } else {
+                                                invite.code.clone()
+                                            })
+                                            .mono()
+                                            .selectable();
+                                            if invite.is_expired {
+                                                ui.badge(status).warning();
+                                            } else if invite.is_exhausted || !invite.is_active {
+                                                ui.badge(status).danger();
+                                            } else {
+                                                ui.badge(status).success();
+                                            }
+                                            ui.spacer();
+                                            ui.text(usage).text_sm().muted();
+                                        });
+                                    ui.text(format!("有效期至：{expiry}"))
+                                        .text_sm()
+                                        .muted();
+                                    if !invite.invite_url.trim().is_empty() {
+                                        ui.text(&invite.invite_url)
+                                            .text_sm()
+                                            .muted()
+                                            .selectable();
+                                    }
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        if ui
+                                            .button("复制邀请码")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .disabled(invite.code.trim().is_empty())
+                                            .clicked()
+                                        {
+                                            copy_invite = Some((
+                                                "已复制邀请码".to_string(),
+                                                invite.code.clone(),
+                                            ));
+                                        }
+                                        if ui
+                                            .button("复制邀请链接")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .disabled(invite.invite_url.trim().is_empty())
+                                            .clicked()
+                                        {
+                                            copy_invite = Some((
+                                                "已复制邀请链接".to_string(),
+                                                invite.invite_url.clone(),
+                                            ));
+                                        }
+                                        ui.spacer();
+                                        if ui
+                                            .button("撤销")
+                                            .danger()
+                                            .small()
+                                            .icon(IconName::Trash)
+                                            .disabled(invite.id.trim().is_empty())
+                                            .clicked()
+                                        {
+                                            delete_invite = Some(invite.id.clone());
+                                        }
+                                    });
+                                });
+                        }
+                    }
                 });
             });
         });
+        self.invite_expires_days_input = expires_input;
+        self.invite_max_uses_input = max_uses_input;
         if ui.dialog_dismissed("members") {
             close = true;
         }
         if refresh {
             self.refresh_member_list();
+            if can_manage {
+                self.fetch_invites();
+            }
+        }
+        if refresh_invites {
+            self.fetch_invites();
+        }
+        if create_invite {
+            let expires = parse_invite_quota(&self.invite_expires_days_input, "有效期(天)");
+            let max_uses = parse_invite_quota(&self.invite_max_uses_input, "最大使用次数");
+            match (expires, max_uses) {
+                (Ok(expires_in_days), Ok(max_uses)) => {
+                    if let Some(team_id) = self.current_team_id() {
+                        self.invites_loading = true;
+                        self.set_members_feedback(false, "正在生成邀请…");
+                        self.send_cmd(ClientCommand::CreateInvite {
+                            team_id,
+                            expires_in_days,
+                            max_uses,
+                        });
+                    } else {
+                        self.invites_loading = false;
+                        self.set_members_feedback(true, "未找到当前团队");
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    self.set_members_feedback(true, error);
+                }
+            }
+        }
+        if let Some(invite_id) = delete_invite {
+            self.set_members_feedback(false, "正在撤销邀请…");
+            self.send_cmd(ClientCommand::DeleteInvite { invite_id });
+        }
+        if let Some((success_message, text)) = copy_invite {
+            match copy_text_to_clipboard(&text) {
+                Ok(()) => self.set_members_feedback(false, success_message),
+                Err(error) => self.set_members_feedback(true, format!("复制失败：{error}")),
+            }
         }
         if let Some((name, mention)) = picked {
             self.insert_member_mention(&name, mention);
@@ -4211,7 +4926,7 @@ impl GTeamApp {
         }
         ui.open_dialog("settings");
         let server_url = session_store::canonical_server_url(&self.server_url);
-        let status = self.status_message.clone();
+        let settings_feedback = self.settings_feedback.clone();
         let mut tab = self.settings_tab;
         let mut actions = SettingsActions::default();
         let work_roles = self.work_roles.clone();
@@ -4290,7 +5005,7 @@ impl GTeamApp {
                     ui.text("个人资料").font_semibold();
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         ui.text_input(&mut self.nickname_input)
-                            .placeholder("昵称（1-40 个字符）")
+                            .placeholder("昵称（1-60 个字符）")
                             .small()
                             .w_fill();
                         if ui.button("保存").primary().small().clicked() {
@@ -4310,7 +5025,7 @@ impl GTeamApp {
                         {
                             actions.delete_avatar = true;
                         }
-                        ui.text("支持 PNG/JPG/WebP/GIF，≤2MB")
+                        ui.text("支持 PNG/JPG/WebP/GIF，≤5MB")
                             .text_sm()
                             .muted();
                     });
@@ -4330,8 +5045,12 @@ impl GTeamApp {
                 }
             });
             ui.separator();
-            if let Some(message) = &status {
-                ui.text(message).text_sm().muted();
+            if let Some((is_error, message)) = &settings_feedback {
+                if *is_error {
+                    ui.alert(message.clone()).danger();
+                } else {
+                    ui.alert(message.clone()).success();
+                }
             }
             match tab {
                 SettingsTab::General => {
@@ -4633,7 +5352,7 @@ impl GTeamApp {
                         actions.check_update = true;
                     }
                     if let Some(error) = &update_error {
-                        ui.alert(error).danger();
+                        ui.alert(sanitize_user_feedback(error)).danger();
                     }
                     if let Some(info) = &update_info {
                         ui.text(format!("最新版本：{}", info.latest_version))
@@ -4675,7 +5394,7 @@ impl GTeamApp {
         }
         if actions.cleanup_cache {
             self.media_cache.cleanup();
-            self.status_message = Some("已清理媒体缓存".into());
+            self.set_settings_feedback(false, "已清理媒体缓存");
         }
         if actions.open_tutorial {
             self.settings_open = false;
@@ -4699,8 +5418,8 @@ impl GTeamApp {
         }
         if let Some((note, text)) = actions.copy {
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some(note),
-                Err(error) => self.status_message = Some(format!("复制失败：{error}")),
+                Ok(()) => self.set_settings_feedback(false, note),
+                Err(error) => self.set_settings_feedback(true, format!("复制失败：{error}")),
             }
         }
         if let Some(enabled) = actions.seat_toggle {
@@ -4728,7 +5447,7 @@ impl GTeamApp {
         }
         if let Some(url) = actions.open_url {
             if let Err(error) = open::that(&url) {
-                self.status_message = Some(format!("打开下载页失败：{error}"));
+                self.set_settings_feedback(true, format!("打开下载页失败：{error}"));
             }
         }
         if actions.save_nickname {
@@ -4739,7 +5458,7 @@ impl GTeamApp {
         }
         if actions.delete_avatar {
             self.send_cmd(ClientCommand::DeleteAvatar);
-            self.status_message = Some("正在恢复默认头像…".into());
+            self.set_settings_feedback(false, "正在恢复默认头像…");
         }
         if actions.logout {
             self.logout();
@@ -4776,7 +5495,7 @@ impl GTeamApp {
             .and_then(|project_id| self.settings.repo_roots.get(project_id))
             .cloned()
             .unwrap_or_default();
-        let status = self.status_message.clone();
+        let tutorial_feedback = self.tutorial_feedback.clone();
         let mut mcp_client = self.tutorial_mcp_client;
         let mut actions = TutorialActions::default();
 
@@ -4968,8 +5687,12 @@ impl GTeamApp {
                             .selectable();
                     }
                 }
-                if let Some(message) = &status {
-                    ui.text(message).text_sm().muted();
+                if let Some((is_error, message)) = &tutorial_feedback {
+                    if *is_error {
+                        ui.alert(message.clone()).danger();
+                    } else {
+                        ui.alert(message.clone()).success();
+                    }
                 }
                 ui.separator();
                 ui.row()
@@ -5008,8 +5731,8 @@ impl GTeamApp {
         }
         if let Some((note, text)) = actions.copy {
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some(note),
-                Err(error) => self.status_message = Some(format!("复制失败：{error}")),
+                Ok(()) => self.set_tutorial_feedback(false, note),
+                Err(error) => self.set_tutorial_feedback(true, format!("复制失败：{error}")),
             }
         }
         if actions.pick_repo {
@@ -5035,7 +5758,7 @@ impl GTeamApp {
 
     fn update_member_role(&mut self, role: String) {
         let Some(project_id) = self.selected_project.clone() else {
-            self.status_message = Some("请先选择项目组".into());
+            self.set_panel_feedback(true, "请先选择项目组");
             return;
         };
         let team_id = self.current_team_id();
@@ -5067,8 +5790,7 @@ impl GTeamApp {
             if auto_bind {
                 self.apply_repo_binding();
             } else {
-                self.status_message =
-                    Some("已选择本地仓库目录，请点击「绑定」保存并生效".into());
+                self.set_panel_feedback(false, "已选择本地仓库目录，请点击「绑定」保存并生效");
             }
         }
     }
@@ -5079,7 +5801,10 @@ impl GTeamApp {
         let selected = self.selected_project.clone();
         let user_name = self.user_name.clone();
         let user_id = self.user_id.clone();
-        let status_message = self.status_message.clone();
+        let status_message = self
+            .status_message
+            .as_deref()
+            .map(sanitize_user_feedback);
         let unread_counts = self.unread_counts.clone();
         let unread_mentions = self.unread_mentions.clone();
         let my_avatar_bitmap = self
@@ -5148,18 +5873,26 @@ impl GTeamApp {
                             .row()
                             .w_fill()
                             .items_center()
-                            .gap(4)
+                            .justify_start()
+                            .gap(6)
                             .px(8)
                             .py(5)
                             .rounded_md()
                             .when(is_selected, |style| style.bg(theme.accent.alpha(0.16)))
                             .hover(|style| style.bg(theme.muted))
                             .children_with_response(|ui| {
+                                ui.icon(IconName::Folders)
+                                    .size(14.0)
+                                    .text_color(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.muted_foreground
+                                    });
+                                ui.text(project.name.clone()).text_sm().truncate();
+                                ui.spacer();
                                 if mention_mark {
                                     ui.badge("[有人@我]").danger();
                                 }
-                                ui.text(project.name.clone()).text_sm().truncate();
-                                ui.spacer();
                                 if unread > 0 {
                                     ui.badge(format_unread_badge(unread)).danger();
                                 }
@@ -5277,7 +6010,7 @@ impl GTeamApp {
         self.member_modal_open = false;
         self.active_tab = WorkspaceTab::Chat;
         self.focus_chat_input_at_end();
-        self.status_message = Some(format!("已插入 @{label}"));
+        self.set_status(format!("已插入 @{label}"));
     }
 
     fn apply_mention_candidate(&mut self, candidate: &MentionCandidate) {
@@ -5319,7 +6052,7 @@ impl GTeamApp {
         let pending_attachments = self.pending_attachments.clone();
         let theme = ui.theme();
         let sending = self.sending_message;
-        let send_error = self.send_error.clone();
+        let send_error = self.send_error.as_deref().map(sanitize_user_feedback);
         let messages_has_more = self.messages_has_more;
         let loading_older = self.loading_older_messages;
         let mention_open = self.mention_picker_open;
@@ -5750,7 +6483,7 @@ impl GTeamApp {
                                         if attachment.uploading {
                                             ui.text("上传中…").text_sm().muted();
                                         } else if let Some(error) = &attachment.error {
-                                            ui.text(error.clone())
+                                            ui.text(sanitize_user_feedback(error))
                                                 .text_sm()
                                                 .text_color(theme.danger);
                                         } else {
@@ -5957,13 +6690,13 @@ impl GTeamApp {
         }
         if let Some(text) = copy_raw_text {
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some("已复制消息原文".into()),
-                Err(error) => self.status_message = Some(format!("复制失败：{error}")),
+                Ok(()) => self.set_status("已复制消息原文"),
+                Err(error) => self.set_status(format!("复制失败：{error}")),
             }
         }
         if let Some(url) = open_url_request {
             if let Err(error) = open::that_detached(&url) {
-                self.status_message = Some(format!("打开链接失败：{error}"));
+                self.set_status(format!("打开链接失败：{error}"));
             }
         }
         if let Some(attachment) = save_attachment_request {
@@ -6087,7 +6820,7 @@ impl GTeamApp {
         }
         if let Some(task_id) = cancel_task {
             self.clear_active_task(Some(&task_id));
-            self.status_message = Some("已取消 AI 助手任务".into());
+            self.set_status("已取消 AI 助手任务");
             self.send_cmd(ClientCommand::CancelTask {
                 project_id,
                 task_id,
@@ -6201,13 +6934,13 @@ impl GTeamApp {
         }
         if let Some(text) = copy_raw_text {
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some("已复制消息原文".into()),
-                Err(error) => self.status_message = Some(format!("复制失败：{error}")),
+                Ok(()) => self.set_status("已复制消息原文"),
+                Err(error) => self.set_status(format!("复制失败：{error}")),
             }
         }
         if let Some(url) = open_url_request {
             if let Err(error) = open::that_detached(&url) {
-                self.status_message = Some(format!("打开链接失败：{error}"));
+                self.set_status(format!("打开链接失败：{error}"));
             }
         }
         if let Some(attachment) = save_attachment_request {
@@ -6395,13 +7128,13 @@ impl GTeamApp {
         {
             match native_io::open_with_system(path) {
                 Ok(()) => {
-                    self.status_message = Some(format!(
+                    self.set_status(format!(
                         "已用系统默认应用打开：{}",
                         lightbox.filename
                     ));
                 }
                 Err(error) => {
-                    self.status_message = Some(format!("打开图片失败：{error}"));
+                    self.set_status(format!("打开图片失败：{error}"));
                 }
             }
         }
@@ -6429,6 +7162,499 @@ impl GTeamApp {
     // -----------------------------------------------------------------------
     // Independent 「项目文档」 window
     // -----------------------------------------------------------------------
+
+    fn find_doc_by_id(&self, doc_id: &str) -> Option<ProjectDocument> {
+        self.doc_documents
+            .iter()
+            .find(|doc| doc.id == doc_id)
+            .cloned()
+            .or_else(|| {
+                self.docs_current
+                    .as_ref()
+                    .filter(|doc| doc.id == doc_id)
+                    .cloned()
+            })
+            .or_else(|| {
+                self.extra_doc_windows
+                    .values()
+                    .find(|state| state.doc_id == doc_id)
+                    .map(|state| state.document.clone())
+            })
+    }
+
+    fn open_extra_doc_window(&mut self, ui: &mut Ui<'_>, doc_id: &str) {
+        let Some(doc) = self.find_doc_by_id(doc_id) else {
+            self.docs_status = Some("未找到要打开的文档".into());
+            return;
+        };
+        let window_name = format!("project-doc-{}", doc.id);
+        let window = Window::named(window_name.clone());
+        let options = Options::new(format!("GTeam · {}", doc_title(&doc)))
+            .size(900.0, 680.0)
+            .icon(self.logo.clone());
+        if !self.extra_doc_windows.contains_key(&window_name) {
+            self.extra_doc_windows
+                .insert(window_name.clone(), ExtraDocWindowState::new(doc.clone()));
+            self.send_cmd(ClientCommand::FetchDocumentContent { document: doc });
+        }
+        ui.open_window(window, options);
+    }
+
+    fn navigate_extra_doc_window(&mut self, window_name: &str, doc_id: &str) {
+        let Some(doc) = self.find_doc_by_id(doc_id) else {
+            if let Some(state) = self.extra_doc_windows.get_mut(window_name) {
+                state.loading = false;
+                state.error = Some("未找到对应文档".into());
+            }
+            return;
+        };
+        if let Some(state) = self.extra_doc_windows.get_mut(window_name) {
+            *state = ExtraDocWindowState::new(doc.clone());
+        }
+        self.send_cmd(ClientCommand::FetchDocumentContent { document: doc });
+    }
+
+    fn handle_doc_link_click(
+        &mut self,
+        ui: &mut Ui<'_>,
+        click: DocLinkClick,
+        current_doc: Option<ProjectDocument>,
+        window_name: Option<String>,
+    ) {
+        let resolved = resolve_doc_link(
+            &click.target,
+            current_doc.as_ref(),
+            &self.doc_documents,
+            &self.doc_folders,
+        );
+        match resolved {
+            DocLinkTarget::External(url) => {
+                if let Err(error) = open::that_detached(&url) {
+                    let message =
+                        sanitize_user_feedback(&format!("打开链接失败：{error}"));
+                    if let Some(name) = window_name {
+                        if let Some(state) = self.extra_doc_windows.get_mut(&name) {
+                            state.status = Some(message);
+                        }
+                    } else {
+                        self.docs_status = Some(message);
+                    }
+                }
+            }
+            DocLinkTarget::ProjectDoc(doc_id) => {
+                if click.new_window {
+                    self.open_extra_doc_window(ui, &doc_id);
+                } else if let Some(name) = window_name {
+                    self.navigate_extra_doc_window(&name, &doc_id);
+                } else if let Some(doc) = self.find_doc_by_id(&doc_id) {
+                    self.select_document(doc);
+                }
+            }
+            DocLinkTarget::Unresolved(target) => {
+                let message =
+                    sanitize_user_feedback(&format!("未找到文档链接目标：{target}"));
+                if let Some(name) = window_name {
+                    if let Some(state) = self.extra_doc_windows.get_mut(&name) {
+                        state.status = Some(message);
+                    }
+                } else {
+                    self.docs_status = Some(message);
+                }
+            }
+        }
+    }
+
+    fn extra_doc_window_ui(&mut self, ui: &mut Ui<'_>, window_name: &str) {
+        let Some(mut state) = self.extra_doc_windows.remove(window_name) else {
+            return;
+        };
+        let theme = ui.theme();
+        ui.set_title(format!("GTeam · {}", doc_title(&state.document)));
+        let mut link_clicks: Vec<DocLinkClick> = Vec::new();
+        let mut retry = false;
+        let mut close = false;
+        let mut image_zoom = state.image_zoom;
+        let mut image_fit_mode = state.image_fit_mode;
+        let office_zoom = state.office_zoom;
+        let sheet_index = state.sheet_index;
+        let pdf_page = state.pdf_page;
+        let mut open_system = false;
+        let mut office_action: Option<OfficeViewAction> = None;
+        let parsed_markdown = if state.preview_kind == PreviewKind::Markdown {
+            Some(winc_preview::markdown::parse(&state.content_text))
+        } else {
+            None
+        };
+        let media_kind = state
+            .media_kind
+            .or_else(|| document_media_kind(&state.document));
+        let window_size = ui.window_size();
+        let right_width = (window_size.0 - 48.0).max(220.0);
+
+        ui.column().w_fill().h_fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .gap(8)
+                .px(12)
+                .py(8)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .children(|ui| {
+                    ui.text(doc_title(&state.document))
+                        .font_semibold()
+                        .truncate();
+                    if state.document.kind.as_deref() == Some("file") {
+                        ui.badge("文件").primary();
+                    } else {
+                        ui.badge("文档");
+                    }
+                    match state.preview_kind {
+                        PreviewKind::Markdown => {
+                            ui.badge("Markdown").success();
+                        }
+                        PreviewKind::Code => {
+                            ui.badge("代码").primary();
+                        }
+                        PreviewKind::Image => {
+                            ui.badge("图片").success();
+                        }
+                        PreviewKind::Office => {
+                            ui.badge(office_preview_label(state.office.as_ref())).primary();
+                        }
+                        PreviewKind::Media => {
+                            ui.badge("音视频").primary();
+                        }
+                        PreviewKind::Binary => {
+                            ui.badge("二进制");
+                        }
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("关闭")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            if let Some(status) = state.status.as_deref().map(sanitize_user_feedback) {
+                ui.row().w_fill().px(12).py(4).children(|ui| {
+                    ui.text(status).text_sm().muted();
+                });
+            }
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .p(12)
+                .gap(8)
+                .children(|ui| {
+                    if state.loading {
+                        ui.text("正在加载文档内容…").muted();
+                        return;
+                    }
+                    if let Some(error) = state.error.as_deref().map(sanitize_user_feedback) {
+                        ui.column()
+                            .w_fill()
+                            .max_w(560.0)
+                            .p(16)
+                            .gap(8)
+                            .bg(theme.surface)
+                            .border(1, theme.danger.alpha(0.5))
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.text("文档内容加载失败")
+                                    .font_semibold()
+                                    .text_color(theme.danger);
+                                ui.text(error).text_sm().selectable();
+                                if ui
+                                    .button("重试")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Refresh)
+                                    .clicked()
+                                {
+                                    retry = true;
+                                }
+                            });
+                        return;
+                    }
+                    match state.preview_kind {
+                        PreviewKind::Markdown => {
+                            if let Some(parsed) = parsed_markdown.as_ref() {
+                                ui.scroll().w_fill().h_fill().children(|ui| {
+                                    ui.column().w_fill().gap(6).children(|ui| {
+                                        render_selectable_markdown(
+                                            ui,
+                                            &parsed.blocks,
+                                            &mut link_clicks,
+                                        );
+                                    });
+                                });
+                            } else {
+                                ui.text("暂无内容").muted();
+                            }
+                        }
+                        PreviewKind::Code => {
+                            ui.scroll().w_fill().h_fill().children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    if state.content_text.is_empty() {
+                                        ui.text("（空文件）").text_sm().muted();
+                                    }
+                                    for line in state.content_text.lines() {
+                                        ui.text(if line.is_empty() { " " } else { line })
+                                            .mono()
+                                            .text_sm()
+                                            .selectable();
+                                    }
+                                });
+                            });
+                        }
+                        PreviewKind::Image => {
+                            if let Some(bitmap) = state.bitmap.as_ref() {
+                                let (bw, bh) = bitmap.size();
+                                let avail_w = (right_width - 24.0).max(160.0);
+                                let avail_h = (window_size.1 - 240.0).max(160.0);
+                                let fit_scale = if bw > 0 && bh > 0 {
+                                    (avail_w / bw as f32)
+                                        .min(avail_h / bh as f32)
+                                        .min(1.0)
+                                } else {
+                                    1.0
+                                };
+                                let scale = if image_fit_mode {
+                                    fit_scale
+                                } else {
+                                    image_zoom
+                                };
+                                let dw = (bw as f32 * scale).max(1.0);
+                                let dh = (bh as f32 * scale).max(1.0);
+                                ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .justify_center()
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.image(bitmap)
+                                                .size(dw, dh)
+                                                .alt(doc_title(&state.document));
+                                        });
+                                });
+                                image_zoom_bar(ui, &mut image_zoom, &mut image_fit_mode);
+                            } else {
+                                ui.text("图片尚未加载完成。").muted();
+                            }
+                        }
+                        PreviewKind::Office => {
+                            if let Some(preview) = state.office.as_ref() {
+                                if let OfficePreview::SvgRaster {
+                                    width,
+                                    height,
+                                    rgba,
+                                    ..
+                                } = preview
+                                {
+                                    if let Some(bitmap) = cpui::Bitmap::from_rgba(
+                                        *width,
+                                        *height,
+                                        rgba.clone(),
+                                    ) {
+                                        let (bw, bh) = bitmap.size();
+                                        let avail_w = (right_width - 24.0).max(160.0);
+                                        let avail_h = (window_size.1 - 240.0).max(160.0);
+                                        let fit_scale = if bw > 0 && bh > 0 {
+                                            (avail_w / bw as f32)
+                                                .min(avail_h / bh as f32)
+                                                .min(1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let scale = if image_fit_mode {
+                                            fit_scale
+                                        } else {
+                                            image_zoom
+                                        };
+                                        let dw = (bw as f32 * scale).max(1.0);
+                                        let dh = (bh as f32 * scale).max(1.0);
+                                        ui.scroll()
+                                            .both_axes()
+                                            .w_fill()
+                                            .h_fill()
+                                            .children(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .justify_center()
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.image(&bitmap)
+                                                            .size(dw, dh)
+                                                            .alt("SVG 图片");
+                                                    });
+                                            });
+                                        image_zoom_bar(
+                                            ui,
+                                            &mut image_zoom,
+                                            &mut image_fit_mode,
+                                        );
+                                    } else {
+                                        ui.text("SVG 渲染结果无效，可用系统浏览器打开。")
+                                            .muted();
+                                    }
+                                } else if let Some(action) = render_office_preview(
+                                    ui,
+                                    preview,
+                                    state.office_markdown.as_ref().map(|(_, parsed)| parsed),
+                                    sheet_index,
+                                    pdf_page,
+                                    state.pdf_bitmap.as_ref(),
+                                    state.pdf_notice.as_deref(),
+                                    office_zoom,
+                                    &mut link_clicks,
+                                ) {
+                                    office_action = Some(action);
+                                }
+                            } else {
+                                ui.text("正在解析文档…").muted();
+                            }
+                        }
+                        PreviewKind::Media => {
+                            let filename = document_display_name(&state.document);
+                            let kind_label = match media_kind {
+                                Some(MediaKind::Video) => "视频",
+                                Some(MediaKind::Audio) => "音频",
+                                Some(MediaKind::Image) => "图片",
+                                None => "媒体",
+                            };
+                            ui.column()
+                                .w_fill()
+                                .max_w(520.0)
+                                .p(16)
+                                .gap(10)
+                                .bg(theme.surface)
+                                .border(1, theme.border)
+                                .rounded_lg()
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        ui.badge(kind_label).primary();
+                                        ui.text(&filename).font_semibold().truncate();
+                                    });
+                                    if ui
+                                        .button("系统播放器打开")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .clicked()
+                                    {
+                                        open_system = true;
+                                    }
+                                });
+                        }
+                        PreviewKind::Binary => {
+                            let filename = document_display_name(&state.document);
+                            ui.column()
+                                .w_fill()
+                                .max_w(560.0)
+                                .p(16)
+                                .gap(10)
+                                .bg(theme.surface)
+                                .border(1, theme.border)
+                                .rounded_lg()
+                                .children(|ui| {
+                                    ui.text(format!("文件：{filename}"))
+                                        .text_sm()
+                                        .selectable();
+                                    ui.text(
+                                        "该文件为二进制格式，暂不支持内置预览，可用系统默认应用打开。",
+                                    )
+                                    .text_sm()
+                                    .muted();
+                                    if ui
+                                        .button("系统程序打开")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .clicked()
+                                    {
+                                        open_system = true;
+                                    }
+                                });
+                        }
+                    }
+                });
+        });
+
+        state.image_zoom = clamp_image_zoom(image_zoom);
+        state.image_fit_mode = image_fit_mode;
+        state.office_zoom = office_zoom.clamp(0.5, 3.0);
+        state.sheet_index = sheet_index;
+        state.pdf_page = pdf_page;
+        if let Some(action) = office_action {
+            match action {
+                OfficeViewAction::PrevPage => {
+                    if state.pdf_page > 0 {
+                        state.pdf_page -= 1;
+                        refresh_extra_pdf_page(&mut state);
+                    }
+                }
+                OfficeViewAction::NextPage => {
+                    let page_count = match &state.office {
+                        Some(OfficePreview::Pdf { page_count, .. }) => *page_count,
+                        _ => 0,
+                    };
+                    if state.pdf_page + 1 < page_count {
+                        state.pdf_page += 1;
+                        refresh_extra_pdf_page(&mut state);
+                    }
+                }
+                OfficeViewAction::SelectSheet(index) => {
+                    state.sheet_index = index;
+                }
+                OfficeViewAction::OpenSystem => {
+                    open_system = true;
+                }
+            }
+        }
+        if open_system {
+            let filename = document_display_name(&state.document);
+            state.status = Some(match office_preview::open_bytes_with_system_app(
+                &filename,
+                &state.content_bytes,
+            ) {
+                Ok(_) => sanitize_user_feedback(&format!("已用系统默认应用打开：{filename}")),
+                Err(error) => sanitize_user_feedback(&format!("打开文件失败：{error}")),
+            });
+        }
+        let doc_id = state.doc_id.clone();
+        self.extra_doc_windows
+            .insert(window_name.to_string(), state);
+        if close {
+            ui.close_window();
+            return;
+        }
+        if retry {
+            if let Some(doc) = self.find_doc_by_id(&doc_id) {
+                if let Some(state) = self.extra_doc_windows.get_mut(window_name) {
+                    state.loading = true;
+                    state.error = None;
+                }
+                self.send_cmd(ClientCommand::FetchDocumentContent { document: doc });
+            }
+        }
+        for click in link_clicks {
+            let current_doc = self
+                .extra_doc_windows
+                .get(window_name)
+                .map(|state| state.document.clone());
+            self.handle_doc_link_click(
+                ui,
+                click,
+                current_doc,
+                Some(window_name.to_string()),
+            );
+        }
+    }
 
     fn docs_window_ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
@@ -6460,11 +7686,16 @@ impl GTeamApp {
         let selected_id = self.docs_selected_id.clone();
         let current = self.docs_current.as_ref();
         let loading_content = self.docs_loading_content;
-        let content_error = self.docs_content_error.clone();
+        let content_error = self
+            .docs_content_error
+            .as_deref()
+            .map(sanitize_user_feedback);
         let preview_kind = self.docs_preview_kind;
-        let docs_status = self.docs_status.clone();
+        let docs_status = self.docs_status.as_deref().map(sanitize_user_feedback);
         let docs_editing = self.docs_editing;
         let can_edit = self.docs_is_editable();
+        let office_source_editable =
+            preview_kind == PreviewKind::Office && self.docs_office_source_editable();
         let is_readonly = current.is_some()
             && matches!(
                 preview_kind,
@@ -6472,15 +7703,20 @@ impl GTeamApp {
                     | PreviewKind::Office
                     | PreviewKind::Media
                     | PreviewKind::Binary
-            );
+            )
+            && !(preview_kind == PreviewKind::Office && can_edit);
         let saving_now = self.docs_saving;
         let dirty_now = self.docs_dirty;
         let saved_label = self.docs_last_saved_label.clone();
-        let save_error = self.docs_save_error.clone();
+        let save_error = self
+            .docs_save_error
+            .as_deref()
+            .map(sanitize_user_feedback);
         let docs_loaded = self.docs_loaded_project.as_deref() == Some(project_id.as_str());
         let office = self.docs_office.as_ref();
         let office_markdown = match (current, office) {
-            (Some(doc), Some(OfficePreview::DocxMarkdown { markdown, .. })) => {
+            (Some(doc), Some(OfficePreview::DocxMarkdown { markdown, .. }))
+            | (Some(doc), Some(OfficePreview::HtmlSafe { markdown, .. })) => {
                 let needs_parse = self
                     .docs_office_markdown
                     .as_ref()
@@ -6510,14 +7746,18 @@ impl GTeamApp {
             self.docs_preview_engine.parse_markdown(&self.docs_content_text);
             self.docs_markdown_parsed_text = Some(self.docs_content_text.clone());
         }
-        let markdown = if current.is_some()
+        let _ = &self.docs_preview_engine;
+        let live_editing_block = self.docs_live_editing_block;
+        let live_blocks = if current.is_some()
             && !loading_content
             && content_error.is_none()
             && preview_kind == PreviewKind::Markdown
+            && !docs_editing
+            && can_edit
         {
-            Some(self.docs_preview_engine.parsed())
+            split_markdown_blocks(&self.docs_content_text)
         } else {
-            None
+            Vec::new()
         };
 
         let mut image_zoom = self.image_zoom;
@@ -6548,6 +7788,13 @@ impl GTeamApp {
         let mut rename_target: Option<DocsManageTarget> = None;
         let mut delete_target: Option<DocsManageTarget> = None;
         let mut doc_edited = false;
+        let mut link_clicks: Vec<DocLinkClick> = Vec::new();
+        let mut live_edit_request: Option<(usize, String)> = None;
+        let mut live_edit_exit = false;
+        let mut live_edit_lost_focus = false;
+        let mut live_append_paragraph = false;
+        let mut live_splice: Option<(usize, usize, String)> = None;
+        let mut open_new_doc_window: Option<String> = None;
 
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
@@ -6651,192 +7898,200 @@ impl GTeamApp {
                                         } => {
                                             let is_selected = selected_folder.as_deref()
                                                 == Some(folder.id.as_str());
-                                            ui.row()
+                                            let (_, resp) = ui
+                                                .row()
                                                 .w_fill()
-                                                .pl((*depth as f32) * 14.0)
-                                                .children(|ui| {
+                                                .items_center()
+                                                .justify_start()
+                                                .gap(4)
+                                                .pl((*depth as f32) * 14.0 + 4.0)
+                                                .pr(4.0)
+                                                .py(4.0)
+                                                .rounded_md()
+                                                .when(is_selected, |style| {
+                                                    style.bg(theme.accent.alpha(0.18))
+                                                })
+                                                .hover(|style| style.bg(theme.muted))
+                                                .children_with_response(|ui| {
                                                     let arrow = if *is_expanded {
                                                         "▾"
                                                     } else {
                                                         "▸"
                                                     };
-                                                    let icon = if *is_expanded {
-                                                        "📂"
+                                                    ui.text(arrow).text_sm().muted();
+                                                    ui.icon(if *is_expanded {
+                                                        IconName::FolderOpen
                                                     } else {
-                                                        "📁"
-                                                    };
-                                                    let label = format!(
-                                                        "{arrow} {icon} {}",
-                                                        folder.name.trim()
-                                                    );
-                                                    let resp = if is_selected {
-                                                        ui.button(label)
-                                                            .primary()
-                                                            .small()
-                                                            .w_fill()
-                                                            .response()
+                                                        IconName::Folder
+                                                    })
+                                                    .size(14.0)
+                                                    .text_color(if is_selected {
+                                                        theme.accent
                                                     } else {
-                                                        ui.button(label)
-                                                            .ghost()
-                                                            .small()
-                                                            .w_fill()
-                                                            .response()
-                                                    };
-                                                    if resp.clicked() {
-                                                        select_folder = Some(folder.id.clone());
-                                                        toggle_folder = Some(folder.id.clone());
-                                                    }
-                                                    ui.context_menu(&resp).children(|ui| {
-                                                        if ui
-                                                            .menu_item("新建文档")
-                                                            .icon(IconName::FilePlus)
-                                                            .clicked()
-                                                        {
-                                                            create_request = Some((
-                                                                DocsCreateMode::Document,
-                                                                Some(folder.id.clone()),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .menu_item("新建子目录")
-                                                            .icon(IconName::FolderPlus)
-                                                            .clicked()
-                                                        {
-                                                            create_request = Some((
-                                                                DocsCreateMode::Folder,
-                                                                Some(folder.id.clone()),
-                                                            ));
-                                                        }
-                                                        if ui
-                                                            .menu_item("展开 / 折叠")
-                                                            .clicked()
-                                                        {
-                                                            toggle_folder =
-                                                                Some(folder.id.clone());
-                                                        }
-                                                        ui.menu_separator();
-                                                        if ui
-                                                            .menu_item("重命名")
-                                                            .icon(IconName::Edit)
-                                                            .clicked()
-                                                        {
-                                                            rename_target = Some(
-                                                                DocsManageTarget::Folder(
-                                                                    folder.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                        if ui
-                                                            .menu_item("删除")
-                                                            .icon(IconName::Trash)
-                                                            .danger()
-                                                            .clicked()
-                                                        {
-                                                            delete_target = Some(
-                                                                DocsManageTarget::Folder(
-                                                                    folder.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                        ui.menu_separator();
-                                                        if ui
-                                                            .menu_item("刷新")
-                                                            .icon(IconName::Refresh)
-                                                            .clicked()
-                                                        {
-                                                            fetch_docs = true;
-                                                        }
+                                                        theme.muted_foreground
                                                     });
+                                                    ui.text(folder.name.trim())
+                                                        .text_sm()
+                                                        .truncate();
+                                                    ui.spacer();
                                                 });
+                                            if resp.clicked() {
+                                                select_folder = Some(folder.id.clone());
+                                                toggle_folder = Some(folder.id.clone());
+                                            }
+                                            ui.context_menu(&resp).children(|ui| {
+                                                if ui
+                                                    .menu_item("新建文档")
+                                                    .icon(IconName::FilePlus)
+                                                    .clicked()
+                                                {
+                                                    create_request = Some((
+                                                        DocsCreateMode::Document,
+                                                        Some(folder.id.clone()),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .menu_item("新建子目录")
+                                                    .icon(IconName::FolderPlus)
+                                                    .clicked()
+                                                {
+                                                    create_request = Some((
+                                                        DocsCreateMode::Folder,
+                                                        Some(folder.id.clone()),
+                                                    ));
+                                                }
+                                                if ui.menu_item("展开 / 折叠").clicked() {
+                                                    toggle_folder = Some(folder.id.clone());
+                                                }
+                                                ui.menu_separator();
+                                                if ui
+                                                    .menu_item("重命名")
+                                                    .icon(IconName::Edit)
+                                                    .clicked()
+                                                {
+                                                    rename_target = Some(
+                                                        DocsManageTarget::Folder(folder.clone()),
+                                                    );
+                                                }
+                                                if ui
+                                                    .menu_item("删除")
+                                                    .icon(IconName::Trash)
+                                                    .danger()
+                                                    .clicked()
+                                                {
+                                                    delete_target = Some(
+                                                        DocsManageTarget::Folder(folder.clone()),
+                                                    );
+                                                }
+                                                ui.menu_separator();
+                                                if ui
+                                                    .menu_item("刷新")
+                                                    .icon(IconName::Refresh)
+                                                    .clicked()
+                                                {
+                                                    fetch_docs = true;
+                                                }
+                                            });
                                         }
                                         DocListRow::Document { doc, depth } => {
-                                            ui.row()
+                                            let is_active = selected_id.as_deref()
+                                                == Some(doc.id.as_str());
+                                            let (_, resp) = ui
+                                                .row()
                                                 .w_fill()
-                                                .pl((*depth as f32) * 14.0)
-                                                .children(|ui| {
-                                                    let is_active = selected_id
-                                                        .as_deref()
-                                                        == Some(doc.id.as_str());
-                                                    let marker = if doc.kind.as_deref()
+                                                .items_center()
+                                                .justify_start()
+                                                .gap(4)
+                                                .pl((*depth as f32) * 14.0 + 4.0)
+                                                .pr(4.0)
+                                                .py(4.0)
+                                                .rounded_md()
+                                                .when(is_active, |style| {
+                                                    style.bg(theme.accent.alpha(0.18))
+                                                })
+                                                .hover(|style| style.bg(theme.muted))
+                                                .children_with_response(|ui| {
+                                                    ui.text(" ").text_sm().w(10.0);
+                                                    ui.icon(if doc.kind.as_deref()
                                                         == Some("file")
                                                     {
-                                                        "📄"
+                                                        IconName::File
                                                     } else {
-                                                        "📝"
-                                                    };
-                                                    let label = format!("{marker} {}", doc_title(doc));
-                                                    let resp = if is_active {
-                                                        ui.button(label)
-                                                            .primary()
-                                                            .small()
-                                                            .w_fill()
-                                                            .response()
+                                                        IconName::FileMarkdown
+                                                    })
+                                                    .size(14.0)
+                                                    .text_color(if is_active {
+                                                        theme.accent
                                                     } else {
-                                                        ui.button(label)
-                                                            .ghost()
-                                                            .small()
-                                                            .w_fill()
-                                                            .response()
-                                                    };
-                                                    if resp.clicked() {
-                                                        select_doc = Some(doc.clone());
-                                                    }
-                                                    ui.context_menu(&resp).children(|ui| {
-                                                        if ui
-                                                            .menu_item("打开")
-                                                            .icon(IconName::FolderOpen)
-                                                            .clicked()
-                                                        {
-                                                            select_doc = Some(doc.clone());
-                                                        }
-                                                        if ui
-                                                            .menu_item("复制名称")
-                                                            .icon(IconName::Copy)
-                                                            .clicked()
-                                                        {
-                                                            copy_text = Some(doc_title(doc));
-                                                        }
-                                                        if ui
-                                                            .menu_item("引用到群聊")
-                                                            .icon(IconName::Quote)
-                                                            .clicked()
-                                                        {
-                                                            quote_title = Some(doc_title(doc));
-                                                        }
-                                                        ui.menu_separator();
-                                                        if ui
-                                                            .menu_item("重命名")
-                                                            .icon(IconName::Edit)
-                                                            .clicked()
-                                                        {
-                                                            rename_target = Some(
-                                                                DocsManageTarget::Document(
-                                                                    doc.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                        if ui
-                                                            .menu_item("删除")
-                                                            .icon(IconName::Trash)
-                                                            .danger()
-                                                            .clicked()
-                                                        {
-                                                            delete_target = Some(
-                                                                DocsManageTarget::Document(
-                                                                    doc.clone(),
-                                                                ),
-                                                            );
-                                                        }
-                                                        ui.menu_separator();
-                                                        if ui
-                                                            .menu_item("刷新")
-                                                            .icon(IconName::Refresh)
-                                                            .clicked()
-                                                        {
-                                                            fetch_docs = true;
-                                                        }
+                                                        theme.muted_foreground
                                                     });
+                                                    ui.text(doc_title(doc))
+                                                        .text_sm()
+                                                        .truncate();
+                                                    ui.spacer();
                                                 });
+                                            if resp.clicked() {
+                                                select_doc = Some(doc.clone());
+                                            }
+                                            ui.context_menu(&resp).children(|ui| {
+                                                if ui
+                                                    .menu_item("打开")
+                                                    .icon(IconName::FolderOpen)
+                                                    .clicked()
+                                                {
+                                                    select_doc = Some(doc.clone());
+                                                }
+                                                if ui
+                                                    .menu_item("在新窗口打开")
+                                                    .icon(IconName::ExternalLink)
+                                                    .clicked()
+                                                {
+                                                    open_new_doc_window =
+                                                        Some(doc.id.clone());
+                                                }
+                                                if ui
+                                                    .menu_item("复制名称")
+                                                    .icon(IconName::Copy)
+                                                    .clicked()
+                                                {
+                                                    copy_text = Some(doc_title(doc));
+                                                }
+                                                if ui
+                                                    .menu_item("引用到群聊")
+                                                    .icon(IconName::Quote)
+                                                    .clicked()
+                                                {
+                                                    quote_title = Some(doc_title(doc));
+                                                }
+                                                ui.menu_separator();
+                                                if ui
+                                                    .menu_item("重命名")
+                                                    .icon(IconName::Edit)
+                                                    .clicked()
+                                                {
+                                                    rename_target = Some(
+                                                        DocsManageTarget::Document(doc.clone()),
+                                                    );
+                                                }
+                                                if ui
+                                                    .menu_item("删除")
+                                                    .icon(IconName::Trash)
+                                                    .danger()
+                                                    .clicked()
+                                                {
+                                                    delete_target = Some(
+                                                        DocsManageTarget::Document(doc.clone()),
+                                                    );
+                                                }
+                                                ui.menu_separator();
+                                                if ui
+                                                    .menu_item("刷新")
+                                                    .icon(IconName::Refresh)
+                                                    .clicked()
+                                                {
+                                                    fetch_docs = true;
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -6919,6 +8174,13 @@ impl GTeamApp {
                                     ui.badge("二进制");
                                 }
                             }
+                            if office_source_editable {
+                                if docs_editing {
+                                    ui.badge("源码编辑").primary();
+                                } else {
+                                    ui.badge("安全预览").success();
+                                }
+                            }
                             if let Some(size) = doc.size {
                                 ui.text(format_human_size(size)).text_sm().muted();
                             }
@@ -6944,10 +8206,37 @@ impl GTeamApp {
                                 }
                                 if preview_kind == PreviewKind::Markdown
                                     && ui
-                                        .button(if docs_editing { "预览" } else { "编辑" })
+                                        .button(if docs_editing {
+                                            "所见即所得"
+                                        } else {
+                                            "源码"
+                                        })
                                         .outline()
                                         .small()
-                                        .icon(IconName::Edit)
+                                        .icon(if docs_editing {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::Code
+                                        })
+                                        .clicked()
+                                {
+                                    toggle_edit = true;
+                                    live_edit_exit = true;
+                                }
+                                if office_source_editable
+                                    && ui
+                                        .button(if docs_editing {
+                                            "返回预览"
+                                        } else {
+                                            "切换源码编辑"
+                                        })
+                                        .outline()
+                                        .small()
+                                        .icon(if docs_editing {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::Code
+                                        })
                                         .clicked()
                                 {
                                     toggle_edit = true;
@@ -6980,25 +8269,35 @@ impl GTeamApp {
                                     copy_all = true;
                                 }
                                 if preview_kind == PreviewKind::Office {
-                                    if ui.button("−").ghost().small().clicked() {
-                                        office_zoom = (office_zoom - 0.1).max(0.5);
+                                    let svg_preview = matches!(
+                                        office,
+                                        Some(OfficePreview::SvgRaster { .. })
+                                    );
+                                    if !svg_preview {
+                                        if ui.button("−").ghost().small().clicked() {
+                                            office_zoom = (office_zoom - 0.1).max(0.5);
+                                        }
+                                        if ui
+                                            .button(format!(
+                                                "{:.0}%",
+                                                office_zoom * 100.0
+                                            ))
+                                            .ghost()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            office_zoom = 1.0;
+                                        }
+                                        if ui.button("+").ghost().small().clicked() {
+                                            office_zoom = (office_zoom + 0.1).min(3.0);
+                                        }
                                     }
                                     if ui
-                                        .button(format!(
-                                            "{:.0}%",
-                                            office_zoom * 100.0
-                                        ))
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        office_zoom = 1.0;
-                                    }
-                                    if ui.button("+").ghost().small().clicked() {
-                                        office_zoom = (office_zoom + 0.1).min(3.0);
-                                    }
-                                    if ui
-                                        .button("系统程序打开")
+                                        .button(if office_source_editable {
+                                            "系统浏览器打开"
+                                        } else {
+                                            "系统程序打开"
+                                        })
                                         .outline()
                                         .small()
                                         .icon(IconName::ExternalLink)
@@ -7035,7 +8334,10 @@ impl GTeamApp {
                                     refresh_doc = true;
                                 }
                                 ui.spacer();
-                                if preview_kind == PreviewKind::Code {
+                                if preview_kind == PreviewKind::Code
+                                    || preview_kind == PreviewKind::Markdown
+                                    || office_source_editable
+                                {
                                     ui.text("自动保存已开启").text_sm().muted();
                                 }
                             });
@@ -7223,8 +8525,107 @@ impl GTeamApp {
                                             });
                                     }
                                     PreviewKind::Office => {
-                                        if let Some(preview) = office {
-                                            if let Some(action) = render_office_preview(
+                                        if office_source_editable && docs_editing {
+                                            ui.column()
+                                                .w_fill()
+                                                .h_fill()
+                                                .gap(4)
+                                                .children(|ui| {
+                                                    ui.text(format!(
+                                                        "源码编辑 · {} 行",
+                                                        self.docs_content_text
+                                                            .lines()
+                                                            .count()
+                                                            .max(1)
+                                                    ))
+                                                    .font_semibold()
+                                                    .text_sm();
+                                                    let resp = ui
+                                                        .textarea(&mut self.docs_content_text)
+                                                        .multiline(20)
+                                                        .h_fill()
+                                                        .mono()
+                                                        .response();
+                                                    if resp.changed() {
+                                                        doc_edited = true;
+                                                    }
+                                                    ui.context_menu(&resp).children(|ui| {
+                                                        if ui
+                                                            .menu_item("复制")
+                                                            .icon(IconName::Copy)
+                                                            .clicked()
+                                                        {
+                                                            copy_text = Some(
+                                                                self.docs_content_text.clone(),
+                                                            );
+                                                        }
+                                                        ui.menu_separator();
+                                                        if ui
+                                                            .menu_item("刷新")
+                                                            .icon(IconName::Refresh)
+                                                            .clicked()
+                                                        {
+                                                            refresh_doc = true;
+                                                        }
+                                                    });
+                                                });
+                                        } else if let Some(preview) = office {
+                                            if let OfficePreview::SvgRaster {
+                                                width,
+                                                height,
+                                                rgba,
+                                                ..
+                                            } = preview
+                                            {
+                                                if let Some(bitmap) = cpui::Bitmap::from_rgba(
+                                                    *width,
+                                                    *height,
+                                                    rgba.clone(),
+                                                ) {
+                                                    let (bw, bh) = bitmap.size();
+                                                    let avail_w =
+                                                        (right_width - 24.0).max(160.0);
+                                                    let avail_h =
+                                                        (window_size.1 - 240.0).max(160.0);
+                                                    let fit_scale = if bw > 0 && bh > 0 {
+                                                        (avail_w / bw as f32)
+                                                            .min(avail_h / bh as f32)
+                                                            .min(1.0)
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    let scale = if image_fit_mode {
+                                                        fit_scale
+                                                    } else {
+                                                        image_zoom
+                                                    };
+                                                    let dw = (bw as f32 * scale).max(1.0);
+                                                    let dh = (bh as f32 * scale).max(1.0);
+                                                    ui.scroll()
+                                                        .both_axes()
+                                                        .w_fill()
+                                                        .h_fill()
+                                                        .children(|ui| {
+                                                            ui.row()
+                                                                .w_fill()
+                                                                .justify_center()
+                                                                .items_center()
+                                                                .children(|ui| {
+                                                                    ui.image(&bitmap)
+                                                                        .size(dw, dh)
+                                                                        .alt(doc_title(doc));
+                                                                });
+                                                        });
+                                                    image_zoom_bar(
+                                                        ui,
+                                                        &mut image_zoom,
+                                                        &mut image_fit_mode,
+                                                    );
+                                                } else {
+                                                    ui.text("SVG 渲染结果无效，可用系统浏览器打开。")
+                                                        .muted();
+                                                }
+                                            } else if let Some(action) = render_office_preview(
                                                 ui,
                                                 preview,
                                                 office_markdown,
@@ -7233,6 +8634,7 @@ impl GTeamApp {
                                                 pdf_bitmap.as_ref(),
                                                 pdf_notice.as_deref(),
                                                 office_zoom,
+                                                &mut link_clicks,
                                             ) {
                                                 office_action = Some(action);
                                             }
@@ -7287,126 +8689,204 @@ impl GTeamApp {
                                     }
                                     PreviewKind::Markdown => {
                                         if docs_editing && can_edit {
-                                            ui.row()
+                                            ui.column()
                                                 .w_fill()
                                                 .h_fill()
-                                                .gap(10)
+                                                .gap(4)
                                                 .children(|ui| {
+                                                    ui.text(format!(
+                                                        "源码编辑 · {} 行",
+                                                        self.docs_content_text
+                                                            .lines()
+                                                            .count()
+                                                            .max(1)
+                                                    ))
+                                                    .font_semibold()
+                                                    .text_sm();
+                                                    let resp = ui
+                                                        .textarea(&mut self.docs_content_text)
+                                                        .multiline(20)
+                                                        .h_fill()
+                                                        .mono()
+                                                        .autofocus()
+                                                        .response();
+                                                    if resp.changed() {
+                                                        doc_edited = true;
+                                                    }
+                                                    ui.context_menu(&resp).children(|ui| {
+                                                        if ui
+                                                            .menu_item("复制")
+                                                            .icon(IconName::Copy)
+                                                            .clicked()
+                                                        {
+                                                            copy_text = Some(
+                                                                self.docs_content_text.clone(),
+                                                            );
+                                                        }
+                                                        ui.menu_separator();
+                                                        if ui
+                                                            .menu_item("刷新")
+                                                            .icon(IconName::Refresh)
+                                                            .clicked()
+                                                        {
+                                                            refresh_doc = true;
+                                                        }
+                                                    });
+                                                });
+                                        } else if can_edit {
+                                            let mut clicked_block = false;
+                                            let (_, scroll_resp) = ui
+                                                .scroll()
+                                                .w_fill()
+                                                .h_fill()
+                                                .children_with_response(|ui| {
                                                     ui.column()
                                                         .w_fill()
-                                                        .h_fill()
                                                         .gap(4)
                                                         .children(|ui| {
-                                                            ui.text(format!(
-                                                                "源码编辑 · {} 行",
-                                                                self.docs_content_text
-                                                                    .lines()
-                                                                    .count()
-                                                                    .max(1)
-                                                            ))
-                                                            .font_semibold()
-                                                            .text_sm();
-                                                            let resp = ui
-                                                                .textarea(
-                                                                    &mut self.docs_content_text,
+                                                            if live_blocks.is_empty()
+                                                                && live_editing_block.is_none()
+                                                            {
+                                                                ui.text(
+                                                                    "文档为空，点击下方「添加段落」开始编写。",
                                                                 )
-                                                                .multiline(18)
-                                                                .h_fill()
-                                                                .mono()
-                                                                .response();
-                                                            if resp.changed() {
-                                                                doc_edited = true;
+                                                                .text_sm()
+                                                                .muted();
                                                             }
-                                                            ui.context_menu(&resp)
-                                                                .children(|ui| {
-                                                                    if ui
-                                                                        .menu_item("复制")
-                                                                        .icon(IconName::Copy)
-                                                                        .clicked()
-                                                                    {
-                                                                        copy_text = Some(
-                                                                            self.docs_content_text
-                                                                                .clone(),
-                                                                        );
-                                                                    }
-                                                                    ui.menu_separator();
-                                                                    if ui
-                                                                        .menu_item("刷新")
-                                                                        .icon(
-                                                                            IconName::Refresh,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        refresh_doc = true;
-                                                                    }
-                                                                });
-                                                        });
-                                                    ui.column()
-                                                        .w_fill()
-                                                        .h_fill()
-                                                        .gap(4)
-                                                        .children(|ui| {
-                                                            ui.text("实时预览")
-                                                                .font_semibold()
-                                                                .text_sm();
-                                                            let (_, preview_area) = ui
-                                                                .scroll()
-                                                                .w_fill()
-                                                                .h_fill()
-                                                                .children_with_response(
-                                                                    |ui| {
-                                                                        if let Some(
-                                                                            doc_markdown,
-                                                                        ) = markdown
-                                                                        {
-                                                                            render_selectable_markdown(
-                                                                                ui,
-                                                                                &doc_markdown
-                                                                                    .blocks,
+                                                            for block in &live_blocks {
+                                                                let is_editing =
+                                                                    live_editing_block
+                                                                        == Some(block.index);
+                                                                ui.key(block.index, |ui| {
+                                                                    if is_editing {
+                                                                        ui.column()
+                                                                            .w_fill()
+                                                                            .p(8)
+                                                                            .gap(4)
+                                                                            .bg(theme.surface)
+                                                                            .border(1, theme.accent)
+                                                                            .rounded_md()
+                                                                            .children(|ui| {
+                                                                                ui.row()
+                                                                                    .w_fill()
+                                                                                    .items_center()
+                                                                                    .justify_between()
+                                                                                    .children(|ui| {
+                                                                                        ui.text(format!(
+                                                                                            "正在编辑第 {} 段 · 点击其他区域或按 Esc 完成",
+                                                                                            block.index + 1
+                                                                                        ))
+                                                                                        .text_sm()
+                                                                                        .muted();
+                                                                                        if ui.button("完成").ghost().small().clicked() {
+                                                                                            live_edit_exit = true;
+                                                                                        }
+                                                                                    });
+                                                                                let resp = ui
+                                                                                    .textarea(
+                                                                                        &mut self.docs_editor_buffer,
+                                                                                    )
+                                                                                    .multiline(6)
+                                                                                    .mono()
+                                                                                    .autofocus()
+                                                                                    .w_fill()
+                                                                                    .response();
+                                                                                if resp.changed() {
+                                                                                    live_splice = Some((
+                                                                                        block.start,
+                                                                                        block.end,
+                                                                                        self.docs_editor_buffer
+                                                                                            .clone(),
+                                                                                    ));
+                                                                                }
+                                                                                if resp.lost_focus() {
+                                                                                    live_edit_lost_focus = true;
+                                                                                }
+                                                                            });
+                                                                    } else {
+                                                                        let link_count_before =
+                                                                            link_clicks.len();
+                                                                        let (_, block_resp) = ui
+                                                                            .row()
+                                                                            .w_fill()
+                                                                            .items_center()
+                                                                            .justify_start()
+                                                                            .gap(6)
+                                                                            .px(6)
+                                                                            .py(4)
+                                                                            .rounded_md()
+                                                                            .hover(|style| {
+                                                                                style.bg(theme.muted)
+                                                                            })
+                                                                            .children_with_response(
+                                                                                |ui| {
+                                                                                    ui.column()
+                                                                                        .w_fill()
+                                                                                        .gap(2)
+                                                                                        .children(|ui| {
+                                                                                            let parsed = winc_preview::markdown::parse(&block.raw);
+                                                                                            render_selectable_markdown(ui, &parsed.blocks, &mut link_clicks);
+                                                                                        });
+                                                                                    ui.icon(IconName::Edit)
+                                                                                        .size(12.0)
+                                                                                        .text_color(theme.muted_foreground);
+                                                                                },
                                                                             );
-                                                                        } else {
-                                                                            ui.text(
-                                                                                &self
-                                                                                    .docs_content_text,
-                                                                            )
-                                                                            .selectable();
+                                                                        if (block_resp.clicked()
+                                                                            || (block_resp.hovered()
+                                                                                && ui.input().released))
+                                                                            && link_clicks.len()
+                                                                                == link_count_before
+                                                                        {
+                                                                            clicked_block = true;
+                                                                            live_edit_request = Some((
+                                                                                block.index,
+                                                                                block.raw.clone(),
+                                                                            ));
                                                                         }
-                                                                    },
-                                                                );
-                                                            ui.context_menu(&preview_area)
-                                                                .children(|ui| {
-                                                                    if ui
-                                                                        .menu_item("复制")
-                                                                        .icon(IconName::Copy)
-                                                                        .clicked()
-                                                                    {
-                                                                        copy_text = Some(
-                                                                            self.docs_content_text
-                                                                                .clone(),
-                                                                        );
-                                                                    }
-                                                                    ui.menu_separator();
-                                                                    if ui
-                                                                        .menu_item("刷新")
-                                                                        .icon(
-                                                                            IconName::Refresh,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        refresh_doc = true;
                                                                     }
                                                                 });
+                                                            }
+                                                            let (_, append_resp) = ui
+                                                                .row()
+                                                                .w_fill()
+                                                                .items_center()
+                                                                .justify_start()
+                                                                .gap(6)
+                                                                .px(8)
+                                                                .py(6)
+                                                                .rounded_md()
+                                                                .hover(|style| style.bg(theme.muted))
+                                                                .children_with_response(|ui| {
+                                                                    ui.text(if live_blocks.is_empty() {
+                                                                        "+ 添加段落（点击开始编写）"
+                                                                    } else {
+                                                                        "+ 添加段落"
+                                                                    })
+                                                                    .text_sm()
+                                                                    .muted();
+                                                                });
+                                                            if append_resp.clicked() {
+                                                                live_append_paragraph = true;
+                                                            }
                                                         });
                                                 });
+                                            if live_editing_block.is_some()
+                                                && scroll_resp.clicked()
+                                                && !clicked_block
+                                            {
+                                                live_edit_exit = true;
+                                            }
                                         } else {
                                             ui.scroll().w_fill().h_fill().children(|ui| {
-                                                if let Some(doc_markdown) = markdown {
+                                                for block in &live_blocks {
+                                                    let parsed =
+                                                        winc_preview::markdown::parse(&block.raw);
                                                     render_selectable_markdown(
                                                         ui,
-                                                        &doc_markdown.blocks,
+                                                        &parsed.blocks,
+                                                        &mut link_clicks,
                                                     );
-                                                } else {
-                                                    ui.text("暂无内容").muted();
                                                 }
                                             });
                                         }
@@ -7691,11 +9171,54 @@ impl GTeamApp {
             }
         }
 
+        if let Some((start, end, new_raw)) = live_splice {
+            let updated = splice_markdown_block(&self.docs_content_text, start, end, &new_raw);
+            if updated != self.docs_content_text {
+                self.docs_content_text = updated;
+                self.mark_docs_edited();
+            }
+        }
+        if live_editing_block.is_some() && ui.key_pressed(Key::Escape) {
+            live_edit_exit = true;
+        }
+        if live_edit_exit || live_edit_lost_focus {
+            self.docs_live_editing_block = None;
+            self.docs_editor_buffer.clear();
+        }
+        if let Some((index, raw)) = live_edit_request {
+            self.docs_live_editing_block = Some(index);
+            self.docs_editor_buffer = raw;
+        }
+        if live_append_paragraph {
+            if !self.docs_content_text.is_empty() {
+                if !self.docs_content_text.ends_with('\n') {
+                    self.docs_content_text.push('\n');
+                }
+                if !self.docs_content_text.ends_with("\n\n") {
+                    self.docs_content_text.push('\n');
+                }
+            }
+            self.docs_content_text.push_str("新段落");
+            let blocks = split_markdown_blocks(&self.docs_content_text);
+            if let Some(last) = blocks.last() {
+                self.docs_live_editing_block = Some(last.index);
+                self.docs_editor_buffer = last.raw.clone();
+            }
+            self.mark_docs_edited();
+        }
         if doc_edited {
             self.mark_docs_edited();
         }
         if toggle_edit && can_edit {
             self.docs_editing = !self.docs_editing;
+            self.docs_live_editing_block = None;
+            self.docs_editor_buffer.clear();
+            if !self.docs_editing
+                && self.docs_preview_kind == PreviewKind::Office
+                && self.docs_office_source_editable()
+            {
+                self.reparse_current_office_preview();
+            }
         }
         if let Some(folder_id) = select_folder {
             self.docs_selected_folder = Some(folder_id);
@@ -7729,8 +9252,11 @@ impl GTeamApp {
         }
         if let Some(text) = copy_text {
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some("已复制到剪贴板".into()),
-                Err(error) => self.status_message = Some(error),
+                Ok(()) => self.docs_status = Some("已复制到剪贴板".into()),
+                Err(error) => {
+                    self.docs_status =
+                        Some(sanitize_user_feedback(&format!("复制失败：{error}")));
+                }
             }
         }
         if copy_all {
@@ -7741,7 +9267,10 @@ impl GTeamApp {
             };
             match copy_text_to_clipboard(&text) {
                 Ok(()) => self.docs_status = Some("已复制全文到剪贴板".into()),
-                Err(error) => self.docs_status = Some(error),
+                Err(error) => {
+                    self.docs_status =
+                        Some(sanitize_user_feedback(&format!("复制失败：{error}")));
+                }
             }
         }
         if copy_area {
@@ -7756,8 +9285,11 @@ impl GTeamApp {
                     .unwrap_or_default()
             };
             match copy_text_to_clipboard(&text) {
-                Ok(()) => self.status_message = Some("已复制到剪贴板".into()),
-                Err(error) => self.status_message = Some(error),
+                Ok(()) => self.docs_status = Some("已复制到剪贴板".into()),
+                Err(error) => {
+                    self.docs_status =
+                        Some(sanitize_user_feedback(&format!("复制失败：{error}")));
+                }
             }
         }
         if open_system {
@@ -7768,6 +9300,13 @@ impl GTeamApp {
         }
         if save_local {
             self.save_current_doc_locally();
+        }
+        for click in link_clicks {
+            let current_doc = self.docs_current.clone();
+            self.handle_doc_link_click(ui, click, current_doc, None);
+        }
+        if let Some(doc_id) = open_new_doc_window {
+            self.open_extra_doc_window(ui, &doc_id);
         }
         match office_action {
             Some(OfficeViewAction::PrevPage) => {
@@ -7840,6 +9379,11 @@ impl MessageCardResult {
 
 fn attachment_media_kind(attachment: &ChatAttachment) -> Option<MediaKind> {
     let declared = attachment.media_kind.trim().to_ascii_lowercase();
+    // The server explicitly classifies generic attachments as `mediaKind: "file"`; always show
+    // them as a Telegram-style file card instead of guessing from extension/MIME.
+    if declared == "file" {
+        return None;
+    }
     let mime = attachment.mime_type.to_ascii_lowercase();
     let mime = mime.split(';').next().unwrap_or("").trim().to_string();
     let mime_kind = if mime.starts_with("image/") {
@@ -9091,7 +10635,76 @@ fn sanitize_banner_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let cleaned = replace_case_insensitive(&cleaned, "runner", "助手");
-    replace_case_insensitive(&cleaned, "cpui", "桌面端")
+    let cleaned = replace_case_insensitive(&cleaned, "cpui", "桌面端");
+    let cleaned = replace_case_insensitive(&cleaned, "winc", "桌面端");
+    replace_case_insensitive(&cleaned, "phase 1 poc", "桌面端")
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('-').collect();
+    parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts
+            .iter()
+            .all(|part| part.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
+
+fn token_looks_like_identifier(token: &str) -> bool {
+    if token.len() < 8 {
+        return false;
+    }
+    if is_uuid_like(token) {
+        return true;
+    }
+    let is_hex_run = |value: &str| {
+        value.len() >= 8 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+    };
+    if is_hex_run(token) {
+        return true;
+    }
+    token
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(is_hex_run)
+}
+
+fn redact_identifier_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        if token_looks_like_identifier(token) {
+            out.push_str("详情");
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            token.push(ch);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
+/// Sanitizes a user-visible status or feedback message so it never leaks raw hashes, UUIDs,
+/// short hex identifiers, or internal implementation labels.
+pub fn sanitize_user_feedback(text: &str) -> String {
+    let redacted = redact_identifier_tokens(text);
+    let cleaned = replace_case_insensitive(&redacted, "phase 1 poc", "桌面端");
+    let cleaned = replace_case_insensitive(&cleaned, "winc", "桌面端");
+    let cleaned = replace_case_insensitive(&cleaned, "cpui", "桌面端");
+    replace_case_insensitive(&cleaned, "runner", "助手")
 }
 
 /// Formats the human-friendly AI task status banner.
@@ -9580,6 +11193,59 @@ fn format_shanghai_time(timestamp: &str) -> Option<String> {
     ))
 }
 
+fn format_shanghai_datetime(timestamp: &str) -> Option<String> {
+    let utc_seconds = timestamp_utc_seconds(timestamp)?;
+    let shanghai_seconds = utc_seconds + 8 * 3600;
+    let day_number = shanghai_seconds.div_euclid(86400);
+    let second_of_day = shanghai_seconds.rem_euclid(86400);
+    let (out_year, out_month, out_day) = civil_from_days(day_number);
+    let out_hour = second_of_day / 3600;
+    let out_minute = (second_of_day % 3600) / 60;
+    Some(format!(
+        "{out_year:04}-{out_month:02}-{out_day:02} {out_hour:02}:{out_minute:02}"
+    ))
+}
+
+fn format_invite_expiry(expires_at: Option<&str>) -> String {
+    let Some(raw) = expires_at.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "长期有效".to_string();
+    };
+    match format_shanghai_datetime(raw) {
+        Some(formatted) => format!("{formatted} (UTC+8)"),
+        None => format!("{} (UTC+8)", sanitize_user_feedback(raw)),
+    }
+}
+
+fn invite_status_label(invite: &TeamInvite) -> &'static str {
+    if invite.is_expired {
+        "已过期"
+    } else if invite.is_exhausted
+        || invite
+            .max_uses
+            .is_some_and(|max| max > 0 && invite.current_uses >= max)
+    {
+        "已用完"
+    } else if invite.is_active {
+        "有效"
+    } else {
+        "已失效"
+    }
+}
+
+fn parse_invite_quota(input: &str, label: &str) -> Result<Option<u32>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("{label}需为非负整数"))?;
+    if value == 0 {
+        return Err(format!("{label}必须大于 0"));
+    }
+    Ok(Some(value))
+}
+
 /// Whether a centered timestamp/date header belongs above `current` in the chat timeline.
 fn should_show_timestamp_header(previous: Option<&ChatMessage>, current: &ChatMessage) -> bool {
     let Some(current_ts) = current
@@ -9859,8 +11525,45 @@ fn document_display_name(doc: &ProjectDocument) -> String {
 }
 
 fn is_markdown_document(doc: &ProjectDocument) -> bool {
+    let name = document_display_name(doc);
     if doc.kind.as_deref() == Some("file") {
-        let name = document_display_name(doc);
+        return winc_preview::markdown::is_markdown(Path::new(&name));
+    }
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "txt"
+            | "py"
+            | "rs"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "sh"
+            | "css"
+            | "html"
+            | "htm"
+            | "xml"
+            | "sql"
+            | "java"
+            | "go"
+            | "c"
+            | "cpp"
+            | "h"
+            | "md"
+            | "markdown"
+            | "mdown"
+            | "mkd"
+            | "mkdn"
+    ) {
         winc_preview::markdown::is_markdown(Path::new(&name))
     } else {
         true
@@ -9872,9 +11575,12 @@ fn document_preview_kind(doc: &ProjectDocument) -> PreviewKind {
         let name = document_display_name(doc);
         let mime = doc.mime_type.as_deref().unwrap_or("");
         match preview::classify_document_file(&name, mime, &[]) {
-            DocumentFileKind::Image | DocumentFileKind::Svg => PreviewKind::Image,
+            DocumentFileKind::Image => PreviewKind::Image,
             DocumentFileKind::AudioVideo => PreviewKind::Media,
-            DocumentFileKind::Pdf | DocumentFileKind::Office => PreviewKind::Office,
+            DocumentFileKind::Svg
+            | DocumentFileKind::Pdf
+            | DocumentFileKind::Office
+            | DocumentFileKind::Html => PreviewKind::Office,
             DocumentFileKind::Text => {
                 if is_markdown_document(doc) {
                     PreviewKind::Markdown
@@ -9884,8 +11590,10 @@ fn document_preview_kind(doc: &ProjectDocument) -> PreviewKind {
             }
             DocumentFileKind::Binary => PreviewKind::Binary,
         }
-    } else {
+    } else if is_markdown_document(doc) {
         PreviewKind::Markdown
+    } else {
+        PreviewKind::Code
     }
 }
 
@@ -9910,9 +11618,36 @@ fn pdf_page_to_bitmap(page: &office_preview::PdfPageBitmap) -> Option<cpui::Bitm
     cpui::Bitmap::from_rgba(page.width, page.height, page.rgba.clone())
 }
 
+fn refresh_extra_pdf_page(state: &mut ExtraDocWindowState) {
+    let page_count = match &state.office {
+        Some(OfficePreview::Pdf { page_count, .. }) => *page_count,
+        _ => {
+            state.pdf_bitmap = None;
+            return;
+        }
+    };
+    if page_count == 0 {
+        state.pdf_bitmap = None;
+        return;
+    }
+    state.pdf_page = state.pdf_page.min(page_count - 1);
+    let scale = 1.25 * state.office_zoom.clamp(0.4, 3.0);
+    match office_preview::render_pdf_page(&state.content_bytes, state.pdf_page, scale) {
+        Ok(page) => {
+            state.pdf_bitmap = pdf_page_to_bitmap(&page);
+        }
+        Err(error) => {
+            state.pdf_bitmap = None;
+            state.pdf_notice = Some(format!("无法渲染 PDF 页面：{error}"));
+        }
+    }
+}
+
 fn office_preview_label(preview: Option<&OfficePreview>) -> &'static str {
     match preview {
         Some(OfficePreview::DocxMarkdown { .. }) => "文档",
+        Some(OfficePreview::HtmlSafe { .. }) => "网页",
+        Some(OfficePreview::SvgRaster { .. }) => "SVG",
         Some(OfficePreview::Spreadsheet { .. }) => "表格",
         Some(OfficePreview::Pdf { .. }) => "PDF",
         Some(OfficePreview::Presentation { .. }) => "幻灯片",
@@ -10085,32 +11820,171 @@ fn markdown_inline_text(inline: &winc_preview::markdown::Inline) -> String {
         .replace(winc_preview::markdown::IMAGE_MARK, "[图片]")
 }
 
-fn render_selectable_markdown(ui: &mut Ui<'_>, blocks: &[winc_preview::markdown::Block]) {
+fn render_markdown_inline(
+    ui: &mut Ui<'_>,
+    inline: &winc_preview::markdown::Inline,
+    heading_level: Option<u8>,
+    bold: bool,
+    small: bool,
+    link_clicks: &mut Vec<DocLinkClick>,
+) {
+    let has_links = inline.runs.iter().any(|run| run.style.link > 0);
+    if !has_links {
+        let text = markdown_inline_text(inline);
+        match heading_level {
+            Some(1) => {
+                ui.title(text).selectable();
+            }
+            Some(2) => {
+                if small {
+                    ui.heading(text).text_sm().selectable();
+                } else {
+                    ui.heading(text).selectable();
+                }
+            }
+            Some(_) => {
+                let element = ui.text(text).font_semibold().selectable();
+                if small {
+                    let _ = element.text_sm();
+                }
+            }
+            None => {
+                let element = ui.text(text).selectable();
+                let element = if bold { element.font_semibold() } else { element };
+                if small {
+                    let _ = element.text_sm();
+                }
+            }
+        }
+        return;
+    }
+    use winc_preview::markdown::Style as MdStyle;
+    let heading_size = match heading_level {
+        Some(1) => Some(28.0),
+        Some(2) => Some(21.0),
+        Some(3) => Some(18.0),
+        Some(4) => Some(16.0),
+        Some(_) => Some(15.0),
+        None => None,
+    };
+    let mut element = ui
+        .rich_text::<String>(|t| {
+            for (range, style) in inline.runs() {
+                if range.start >= inline.text.len() {
+                    break;
+                }
+                let end = range.end.min(inline.text.len());
+                if range.start >= end
+                    || !inline.text.is_char_boundary(range.start)
+                    || !inline.text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                let seg = inline.text[range.start..end]
+                    .replace(winc_preview::markdown::IMAGE_MARK, "[图片]");
+                if seg.is_empty() {
+                    continue;
+                }
+                if style.link > 0
+                    && let Some(url) = inline.links.get((style.link - 1) as usize)
+                {
+                    let mut run = t.link(seg, url.clone());
+                    if style.has(MdStyle::STRONG) || bold {
+                        run = run.font_bold();
+                    }
+                    if style.has(MdStyle::EMPHASIS) {
+                        run = run.italic();
+                    }
+                    if style.has(MdStyle::CODE) {
+                        run = run.mono();
+                    }
+                    if style.has(MdStyle::STRIKE) {
+                        run = run.line_through();
+                    }
+                    let _ = run;
+                } else if style.has(MdStyle::CODE) {
+                    let mut run = t.code(seg);
+                    if style.has(MdStyle::STRONG) || bold {
+                        run = run.font_bold();
+                    }
+                    if style.has(MdStyle::EMPHASIS) {
+                        run = run.italic();
+                    }
+                    if style.has(MdStyle::STRIKE) {
+                        run = run.line_through();
+                    }
+                    let _ = run;
+                } else {
+                    let mut run = t.text(seg);
+                    if style.has(MdStyle::STRONG) || bold {
+                        run = run.font_bold();
+                    }
+                    if style.has(MdStyle::EMPHASIS) {
+                        run = run.italic();
+                    }
+                    if style.has(MdStyle::STRIKE) {
+                        run = run.line_through();
+                    }
+                    let _ = run;
+                }
+            }
+        })
+        .selectable();
+    if let Some(size) = heading_size {
+        element = element.text_size(size);
+    } else if small {
+        element = element.text_sm();
+    }
+    let (clicked, response) = element.key_with_response();
+    if let Some(url) = clicked {
+        let new_window = !response.clicked() || ui.input().command;
+        link_clicks.push(DocLinkClick {
+            target: url,
+            new_window,
+        });
+    }
+    if !inline.links.is_empty() {
+        ui.context_menu(&response).children(|ui| {
+            for (index, url) in inline.links.iter().enumerate() {
+                let label = if inline.links.len() == 1 {
+                    "在新窗口打开".to_string()
+                } else {
+                    format!("在新窗口打开（链接 {}）", index + 1)
+                };
+                if ui
+                    .menu_item(label)
+                    .icon(IconName::ExternalLink)
+                    .clicked()
+                {
+                    link_clicks.push(DocLinkClick {
+                        target: url.clone(),
+                        new_window: true,
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn render_selectable_markdown(
+    ui: &mut Ui<'_>,
+    blocks: &[winc_preview::markdown::Block],
+    link_clicks: &mut Vec<DocLinkClick>,
+) {
     use winc_preview::markdown::Block;
     let theme = ui.theme();
     for block in blocks {
         match block {
             Block::Paragraph(inline) => {
                 if !inline.is_blank() {
-                    ui.text(markdown_inline_text(inline)).selectable();
+                    render_markdown_inline(ui, inline, None, false, false, link_clicks);
                 }
             }
             Block::Heading(level, inline) => {
                 if inline.is_blank() {
                     continue;
                 }
-                let text = markdown_inline_text(inline);
-                match level {
-                    1 => {
-                        ui.title(text).selectable();
-                    }
-                    2 => {
-                        ui.heading(text).selectable();
-                    }
-                    _ => {
-                        ui.text(text).font_semibold().selectable();
-                    }
-                }
+                render_markdown_inline(ui, inline, Some(*level), true, false, link_clicks);
             }
             Block::Code { lang, text, .. } => {
                 ui.column()
@@ -10149,7 +12023,7 @@ fn render_selectable_markdown(ui: &mut Ui<'_>, blocks: &[winc_preview::markdown:
                     .border(1, theme.border)
                     .rounded_md()
                     .children(|ui| {
-                        render_selectable_markdown(ui, inner);
+                        render_selectable_markdown(ui, inner, link_clicks);
                     });
             }
             Block::List(start, items) => {
@@ -10168,7 +12042,7 @@ fn render_selectable_markdown(ui: &mut Ui<'_>, blocks: &[winc_preview::markdown:
                     ui.row().w_fill().items_start().gap(6).children(|ui| {
                         ui.text(marker).selectable();
                         ui.column().w_fill().gap(2).children(|ui| {
-                            render_selectable_markdown(ui, &item.blocks);
+                            render_selectable_markdown(ui, &item.blocks, link_clicks);
                         });
                     });
                 }
@@ -10181,21 +12055,20 @@ fn render_selectable_markdown(ui: &mut Ui<'_>, blocks: &[winc_preview::markdown:
                         for (row_index, row) in rows.iter().enumerate() {
                             ui.row().gap(4).children(|ui| {
                                 for cell in row {
-                                    let text = markdown_inline_text(cell);
-                                    let shown = if text.trim().is_empty() {
-                                        " ".to_string()
-                                    } else {
-                                        text
-                                    };
-                                    if row_index == 0 {
-                                        ui.text(shown)
-                                            .text_sm()
-                                            .font_semibold()
-                                            .w(140.0)
-                                            .selectable();
-                                    } else {
-                                        ui.text(shown).text_sm().w(140.0).selectable();
-                                    }
+                                    ui.column().w(140.0).children(|ui| {
+                                        if cell.text.trim().is_empty() {
+                                            ui.text(" ").text_sm();
+                                        } else {
+                                            render_markdown_inline(
+                                                ui,
+                                                cell,
+                                                None,
+                                                row_index == 0,
+                                                true,
+                                                link_clicks,
+                                            );
+                                        }
+                                    });
                                 }
                             });
                         }
@@ -10210,17 +12083,18 @@ fn render_selectable_markdown(ui: &mut Ui<'_>, blocks: &[winc_preview::markdown:
             Block::Footnote(label, inner) => {
                 ui.text(format!("[{label}]")).text_sm().muted().selectable();
                 ui.column().w_fill().pl(10).children(|ui| {
-                    render_selectable_markdown(ui, inner);
+                    render_selectable_markdown(ui, inner, link_clicks);
                 });
             }
             Block::Details {
                 summary, blocks, ..
             } => {
-                ui.text(format!("▾ {}", markdown_inline_text(summary)))
-                    .font_medium()
-                    .selectable();
+                ui.row().items_center().gap(4).children(|ui| {
+                    ui.text("▾").font_medium();
+                    render_markdown_inline(ui, summary, None, true, false, link_clicks);
+                });
                 ui.column().w_fill().pl(10).children(|ui| {
-                    render_selectable_markdown(ui, blocks);
+                    render_selectable_markdown(ui, blocks, link_clicks);
                 });
             }
         }
@@ -10266,11 +12140,13 @@ fn render_office_preview(
     pdf_bitmap: Option<&cpui::Bitmap>,
     pdf_notice: Option<&str>,
     zoom: f32,
+    link_clicks: &mut Vec<DocLinkClick>,
 ) -> Option<OfficeViewAction> {
     let theme = ui.theme();
     let mut action: Option<OfficeViewAction> = None;
     match preview {
-        OfficePreview::DocxMarkdown { markdown, .. } => {
+        OfficePreview::DocxMarkdown { markdown, .. }
+        | OfficePreview::HtmlSafe { markdown, .. } => {
             let fallback;
             let parsed = match office_markdown {
                 Some(parsed) => parsed,
@@ -10285,9 +12161,40 @@ fn render_office_preview(
                     .gap(6)
                     .text_size(14.0 * zoom)
                     .children(|ui| {
-                        render_selectable_markdown(ui, &parsed.blocks);
+                        render_selectable_markdown(ui, &parsed.blocks, link_clicks);
                     });
             });
+        }
+        OfficePreview::SvgRaster {
+            width,
+            height,
+            rgba,
+            ..
+        } => {
+            match cpui::Bitmap::from_rgba(*width, *height, rgba.clone()) {
+                Some(bitmap) => {
+                    let (bw, bh) = bitmap.size();
+                    ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .justify_center()
+                            .items_center()
+                            .children(|ui| {
+                                ui.image(&bitmap)
+                                    .size((bw as f32).max(1.0), (bh as f32).max(1.0))
+                                    .alt("SVG 图片");
+                            });
+                    });
+                }
+                None => {
+                    office_notice_card(
+                        ui,
+                        "SVG 预览",
+                        "SVG 图片尺寸与像素数据不匹配",
+                        &mut action,
+                    );
+                }
+            }
         }
         OfficePreview::Spreadsheet { sheets } => {
             if sheets.is_empty() {
@@ -10612,6 +12519,20 @@ impl App for GTeamApp {
             self.docs_window_ui(ui);
             return;
         }
+        let extra_window_name = self
+            .extra_doc_windows
+            .keys()
+            .find(|name| Window::named((*name).clone()) == ui.window())
+            .cloned();
+        if let Some(window_name) = extra_window_name {
+            self.extra_doc_window_ui(ui, &window_name);
+            return;
+        }
+        if ui.window() != Window::MAIN {
+            ui.empty("窗口已关闭")
+                .description("请关闭此窗口，返回主窗口继续操作。");
+            return;
+        }
         // Persist main-window geometry (clamped) while it changes, throttled to avoid disk churn
         // during drag-resize.
         if ui.window() == Window::MAIN {
@@ -10656,6 +12577,15 @@ impl App for GTeamApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
+        let extra_name = self
+            .extra_doc_windows
+            .keys()
+            .find(|name| Window::named((*name).clone()) == window)
+            .cloned();
+        if let Some(name) = extra_name {
+            self.extra_doc_windows.remove(&name);
+            return true;
+        }
         if window == Window::MAIN {
             let (width, height) = self.last_window_size;
             if width >= 1.0 && height >= 1.0 {
@@ -10831,6 +12761,16 @@ mod tests {
             ..ChatAttachment::default()
         };
         assert_eq!(attachment_media_kind(&by_ext), Some(MediaKind::Image));
+
+        // An explicit server-side `mediaKind: "file"` always renders as a file card,
+        // even when the filename or MIME looks like media.
+        let declared_file = ChatAttachment {
+            media_kind: "file".into(),
+            filename: "clip.png".into(),
+            mime_type: "image/png".into(),
+            ..ChatAttachment::default()
+        };
+        assert_eq!(attachment_media_kind(&declared_file), None);
 
         assert_eq!(attachment_media_kind(&ChatAttachment::default()), None);
     }
@@ -11383,6 +13323,20 @@ mod tests {
             ..ProjectDocument::default()
         };
         assert_eq!(document_preview_kind(&docx), PreviewKind::Office);
+        let html = ProjectDocument {
+            id: "d-html".into(),
+            kind: Some("file".into()),
+            file_name: Some("page.html".into()),
+            ..ProjectDocument::default()
+        };
+        assert_eq!(document_preview_kind(&html), PreviewKind::Office);
+        let svg = ProjectDocument {
+            id: "d-svg".into(),
+            kind: Some("file".into()),
+            file_name: Some("diagram.svg".into()),
+            ..ProjectDocument::default()
+        };
+        assert_eq!(document_preview_kind(&svg), PreviewKind::Office);
         let pdf = ProjectDocument {
             id: "d3".into(),
             kind: Some("file".into()),
@@ -11726,11 +13680,11 @@ mod tests {
         app.reset_confirm = "different123".into();
         app.submit_password_reset();
         assert!(
-            app.reset_error
-                .as_deref()
-                .is_some_and(|error| error.contains("不一致")),
+            app.auth_feedback
+                .as_ref()
+                .is_some_and(|(is_error, error)| *is_error && error.contains("不一致")),
             "confirm mismatch must block submission: {:?}",
-            app.reset_error
+            app.auth_feedback
         );
         assert!(!app.reset_submitting);
 
@@ -11739,11 +13693,10 @@ mod tests {
             cooldown_seconds: 60,
         });
         assert!(!app.reset_sending_code);
-        assert_eq!(app.reset_notice.as_deref(), Some("验证码已发送"));
+        assert_eq!(app.auth_feedback, Some((false, "验证码已发送".into())));
         assert!(app.reset_cooldown_until_ms > current_epoch_ms());
 
-        app.reset_notice = None;
-        app.reset_error = None;
+        app.auth_feedback = None;
         app.reset_password = "newpass123".into();
         app.reset_confirm = "newpass123".into();
         app.handle_event(ClientEvent::PasswordResetSucceeded {
@@ -11752,12 +13705,211 @@ mod tests {
         assert_eq!(app.login_view, LoginView::Login);
         assert!(app.reset_password.is_empty());
         assert!(app.reset_confirm.is_empty());
-        assert!(app.reset_error.is_none());
+        assert!(app.auth_feedback.as_ref().is_some_and(|(is_error, _)| !*is_error));
         assert_eq!(app.server_url, "https://gteam.example.com");
         assert_eq!(app.email, "ada@example.com");
         assert_eq!(
-            app.login_notice.as_deref(),
-            Some("密码已重置，请使用新密码登录。")
+            app.auth_feedback,
+            Some((false, "密码已重置，请使用新密码登录。".into()))
+        );
+    }
+
+    #[test]
+    fn user_feedback_sanitization_redacts_identifiers_and_internal_labels() {
+        let raw = "任务 6f1c8c2a-1b2c-4d5e-9f00-123456789abc 失败，hash ce8f1078，Runner/CPUI/Winc/Phase 1 PoC";
+        let sanitized = sanitize_user_feedback(raw);
+        assert!(!sanitized.contains("6f1c8c2a"));
+        assert!(!sanitized.contains("123456789abc"));
+        assert!(!sanitized.contains("ce8f1078"));
+        assert!(!sanitized.to_lowercase().contains("runner"));
+        assert!(!sanitized.to_lowercase().contains("cpui"));
+        assert!(!sanitized.to_lowercase().contains("winc"));
+        assert!(!sanitized.to_lowercase().contains("phase 1 poc"));
+        assert!(sanitized.contains("任务"));
+        assert!(sanitized.contains("失败"));
+        assert_eq!(sanitize_user_feedback("保存成功"), "保存成功");
+        assert_eq!(sanitize_user_feedback("文档 foo.md 已保存"), "文档 foo.md 已保存");
+    }
+
+    #[test]
+    fn background_events_never_touch_global_status_message() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        app.status_message = None;
+        app.handle_event(ClientEvent::WsStatus(WsStatus::Connecting));
+        assert!(app.status_message.is_none());
+        app.handle_event(ClientEvent::MediaDownloadFailed {
+            attachment_id: "att-1".into(),
+            error: "boom".into(),
+        });
+        assert!(app.status_message.is_none());
+        app.handle_event(ClientEvent::AttachmentFetchFailed {
+            project_id: "p1".into(),
+            attachment_id: "att-1".into(),
+            error: "boom".into(),
+        });
+        assert!(app.status_message.is_none());
+        app.handle_event(ClientEvent::AvatarLoaded {
+            avatar_url: "/api/avatars/u1".into(),
+            bytes: Vec::new(),
+        });
+        assert!(app.status_message.is_none());
+        app.handle_event(ClientEvent::TeamMembersLoaded {
+            team_id: "t1".into(),
+            members: Vec::new(),
+        });
+        assert!(app.status_message.is_none());
+        app.handle_event(ClientEvent::TaskProgress {
+            adapter_or_name: "Claude".into(),
+            progress: RunnerProgress {
+                task_id: "task-12345678".into(),
+                project_id: "p1".into(),
+                round: 1,
+                status: "completed".into(),
+                prompt_summary: "修复问题".into(),
+                step_label: None,
+                tool_calls: Vec::new(),
+                output_summary: None,
+            },
+        });
+        assert!(app.status_message.is_none());
+        // Isolated modal/panel feedback stays out of the global status field too.
+        app.handle_event(ClientEvent::InviteActionFailed {
+            error: "邀请接口失败".into(),
+        });
+        assert!(app.status_message.is_none());
+        assert!(app.members_feedback.is_some());
+    }
+
+    #[test]
+    fn invite_helpers_format_expiry_status_quotas_and_join_link_flow() {
+        let usable = TeamInvite {
+            id: "inv-1".into(),
+            code: "ABC123".into(),
+            is_active: true,
+            max_uses: Some(20),
+            current_uses: 3,
+            expires_at: Some("2026-12-23T09:30:00.000Z".into()),
+            ..TeamInvite::default()
+        };
+        assert_eq!(invite_status_label(&usable), "有效");
+        assert_eq!(
+            format_invite_expiry(usable.expires_at.as_deref()),
+            "2026-12-23 17:30 (UTC+8)"
+        );
+        assert_eq!(format_invite_expiry(None), "长期有效");
+        assert_eq!(
+            invite_status_label(&TeamInvite {
+                is_expired: true,
+                ..usable.clone()
+            }),
+            "已过期"
+        );
+        assert_eq!(
+            invite_status_label(&TeamInvite {
+                is_exhausted: true,
+                ..usable.clone()
+            }),
+            "已用完"
+        );
+        assert_eq!(
+            invite_status_label(&TeamInvite {
+                max_uses: Some(3),
+                current_uses: 3,
+                ..usable.clone()
+            }),
+            "已用完"
+        );
+        assert_eq!(parse_invite_quota("", "有效期(天)"), Ok(None));
+        assert_eq!(parse_invite_quota("7", "有效期(天)"), Ok(Some(7)));
+        assert!(parse_invite_quota("0", "有效期(天)").is_err());
+        assert!(parse_invite_quota("abc", "有效期(天)").is_err());
+
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.screen = Screen::Login;
+        app.login_view = LoginView::JoinInvite;
+        app.server_url = String::new();
+        app.email = "new@example.com".into();
+        app.join_invite_input =
+            "gteam://join?server=https%3A%2F%2Fteam.example.com&invite=INVITE42".into();
+        app.join_password = "short".into();
+        app.submit_join_invite();
+        assert_eq!(app.server_url, "https://team.example.com");
+        assert!(
+            app.auth_feedback
+                .as_ref()
+                .is_some_and(|(is_error, message)| *is_error && message.contains("至少 8 位"))
+        );
+        assert!(!app.login_loading);
+    }
+
+    #[test]
+    fn on_demand_text_document_loading_caches_content_and_reports_failures() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        let doc = ProjectDocument {
+            id: "doc-1".into(),
+            project_id: "p1".into(),
+            title: "需求".into(),
+            kind: Some("text".into()),
+            ..ProjectDocument::default()
+        };
+        app.select_document(doc.clone());
+        assert!(app.docs_loading_content);
+        assert!(app.docs_current.is_some());
+        assert!(!app.docs_text_cache.contains_key("doc-1"));
+        app.handle_event(ClientEvent::DocumentContentLoaded {
+            document: doc.clone(),
+            content_bytes: b"# Title\n\nbody".to_vec(),
+            text_content: Some("# Title\n\nbody".into()),
+        });
+        assert!(!app.docs_loading_content);
+        assert!(app.docs_content_error.is_none());
+        assert_eq!(
+            app.docs_text_cache.get("doc-1").map(String::as_str),
+            Some("# Title\n\nbody")
+        );
+        assert_eq!(app.docs_preview_kind, PreviewKind::Markdown);
+        assert_eq!(app.docs_content_text, "# Title\n\nbody");
+
+        let md_file = ProjectDocument {
+            id: "doc-2".into(),
+            project_id: "p1".into(),
+            title: "guide.md".into(),
+            kind: Some("file".into()),
+            file_name: Some("guide.md".into()),
+            ..ProjectDocument::default()
+        };
+        app.select_document(md_file);
+        assert!(app.docs_loading_content);
+        app.handle_event(ClientEvent::DocumentContentFailed {
+            document_id: "doc-2".into(),
+            error: "网络异常".into(),
+        });
+        assert!(!app.docs_loading_content);
+        assert!(
+            app.docs_content_error
+                .as_deref()
+                .is_some_and(|error| error.contains("网络异常"))
+        );
+
+        let plain = ProjectDocument {
+            id: "doc-3".into(),
+            project_id: "p1".into(),
+            title: "notes.txt".into(),
+            kind: Some("text".into()),
+            ..ProjectDocument::default()
+        };
+        app.select_document(plain.clone());
+        assert!(app.docs_loading_content);
+        app.handle_event(ClientEvent::DocumentContentLoaded {
+            document: plain,
+            content_bytes: b"plain notes".to_vec(),
+            text_content: Some("plain notes".into()),
+        });
+        assert_eq!(app.docs_preview_kind, PreviewKind::Code);
+        assert_eq!(
+            app.docs_text_cache.get("doc-3").map(String::as_str),
+            Some("plain notes")
         );
     }
 
