@@ -1,6 +1,6 @@
 {
   "name": "@gteam/server",
-  "version": "0.3.4",
+  "version": "0.6.1-beta",
   "private": true,
   "license": "AGPL-3.0-only",
   "main": "./dist/index.js",
