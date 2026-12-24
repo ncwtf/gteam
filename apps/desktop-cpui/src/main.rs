@@ -5471,7 +5471,7 @@ impl GTeamApp {
                 .children(|ui| {
                     ui.segmented(&mut tab).children(|group| {
                         group.item(WorkspaceTab::Chat, "群聊");
-                        group.item(WorkspaceTab::Decisions, "待我拍板");
+                        group.item(WorkspaceTab::Decisions, "群内决策");
                         group
                             .item(WorkspaceTab::BotTasks, "待我拍板 / 产出")
                             .badge(open_bot_tasks);

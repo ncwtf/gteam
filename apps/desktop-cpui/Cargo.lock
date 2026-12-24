@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "gteam-desktop-cpui"
-version = "0.6.1-beta"
+version = "0.6.2-beta"
 dependencies = [
  "arboard",
  "base64 0.22.1",
