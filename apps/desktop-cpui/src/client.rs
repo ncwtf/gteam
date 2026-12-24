@@ -22,12 +22,14 @@ use crate::cli_adapter::{self, CliAdapterConfig, RunnerMode};
 use crate::native_io;
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
-    ChatMention, ChatMessage, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload,
-    MessagesData, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
+    BotTaskDecisionResult, ChatMention, ChatMessage, ChatMessageReaction, ChatReactionUpdatedPayload,
+    ChatTopic, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
+    PersonalBotTask, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE,
-    WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_RUNNER_CANCEL,
-    WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent, auth_message,
+    WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_CHAT_REACTION_UPDATED,
+    WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
+    auth_message, extract_chat_topics, parse_chat_topics_value, parse_personal_bot_tasks_value,
     runner_hello_message_with_mode, runner_task_status_message,
 };
 use crate::preview;
@@ -284,6 +286,47 @@ pub enum ClientCommand {
         email: String,
         password: String,
         name: Option<String>,
+    },
+    /// Loads the signed-in user's personal-bot task queue (`GET /api/me/bot-tasks`).
+    #[allow(dead_code)]
+    FetchPersonalBotTasks {
+        project_id: Option<String>,
+        status: Option<String>,
+    },
+    /// Claims a runner task for this terminal (`POST .../runner-tasks/:taskId/claim`).
+    #[allow(dead_code)]
+    ClaimPersonalBotTask {
+        project_id: String,
+        task_id: String,
+        claimed_by: String,
+    },
+    /// Completes a claimed task with an optional Markdown result or result document id.
+    #[allow(dead_code)]
+    CompletePersonalBotTask {
+        project_id: String,
+        task_id: String,
+        result_markdown: Option<String>,
+        result_doc_id: Option<String>,
+    },
+    /// Records a decision (`approve` / `dismiss` / `publish_to_chat`) on a bot task.
+    #[allow(dead_code)]
+    DecidePersonalBotTask {
+        project_id: String,
+        task_id: String,
+        action: String,
+    },
+    /// Queries project chat topics for composer autocomplete.
+    #[allow(dead_code)]
+    FetchProjectTopics {
+        project_id: String,
+        query: String,
+        limit: u32,
+    },
+    /// Loads chat messages filtered by topic (`GET .../chat/messages?topic=...`).
+    #[allow(dead_code)]
+    FetchMessagesByTopic {
+        project_id: String,
+        topic: String,
     },
 }
 
@@ -569,6 +612,68 @@ pub enum ClientEvent {
     #[allow(dead_code)]
     InviteActionFailed {
         error: String,
+    },
+    /// The signed-in user's personal-bot task queue was fetched.
+    #[allow(dead_code)]
+    PersonalBotTasksLoaded {
+        tasks: Vec<PersonalBotTask>,
+    },
+    /// Loading the personal-bot task queue failed.
+    #[allow(dead_code)]
+    PersonalBotTasksFailed {
+        error: String,
+    },
+    /// A personal-bot task was claimed by this terminal.
+    #[allow(dead_code)]
+    PersonalBotTaskClaimed {
+        task: PersonalBotTask,
+    },
+    /// Claiming a task failed; `conflict` is true on HTTP 409 (already claimed elsewhere).
+    #[allow(dead_code)]
+    PersonalBotTaskClaimFailed {
+        task_id: String,
+        error: String,
+        conflict: bool,
+    },
+    /// A claimed personal-bot task was completed.
+    #[allow(dead_code)]
+    PersonalBotTaskCompleted {
+        task: PersonalBotTask,
+    },
+    /// A decision on a personal-bot task was recorded.
+    #[allow(dead_code)]
+    PersonalBotTaskDecided {
+        task_id: String,
+        action: String,
+        task: Option<PersonalBotTask>,
+        published_message: Option<ChatMessage>,
+    },
+    /// Completing or deciding a personal-bot task failed.
+    #[allow(dead_code)]
+    PersonalBotTaskActionFailed {
+        task_id: String,
+        error: String,
+    },
+    /// Project topic autocomplete results arrived.
+    #[allow(dead_code)]
+    ProjectTopicsLoaded {
+        project_id: String,
+        query: String,
+        topics: Vec<ChatTopic>,
+    },
+    /// Chat messages filtered by topic arrived.
+    #[allow(dead_code)]
+    TopicMessagesLoaded {
+        project_id: String,
+        topic: String,
+        messages: Vec<ChatMessage>,
+    },
+    /// A message's reactions were updated in realtime (`chat:reaction_updated`).
+    #[allow(dead_code)]
+    ReactionUpdated {
+        project_id: String,
+        message_id: String,
+        reactions: Vec<ChatMessageReaction>,
     },
     WsStatus(WsStatus),
     Error(String),
@@ -1044,6 +1149,118 @@ fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
 }
 
+fn personal_bot_tasks_url(
+    server_url: &str,
+    project_id: Option<&str>,
+    status: Option<&str>,
+) -> String {
+    let mut params = Vec::new();
+    if let Some(project_id) = project_id.map(str::trim).filter(|value| !value.is_empty()) {
+        params.push(format!(
+            "projectId={}",
+            percent_encode_segment(project_id)
+        ));
+    }
+    if let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) {
+        params.push(format!("status={}", percent_encode_segment(status)));
+    }
+    let path = if params.is_empty() {
+        "/api/me/bot-tasks".to_string()
+    } else {
+        format!("/api/me/bot-tasks?{}", params.join("&"))
+    };
+    api_url(server_url, &path)
+}
+
+fn personal_bot_task_action_url(
+    server_url: &str,
+    project_id: &str,
+    task_id: &str,
+    action: &str,
+) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/projects/{}/runner-tasks/{}/{}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(task_id),
+            action
+        ),
+    )
+}
+
+fn project_topics_url(server_url: &str, project_id: &str, query: &str, limit: u32) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/projects/{}/chat/topics?q={}&limit={}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(query),
+            limit
+        ),
+    )
+}
+
+fn topic_messages_url(server_url: &str, project_id: &str, topic: &str) -> String {
+    api_url(
+        server_url,
+        &format!(
+            "/api/projects/{}/chat/messages?topic={}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(topic)
+        ),
+    )
+}
+
+fn parse_personal_bot_task_value(value: &Value) -> Option<PersonalBotTask> {
+    let candidate = value.get("task").unwrap_or(value);
+    let mut task: PersonalBotTask = serde_json::from_value(candidate.clone()).ok()?;
+    if task.task_id.trim().is_empty() && !task.id.trim().is_empty() {
+        task.task_id = task.id.clone();
+    }
+    if task.id.trim().is_empty() && !task.task_id.trim().is_empty() {
+        task.id = task.task_id.clone();
+    }
+    if task.id.trim().is_empty()
+        && task.task_id.trim().is_empty()
+        && task.status.trim().is_empty()
+        && task.project_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(task)
+}
+
+fn parse_bot_task_decision_result(value: &Value) -> BotTaskDecisionResult {
+    let wrapped = value.get("task").is_some()
+        || value.get("publishedMessage").is_some()
+        || value.get("published_message").is_some()
+        || value.get("message").is_some();
+    let task = if wrapped {
+        value.get("task").and_then(parse_personal_bot_task_value)
+    } else {
+        parse_personal_bot_task_value(value)
+    };
+    let published_message = value
+        .get("publishedMessage")
+        .or_else(|| value.get("published_message"))
+        .or_else(|| value.get("message"))
+        .and_then(|message| serde_json::from_value::<ChatMessage>(message.clone()).ok());
+    BotTaskDecisionResult {
+        task,
+        published_message,
+    }
+}
+
+fn response_error_text_from_raw(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        response_error_text(&value, status)
+    } else {
+        let snippet: String = text.chars().take(200).collect();
+        format!("请求失败（HTTP {}）：{}", status.as_u16(), snippet)
+    }
+}
+
 /// Project document list URL with `includeContent=false` so large text bodies are loaded on
 /// demand when a document is opened instead of with every project load.
 pub(crate) fn project_docs_list_url(server_url: &str, project_id: &str) -> String {
@@ -1126,6 +1343,7 @@ pub(crate) fn document_fetch_mode(kind: Option<&str>) -> DocumentFetchMode {
 }
 
 /// Image attachment limit (10 MB); kept for existing image-fetch callers.
+#[allow(dead_code)]
 pub const MAX_ATTACHMENT_BYTES: u64 = native_io::MAX_IMAGE_BYTES;
 /// Audio attachment limit (25 MB).
 #[allow(dead_code)]
@@ -2975,6 +3193,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 sink.emit(ClientEvent::Error("尚未登录".into()));
                 return;
             };
+            let topics = extract_chat_topics(&content);
             let payload = SendMessageRequest {
                 content,
                 message_kind: if message_kind.is_empty() {
@@ -2987,6 +3206,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 runner_task_id,
                 mentions,
                 attachment_ids,
+                topics,
             };
             let body = match serde_json::to_value(&payload) {
                 Ok(value) => value,
@@ -3212,11 +3432,13 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                     return;
                 }
             };
-            if bytes.is_empty() || bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            if bytes.is_empty()
+                || bytes.len() as u64 > native_io::MAX_CHAT_ATTACHMENT_BYTES
+            {
                 sink.emit(ClientEvent::AttachmentFetchFailed {
                     project_id,
                     attachment_id,
-                    error: "附件内容为空或超过 10MB 限制".into(),
+                    error: "附件内容为空或超过 50MB 限制".into(),
                 });
                 return;
             }
@@ -4072,6 +4294,268 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 }),
             }
         }
+        ClientCommand::FetchPersonalBotTasks {
+            project_id,
+            status,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::PersonalBotTasksFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url =
+                personal_bot_tasks_url(&state.server_url, project_id.as_deref(), status.as_deref());
+            match api_request::<Value>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(value) => {
+                    let tasks = parse_personal_bot_tasks_value(&value);
+                    sink.emit(ClientEvent::PersonalBotTasksLoaded { tasks });
+                }
+                Err(error) => sink.emit(ClientEvent::PersonalBotTasksFailed {
+                    error: format!("获取任务队列失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::ClaimPersonalBotTask {
+            project_id,
+            task_id,
+            claimed_by,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                    task_id,
+                    error: "尚未登录".into(),
+                    conflict: false,
+                });
+                return;
+            };
+            let url = personal_bot_task_action_url(
+                &state.server_url,
+                &project_id,
+                &task_id,
+                "claim",
+            );
+            let response = shared
+                .http
+                .post(&url)
+                .bearer_auth(&state.token)
+                .json(&json!({ "claimedBy": claimed_by }))
+                .send()
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                        task_id,
+                        error: format!("认领任务失败：{error}"),
+                        conflict: false,
+                    });
+                    return;
+                }
+            };
+            let status = response.status();
+            if let Err(error) = check_unauthorized(status, &auth) {
+                sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                    task_id,
+                    error,
+                    conflict: false,
+                });
+                return;
+            }
+            let text = match response.text().await {
+                Ok(text) => text,
+                Err(error) => {
+                    sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                        task_id,
+                        error: format!("读取响应失败：{error}"),
+                        conflict: false,
+                    });
+                    return;
+                }
+            };
+            if status == reqwest::StatusCode::CONFLICT {
+                sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                    task_id,
+                    error: "该任务已被其他终端认领".into(),
+                    conflict: true,
+                });
+                return;
+            }
+            if !status.is_success() {
+                let error = response_error_text_from_raw(status, &text);
+                sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                    task_id,
+                    error: format!("认领任务失败：{error}"),
+                    conflict: false,
+                });
+                return;
+            }
+            match decode_envelope::<Value>(status, &text) {
+                Ok(value) => match parse_personal_bot_task_value(&value) {
+                    Some(task) => sink.emit(ClientEvent::PersonalBotTaskClaimed { task }),
+                    None => sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                        task_id,
+                        error: "解析任务响应失败".into(),
+                        conflict: false,
+                    }),
+                },
+                Err(error) => sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
+                    task_id,
+                    error: format!("认领任务失败：{error}"),
+                    conflict: false,
+                }),
+            }
+        }
+        ClientCommand::CompletePersonalBotTask {
+            project_id,
+            task_id,
+            result_markdown,
+            result_doc_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::PersonalBotTaskActionFailed {
+                    task_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = personal_bot_task_action_url(
+                &state.server_url,
+                &project_id,
+                &task_id,
+                "complete",
+            );
+            let body = json!({
+                "resultMarkdown": result_markdown,
+                "resultDocId": result_doc_id,
+            });
+            match api_request::<Value>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(value) => match parse_personal_bot_task_value(&value) {
+                    Some(task) => sink.emit(ClientEvent::PersonalBotTaskCompleted { task }),
+                    None => sink.emit(ClientEvent::PersonalBotTaskActionFailed {
+                        task_id,
+                        error: "解析任务响应失败".into(),
+                    }),
+                },
+                Err(error) => sink.emit(ClientEvent::PersonalBotTaskActionFailed {
+                    task_id,
+                    error: format!("提交任务结果失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::DecidePersonalBotTask {
+            project_id,
+            task_id,
+            action,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::PersonalBotTaskActionFailed {
+                    task_id,
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = personal_bot_task_action_url(
+                &state.server_url,
+                &project_id,
+                &task_id,
+                "decision",
+            );
+            let body = json!({ "action": action });
+            match api_request::<Value>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(value) => {
+                    let result = parse_bot_task_decision_result(&value);
+                    sink.emit(ClientEvent::PersonalBotTaskDecided {
+                        task_id,
+                        action,
+                        task: result.task,
+                        published_message: result.published_message,
+                    });
+                }
+                Err(error) => sink.emit(ClientEvent::PersonalBotTaskActionFailed {
+                    task_id,
+                    error: format!("处理任务失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::FetchProjectTopics {
+            project_id,
+            query,
+            limit,
+        } => {
+            let Some(state) = auth.current() else {
+                return;
+            };
+            let url = project_topics_url(&state.server_url, &project_id, &query, limit);
+            if let Ok(value) = api_request::<Value>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                let topics = parse_chat_topics_value(&value);
+                sink.emit(ClientEvent::ProjectTopicsLoaded {
+                    project_id,
+                    query,
+                    topics,
+                });
+            }
+        }
+        ClientCommand::FetchMessagesByTopic { project_id, topic } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            let url = topic_messages_url(&state.server_url, &project_id, &topic);
+            match api_request::<MessagesData>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(data) => sink.emit(ClientEvent::TopicMessagesLoaded {
+                    project_id,
+                    topic,
+                    messages: data.messages,
+                }),
+                Err(error) => sink.emit(ClientEvent::Error(format!("获取话题消息失败：{error}"))),
+            }
+        }
     }
 }
 
@@ -4803,6 +5287,20 @@ fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
                 sink.emit(ClientEvent::TaskUpdated(task));
             }
         }
+        WS_CHAT_REACTION_UPDATED => {
+            if let Ok(payload) = event.payload_as::<ChatReactionUpdatedPayload>() {
+                let project_id = if payload.project_id.trim().is_empty() {
+                    event.project_id.clone().unwrap_or_default()
+                } else {
+                    payload.project_id
+                };
+                sink.emit(ClientEvent::ReactionUpdated {
+                    project_id,
+                    message_id: payload.message_id,
+                    reactions: payload.reactions,
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -5004,6 +5502,7 @@ mod tests {
             email: "ada@example.com".into(),
             avatar_url: None,
             created_at: None,
+            teams: Vec::new(),
         };
         let own = ChatMessage {
             sender_user_id: Some("u1".into()),
@@ -5245,11 +5744,13 @@ mod tests {
             runner_task_id: None,
             mentions: vec![],
             attachment_ids: vec!["att-1".into(), "att-2".into()],
+            topics: vec![],
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["attachmentIds"][0], "att-1");
         assert_eq!(value["attachmentIds"][1], "att-2");
         assert!(value.get("attachment_ids").is_none());
+        assert!(value.get("topics").is_none());
     }
 
     #[test]
@@ -5374,5 +5875,115 @@ mod tests {
         )
         .expect_err("broken envelope data must return explicit error, not empty list");
         assert!(err.contains("解析响应数据失败"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn personal_bot_task_urls_follow_server_contract() {
+        assert_eq!(
+            personal_bot_tasks_url("https://team.example.com", None, None),
+            "https://team.example.com/api/me/bot-tasks"
+        );
+        assert_eq!(
+            personal_bot_tasks_url("https://team.example.com", Some("p 1"), Some("pending")),
+            "https://team.example.com/api/me/bot-tasks?projectId=p%201&status=pending"
+        );
+        assert_eq!(
+            personal_bot_task_action_url("https://team.example.com", "p1", "t1", "claim"),
+            "https://team.example.com/api/projects/p1/runner-tasks/t1/claim"
+        );
+        assert_eq!(
+            personal_bot_task_action_url("https://team.example.com", "p1", "t1", "complete"),
+            "https://team.example.com/api/projects/p1/runner-tasks/t1/complete"
+        );
+        assert_eq!(
+            personal_bot_task_action_url("https://team.example.com", "p1", "t1", "decision"),
+            "https://team.example.com/api/projects/p1/runner-tasks/t1/decision"
+        );
+    }
+
+    #[test]
+    fn topic_urls_encode_project_and_topic_query() {
+        assert_eq!(
+            project_topics_url("https://team.example.com", "p1", "发版", 8),
+            "https://team.example.com/api/projects/p1/chat/topics?q=%E5%8F%91%E7%89%88&limit=8"
+        );
+        assert_eq!(
+            topic_messages_url("https://team.example.com", "p1", "发版清单"),
+            "https://team.example.com/api/projects/p1/chat/messages?topic=%E5%8F%91%E7%89%88%E6%B8%85%E5%8D%95"
+        );
+    }
+
+    #[test]
+    fn personal_bot_task_response_helpers_parse_wrapped_and_direct_shapes() {
+        let direct = parse_personal_bot_task_value(&json!({
+            "id": "t1", "projectId": "p1", "status": "pending"
+        }))
+        .unwrap();
+        assert_eq!(direct.task_id, "t1");
+        assert_eq!(direct.project_id, "p1");
+
+        let wrapped = parse_personal_bot_task_value(&json!({
+            "task": { "taskId": "t2", "status": "claimed" }
+        }))
+        .unwrap();
+        assert_eq!(wrapped.id, "t2");
+        assert_eq!(wrapped.status, "claimed");
+
+        assert!(parse_personal_bot_task_value(&json!({})).is_none());
+        assert!(parse_personal_bot_task_value(&json!(null)).is_none());
+
+        let decision = parse_bot_task_decision_result(&json!({
+            "task": { "id": "t3", "status": "completed" },
+            "publishedMessage": { "id": "m3", "projectId": "p1", "content": "已发布" }
+        }));
+        assert_eq!(decision.task.unwrap().id, "t3");
+        assert_eq!(decision.published_message.unwrap().id, "m3");
+
+        let direct_task = parse_bot_task_decision_result(&json!({
+            "id": "t4", "status": "dismissed"
+        }));
+        assert_eq!(direct_task.task.unwrap().id, "t4");
+        assert!(direct_task.published_message.is_none());
+    }
+
+    #[test]
+    fn send_message_request_carries_extracted_topics() {
+        let content = "请整理 #发版清单 和 #接口对齐 的进展";
+        let topics = extract_chat_topics(content);
+        assert_eq!(topics, vec!["发版清单", "接口对齐"]);
+        let request = SendMessageRequest {
+            content: content.into(),
+            message_kind: "chat".into(),
+            reply_to_message_id: None,
+            as_agent_seat_id: None,
+            runner_task_id: None,
+            mentions: vec![],
+            attachment_ids: vec![],
+            topics,
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["topics"][0], "发版清单");
+        assert_eq!(value["topics"][1], "接口对齐");
+    }
+
+    #[test]
+    fn reaction_updated_ws_payload_parses_with_project_fallback() {
+        let event: WsServerEvent = serde_json::from_value(json!({
+            "type": "chat:reaction_updated",
+            "projectId": "p1",
+            "payload": {
+                "projectId": "p1",
+                "messageId": "m1",
+                "reactions": [
+                    { "id": "r1", "messageId": "m1", "emoji": "👍", "code": "+1", "label": "赞" }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(event.event_type, WS_CHAT_REACTION_UPDATED);
+        let payload = event.payload_as::<ChatReactionUpdatedPayload>().unwrap();
+        assert_eq!(payload.project_id, "p1");
+        assert_eq!(payload.message_id, "m1");
+        assert_eq!(payload.reactions.len(), 1);
     }
 }

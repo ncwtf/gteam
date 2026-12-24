@@ -384,6 +384,7 @@ pub fn media_spec_for(filename: &str, mime_hint: Option<&str>) -> Result<MediaSp
         "jpg" | "jpeg" => ("image/jpeg", MediaKind::Image),
         "webp" => ("image/webp", MediaKind::Image),
         "gif" => ("image/gif", MediaKind::Image),
+        "bmp" => ("image/bmp", MediaKind::Image),
         "mp3" => ("audio/mpeg", MediaKind::Audio),
         "wav" => ("audio/wav", MediaKind::Audio),
         "ogg" => ("audio/ogg", MediaKind::Audio),
@@ -511,6 +512,7 @@ pub fn chat_attachment_mime(filename: &str, mime_hint: Option<&str>) -> String {
         Some("jpg") | Some("jpeg") => Some("image/jpeg"),
         Some("webp") => Some("image/webp"),
         Some("gif") => Some("image/gif"),
+        Some("bmp") => Some("image/bmp"),
         Some("mp3") => Some("audio/mpeg"),
         Some("wav") => Some("audio/wav"),
         Some("ogg") => Some("audio/ogg"),
@@ -569,7 +571,7 @@ pub fn validate_chat_attachment(
     let ext = file_extension_lower(base);
     let media_kind = if matches!(
         mime_type.as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
     ) {
         Some(MediaKind::Image)
     } else if mime_type.starts_with("audio/") {
@@ -712,6 +714,17 @@ fn sanitize_component(raw: &str, fallback: &str, max_len: usize) -> String {
     }
 }
 
+fn media_cache_file_name(attachment_id: &str, filename: &str) -> String {
+    let safe_id = sanitize_component(attachment_id, "media", 64);
+    let safe_name = sanitize_component(filename, "media.bin", 96);
+    format!("{safe_id}_{safe_name}")
+}
+
+/// Deterministic cache path for an attachment under `dir`, matching [`MediaTempCache`].
+pub fn cached_media_path(dir: &Path, attachment_id: &str, filename: &str) -> PathBuf {
+    dir.join(media_cache_file_name(attachment_id, filename))
+}
+
 fn write_media_to_dir(
     dir: &Path,
     attachment_id: &str,
@@ -721,11 +734,8 @@ fn write_media_to_dir(
     if bytes.is_empty() {
         return Err("下载的媒体内容为空".into());
     }
-    let safe_id = sanitize_component(attachment_id, "media", 64);
-    let safe_name = sanitize_component(filename, "media.bin", 96);
-    let file_name = format!("{safe_id}_{safe_name}");
     std::fs::create_dir_all(dir).map_err(|error| format!("创建媒体缓存目录失败：{error}"))?;
-    let path = dir.join(&file_name);
+    let path = cached_media_path(dir, attachment_id, filename);
     if path.parent() != Some(dir) {
         return Err("媒体缓存路径非法".into());
     }
@@ -765,6 +775,11 @@ impl MediaTempCache {
     #[allow(dead_code)]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Deterministic path this attachment would occupy in the cache directory.
+    pub fn cached_path(&self, attachment_id: &str, filename: &str) -> PathBuf {
+        cached_media_path(&self.dir, attachment_id, filename)
     }
 
     /// Writes downloaded media bytes into the cache and returns the local file path.

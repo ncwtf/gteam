@@ -52,6 +52,12 @@ pub struct AppSettings {
     pub window_width: f32,
     /// Last main-window content height in logical pixels (clamped before use).
     pub window_height: f32,
+    /// Persisted main-window project sidebar width in logical pixels.
+    #[serde(default)]
+    pub main_sidebar_width: Option<f32>,
+    /// Persisted document-window folder tree width in logical pixels.
+    #[serde(default)]
+    pub docs_tree_width: Option<f32>,
 }
 
 impl Default for AppSettings {
@@ -74,6 +80,8 @@ impl Default for AppSettings {
             migrated_from_v038: false,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
+            main_sidebar_width: None,
+            docs_tree_width: None,
         }
     }
 }
@@ -86,6 +94,102 @@ pub const MIN_WINDOW_WIDTH: f32 = 800.0;
 pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
+/// Default width of the main-window project list sidebar.
+pub const DEFAULT_MAIN_SIDEBAR_WIDTH: f32 = 236.0;
+/// Default width of the document-window folder tree.
+pub const DEFAULT_DOCS_TREE_WIDTH: f32 = 260.0;
+/// Safe drag bounds for the main-window project sidebar.
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+/// Safe drag bounds for the document-window folder tree.
+pub const DOCS_TREE_MIN_WIDTH: f32 = 180.0;
+pub const DOCS_TREE_MAX_WIDTH: f32 = 420.0;
+
+/// Clamps a sidebar/tree width into `[min_w, max_w]` and never lets it consume more than 45%
+/// of the current window width. Non-finite inputs fall back to a safe finite width.
+pub fn clamp_sidebar_width(raw: f32, window_width: f32, min_w: f32, max_w: f32) -> f32 {
+    let min_w = if min_w.is_finite() && min_w > 0.0 {
+        min_w
+    } else {
+        SIDEBAR_MIN_WIDTH
+    };
+    let max_w = if max_w.is_finite() && max_w >= min_w {
+        max_w
+    } else {
+        SIDEBAR_MAX_WIDTH.max(min_w)
+    };
+    let window_cap = if window_width.is_finite() && window_width > 0.0 {
+        (window_width * 0.45).max(min_w)
+    } else {
+        max_w
+    };
+    let upper = max_w.min(window_cap).max(min_w);
+    if raw.is_nan() || raw.is_infinite() && raw.is_sign_negative() {
+        return min_w;
+    }
+    if raw.is_infinite() {
+        return upper;
+    }
+    raw.clamp(min_w, upper)
+}
+
+#[allow(dead_code)]
+impl AppSettings {
+    /// Persisted main-window sidebar width, falling back to the default when unset.
+    pub fn main_sidebar_width(&self) -> f32 {
+        self.main_sidebar_width
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or(DEFAULT_MAIN_SIDEBAR_WIDTH)
+    }
+
+    /// Persisted document-window folder tree width, falling back to the default when unset.
+    pub fn docs_tree_width(&self) -> f32 {
+        self.docs_tree_width
+            .filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or(DEFAULT_DOCS_TREE_WIDTH)
+    }
+
+    /// Main sidebar width clamped against the current window width (safe for direct layout use).
+    pub fn effective_main_sidebar_width(&self) -> f32 {
+        clamp_sidebar_width(
+            self.main_sidebar_width(),
+            self.window_width,
+            SIDEBAR_MIN_WIDTH,
+            SIDEBAR_MAX_WIDTH,
+        )
+    }
+
+    /// Document folder tree width clamped against the current window width.
+    pub fn effective_docs_tree_width(&self) -> f32 {
+        clamp_sidebar_width(
+            self.docs_tree_width(),
+            self.window_width,
+            DOCS_TREE_MIN_WIDTH,
+            DOCS_TREE_MAX_WIDTH,
+        )
+    }
+
+    /// Stores a clamped main-window sidebar width.
+    pub fn set_main_sidebar_width(&mut self, width: f32) {
+        self.main_sidebar_width = Some(clamp_sidebar_width(
+            width,
+            self.window_width,
+            SIDEBAR_MIN_WIDTH,
+            SIDEBAR_MAX_WIDTH,
+        ));
+    }
+
+    /// Stores a clamped document folder tree width.
+    pub fn set_docs_tree_width(&mut self, width: f32) {
+        self.docs_tree_width = Some(clamp_sidebar_width(
+            width,
+            self.window_width,
+            DOCS_TREE_MIN_WIDTH,
+            DOCS_TREE_MAX_WIDTH,
+        ));
+    }
+}
 
 /// Clamps a window size into safe bounds so a saved size from a larger or disconnected
 /// display can never place the main window off-screen or unusably small.
@@ -551,10 +655,88 @@ mod tests {
             "migrated_from_v038",
             "window_width",
             "window_height",
+            "main_sidebar_width",
+            "docs_tree_width",
         ];
         for field in fields {
             assert!(object.contains_key(field), "missing settings field {field}");
         }
         assert_eq!(object.len(), fields.len());
+    }
+
+    #[test]
+    fn sidebar_width_clamp_respects_bounds_window_cap_and_non_finite_values() {
+        assert_eq!(
+            clamp_sidebar_width(236.0, 1200.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            236.0
+        );
+        // 45% of a 600px window is 270px, tighter than the 420px max.
+        assert_eq!(
+            clamp_sidebar_width(400.0, 600.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            270.0
+        );
+        // 45% of a tight window never goes below the minimum width.
+        assert_eq!(
+            clamp_sidebar_width(400.0, 300.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            SIDEBAR_MIN_WIDTH
+        );
+        // Lower and upper clamps still apply for wide windows.
+        assert_eq!(
+            clamp_sidebar_width(50.0, 2000.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            SIDEBAR_MIN_WIDTH
+        );
+        assert_eq!(
+            clamp_sidebar_width(900.0, 2000.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            SIDEBAR_MAX_WIDTH
+        );
+        // NaN / infinities degrade to finite, in-range values.
+        assert_eq!(
+            clamp_sidebar_width(f32::NAN, 1200.0, DOCS_TREE_MIN_WIDTH, DOCS_TREE_MAX_WIDTH),
+            DOCS_TREE_MIN_WIDTH
+        );
+        assert_eq!(
+            clamp_sidebar_width(f32::INFINITY, 900.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            405.0
+        );
+        assert_eq!(
+            clamp_sidebar_width(f32::NEG_INFINITY, 900.0, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+            SIDEBAR_MIN_WIDTH
+        );
+        let nan_window = clamp_sidebar_width(250.0, f32::NAN, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        assert!(nan_window.is_finite() && (SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH).contains(&nan_window));
+    }
+
+    #[test]
+    fn sidebar_widths_round_trip_through_settings_json() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.main_sidebar_width, None);
+        assert_eq!(settings.docs_tree_width, None);
+        assert_eq!(settings.main_sidebar_width(), DEFAULT_MAIN_SIDEBAR_WIDTH);
+        assert_eq!(settings.docs_tree_width(), DEFAULT_DOCS_TREE_WIDTH);
+
+        settings.window_width = 1280.0;
+        settings.set_main_sidebar_width(300.0);
+        settings.set_docs_tree_width(280.0);
+        let text = serde_json::to_string_pretty(&settings).unwrap();
+        let parsed = parse_settings(&text).unwrap();
+        assert_eq!(parsed.main_sidebar_width, Some(300.0));
+        assert_eq!(parsed.docs_tree_width, Some(280.0));
+        assert_eq!(parsed.effective_main_sidebar_width(), 300.0);
+        assert_eq!(parsed.effective_docs_tree_width(), 280.0);
+
+        // Setters clamp to bounds and window cap.
+        let mut clamped = AppSettings::default();
+        clamped.window_width = 600.0;
+        clamped.set_main_sidebar_width(999.0);
+        assert_eq!(clamped.main_sidebar_width, Some(270.0));
+        clamped.set_docs_tree_width(10.0);
+        assert_eq!(clamped.docs_tree_width, Some(DOCS_TREE_MIN_WIDTH));
+
+        // Older settings.json without sidebar widths still loads defaults.
+        let legacy = parse_settings(r#"{"server_url":"https://example.com"}"#).unwrap();
+        assert_eq!(legacy.main_sidebar_width, None);
+        assert_eq!(legacy.docs_tree_width, None);
+        assert_eq!(legacy.main_sidebar_width(), DEFAULT_MAIN_SIDEBAR_WIDTH);
+        assert_eq!(legacy.docs_tree_width(), DEFAULT_DOCS_TREE_WIDTH);
     }
 }
