@@ -1,3 +1,4 @@
+import { gteamBotInboxTool } from './botInboxTools.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AxiosInstance } from 'axios';
@@ -20,7 +21,8 @@ export const COMPACT_TOOL_NAMES = [
   'gteam_docs_read',
   'gteam_docs_write',
   'gteam_tasks',
-  'gteam_rules_sync'
+  'gteam_rules_sync',
+  'gteam_bot_inbox'
 ] as const;
 
 export function isCompactToolName(name: string): boolean {
@@ -220,6 +222,8 @@ export const compactTools: Tool[] = [
 ];
 
 /** compact 配置只暴露 8 个核心工具；full 配置额外暴露全部旧工具；调用时旧工具名始终可用。 */
+compactTools.push(gteamBotInboxTool);
+
 export function buildToolsForProfile(legacyTools: Tool[], profile: McpProfile): Tool[] {
   if (profile === 'full') {
     const seen = new Set(compactTools.map((tool) => tool.name));

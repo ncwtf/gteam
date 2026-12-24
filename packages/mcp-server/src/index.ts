@@ -6,8 +6,12 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   CallToolRequestSchema,
   InitializeRequestSchema,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
-  Tool
+  ReadResourceRequestSchema,
+  SubscribeRequestSchema,
+  Tool,
+  UnsubscribeRequestSchema
 } from '@modelcontextprotocol/sdk/types.js';
 import axios, { AxiosInstance } from 'axios';
 import { z } from 'zod';
@@ -78,6 +82,12 @@ import {
   resolveMcpProfile,
   type McpProfile
 } from './compactTools.js';
+import {
+  BOT_TASKS_RESOURCE_URI,
+  BotTaskChannelBridge,
+  gteamBotInbox,
+  isChannelModeEnabled
+} from './botInboxTools.js';
 
 /**
  * GTeam MCP Server - 多团队支持版本
@@ -118,6 +128,8 @@ export class GteamMCPServer {
   private server: Server;
   private config: ServerConfig;
   private apiClients: Map<string, AxiosInstance> = new Map();
+  private botTaskBridges: BotTaskChannelBridge[] = [];
+  private channelModeEnabled = isChannelModeEnabled();
   private agentSessions: AgentSessionStore = new Map();
   private loader?: CredentialLoader;
 
@@ -137,7 +149,9 @@ export class GteamMCPServer {
       },
       {
         capabilities: {
-          tools: {}
+          tools: {},
+          resources: { subscribe: true },
+          ...(this.channelModeEnabled ? { experimental: { 'claude/channel': {} } } : {})
         }
       }
     );
@@ -316,6 +330,48 @@ export class GteamMCPServer {
 
   private setupHandlers() {
     this.installInstructions();
+    this.server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+      resources: [
+        {
+          uri: BOT_TASKS_RESOURCE_URI,
+          name: 'GTeam 个人 Bot 待办任务（待我拍板 / 产出）',
+          description: '当前用户个人 <昵称>_bot 收到的待认领/待拍板任务列表',
+          mimeType: 'application/json'
+        }
+      ]
+    }));
+
+    this.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+      if (request.params.uri !== BOT_TASKS_RESOURCE_URI) {
+        throw new Error(`未知资源: ${request.params.uri}`);
+      }
+      const { api } = this.getApiClient();
+      const tasks = await gteamBotInbox(api, { action: 'list', status: 'open' });
+      return {
+        contents: [
+          {
+            uri: BOT_TASKS_RESOURCE_URI,
+            mimeType: 'application/json',
+            text: JSON.stringify(tasks, null, 2)
+          }
+        ]
+      };
+    });
+
+    this.server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+      if (request.params.uri === BOT_TASKS_RESOURCE_URI) {
+        for (const bridge of this.botTaskBridges) bridge.setResourceSubscribed(true);
+      }
+      return {};
+    });
+
+    this.server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+      if (request.params.uri === BOT_TASKS_RESOURCE_URI) {
+        for (const bridge of this.botTaskBridges) bridge.setResourceSubscribed(false);
+      }
+      return {};
+    });
+
     this.server.setRequestHandler(ListToolsRequestSchema, async () => {
       return {
         tools: this.toolsForProfile(resolveMcpProfile()).map((tool) => ({
@@ -446,6 +502,12 @@ export class GteamMCPServer {
             const a = (args ?? {}) as any;
             const { api } = this.getApiClient(a.team);
             return this.textResult(await gteamChatRead(api, a));
+          }
+
+          case 'gteam_bot_inbox': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamBotInbox(api, a));
           }
 
           case 'gteam_chat_send': {
@@ -1419,6 +1481,23 @@ export class GteamMCPServer {
   async run() {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
+    for (const team of this.config.teams) {
+      const bridge = new BotTaskChannelBridge({
+        serverUrl: team.serverUrl,
+        getToken: () => this.config.teams.find((t) => t.serverUrl === team.serverUrl)?.token || team.token || null,
+        enableClaudeChannel: this.channelModeEnabled,
+        onChannelNotification: (note) => {
+          void (this.server as any).notification(note).catch(() => {});
+        },
+        onResourceUpdated: (uri) => {
+          void (this.server as any).notification({ method: 'notifications/resources/updated', params: { uri } }).catch(() => {});
+        }
+      });
+      this.botTaskBridges.push(bridge);
+      if (this.channelModeEnabled) {
+        bridge.start();
+      }
+    }
     console.error('GTeam MCP Server (多团队) 运行中...');
   }
 }
