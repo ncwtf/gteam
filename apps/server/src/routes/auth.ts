@@ -23,7 +23,7 @@ import {
   normalizeEmail,
   resetCodeMatches
 } from '../passwordReset';
-import { getEffectiveSmtpConfig, getGeneralSettings } from '../settings';
+import {getEffectiveSmtpConfig, getGeneralSettings, getPublicSettings } from '../settings';
 import { MailerError, isValidEmailAddress, sendPasswordResetCodeEmail } from '../mailer';
 import {
   MAX_AVATAR_BYTES,
@@ -536,6 +536,40 @@ router.get('/users/:userId/avatar', authenticateToken, async (req: any, res: any
   }
 });
 
+export async function resolveInviteServerUrl(req: any): Promise<string> {
+  try {
+    const settings = await getPublicSettings();
+    const configured = settings?.general?.publicBaseUrl?.trim();
+    if (configured) return configured.replace(/\/+$/, '');
+  } catch {
+    // 测试环境或配置表未初始化时回退环境变量
+  }
+  const envUrl = (process.env.SERVER_URL || '').trim();
+  if (envUrl) return envUrl.replace(/\/+$/, '');
+  const host = typeof req?.get === 'function' ? req.get('host') : '';
+  if (host) {
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    return `${proto}://${host}`;
+  }
+  return 'http://localhost:3000';
+}
+
+export function buildInvitePayload(row: any, serverUrl: string, teamName?: string, createdByName?: string | null) {
+  const mapped = mapInvite(row);
+  const now = Date.now();
+  const isExpired = Boolean(mapped.expiresAt && new Date(mapped.expiresAt).getTime() <= now);
+  const isExhausted = Boolean(mapped.maxUses !== null && mapped.currentUses >= mapped.maxUses);
+  return {
+    ...mapped,
+    teamName: teamName ?? row.team_name ?? 'Team',
+    createdByName: createdByName ?? row.created_by_name ?? null,
+    inviteUrl: `gteam://join?server=${encodeURIComponent(serverUrl)}&invite=${mapped.code}`,
+    isExpired,
+    isExhausted,
+    isActive: !isExpired && !isExhausted
+  };
+}
+
 // 创建邀请码
 router.post('/create-invite', authenticateToken, async (req, res) => {
   try {
@@ -556,15 +590,33 @@ router.post('/create-invite', authenticateToken, async (req, res) => {
       return res.status(403).json({ success: false, error: '需要管理员权限' });
     }
 
+    let parsedDays: number | null = null;
+    if (expiresInDays !== undefined && expiresInDays !== null && expiresInDays !== '') {
+      const n = Number(expiresInDays);
+      if (!Number.isFinite(n) || n <= 0 || n > 3650) {
+        return res.status(400).json({ success: false, error: '有效期天数需为 1 至 3650 的正数' });
+      }
+      parsedDays = n;
+    }
+
+    let parsedMaxUses: number | null = null;
+    if (maxUses !== undefined && maxUses !== null && maxUses !== '') {
+      const n = Number(maxUses);
+      if (!Number.isInteger(n) || n <= 0 || n > 100000) {
+        return res.status(400).json({ success: false, error: '最大使用次数需为正整数' });
+      }
+      parsedMaxUses = n;
+    }
+
     // 生成邀请码
     const code = randomBytes(16).toString('hex');
-    const expiresAt = expiresInDays 
-      ? new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000)
+    const expiresAt = parsedDays
+      ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000)
       : null;
 
     const result = await query(
       'INSERT INTO invites (team_id, code, created_by, expires_at, max_uses) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-      [teamId, code, userId, expiresAt, maxUses || null]
+      [teamId, code, userId, expiresAt, parsedMaxUses]
     );
 
     const invite = result.rows[0];
@@ -573,21 +625,87 @@ router.post('/create-invite', authenticateToken, async (req, res) => {
     const teamResult = await query('SELECT name FROM teams WHERE id = $1', [teamId]);
     const teamName = teamResult.rows[0]?.name || 'Team';
 
-    // 生成邀请链接
-    const serverUrl = process.env.SERVER_URL || 'http://localhost:3000';
-    const inviteUrl = `gteam://join?server=${encodeURIComponent(serverUrl)}&invite=${code}`;
+    const serverUrl = await resolveInviteServerUrl(req);
 
     res.json({
       success: true,
-      data: {
-        ...mapInvite(invite),
-        teamName,
-        inviteUrl
-      }
+      data: buildInvitePayload(invite, serverUrl, teamName)
     });
   } catch (error) {
     console.error('创建邀请码错误:', error);
     res.status(500).json({ success: false, error: '创建邀请码失败' });
+  }
+});
+
+// 列出团队邀请码（仅团队管理员）
+router.get('/invites', authenticateToken, async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const teamId = typeof req.query.teamId === 'string' ? req.query.teamId.trim() : '';
+    if (!teamId || !isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '缺少有效的 teamId' });
+    }
+
+    const adminCheck = await query(
+      'SELECT is_admin FROM team_members WHERE team_id = $1 AND user_id = $2',
+      [teamId, userId]
+    );
+    if (adminCheck.rows.length === 0 || !adminCheck.rows[0].is_admin) {
+      return res.status(403).json({ success: false, error: '需要管理员权限' });
+    }
+
+    const result = await query(
+      `SELECT i.*, t.name AS team_name, u.name AS created_by_name
+       FROM invites i
+       LEFT JOIN teams t ON t.id = i.team_id
+       LEFT JOIN users u ON u.id = i.created_by
+       WHERE i.team_id = $1
+       ORDER BY i.created_at DESC`,
+      [teamId]
+    );
+
+    const serverUrl = await resolveInviteServerUrl(req);
+    res.json({
+      success: true,
+      data: result.rows.map((row: any) => buildInvitePayload(row, serverUrl))
+    });
+  } catch (error) {
+    console.error('获取邀请码列表错误:', error);
+    res.status(500).json({ success: false, error: '获取邀请码列表失败' });
+  }
+});
+
+// 撤销邀请码（仅团队管理员）
+router.delete('/invites/:inviteId', authenticateToken, async (req, res) => {
+  try {
+    const userId = (req as any).user.userId;
+    const inviteId = String(req.params.inviteId || '').trim();
+    if (!isUuid(inviteId)) {
+      return res.status(400).json({ success: false, error: '邀请 ID 无效' });
+    }
+
+    const existing = await query('SELECT id, team_id FROM invites WHERE id = $1', [inviteId]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '邀请码不存在' });
+    }
+
+    const teamId = existing.rows[0].team_id;
+    const adminCheck = await query(
+      'SELECT is_admin FROM team_members WHERE team_id = $1 AND user_id = $2',
+      [teamId, userId]
+    );
+    if (adminCheck.rows.length === 0 || !adminCheck.rows[0].is_admin) {
+      return res.status(403).json({ success: false, error: '需要管理员权限' });
+    }
+
+    await query('DELETE FROM invites WHERE id = $1', [inviteId]);
+    res.json({
+      success: true,
+      data: { id: inviteId, deleted: true }
+    });
+  } catch (error) {
+    console.error('撤销邀请码错误:', error);
+    res.status(500).json({ success: false, error: '撤销邀请码失败' });
   }
 });
 

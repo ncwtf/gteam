@@ -45,6 +45,7 @@
         <button type="button" class="tab-btn active" data-tab="status" role="tab" aria-selected="true">服务状态</button>
         <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数、SMTP 与 AI 模型</button>
         <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
+        <button type="button" class="tab-btn" data-tab="invites" role="tab" aria-selected="false">团队邀请</button>
       </nav>
 
       <div id="global-alert" class="alert hidden" role="status"></div>
@@ -197,7 +198,7 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>姓名</th>
+                  <th>用户</th>
                   <th>邮箱</th>
                   <th>身份</th>
                   <th>所属团队</th>
@@ -206,6 +207,56 @@
                 </tr>
               </thead>
               <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: 团队邀请 -->
+      <section id="tab-invites" class="tab-panel hidden">
+        <form id="invite-create-form" class="card form-stack">
+          <div class="card-header">
+            <h2>生成团队邀请码</h2>
+          </div>
+          <p class="hint">将邀请码或邀请链接发送给新成员，对方在 GTeam 客户端登录/注册页输入即可加入对应团队。</p>
+          <div class="form-grid">
+            <div class="field">
+              <label for="invite-team-select">目标团队</label>
+              <select id="invite-team-select" required></select>
+            </div>
+            <div class="field">
+              <label for="invite-expires-days">有效期（天，留空表示永不过期）</label>
+              <input id="invite-expires-days" type="number" min="1" max="3650" value="7" placeholder="例如 7" />
+            </div>
+            <div class="field">
+              <label for="invite-max-uses">最大使用次数（留空表示不限）</label>
+              <input id="invite-max-uses" type="number" min="1" max="100000" placeholder="例如 20" />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button id="invite-create-btn" type="submit" class="btn btn-primary">生成邀请码</button>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>邀请码列表 <span id="invites-total-badge" class="badge">0</span></h2>
+            <button id="reload-invites-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>团队</th>
+                  <th>邀请码</th>
+                  <th>使用次数</th>
+                  <th>有效期 / 状态</th>
+                  <th>创建人</th>
+                  <th>创建时间</th>
+                  <th class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="invites-tbody"></tbody>
             </table>
           </div>
         </div>
