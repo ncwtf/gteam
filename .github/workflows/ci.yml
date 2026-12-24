@@ -126,7 +126,11 @@ jobs:
   build-desktop:
     name: Build Desktop App
     needs: [changes]
-    if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || needs.changes.outputs.desktop != 'false')
+    # 预发布 tag（vX.Y.Z-beta.N）不打旧版 Tauri apps/desktop：v0.6.0-beta.1 两次失败都卡在旧版 macOS 打包被 hosted runner 取消。
+    if: >-
+      always() && !cancelled() &&
+      !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-')) &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || needs.changes.outputs.desktop != 'false')
     strategy:
       fail-fast: false
       # PRs and pushes to main build Linux only.
@@ -274,6 +278,8 @@ jobs:
   # 这里只做 cargo check，提前发现 #[cfg(windows)] / #[cfg(target_os = "macos")] 的编译错误。
   rust-check-platforms:
     name: Rust check (${{ matrix.name }})
+    # 预发布 tag 只发新版 GTeam 客户端，跳过旧版 apps/desktop 的 Windows / macOS cargo check（macOS runner 曾因容量不足被取消）。
+    if: ${{ !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -372,10 +378,10 @@ jobs:
       - name: cargo check
         run: cargo check --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
 
-  # CPUI 三端打包（Linux x86_64 / Windows x86_64 / macOS x86_64 + aarch64）。只在手动触发和推 v* tag 时跑。
-  # 产物文件名统一 gteam-cpui-<版本>-<系统>-<架构>.(tar.gz|zip)，随 Publish Release 作为附件上传。
-  #   - Windows 压缩包必带 Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）。
-  #   - macOS 打成 GTeam-CPUI.app，对整个 .app 做 ad-hoc 签名并 codesign --verify --deep --strict 通过后才打 zip。
+  # 新版 GTeam 原生客户端（apps/desktop-cpui）三端打包（Linux x86_64 / Windows x86_64 / macOS x86_64 + aarch64）。只在手动触发和推 v* tag 时跑。
+  # 产物文件名统一 GTeam-<版本>-<系统>-<架构>.(tar.gz|zip)，Windows 另出 NSIS 安装包 GTeam-<版本>-x64-setup.exe，随 Publish Release 作为附件上传。
+  #   - Windows 压缩包和安装包必带 Windows 版 gteam-mcp.exe 与 Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）。
+  #   - macOS 打成 GTeam.app（CFBundleIdentifier com.gteam.desktop），对整个 .app 做 ad-hoc 签名并 codesign --verify --deep --strict 通过后才打 zip。
   build-cpui:
     name: Build CPUI (${{ matrix.name }})
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
@@ -439,13 +445,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="gteam-cpui-${CPUI_VERSION}-${{ matrix.name }}"
-          mkdir -p "cpui-dist/$name"
-          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui" "cpui-dist/$name/"
-          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "cpui-dist/$name/"
-          tar -C cpui-dist -czf "cpui-dist/$name.tar.gz" "$name"
-          rm -rf "cpui-dist/$name"
-          ls -l cpui-dist
+          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
+          mkdir -p "gteam-dist/$name"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "gteam-dist/$name/gteam"
+          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "gteam-dist/$name/"
+          tar -C gteam-dist -czf "gteam-dist/$name.tar.gz" "$name"
+          rm -rf "gteam-dist/$name"
+          ls -l gteam-dist
 
       # Windows 硬性要求：压缩包里必须带 Linux 版 gteam-mcp（WSL 里的 Agent 用）。
       # 构建方式与旧桌面端 beforeBuildCommand 相同：scripts/ensure-wsl-linux-sidecar.mjs（内部用 TAURI_ENV_TARGET_TRIPLE=x86_64-unknown-linux-gnu 调 bundle-mcp-sidecar.mjs）。
@@ -476,6 +482,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '@gteam/mcp-server 构建失败' }
           node scripts/ensure-wsl-linux-sidecar.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Linux gteam-mcp 构建失败' }
+          # Windows 版 gteam-mcp（Windows 宿主默认构建 x86_64-pc-windows-msvc），装到 gteam.exe 旁边，MCP 模板里的 `gteam-mcp` 命令可直接用。
+          node scripts/bundle-mcp-sidecar.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows gteam-mcp 构建失败' }
+          $winMcp = 'apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe'
+          if (-not (Test-Path $winMcp)) { throw ('缺少 ' + $winMcp) }
+          $winSize = (Get-Item $winMcp).Length
+          Write-Host ('gteam-mcp-x86_64-pc-windows-msvc.exe: ' + $winSize + ' bytes')
+          if ($winSize -le 1000000) { throw 'Windows gteam-mcp 体积异常（占位文件？）' }
           $mcp = 'apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu'
           if (-not (Test-Path $mcp)) { throw ('缺少 ' + $mcp) }
           $size = (Get-Item $mcp).Length
@@ -487,35 +501,97 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $name = "gteam-cpui-${env:CPUI_VERSION}-${{ matrix.name }}"
-          $stage = "cpui-dist/$name"
+          $exe = "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam.exe"
+          if (-not (Test-Path $exe)) { throw ('缺少 ' + $exe) }
+          $name = "GTeam-${env:CPUI_VERSION}-${{ matrix.name }}"
+          $stage = "gteam-dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui.exe" $stage
+          Copy-Item $exe (Join-Path $stage 'gteam.exe')
           Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $stage
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" (Join-Path $stage 'gteam-mcp.exe')
           Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" $stage
-          $zip = "cpui-dist/$name.zip"
+          $zip = "gteam-dist/$name.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -Force
           Remove-Item -Recurse -Force $stage
-          # 校验：压缩包里必须有 gteam-cpui.exe 和 Linux gteam-mcp
+          # 校验：压缩包里必须有 gteam.exe、Windows gteam-mcp.exe 和 Linux gteam-mcp
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
           $entries = $archive.Entries | ForEach-Object { $_.FullName }
           $archive.Dispose()
           $entries
-          if (-not ($entries | Where-Object { $_ -like '*gteam-cpui.exe' })) { throw 'zip 里缺少 gteam-cpui.exe' }
+          if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam.exe' })) { throw 'zip 里缺少 gteam.exe' }
+          if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam-mcp.exe' })) { throw 'zip 里缺少 Windows 版 gteam-mcp.exe' }
           if (-not ($entries | Where-Object { $_ -like '*gteam-mcp-x86_64-unknown-linux-gnu' })) { throw 'zip 里缺少 Linux 版 gteam-mcp' }
+
+      # NSIS 安装包：apps/desktop-cpui/installer/gteam-setup.nsi 以脚本所在目录为基准找
+      #   gteam.exe / LICENSE / README.md / binaries\gteam-mcp-x86_64-pc-windows-msvc.exe / binaries\gteam-mcp-x86_64-unknown-linux-gnu
+      # 兼容从 0.3.8 覆盖升级（同一 %LOCALAPPDATA%\gteam 目录、先结束旧进程、保留 keyring 凭据）。
+      - name: Build NSIS installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'apps/desktop-cpui/installer'
+          New-Item -ItemType Directory -Force -Path "$dir/binaries", 'gteam-dist' | Out-Null
+          Copy-Item "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam.exe" "$dir/gteam.exe" -Force
+          Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $dir -Force
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" "$dir/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" -Force
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" "$dir/binaries/gteam-mcp-x86_64-unknown-linux-gnu" -Force
+
+          # 安装包里的版本信息跟随本次发布版本（脚本里写死的是 0.6.0-beta.2）。
+          $v = $env:CPUI_VERSION
+          if (-not $v) { throw 'CPUI_VERSION 为空' }
+          $base = ($v -split '-')[0]
+          $nsi = "$dir/gteam-setup.nsi"
+          $text = [System.IO.File]::ReadAllText((Resolve-Path $nsi).Path)
+          $text = $text -replace 'VIProductVersion "[^"]*"', ('VIProductVersion "' + $base + '.0"')
+          $text = $text -replace '(VIAddVersionKey "(?:FileVersion|ProductVersion)" )"[^"]*"', ('${1}"' + $v + '"')
+          $text = $text -replace '("(?:Version|DisplayVersion)") "[^"]*"', ('${1} "' + $v + '"')
+          [System.IO.File]::WriteAllText((Resolve-Path $nsi).Path, $text, (New-Object System.Text.UTF8Encoding($false)))
+          Select-String -Path $nsi -Pattern 'Version' | ForEach-Object { $_.Line.Trim() }
+          if (-not (Select-String -Path $nsi -Pattern ('DisplayVersion" "' + [regex]::Escape($v) + '"') -Quiet)) { throw '安装脚本版本号替换失败' }
+
+          $makensis = $null
+          $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+          if ($cmd) { $makensis = $cmd.Source }
+          else {
+            foreach ($c in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if ($c -and (Test-Path $c)) { $makensis = $c; break }
+            }
+          }
+          if (-not $makensis) {
+            Write-Host 'makensis 不在 PATH，尝试 choco install nsis'
+            choco install nsis -y --no-progress
+            $c = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            if (Test-Path $c) { $makensis = $c }
+          }
+          if (-not $makensis) { throw '找不到 makensis' }
+          Write-Host ('makensis: ' + $makensis)
+          & $makensis /V4 $nsi | Tee-Object -Variable nsisLog
+          if ($LASTEXITCODE -ne 0) { throw ('makensis 失败，退出码 ' + $LASTEXITCODE) }
+          # 脚本用 !if /FileExists 可选打包 sidecar，缺文件不会报错，所以按编译日志核对确实打进去了。
+          $log = ($nsisLog | Out-String)
+          if ($log -notmatch 'gteam-mcp-x86_64-pc-windows-msvc\.exe"->"gteam-mcp\.exe"') { throw 'NSIS 安装包里没有 Windows 版 gteam-mcp' }
+          if ($log -notmatch 'File: "gteam-mcp-x86_64-unknown-linux-gnu"') { throw 'NSIS 安装包里没有 Linux WSL 版 gteam-mcp' }
+          if ($log -notmatch 'File: "gteam\.exe"') { throw 'NSIS 安装包里没有 gteam.exe' }
+          $built = "$dir/gteam-setup.exe"
+          if (-not (Test-Path $built)) { throw ('没有生成 ' + $built) }
+          $out = "gteam-dist/GTeam-${v}-x64-setup.exe"
+          Move-Item $built $out -Force
+          if ((Get-Item $out).Length -le 1000000) { throw 'NSIS 安装包体积异常' }
+          Get-ChildItem gteam-dist
 
       - name: Package and ad-hoc sign (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          name="gteam-cpui-${CPUI_VERSION}-${{ matrix.name }}"
-          app="GTeam-CPUI.app"
+          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
+          app="GTeam.app"
           rm -rf "$app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam-cpui" "$app/Contents/MacOS/gteam-cpui"
-          chmod +x "$app/Contents/MacOS/gteam-cpui"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "$app/Contents/MacOS/gteam"
+          chmod +x "$app/Contents/MacOS/gteam"
           cp apps/desktop/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cp apps/desktop-cpui/LICENSE "$app/Contents/Resources/LICENSE"
           # CFBundleVersion 需要是纯数字点分格式，预发布后缀只放进 CFBundleShortVersionString
@@ -525,10 +601,10 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>GTeam-CPUI</string>
-            <key>CFBundleDisplayName</key><string>GTeam CPUI</string>
-            <key>CFBundleIdentifier</key><string>com.gteam.cpui</string>
-            <key>CFBundleExecutable</key><string>gteam-cpui</string>
+            <key>CFBundleName</key><string>GTeam</string>
+            <key>CFBundleDisplayName</key><string>GTeam</string>
+            <key>CFBundleIdentifier</key><string>com.gteam.desktop</string>
+            <key>CFBundleExecutable</key><string>gteam</string>
             <key>CFBundleIconFile</key><string>icon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${CPUI_VERSION}</string>
@@ -545,20 +621,20 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           test -d "$app/Contents/_CodeSignature"
 
-          mkdir -p cpui-dist
-          ditto -c -k --keepParent "$app" "cpui-dist/$name.zip"
+          mkdir -p gteam-dist
+          ditto -c -k --keepParent "$app" "gteam-dist/$name.zip"
           # 校验 zip 解开后签名仍然完好（ditto 保留扩展属性和符号链接）
           rm -rf verify-unzip && mkdir verify-unzip
-          ditto -x -k "cpui-dist/$name.zip" verify-unzip
+          ditto -x -k "gteam-dist/$name.zip" verify-unzip
           codesign --verify --deep --strict --verbose=2 "verify-unzip/$app"
           rm -rf verify-unzip
-          ls -l cpui-dist
+          ls -l gteam-dist
 
-      - name: Upload CPUI artifact
+      - name: Upload GTeam artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gteam-cpui-${{ matrix.name }}
-          path: cpui-dist/gteam-cpui-*
+          name: gteam-native-${{ matrix.name }}
+          path: gteam-dist/GTeam-*
           if-no-files-found: error
 
   docker-server:
@@ -583,11 +659,14 @@ jobs:
     # 下游的 Publish Release 仍会被跳过（v0.3.6 就是这样没自动发布）。
     # 所以这里用 always() 打破跳过传递，同时逐个检查依赖任务的结果必须是 success，
     # 任何构建 / 测试失败或取消都不会发布。
+    # 预发布 tag 会故意跳过旧版 build-desktop，所以它允许是 skipped；其余依赖必须 success。
+    # 新版 GTeam 三端打包 build-cpui 在任何情况下都必须 success。
     if: >-
       always() &&
       !cancelled() &&
       needs.test.result == 'success' &&
-      needs.build-desktop.result == 'success' &&
+      (needs.build-desktop.result == 'success' ||
+        (needs.build-desktop.result == 'skipped' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-'))) &&
       needs.cpui-test.result == 'success' &&
       needs.build-cpui.result == 'success' &&
       (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
@@ -644,6 +723,11 @@ jobs:
           # shellcheck disable=SC1091
           source /tmp/relplan.env
           echo "channel=${channel} is_prerelease=${is_prerelease} include_latest_json=${include_latest_json} previous=${previous_tag}"
+          # 预发布显式 --latest=false，保证 v0.3.8 继续是 Latest；稳定版保持 gh 默认行为。
+          gh_latest_flag=""
+          if [ "${is_prerelease}" = "true" ]; then
+            gh_latest_flag="--latest=false"
+          fi
 
           # 上一个对比基线：稳定版是上一个正式版；首个 beta 对比最新正式版，之后 beta 对比上一个同通道 beta。新建的 tag 还不在列表里，已有 tag 的重跑则排除自己。
           previous="${previous_tag}"
@@ -653,27 +737,48 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --out release-notes.txt
 
-          node .github/scripts/release-updater.mjs stage \
-            --dist dist \
-            --out release-assets \
-            --manifest updater-platforms.json
-
           shopt -s nullglob
-          files=(release-assets/*)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "no release assets" >&2
-            exit 1
+          # 新版 GTeam 原生客户端产物先单独挪出来，避免 Windows NSIS 安装包（*-setup.exe）被旧版更新包整理脚本当成 Tauri 更新包。
+          mkdir -p native-assets release-assets
+          for f in dist/gteam-native-*/*; do
+            cp "$f" native-assets/
+          done
+          rm -rf dist/gteam-native-*
+
+          files=()
+          if [ "${is_prerelease}" = "true" ]; then
+            # 预发布只发新版 GTeam 客户端，不带旧版 Tauri 安装包，也不生成 latest.json。
+            echo "Pre-release $tag: publishing native GTeam assets only"
+          else
+            node .github/scripts/release-updater.mjs stage \
+              --dist dist \
+              --out release-assets \
+              --manifest updater-platforms.json
+            files=(release-assets/*)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "no release assets" >&2
+              exit 1
+            fi
           fi
 
-          # CPUI 三端包：gteam-cpui-<版本>-<系统>-<架构>.(tar.gz|zip)，缺任何一个都不发布。
-          for suffix in linux-x86_64.tar.gz windows-x86_64.zip macos-x86_64.zip macos-aarch64.zip; do
-            matches=(dist/gteam-cpui-*/gteam-cpui-*-$suffix)
+          # 新版 GTeam 三端包 + Windows NSIS 安装包，缺任何一个都不发布。
+          for suffix in linux-x86_64.tar.gz windows-x86_64.zip windows-x86_64-setup.exe macos-x86_64.zip macos-aarch64.zip; do
+            case "$suffix" in
+              windows-x86_64-setup.exe) matches=(native-assets/GTeam-*-x64-setup.exe) ;;
+              *) matches=(native-assets/GTeam-*-$suffix) ;;
+            esac
             if [ ${#matches[@]} -ne 1 ]; then
-              echo "expected exactly one CPUI asset for $suffix, found ${#matches[@]}" >&2
+              echo "expected exactly one GTeam asset for $suffix, found ${#matches[@]}" >&2
+              ls -l native-assets >&2 || true
               exit 1
             fi
             files+=("${matches[0]}")
           done
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no release assets" >&2
+            exit 1
+          fi
+          printf 'release asset: %s\n' "${files[@]}"
 
           if [ "${include_latest_json}" = "true" ]; then
             # latest.json 必须在发布之前生成并验过签名：客户端读的是「最新 Release」里的 latest.json，
@@ -709,7 +814,7 @@ jobs:
           if gh release view "$tag" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" -R "${GITHUB_REPOSITORY}" --clobber
             if [ "${is_prerelease}" = "true" ]; then
-              gh release edit "$tag" -R "${GITHUB_REPOSITORY}" --prerelease
+              gh release edit "$tag" -R "${GITHUB_REPOSITORY}" --prerelease --latest=false
               # 以前误传过的 latest.json 也一并删掉
               gh release delete-asset "$tag" latest.json -R "${GITHUB_REPOSITORY}" -y 2>/dev/null || true
             fi
@@ -720,6 +825,5 @@ jobs:
               -R "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "GTeam ${tag}" \
-              --notes-file release-notes.txt \
-              ${gh_release_flags}
+              --notes-file release-notes.txt               ${gh_release_flags} ${gh_latest_flag}
           fi
