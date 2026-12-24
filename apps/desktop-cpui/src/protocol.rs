@@ -17,6 +17,7 @@ pub const WS_RUNNER_TASK_ASSIGNED: &str = "runner:task_assigned";
 pub const WS_RUNNER_TASK_UPDATED: &str = "runner:task_updated";
 pub const WS_RUNNER_CANCEL: &str = "runner:cancel";
 pub const WS_CHAT_MESSAGE_CREATED: &str = "chat:message_created";
+pub const WS_CHAT_REACTION_UPDATED: &str = "chat:reaction_updated";
 pub const WS_AGENT_SEAT_PRESENCE: &str = "agent_seat:presence";
 
 /// The common `{ success, data?, error?, message? }` response envelope.
@@ -556,6 +557,451 @@ fn default_message_kind() -> String {
     "chat".to_string()
 }
 
+/// A single emoji reaction attached to a chat message.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageReaction {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub actor_type: String,
+    #[serde(default)]
+    pub actor_user_id: Option<String>,
+    #[serde(default)]
+    pub actor_seat_id: Option<String>,
+    #[serde(default)]
+    pub actor_name: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+/// A chat topic (`GET /api/projects/:projectId/chat/topics` and message topics).
+///
+/// Deserializes from either the server's object shape (`{ id, projectId, name, ... }`) or a
+/// bare string topic name.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTopic {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub message_count: Option<u64>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatTopicObject {
+    #[serde(default, deserialize_with = "null_to_default")]
+    id: String,
+    #[serde(default, alias = "project_id", deserialize_with = "null_to_default")]
+    project_id: String,
+    #[serde(
+        default,
+        alias = "topic",
+        alias = "label",
+        deserialize_with = "null_to_default"
+    )]
+    name: String,
+    #[serde(default, alias = "message_count")]
+    message_count: Option<u64>,
+    #[serde(default, alias = "last_used_at")]
+    last_used_at: Option<String>,
+    #[serde(default, alias = "created_at")]
+    created_at: Option<String>,
+}
+
+impl ChatTopicObject {
+    fn into_topic(self) -> ChatTopic {
+        ChatTopic {
+            id: self.id,
+            project_id: self.project_id,
+            name: self.name.trim().to_string(),
+            message_count: self.message_count,
+            last_used_at: self.last_used_at,
+            created_at: self.created_at,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatTopic {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Ok(match value {
+            Value::String(name) => ChatTopic {
+                name: name.trim().to_string(),
+                ..ChatTopic::default()
+            },
+            Value::Object(_) => serde_json::from_value::<ChatTopicObject>(value)
+                .map(ChatTopicObject::into_topic)
+                .unwrap_or_default(),
+            _ => ChatTopic::default(),
+        })
+    }
+}
+
+/// Parses a topic list payload from an array of objects/strings or a `{ topics/items/data }`
+/// container.
+#[allow(dead_code)]
+pub fn parse_chat_topics_value(val: &Value) -> Vec<ChatTopic> {
+    fn container_items(candidate: &Value) -> Option<&Vec<Value>> {
+        match candidate {
+            Value::Array(items) => Some(items),
+            Value::Object(inner) => inner
+                .get("topics")
+                .and_then(Value::as_array)
+                .or_else(|| inner.get("items").and_then(Value::as_array)),
+            _ => None,
+        }
+    }
+    let items: Option<&Vec<Value>> = match val {
+        Value::Array(items) => Some(items),
+        Value::Object(map) => map
+            .get("topics")
+            .and_then(Value::as_array)
+            .or_else(|| map.get("items").and_then(Value::as_array))
+            .or_else(|| map.get("data").and_then(container_items)),
+        _ => None,
+    };
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(name) => {
+                let name = name.trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(ChatTopic {
+                        name: name.to_string(),
+                        ..ChatTopic::default()
+                    })
+                }
+            }
+            Value::Object(_) => {
+                let topic = serde_json::from_value::<ChatTopicObject>(item.clone())
+                    .map(ChatTopicObject::into_topic)
+                    .ok()?;
+                if topic.name.is_empty() {
+                    None
+                } else {
+                    Some(topic)
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A personal-bot (AI assistant) task exposed by `/api/me/bot-tasks` and the project
+/// `runner-tasks` claim/complete/decision endpoints.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalBotTask {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(
+        default,
+        alias = "task_id",
+        deserialize_with = "null_to_default"
+    )]
+    pub task_id: String,
+    #[serde(
+        default,
+        alias = "project_id",
+        deserialize_with = "null_to_default"
+    )]
+    pub project_id: String,
+    #[serde(default, alias = "project_name")]
+    pub project_name: Option<String>,
+    #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
+    pub team_id: String,
+    #[serde(default, alias = "seat_id", deserialize_with = "null_to_default")]
+    pub seat_id: String,
+    #[serde(
+        default,
+        alias = "seatName",
+        alias = "seat_name",
+        alias = "seat_display_name"
+    )]
+    pub seat_display_name: Option<String>,
+    #[serde(default, alias = "seat_handle")]
+    pub seat_handle: Option<String>,
+    #[serde(
+        default,
+        alias = "owner_user_id",
+        deserialize_with = "null_to_default"
+    )]
+    pub owner_user_id: String,
+    #[serde(
+        default,
+        alias = "messageId",
+        alias = "trigger_message_id",
+        deserialize_with = "null_to_default"
+    )]
+    pub trigger_message_id: String,
+    #[serde(
+        default,
+        alias = "sourceExcerpt",
+        alias = "source_excerpt",
+        alias = "prompt",
+        alias = "content",
+        alias = "trigger_content"
+    )]
+    pub trigger_content: Option<String>,
+    #[serde(default, alias = "trigger_sender_name")]
+    pub trigger_sender_name: Option<String>,
+    #[serde(
+        default,
+        alias = "topics",
+        alias = "trigger_topics",
+        deserialize_with = "null_to_default"
+    )]
+    pub trigger_topics: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub status: String,
+    #[serde(
+        default,
+        alias = "decision_status",
+        deserialize_with = "null_to_default"
+    )]
+    pub decision_status: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default, alias = "result_markdown")]
+    pub result_markdown: Option<String>,
+    #[serde(default, alias = "result_doc_id")]
+    pub result_doc_id: Option<String>,
+    #[serde(default, alias = "claimed_by")]
+    pub claimed_by: Option<String>,
+    #[serde(default, alias = "claimed_at")]
+    pub claimed_at: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+    #[serde(default, alias = "completed_at")]
+    pub completed_at: Option<String>,
+}
+
+fn normalize_personal_bot_task(task: &mut PersonalBotTask) {
+    if task.task_id.trim().is_empty() && !task.id.trim().is_empty() {
+        task.task_id = task.id.clone();
+    }
+    if task.id.trim().is_empty() && !task.task_id.trim().is_empty() {
+        task.id = task.task_id.clone();
+    }
+}
+
+/// Parses a personal-bot task list from a direct array or a `{ tasks/items/data }` container.
+#[allow(dead_code)]
+pub fn parse_personal_bot_tasks_value(val: &Value) -> Vec<PersonalBotTask> {
+    fn find_items(value: &Value) -> Option<&Vec<Value>> {
+        match value {
+            Value::Array(items) => Some(items),
+            Value::Object(map) => {
+                for key in ["tasks", "items", "data"] {
+                    if let Some(found) = map.get(key) {
+                        match found {
+                            Value::Array(items) => return Some(items),
+                            Value::Object(_) => {
+                                if let Some(items) = find_items(found) {
+                                    return Some(items);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    let Some(items) = find_items(val) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let mut task: PersonalBotTask = serde_json::from_value(item.clone()).ok()?;
+            normalize_personal_bot_task(&mut task);
+            Some(task)
+        })
+        .collect()
+}
+
+/// `data` of `POST /api/projects/:projectId/runner-tasks/:taskId/decision`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTaskDecisionResult {
+    #[serde(default)]
+    pub task: Option<PersonalBotTask>,
+    #[serde(
+        default,
+        alias = "published_message",
+        alias = "message"
+    )]
+    pub published_message: Option<ChatMessage>,
+}
+
+/// Payload of the server's `chat:reaction_updated` WebSocket event.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReactionUpdatedPayload {
+    #[serde(default, alias = "project_id")]
+    pub project_id: String,
+    #[serde(default, alias = "message_id")]
+    pub message_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub reactions: Vec<ChatMessageReaction>,
+}
+
+/// Extracts `#topic` tags from chat message text.
+///
+/// Topic names contain CJK/alphanumeric characters plus `_`, `-` and `.`, and are 1..=40
+/// characters long. Fenced code blocks, inline code spans, URL fragments and CSS hex colors
+/// are ignored. Results are deduplicated case-insensitively while preserving first-seen order.
+#[allow(dead_code)]
+pub fn extract_chat_topics(text: &str) -> Vec<String> {
+    fn is_topic_char(ch: char) -> bool {
+        ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')
+    }
+
+    fn is_boundary(prev: char) -> bool {
+        prev.is_whitespace()
+            || matches!(
+                prev,
+                '(' | '（'
+                    | '['
+                    | '【'
+                    | '{'
+                    | '「'
+                    | '『'
+                    | '《'
+                    | '〈'
+                    | '，'
+                    | ','
+                    | '。'
+                    | '：'
+                    | '、'
+                    | '!'
+                    | '！'
+                    | '？'
+                    | '；'
+                    | ';'
+                    | '“'
+                    | '"'
+                    | '\''
+            )
+    }
+
+    fn is_hex_color(topic: &str) -> bool {
+        let len = topic.chars().count();
+        matches!(len, 3 | 4 | 6 | 8) && topic.chars().all(|ch| ch.is_ascii_hexdigit())
+    }
+
+    let mut topics: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut in_fence = false;
+
+    for line in text.split('\n') {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '`' {
+                // Skip an inline code span delimited by a matching run of backticks.
+                let run = chars[i..].iter().take_while(|ch| **ch == '`').count();
+                let mut search = i + run;
+                let mut closing: Option<usize> = None;
+                while search < chars.len() {
+                    if chars[search] == '`' {
+                        let close_run = chars[search..]
+                            .iter()
+                            .take_while(|ch| **ch == '`')
+                            .count();
+                        if close_run == run {
+                            closing = Some(search + close_run);
+                            break;
+                        }
+                        search += close_run;
+                    } else {
+                        search += 1;
+                    }
+                }
+                match closing {
+                    Some(next) => i = next,
+                    None => i += run,
+                }
+                continue;
+            }
+            if chars[i] != '#' {
+                i += 1;
+                continue;
+            }
+            let boundary_ok = i == 0 || is_boundary(chars[i - 1]);
+            if !boundary_ok {
+                i += 1;
+                continue;
+            }
+            let mut end = i + 1;
+            while end < chars.len() && is_topic_char(chars[end]) {
+                end += 1;
+            }
+            let len = end - (i + 1);
+            if len == 0 || len > 40 {
+                i = if end > i + 1 { end } else { i + 1 };
+                continue;
+            }
+            let topic: String = chars[i + 1..end].iter().collect();
+            if !is_hex_color(&topic) {
+                let key = topic.to_lowercase();
+                if seen.insert(key) {
+                    topics.push(topic);
+                }
+            }
+            i = end;
+        }
+    }
+    topics
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
@@ -588,6 +1034,12 @@ pub struct ChatMessage {
     pub mentions: Vec<Value>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    #[allow(dead_code)]
+    pub reactions: Vec<ChatMessageReaction>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    #[allow(dead_code)]
+    pub topics: Vec<String>,
     #[serde(default)]
     pub root_thread_id: Option<String>,
     #[serde(default)]
@@ -640,6 +1092,12 @@ pub struct AgentSeat {
     pub owner_name: Option<String>,
     #[serde(default)]
     pub owner_email: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub is_personal_bot: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub handle: String,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -805,6 +1263,8 @@ pub struct SendMessageRequest {
     pub mentions: Vec<ChatMention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 /// A server-to-client WebSocket envelope.
@@ -881,6 +1341,7 @@ pub fn runner_task_status_message(task_id: &str, status: &str, error: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn login_envelope_parses_server_shape() {
@@ -1601,5 +2062,277 @@ mod tests {
         let serialized = serde_json::to_value(&user).unwrap();
         assert_eq!(serialized["teams"][0]["teamId"], "t1");
         assert_eq!(serialized["teams"][0]["isAdmin"], true);
+    }
+
+    #[test]
+    fn agent_seat_parses_personal_bot_and_handle_fields() {
+        let seat: AgentSeat = serde_json::from_str(
+            r#"{
+                "id": "s1", "projectId": "p1", "displayName": "小助手",
+                "isPersonalBot": true, "handle": "assistant"
+            }"#,
+        )
+        .unwrap();
+        assert!(seat.is_personal_bot);
+        assert_eq!(seat.handle, "assistant");
+
+        let legacy: AgentSeat = serde_json::from_str(r#"{"id":"s2"}"#).unwrap();
+        assert!(!legacy.is_personal_bot);
+        assert!(legacy.handle.is_empty());
+    }
+
+    #[test]
+    fn chat_message_reaction_and_ws_event_deserialize() {
+        let reaction: ChatMessageReaction = serde_json::from_str(
+            r#"{
+                "id": "r1", "messageId": "m1", "emoji": "👍", "code": "+1",
+                "label": "赞", "actorType": "agent", "actorSeatId": "s1",
+                "actorName": "小助手", "taskId": "t1", "createdAt": "2026-01-01T00:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(reaction.message_id, "m1");
+        assert_eq!(reaction.emoji, "👍");
+        assert_eq!(reaction.code, "+1");
+        assert_eq!(reaction.actor_type, "agent");
+        assert_eq!(reaction.actor_seat_id.as_deref(), Some("s1"));
+        assert_eq!(reaction.actor_user_id, None);
+
+        let message: ChatMessage = serde_json::from_str(
+            r##"{
+                "id": "m1", "projectId": "p1", "content": "#发版清单",
+                "topics": ["发版清单"],
+                "reactions": [
+                    { "id": "r1", "messageId": "m1", "emoji": "👍", "code": "+1", "label": "赞" }
+                ]
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(message.topics, vec!["发版清单"]);
+        assert_eq!(message.reactions.len(), 1);
+        assert_eq!(message.reactions[0].code, "+1");
+
+        let event: WsServerEvent = serde_json::from_str(
+            r#"{
+                "type": "chat:reaction_updated",
+                "projectId": "p1",
+                "payload": {
+                    "projectId": "p1",
+                    "messageId": "m1",
+                    "reactions": [
+                        { "id": "r2", "messageId": "m1", "emoji": "🎉", "code": "tada", "label": "庆祝", "actorType": "user", "actorUserId": "u1", "actorName": "Ada" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(event.event_type, WS_CHAT_REACTION_UPDATED);
+        let payload: ChatReactionUpdatedPayload = event.payload_as().unwrap();
+        assert_eq!(payload.project_id, "p1");
+        assert_eq!(payload.message_id, "m1");
+        assert_eq!(payload.reactions.len(), 1);
+        assert_eq!(payload.reactions[0].emoji, "🎉");
+        assert_eq!(payload.reactions[0].actor_user_id.as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn chat_topic_parses_object_and_plain_string_shapes() {
+        let object: ChatTopic = serde_json::from_str(
+            r#"{
+                "id": "tp1", "projectId": "p1", "name": "发版清单",
+                "messageCount": 12, "lastUsedAt": "2026-01-02T00:00:00Z",
+                "createdAt": "2026-01-01T00:00:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(object.id, "tp1");
+        assert_eq!(object.project_id, "p1");
+        assert_eq!(object.name, "发版清单");
+        assert_eq!(object.message_count, Some(12));
+        assert_eq!(object.last_used_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+
+        let plain: ChatTopic = serde_json::from_str(r##""#接口对齐""##).unwrap();
+        assert_eq!(plain.name, "#接口对齐");
+        assert!(plain.id.is_empty());
+
+        let topics = parse_chat_topics_value(&json!([
+            { "id": "tp1", "projectId": "p1", "name": "发版清单" },
+            "#接口对齐",
+            { "id": "tp3", "name": "" }
+        ]));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics[0].name, "发版清单");
+        assert_eq!(topics[1].name, "#接口对齐");
+
+        let wrapped = parse_chat_topics_value(&json!({
+            "topics": [ { "name": "alpha" }, "beta" ]
+        }));
+        assert_eq!(
+            wrapped.iter().map(|topic| topic.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        let items = parse_chat_topics_value(&json!({ "items": ["gamma"] }));
+        assert_eq!(items[0].name, "gamma");
+        let data = parse_chat_topics_value(&json!({ "data": [ { "id": "t4", "name": "delta" } ] }));
+        assert_eq!(data[0].id, "t4");
+        assert_eq!(data[0].name, "delta");
+        assert!(parse_chat_topics_value(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn personal_bot_task_parses_full_and_default_shapes() {
+        let full: PersonalBotTask = serde_json::from_str(
+            r##"{
+                "id": "task-1", "taskId": "task-1", "projectId": "p1",
+                "projectName": "GTeam", "teamId": "t1", "seatId": "s1",
+                "seatDisplayName": "小助手", "seatHandle": "assistant",
+                "ownerUserId": "u1", "triggerMessageId": "m1",
+                "triggerContent": "帮我整理发版说明", "triggerSenderName": "Ada",
+                "triggerTopics": ["发版清单"], "status": "pending",
+                "decisionStatus": "none", "summary": "摘要",
+                "resultMarkdown": "# 结果", "resultDocId": "d1",
+                "claimedBy": "terminal-1", "claimedAt": "2026-01-01T00:00:01Z",
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:02Z",
+                "completedAt": "2026-01-01T00:00:03Z"
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(full.id, "task-1");
+        assert_eq!(full.project_name.as_deref(), Some("GTeam"));
+        assert_eq!(full.seat_display_name.as_deref(), Some("小助手"));
+        assert_eq!(full.seat_handle.as_deref(), Some("assistant"));
+        assert_eq!(full.trigger_message_id, "m1");
+        assert_eq!(full.trigger_content.as_deref(), Some("帮我整理发版说明"));
+        assert_eq!(full.trigger_topics, vec!["发版清单"]);
+        assert_eq!(full.decision_status, "none");
+        assert_eq!(full.result_doc_id.as_deref(), Some("d1"));
+        assert_eq!(full.claimed_by.as_deref(), Some("terminal-1"));
+        assert_eq!(full.completed_at.as_deref(), Some("2026-01-01T00:00:03Z"));
+
+        let defaults: PersonalBotTask = serde_json::from_str(r#"{"taskId":"only-task"}"#).unwrap();
+        assert!(defaults.id.is_empty());
+        assert!(defaults.status.is_empty());
+        assert!(defaults.trigger_topics.is_empty());
+        assert_eq!(defaults.project_name, None);
+
+        let aliases: PersonalBotTask = serde_json::from_str(
+            r#"{
+                "task_id": "t-alias", "project_id": "p2", "seatName": "别名助手",
+                "messageId": "m2", "sourceExcerpt": "别名内容", "topics": ["话题"],
+                "decisionStatus": "approved"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(aliases.task_id, "t-alias");
+        assert_eq!(aliases.project_id, "p2");
+        assert_eq!(aliases.seat_display_name.as_deref(), Some("别名助手"));
+        assert_eq!(aliases.trigger_message_id, "m2");
+        assert_eq!(aliases.trigger_content.as_deref(), Some("别名内容"));
+        assert_eq!(aliases.trigger_topics, vec!["话题"]);
+        assert_eq!(aliases.decision_status, "approved");
+
+        let empty: PersonalBotTask = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(empty, PersonalBotTask::default());
+    }
+
+    #[test]
+    fn parse_personal_bot_tasks_value_accepts_array_and_wrapped_shapes() {
+        let direct = parse_personal_bot_tasks_value(&json!([
+            { "id": "t1", "status": "pending" },
+            { "taskId": "t2", "status": "claimed" }
+        ]));
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].id, "t1");
+        assert_eq!(direct[0].task_id, "t1");
+        assert_eq!(direct[1].id, "t2");
+        assert_eq!(direct[1].status, "claimed");
+
+        let tasks = parse_personal_bot_tasks_value(&json!({
+            "tasks": [ { "id": "t3", "triggerTopics": ["a"] } ]
+        }));
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].trigger_topics, vec!["a"]);
+
+        let items = parse_personal_bot_tasks_value(&json!({
+            "items": [ { "id": "t4" } ]
+        }));
+        assert_eq!(items[0].id, "t4");
+
+        let data = parse_personal_bot_tasks_value(&json!({
+            "data": [ { "id": "t5" } ]
+        }));
+        assert_eq!(data[0].id, "t5");
+
+        let nested = parse_personal_bot_tasks_value(&json!({
+            "data": { "tasks": [ { "id": "t6" } ] }
+        }));
+        assert_eq!(nested[0].id, "t6");
+
+        assert!(parse_personal_bot_tasks_value(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn extract_chat_topics_handles_cjk_english_version_and_dedupe() {
+        let topics = extract_chat_topics("今天讨论 #发版清单 和 #接口对齐，版本 #v0.6.2-beta。");
+        assert_eq!(topics, vec!["发版清单", "接口对齐", "v0.6.2-beta"]);
+
+        let deduped = extract_chat_topics("#Release #release text #RELEASE and #Other");
+        assert_eq!(deduped, vec!["Release", "Other"]);
+
+        let punctuated = extract_chat_topics("(#alpha) （#中文话题）、#beta，done");
+        assert_eq!(punctuated, vec!["alpha", "中文话题", "beta"]);
+
+        let at_start = extract_chat_topics("#首行话题");
+        assert_eq!(at_start, vec!["首行话题"]);
+
+        let markdown_headings = extract_chat_topics("# 标题\n## 二级标题\n正文 #tag");
+        assert_eq!(markdown_headings, vec!["tag"]);
+
+        let too_long = extract_chat_topics(&format!("#{}", "a".repeat(41)));
+        assert!(too_long.is_empty());
+        let at_limit = extract_chat_topics(&format!("#{}", "a".repeat(40)));
+        assert_eq!(at_limit.len(), 1);
+        assert_eq!(at_limit[0].chars().count(), 40);
+    }
+
+    #[test]
+    fn extract_chat_topics_excludes_code_urls_and_hex_colors() {
+        let fenced = "前置 #real\n```rust\n// #in_fence\n#also_fenced\n```\n后置 #after";
+        assert_eq!(extract_chat_topics(fenced), vec!["real", "after"]);
+
+        let inline = "看 `#not_a_tag` 和 ``#also_not`` 但 #visible 保留";
+        assert_eq!(extract_chat_topics(inline), vec!["visible"]);
+
+        let urls = "https://example.com/page#anchor http://x.com/#frag https://x.com?a=1#q foo#bar ?q=#eq #ok";
+        assert_eq!(extract_chat_topics(urls), vec!["ok"]);
+
+        let colors = "颜色 #fff #123456 #aabbccdd #abcd #FFFF 不是 #color";
+        assert_eq!(extract_chat_topics(colors), vec!["color"]);
+
+        let empty = "no tags here # ### # ";
+        assert!(extract_chat_topics(empty).is_empty());
+    }
+
+    #[test]
+    fn send_message_request_serializes_topics_only_when_present() {
+        let without_topics = SendMessageRequest {
+            content: "hello".into(),
+            message_kind: "chat".into(),
+            reply_to_message_id: None,
+            as_agent_seat_id: None,
+            runner_task_id: None,
+            mentions: vec![],
+            attachment_ids: vec![],
+            topics: vec![],
+        };
+        let value = serde_json::to_value(&without_topics).unwrap();
+        assert!(value.get("topics").is_none());
+
+        let with_topics = SendMessageRequest {
+            topics: vec!["发版清单".into()],
+            ..without_topics
+        };
+        let value = serde_json::to_value(&with_topics).unwrap();
+        assert_eq!(value["topics"][0], "发版清单");
     }
 }

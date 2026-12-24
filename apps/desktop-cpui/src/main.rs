@@ -37,9 +37,9 @@ use crate::office_preview::OfficePreview;
 use crate::onboarding::{McpClient, McpPathMode, TutorialStep};
 use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
 use crate::protocol::{
-    AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, Project,
-    ProjectDocument, ProjectFolder, RunnerTask, TeamInvite, TeamMember, UpdateCheckInfo, User,
-    WorkRole, parse_gteam_invite_link,
+    AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, ChatMessageReaction,
+    ChatTopic, PersonalBotTask, Project, ProjectDocument, ProjectFolder, RunnerTask, TeamInvite,
+    TeamMember, UpdateCheckInfo, User, WorkRole, extract_chat_topics, parse_gteam_invite_link,
 };
 use crate::runner_engine::RunnerProgress;
 use crate::session_store::AppSettings;
@@ -118,6 +118,7 @@ enum DocsManageTarget {
 enum WorkspaceTab {
     Chat,
     Decisions,
+    BotTasks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,79 @@ fn resolve_profile_team_info(
 enum DecisionFilter {
     Decisions,
     Artifacts,
+}
+
+/// Normalized lifecycle stage of a personal-bot task shown in the task queue view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotTaskStage {
+    PendingClaim,
+    InProgress,
+    ReadyForReview,
+    Approved,
+    Dismissed,
+    Unknown,
+}
+
+impl BotTaskStage {
+    fn is_open(self) -> bool {
+        matches!(
+            self,
+            BotTaskStage::PendingClaim | BotTaskStage::InProgress | BotTaskStage::ReadyForReview
+        )
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            BotTaskStage::PendingClaim => "待认领",
+            BotTaskStage::InProgress => "处理中",
+            BotTaskStage::ReadyForReview => "待拍板",
+            BotTaskStage::Approved => "已采纳",
+            BotTaskStage::Dismissed => "已忽略",
+            BotTaskStage::Unknown => "待处理",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotTaskFilter {
+    All,
+    PendingClaim,
+    InProgress,
+    ReadyForReview,
+    Done,
+}
+
+impl BotTaskFilter {
+    const ALL: [BotTaskFilter; 5] = [
+        BotTaskFilter::All,
+        BotTaskFilter::PendingClaim,
+        BotTaskFilter::InProgress,
+        BotTaskFilter::ReadyForReview,
+        BotTaskFilter::Done,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            BotTaskFilter::All => "全部",
+            BotTaskFilter::PendingClaim => "待认领",
+            BotTaskFilter::InProgress => "处理中",
+            BotTaskFilter::ReadyForReview => "待我拍板",
+            BotTaskFilter::Done => "已处理",
+        }
+    }
+
+    fn matches(self, task: &PersonalBotTask) -> bool {
+        let stage = bot_task_stage(task);
+        match self {
+            BotTaskFilter::All => true,
+            BotTaskFilter::PendingClaim => stage == BotTaskStage::PendingClaim,
+            BotTaskFilter::InProgress => stage == BotTaskStage::InProgress,
+            BotTaskFilter::ReadyForReview => stage == BotTaskStage::ReadyForReview,
+            BotTaskFilter::Done => {
+                matches!(stage, BotTaskStage::Approved | BotTaskStage::Dismissed)
+            }
+        }
+    }
 }
 
 impl DecisionFilter {
@@ -460,6 +534,7 @@ struct ChatImageGalleryEntry {
 /// Grouping of `@` mention candidates in the picker popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MentionCandidateKind {
+    PersonalBot,
     Member,
     AgentSeat,
 }
@@ -469,15 +544,28 @@ struct MentionCandidate {
     kind: MentionCandidateKind,
     id: String,
     label: String,
+    /// Personal-bot handle used as the inserted `@handle` token when non-empty.
+    handle: String,
     online: bool,
     avatar_url: Option<String>,
 }
 
 impl MentionCandidate {
+    fn insert_label(&self) -> &str {
+        if self.kind == MentionCandidateKind::PersonalBot && !self.handle.trim().is_empty() {
+            self.handle.trim()
+        } else {
+            self.label.trim()
+        }
+    }
+
     fn to_mention(&self) -> ChatMention {
+        let label = self.insert_label();
         match self.kind {
-            MentionCandidateKind::Member => ChatMention::user(&self.id, &self.label),
-            MentionCandidateKind::AgentSeat => ChatMention::agent_seat(&self.id, &self.label),
+            MentionCandidateKind::Member => ChatMention::user(&self.id, label),
+            MentionCandidateKind::PersonalBot | MentionCandidateKind::AgentSeat => {
+                ChatMention::agent_seat(&self.id, label)
+            }
         }
     }
 }
@@ -932,6 +1020,25 @@ struct GTeamApp {
     decision_filter: DecisionFilter,
     message_input: String,
 
+    // Personal-bot task queue（「待我拍板 / 产出」）.
+    bot_tasks: Vec<PersonalBotTask>,
+    bot_tasks_filter: BotTaskFilter,
+    /// Isolated local feedback for the task queue view: `(message, is_error)`.
+    bot_tasks_feedback: Option<(String, bool)>,
+    bot_tasks_manual_refresh: bool,
+    highlighted_bot_task_id: Option<String>,
+    bot_task_result_inputs: HashMap<String, String>,
+    bot_task_busy: HashSet<String>,
+    pending_open_bot_doc_id: Option<String>,
+
+    // Chat `#话题` autocomplete, filter dropdown and active filter.
+    project_topics: Vec<ChatTopic>,
+    topic_highlight: usize,
+    topic_dismissed_text: Option<String>,
+    topic_fetch_query: Option<String>,
+    topic_filter_open: bool,
+    active_topic_filter: Option<String>,
+
     // Chat composer state: mentions, reply quote, media attachments.
     pending_mentions: Vec<ChatMention>,
     reply_to_message: Option<ChatMessage>,
@@ -1198,6 +1305,20 @@ impl GTeamApp {
             active_tab: WorkspaceTab::Chat,
             decision_filter: DecisionFilter::Decisions,
             message_input: String::new(),
+            bot_tasks: Vec::new(),
+            bot_tasks_filter: BotTaskFilter::All,
+            bot_tasks_feedback: None,
+            bot_tasks_manual_refresh: false,
+            highlighted_bot_task_id: None,
+            bot_task_result_inputs: HashMap::new(),
+            bot_task_busy: HashSet::new(),
+            pending_open_bot_doc_id: None,
+            project_topics: Vec::new(),
+            topic_highlight: 0,
+            topic_dismissed_text: None,
+            topic_fetch_query: None,
+            topic_filter_open: false,
+            active_topic_filter: None,
             pending_mentions: Vec::new(),
             reply_to_message: None,
             pending_attachments: Vec::new(),
@@ -2221,6 +2342,20 @@ impl GTeamApp {
         self.avatar_fetching.clear();
         self.active_runner_task = None;
         self.ai_task_drawer_open = false;
+        self.bot_tasks.clear();
+        self.bot_tasks_filter = BotTaskFilter::All;
+        self.bot_tasks_feedback = None;
+        self.bot_tasks_manual_refresh = false;
+        self.highlighted_bot_task_id = None;
+        self.bot_task_result_inputs.clear();
+        self.bot_task_busy.clear();
+        self.pending_open_bot_doc_id = None;
+        self.project_topics.clear();
+        self.topic_highlight = 0;
+        self.topic_dismissed_text = None;
+        self.topic_fetch_query = None;
+        self.topic_filter_open = false;
+        self.active_topic_filter = None;
         if let Some(url) = user
             .avatar_url
             .as_deref()
@@ -2252,6 +2387,7 @@ impl GTeamApp {
         self.save_settings();
         self.send_cmd(ClientCommand::FetchProjects);
         self.send_cmd(ClientCommand::FetchMemberRole { team_id: None });
+        self.refresh_bot_tasks(false);
         if onboarding::should_auto_open(&self.settings) {
             self.open_tutorial();
         }
@@ -2428,8 +2564,10 @@ impl GTeamApp {
                         .insert(project_id.clone(), messages.clone());
                     self.chat_has_more_cache.insert(project_id.clone(), has_more);
                     if generation == self.chat_fetch_gen && active {
-                        self.chat_messages = messages.clone();
-                        self.messages_has_more = has_more;
+                        if self.active_topic_filter.is_none() {
+                            self.chat_messages = messages.clone();
+                            self.messages_has_more = has_more;
+                        }
                         self.loading_older_messages = false;
                         if self.pending_unread_divider {
                             let anchor = self.pending_unread_divider_from.take();
@@ -2463,8 +2601,15 @@ impl GTeamApp {
                 let mention = !own && message_mentions_user(&message, &self.me);
                 if active {
                     upsert_message(&mut self.chat_messages, message.clone());
-                    self.chat_cache
-                        .insert(project_id.clone(), self.chat_messages.clone());
+                    if self.active_topic_filter.is_none() {
+                        self.chat_cache
+                            .insert(project_id.clone(), self.chat_messages.clone());
+                    } else {
+                        upsert_message(
+                            self.chat_cache.entry(project_id.clone()).or_default(),
+                            message.clone(),
+                        );
+                    }
                     if self.decision_filter.matches(&message) {
                         upsert_message(&mut self.decision_messages, message.clone());
                     }
@@ -2744,8 +2889,15 @@ impl GTeamApp {
             } => {
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
                     upsert_message(&mut self.chat_messages, message.clone());
-                    self.chat_cache
-                        .insert(project_id.clone(), self.chat_messages.clone());
+                    if self.active_topic_filter.is_none() {
+                        self.chat_cache
+                            .insert(project_id.clone(), self.chat_messages.clone());
+                    } else {
+                        upsert_message(
+                            self.chat_cache.entry(project_id.clone()).or_default(),
+                            message.clone(),
+                        );
+                    }
                     if self.decision_filter.matches(&message) {
                         upsert_message(&mut self.decision_messages, message);
                     }
@@ -2793,11 +2945,13 @@ impl GTeamApp {
                     prepend_older_messages(cache, messages.clone());
                 }
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
-                    prepend_older_messages(&mut self.chat_messages, messages);
-                    self.messages_has_more = has_more;
+                    if self.active_topic_filter.is_none() {
+                        prepend_older_messages(&mut self.chat_messages, messages);
+                        self.messages_has_more = has_more;
+                        self.chat_cache
+                            .insert(project_id.clone(), self.chat_messages.clone());
+                    }
                     self.loading_older_messages = false;
-                    self.chat_cache
-                        .insert(project_id.clone(), self.chat_messages.clone());
                     self.chat_has_more_cache.insert(project_id, has_more);
                 }
             }
@@ -2844,6 +2998,18 @@ impl GTeamApp {
                         .is_some_and(|id| self.doc_documents.iter().any(|doc| &doc.id == id));
                     if !still_exists {
                         self.reset_docs_selection();
+                    }
+                    if let Some(pending_id) = self.pending_open_bot_doc_id.take() {
+                        if let Some(doc) = self
+                            .doc_documents
+                            .iter()
+                            .find(|doc| doc.id == pending_id)
+                            .cloned()
+                        {
+                            self.select_document(doc);
+                        } else {
+                            self.set_bot_tasks_feedback(true, "未找到该产出文档");
+                        }
                     }
                 }
             }
@@ -3259,6 +3425,125 @@ impl GTeamApp {
                     self.set_tutorial_feedback(false, message);
                 }
             }
+            ClientEvent::PersonalBotTasksLoaded { tasks } => {
+                self.bot_tasks = tasks;
+                if self.bot_tasks_manual_refresh {
+                    self.bot_tasks_manual_refresh = false;
+                    let count = self.bot_tasks.len();
+                    self.set_bot_tasks_feedback(false, format!("已刷新任务队列（{count} 条）"));
+                }
+            }
+            ClientEvent::PersonalBotTasksFailed { error } => {
+                self.bot_tasks_manual_refresh = false;
+                self.set_bot_tasks_feedback(true, error);
+            }
+            ClientEvent::PersonalBotTaskClaimed { task } => {
+                let key = bot_task_key(&task);
+                self.upsert_bot_task(task);
+                self.bot_task_busy.remove(&key);
+                self.set_bot_tasks_feedback(false, "已认领任务，请提交产出");
+            }
+            ClientEvent::PersonalBotTaskClaimFailed {
+                task_id,
+                error,
+                conflict,
+            } => {
+                self.bot_task_busy.remove(&task_id);
+                if conflict {
+                    self.set_bot_tasks_feedback(true, "该任务已被其他终端认领");
+                    self.refresh_bot_tasks(false);
+                } else {
+                    self.set_bot_tasks_feedback(true, error);
+                }
+            }
+            ClientEvent::PersonalBotTaskCompleted { task } => {
+                let key = bot_task_key(&task);
+                self.upsert_bot_task(task);
+                self.bot_task_busy.remove(&key);
+                self.bot_task_result_inputs.remove(&key);
+                self.set_bot_tasks_feedback(false, "已提交产出");
+            }
+            ClientEvent::PersonalBotTaskDecided {
+                task_id,
+                action,
+                task,
+                published_message,
+            } => {
+                self.bot_task_busy.remove(&task_id);
+                if let Some(task) = task {
+                    self.upsert_bot_task(task);
+                } else {
+                    self.refresh_bot_tasks(false);
+                }
+                if let Some(message) = published_message {
+                    self.merge_published_message(message, &task_id);
+                }
+                let feedback = match action.as_str() {
+                    "approve" => "已采纳该任务产出",
+                    "publish_to_chat" => "已发布到群聊",
+                    "dismiss" => "已忽略该任务",
+                    _ => "已处理该任务",
+                };
+                self.set_bot_tasks_feedback(false, feedback);
+            }
+            ClientEvent::PersonalBotTaskActionFailed { task_id, error } => {
+                self.bot_task_busy.remove(&task_id);
+                self.set_bot_tasks_feedback(true, error);
+            }
+            ClientEvent::ProjectTopicsLoaded {
+                project_id,
+                query: _,
+                topics,
+            } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    merge_project_topics(&mut self.project_topics, &topics);
+                }
+            }
+            ClientEvent::TopicMessagesLoaded {
+                project_id,
+                topic,
+                messages,
+            } => {
+                let matches_active = self.selected_project.as_deref() == Some(project_id.as_str())
+                    && self
+                        .active_topic_filter
+                        .as_deref()
+                        .is_some_and(|active| {
+                            active.eq_ignore_ascii_case(&normalize_topic_name(&topic))
+                        });
+                if matches_active {
+                    self.chat_messages = messages;
+                    self.messages_has_more = false;
+                    self.loading_older_messages = false;
+                    self.pending_unread_divider = false;
+                    self.new_messages_divider_before_id = None;
+                    self.chat_tail_id = None;
+                    self.request_visible_avatars();
+                }
+            }
+            ClientEvent::ReactionUpdated {
+                project_id,
+                message_id,
+                reactions,
+            } => {
+                let active = self.selected_project.as_deref() == Some(project_id.as_str());
+                if active {
+                    apply_reaction_update(&mut self.chat_messages, &message_id, &reactions);
+                    apply_reaction_update(&mut self.decision_messages, &message_id, &reactions);
+                }
+                if let Some(cache) = self.chat_cache.get_mut(&project_id) {
+                    apply_reaction_update(cache, &message_id, &reactions);
+                }
+                let has_task_update = reactions.iter().any(|reaction| {
+                    reaction
+                        .task_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
+                });
+                if has_task_update {
+                    self.refresh_bot_tasks(false);
+                }
+            }
         }
         self.expire_stale_active_task(current_epoch_ms());
     }
@@ -3308,6 +3593,13 @@ impl GTeamApp {
         self.mention_picker_open = false;
         self.mention_highlight = 0;
         self.mention_dismissed_text = None;
+        self.topic_highlight = 0;
+        self.topic_dismissed_text = None;
+        self.topic_fetch_query = None;
+        self.topic_filter_open = false;
+        self.active_topic_filter = None;
+        self.project_topics.clear();
+        self.pending_open_bot_doc_id = None;
         self.pending_focus_chat_input = false;
         self.pending_chat_cursor_end = false;
         self.member_modal_open = false;
@@ -3358,6 +3650,13 @@ impl GTeamApp {
         self.send_cmd(ClientCommand::FetchAgentRules {
             project_id: project_id.clone(),
         });
+        self.send_cmd(ClientCommand::FetchProjectTopics {
+            project_id: project_id.clone(),
+            query: String::new(),
+            limit: 30,
+        });
+        self.topic_fetch_query = Some(String::new());
+        self.refresh_bot_tasks(false);
         if !team_id.trim().is_empty() {
             self.send_cmd(ClientCommand::FetchTeamMembers {
                 team_id: team_id.clone(),
@@ -3916,12 +4215,28 @@ impl GTeamApp {
         self.active_tab = tab;
         if self.selected_project.is_some() {
             match tab {
-                WorkspaceTab::Chat => self.refresh_messages("all"),
+                WorkspaceTab::Chat => {
+                    if let Some(topic) = self.active_topic_filter.clone() {
+                        if let Some(project_id) = self.selected_project.clone() {
+                            self.send_cmd(ClientCommand::FetchMessagesByTopic {
+                                project_id,
+                                topic,
+                            });
+                        }
+                    } else {
+                        self.refresh_messages("all");
+                    }
+                }
                 WorkspaceTab::Decisions => {
                     let query = self.decision_filter.query();
                     self.refresh_messages(query);
                 }
+                WorkspaceTab::BotTasks => {
+                    self.refresh_bot_tasks(false);
+                }
             }
+        } else if tab == WorkspaceTab::BotTasks {
+            self.refresh_bot_tasks(false);
         }
     }
 
@@ -4102,6 +4417,20 @@ impl GTeamApp {
         self.mention_dismissed_text = None;
         self.lightbox_image = None;
         self.clipboard_paste_latched = false;
+        self.bot_tasks.clear();
+        self.bot_tasks_filter = BotTaskFilter::All;
+        self.bot_tasks_feedback = None;
+        self.bot_tasks_manual_refresh = false;
+        self.highlighted_bot_task_id = None;
+        self.bot_task_result_inputs.clear();
+        self.bot_task_busy.clear();
+        self.pending_open_bot_doc_id = None;
+        self.project_topics.clear();
+        self.topic_highlight = 0;
+        self.topic_dismissed_text = None;
+        self.topic_fetch_query = None;
+        self.topic_filter_open = false;
+        self.active_topic_filter = None;
         self.media_downloading.clear();
         self.media_cache.cleanup();
         self.attachment_bitmaps.clear();
@@ -5119,6 +5448,7 @@ impl GTeamApp {
             WsStatus::Disconnected => 0,
         };
         let mut tab = self.active_tab;
+        let open_bot_tasks = self.open_bot_task_count();
         let mut open_docs = false;
         let mut open_help = false;
         let mut toggle_members = false;
@@ -5142,6 +5472,9 @@ impl GTeamApp {
                     ui.segmented(&mut tab).children(|group| {
                         group.item(WorkspaceTab::Chat, "群聊");
                         group.item(WorkspaceTab::Decisions, "待我拍板");
+                        group
+                            .item(WorkspaceTab::BotTasks, "待我拍板 / 产出")
+                            .badge(open_bot_tasks);
                     });
                     ui.spacer();
                     if ws_level == 1 {
@@ -5199,6 +5532,7 @@ impl GTeamApp {
                     .children(|ui| match self.active_tab {
                         WorkspaceTab::Chat => self.chat_ui(ui),
                         WorkspaceTab::Decisions => self.decisions_ui(ui),
+                        WorkspaceTab::BotTasks => self.bot_tasks_ui(ui),
                     });
             });
         });
@@ -6930,12 +7264,615 @@ impl GTeamApp {
 
     fn apply_mention_candidate(&mut self, candidate: &MentionCandidate) {
         let start = trailing_mention_query(&self.message_input).map(|(at, _)| at);
-        apply_mention_replacement(&mut self.message_input, start, &candidate.label);
+        let insert_label = candidate.insert_label();
+        apply_mention_replacement(&mut self.message_input, start, insert_label);
         push_pending_mention(&mut self.pending_mentions, candidate.to_mention());
         self.mention_picker_open = false;
         self.mention_highlight = 0;
         self.mention_dismissed_text = None;
         self.focus_chat_input_at_end();
+    }
+
+    fn set_bot_tasks_feedback(&mut self, is_error: bool, message: impl Into<String>) {
+        let message = sanitize_user_feedback(&message.into());
+        self.bot_tasks_feedback = Some((message, is_error));
+    }
+
+    fn refresh_bot_tasks(&mut self, manual: bool) {
+        if manual {
+            self.bot_tasks_manual_refresh = true;
+            self.bot_tasks_feedback = None;
+        }
+        self.send_cmd(ClientCommand::FetchPersonalBotTasks {
+            project_id: None,
+            status: None,
+        });
+    }
+
+    fn open_bot_task_count(&self) -> usize {
+        self.bot_tasks
+            .iter()
+            .filter(|task| bot_task_stage(task).is_open())
+            .count()
+    }
+
+    fn upsert_bot_task(&mut self, task: PersonalBotTask) {
+        let key = bot_task_key(&task);
+        if key.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .bot_tasks
+            .iter_mut()
+            .find(|existing| bot_task_key(existing) == key)
+        {
+            let merged = merge_personal_bot_task(existing, task);
+            *existing = merged;
+        } else {
+            self.bot_tasks.insert(0, task);
+        }
+    }
+
+    fn merge_published_message(&mut self, mut message: ChatMessage, task_id: &str) {
+        if message.project_id.trim().is_empty() {
+            if let Some(task) = self
+                .bot_tasks
+                .iter()
+                .find(|task| bot_task_key(task) == task_id)
+            {
+                message.project_id = task.project_id.clone();
+            }
+        }
+        let project_id = message.project_id.trim().to_string();
+        if project_id.is_empty() {
+            return;
+        }
+        if self.selected_project.as_deref() == Some(project_id.as_str()) {
+            upsert_message(&mut self.chat_messages, message.clone());
+            if self.active_topic_filter.is_none() {
+                self.chat_cache
+                    .insert(project_id.clone(), self.chat_messages.clone());
+            } else {
+                upsert_message(
+                    self.chat_cache.entry(project_id.clone()).or_default(),
+                    message.clone(),
+                );
+            }
+            if self.decision_filter.matches(&message) {
+                upsert_message(&mut self.decision_messages, message.clone());
+            }
+            self.request_visible_avatars();
+            if let Some(url) = message
+                .sender_avatar_url
+                .clone()
+                .or_else(|| self.me.avatar_url.clone())
+            {
+                self.request_avatar_fetch(&url);
+            }
+        } else {
+            upsert_message(
+                self.chat_cache.entry(project_id).or_default(),
+                message,
+            );
+        }
+    }
+
+    fn open_bot_task_from_reaction(&mut self, task_id: String) {
+        self.active_tab = WorkspaceTab::BotTasks;
+        self.bot_tasks_filter = BotTaskFilter::All;
+        self.highlighted_bot_task_id = Some(task_id);
+        self.bot_tasks_feedback = None;
+        self.refresh_bot_tasks(false);
+    }
+
+    fn activate_topic_filter(&mut self, topic: String) {
+        let Some(project_id) = self.selected_project.clone() else {
+            return;
+        };
+        let topic = normalize_topic_name(&topic);
+        if topic.is_empty() {
+            return;
+        }
+        self.active_topic_filter = Some(topic.clone());
+        self.topic_filter_open = false;
+        self.messages_has_more = false;
+        self.loading_older_messages = false;
+        self.pending_unread_divider = false;
+        self.new_messages_divider_before_id = None;
+        self.chat_messages.clear();
+        self.chat_tail_id = None;
+        self.send_cmd(ClientCommand::FetchMessagesByTopic { project_id, topic });
+    }
+
+    fn clear_topic_filter(&mut self) {
+        self.active_topic_filter = None;
+        self.topic_filter_open = false;
+        let Some(project_id) = self.selected_project.clone() else {
+            return;
+        };
+        if let Some(cached) = self.chat_cache.get(&project_id) {
+            self.chat_messages = cached.clone();
+            self.messages_has_more = *self
+                .chat_has_more_cache
+                .get(&project_id)
+                .unwrap_or(&false);
+        } else {
+            self.chat_messages.clear();
+            self.messages_has_more = false;
+        }
+        self.refresh_messages("all");
+    }
+
+    fn apply_topic_completion_action(&mut self, topic_name: &str) {
+        let (updated, _cursor) = apply_topic_completion(&self.message_input, topic_name);
+        self.message_input = updated;
+        self.topic_highlight = 0;
+        self.topic_dismissed_text = None;
+        self.focus_chat_input_at_end();
+    }
+
+    fn open_bot_result_document(&mut self, ui: &mut Ui<'_>, project_id: &str, doc_id: &str) {
+        let doc_id = doc_id.trim();
+        if doc_id.is_empty() {
+            self.set_bot_tasks_feedback(true, "未找到产出文档");
+            return;
+        }
+        let target_project = project_id.trim().to_string();
+        let switched = !target_project.is_empty()
+            && self.selected_project.as_deref() != Some(target_project.as_str());
+        if switched {
+            self.select_project(target_project);
+        }
+        let selected = self.selected_project.clone().unwrap_or_default();
+        if let Some(doc) = self.find_doc_by_id(doc_id) {
+            self.select_document(doc);
+            self.pending_open_bot_doc_id = None;
+            ui.open_window(Window::named("project-docs"), self.docs_window_options());
+            self.ensure_docs_loaded();
+            return;
+        }
+        self.pending_open_bot_doc_id = Some(doc_id.to_string());
+        ui.open_window(Window::named("project-docs"), self.docs_window_options());
+        if !selected.is_empty() && !switched {
+            self.send_cmd(ClientCommand::FetchProjectDocs {
+                project_id: selected,
+            });
+        }
+        self.set_bot_tasks_feedback(false, "正在加载产出文档…");
+    }
+
+    fn bot_tasks_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let mut filter = self.bot_tasks_filter;
+        let highlight = self.highlighted_bot_task_id.clone();
+        let feedback = self.bot_tasks_feedback.clone();
+        let busy = self.bot_task_busy.clone();
+        let projects = self.projects.clone();
+        let tasks: Vec<PersonalBotTask> = self
+            .bot_tasks
+            .iter()
+            .filter(|task| filter.matches(task))
+            .cloned()
+            .collect();
+        let mut task_inputs = std::mem::take(&mut self.bot_task_result_inputs);
+        let mut refresh_clicked = false;
+        let mut dismiss_feedback = false;
+        let mut clear_highlight = false;
+        let mut claim_actions: Vec<(String, String)> = Vec::new();
+        let mut complete_actions: Vec<(String, String, String)> = Vec::new();
+        let mut decide_actions: Vec<(String, String, String)> = Vec::new();
+        let mut copy_prompt: Option<String> = None;
+        let mut open_result_doc: Option<(String, String)> = None;
+        let mut topic_filter_request: Option<(String, String)> = None;
+
+        ui.column().w_fill().h_fill().gap(8).children(|ui| {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.heading("待我拍板 / 产出");
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.segmented(&mut filter).children(|group| {
+                            for option in BotTaskFilter::ALL {
+                                group.item(option, option.label());
+                            }
+                        });
+                        if ui
+                            .button("刷新")
+                            .small()
+                            .outline()
+                            .icon(IconName::Refresh)
+                            .clicked()
+                        {
+                            refresh_clicked = true;
+                        }
+                    });
+                });
+
+            if let Some((message, is_error)) = &feedback {
+                let closed = if *is_error {
+                    ui.alert(sanitize_user_feedback(message))
+                        .danger()
+                        .closable()
+                        .closed()
+                } else {
+                    ui.alert(sanitize_user_feedback(message))
+                        .success()
+                        .closable()
+                        .closed()
+                };
+                if closed {
+                    dismiss_feedback = true;
+                }
+            }
+
+            if let Some(highlight_id) = highlight.as_deref()
+                && tasks.iter().any(|task| bot_task_key(task) == highlight_id)
+            {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .p(6)
+                    .bg(theme.accent.alpha(0.08))
+                    .border(1, theme.accent.alpha(0.30))
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.text("已定位到目标任务")
+                            .text_sm()
+                            .text_color(theme.accent);
+                        ui.spacer();
+                        if ui.button("取消定位").ghost().small().clicked() {
+                            clear_highlight = true;
+                        }
+                    });
+            }
+
+            ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
+                if tasks.is_empty() {
+                    ui.text("暂无符合条件的任务。可点击「刷新」同步最新队列。")
+                        .muted();
+                }
+                for task in &tasks {
+                    let task_id = bot_task_key(task);
+                    let project_id = task.project_id.trim().to_string();
+                    let project_name = resolve_bot_task_project_name(task, &projects);
+                    let seat_name = bot_task_seat_name(task);
+                    let seat_handle = task
+                        .seat_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|handle| !handle.is_empty())
+                        .map(str::to_string);
+                    let stage = bot_task_stage(task);
+                    let is_highlighted = highlight.as_deref() == Some(task_id.as_str());
+                    let is_busy = busy.contains(&task_id);
+                    let summary_text = task
+                        .summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            task.trigger_content
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(|text| excerpt_chars(text, 240))
+                        })
+                        .unwrap_or_default();
+                    let sender_name = task
+                        .trigger_sender_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string);
+                    let topics = normalized_topics(&task.trigger_topics);
+                    let time_label = task_display_time(task);
+                    let result_preview = task
+                        .result_markdown
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| compact_preview_lines(text, 4, 120));
+                    let result_doc_id = task
+                        .result_doc_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string);
+                    let card_bg = if is_highlighted {
+                        theme.accent.alpha(0.08)
+                    } else {
+                        theme.surface
+                    };
+                    let card_border = if is_highlighted {
+                        theme.accent.alpha(0.65)
+                    } else {
+                        theme.border
+                    };
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .gap(6)
+                        .bg(card_bg)
+                        .border(if is_highlighted { 2 } else { 1 }, card_border)
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .children(|ui| {
+                                    if let Some(project_name) = project_name.as_deref() {
+                                        ui.badge(project_name).primary();
+                                    }
+                                    ui.text(&seat_name).font_semibold();
+                                    if let Some(handle) = seat_handle.as_deref()
+                                        && handle != seat_name.as_str()
+                                    {
+                                        ui.text(format!("@{handle}")).text_sm().muted();
+                                    }
+                                    if is_highlighted {
+                                        ui.badge("已定位").primary();
+                                    }
+                                    ui.spacer();
+                                    match stage {
+                                        BotTaskStage::PendingClaim => {
+                                            ui.badge(stage.label()).warning();
+                                        }
+                                        BotTaskStage::InProgress => {
+                                            ui.badge(stage.label()).primary();
+                                        }
+                                        BotTaskStage::ReadyForReview => {
+                                            ui.badge(stage.label()).warning();
+                                        }
+                                        BotTaskStage::Approved => {
+                                            ui.badge(stage.label()).success();
+                                        }
+                                        BotTaskStage::Dismissed | BotTaskStage::Unknown => {
+                                            ui.badge(stage.label());
+                                        }
+                                    }
+                                    if let Some(time) = time_label.as_deref() {
+                                        ui.text(time).text_sm().muted();
+                                    }
+                                });
+                            if !summary_text.is_empty() {
+                                ui.text(&summary_text).w_fill();
+                            }
+                            if let Some(sender) = sender_name.as_deref() {
+                                ui.text(format!("触发人：{sender}")).text_sm().muted();
+                            }
+                            if !topics.is_empty() {
+                                ui.flow().w_fill().gap(4).children(|ui| {
+                                    for topic in &topics {
+                                        let (_, pill_response) = ui
+                                            .row()
+                                            .px(8)
+                                            .py(2)
+                                            .bg(theme.accent.alpha(0.10))
+                                            .border(1, theme.accent.alpha(0.25))
+                                            .rounded_full()
+                                            .hover(|style| style.bg(theme.accent.alpha(0.18)))
+                                            .children_with_response(|ui| {
+                                                ui.text(format!("#{topic}"))
+                                                    .text_sm()
+                                                    .text_color(theme.accent);
+                                            });
+                                        if pill_response.clicked() {
+                                            topic_filter_request =
+                                                Some((project_id.clone(), topic.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(lines) = result_preview.as_ref() {
+                                ui.column()
+                                    .w_fill()
+                                    .p(8)
+                                    .gap(2)
+                                    .bg(theme.muted)
+                                    .border(1, theme.border)
+                                    .rounded_md()
+                                    .children(|ui| {
+                                        ui.text("产出预览").text_sm().font_medium();
+                                        for line in lines {
+                                            ui.text(line).text_sm().muted();
+                                        }
+                                    });
+                            }
+                            if let Some(doc_id) = result_doc_id.as_deref()
+                                && ui
+                                    .button("打开产出文档")
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                open_result_doc =
+                                    Some((project_id.clone(), doc_id.to_string()));
+                            }
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .children(|ui| {
+                                    if ui.button("复制任务指令").ghost().small().clicked() {
+                                        copy_prompt = Some(build_bot_task_prompt(
+                                            task,
+                                            project_name.as_deref().unwrap_or("当前项目"),
+                                            &seat_name,
+                                        ));
+                                    }
+                                    ui.spacer();
+                                    if !project_id.is_empty() {
+                                        match stage {
+                                            BotTaskStage::PendingClaim => {
+                                                if ui
+                                                    .button(if is_busy {
+                                                        "认领中…"
+                                                    } else {
+                                                        "认领处理"
+                                                    })
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(is_busy)
+                                                    .clicked()
+                                                {
+                                                    claim_actions.push((
+                                                        project_id.clone(),
+                                                        task_id.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            BotTaskStage::ReadyForReview => {
+                                                if ui
+                                                    .button("采纳")
+                                                    .primary()
+                                                    .small()
+                                                    .disabled(is_busy)
+                                                    .clicked()
+                                                {
+                                                    decide_actions.push((
+                                                        project_id.clone(),
+                                                        task_id.clone(),
+                                                        "approve".into(),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .button("发布到群聊")
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(is_busy)
+                                                    .clicked()
+                                                {
+                                                    decide_actions.push((
+                                                        project_id.clone(),
+                                                        task_id.clone(),
+                                                        "publish_to_chat".into(),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .button("忽略")
+                                                    .ghost()
+                                                    .small()
+                                                    .disabled(is_busy)
+                                                    .clicked()
+                                                {
+                                                    decide_actions.push((
+                                                        project_id.clone(),
+                                                        task_id.clone(),
+                                                        "dismiss".into(),
+                                                    ));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                });
+                            if stage == BotTaskStage::InProgress && !project_id.is_empty() {
+                                let input = task_inputs.entry(task_id.clone()).or_default();
+                                let mut submit_clicked = false;
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    let _response = ui
+                                        .textarea(&mut *input)
+                                        .placeholder("填写产出内容（Markdown）…")
+                                        .multiline(2)
+                                        .max_rows(6)
+                                        .w_fill()
+                                        .response();
+                                    let can_submit = !input.trim().is_empty() && !is_busy;
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_end()
+                                        .children(|ui| {
+                                            if ui
+                                                .button(if is_busy {
+                                                    "提交中…"
+                                                } else {
+                                                    "提交产出"
+                                                })
+                                                .primary()
+                                                .small()
+                                                .disabled(!can_submit)
+                                                .clicked()
+                                            {
+                                                submit_clicked = true;
+                                            }
+                                        });
+                                });
+                                if submit_clicked {
+                                    let markdown = input.trim().to_string();
+                                    complete_actions.push((
+                                        project_id.clone(),
+                                        task_id.clone(),
+                                        markdown,
+                                    ));
+                                }
+                            }
+                        });
+                }
+            });
+        });
+
+        self.bot_task_result_inputs = task_inputs;
+        if filter != self.bot_tasks_filter {
+            self.bot_tasks_filter = filter;
+        }
+        if refresh_clicked {
+            self.refresh_bot_tasks(true);
+        }
+        if dismiss_feedback {
+            self.bot_tasks_feedback = None;
+        }
+        if clear_highlight {
+            self.highlighted_bot_task_id = None;
+        }
+        if let Some(prompt) = copy_prompt {
+            match copy_text_to_clipboard(&prompt) {
+                Ok(()) => self.set_bot_tasks_feedback(false, "已复制任务指令"),
+                Err(error) => self.set_bot_tasks_feedback(true, format!("复制失败：{error}")),
+            }
+        }
+        for (project_id, task_id) in claim_actions {
+            self.bot_task_busy.insert(task_id.clone());
+            self.send_cmd(ClientCommand::ClaimPersonalBotTask {
+                project_id,
+                task_id,
+                claimed_by: "gteam-desktop".into(),
+            });
+        }
+        for (project_id, task_id, markdown) in complete_actions {
+            self.bot_task_busy.insert(task_id.clone());
+            self.send_cmd(ClientCommand::CompletePersonalBotTask {
+                project_id,
+                task_id,
+                result_markdown: Some(markdown),
+                result_doc_id: None,
+            });
+        }
+        for (project_id, task_id, action) in decide_actions {
+            self.bot_task_busy.insert(task_id.clone());
+            self.send_cmd(ClientCommand::DecidePersonalBotTask {
+                project_id,
+                task_id,
+                action,
+            });
+        }
+        if let Some((project_id, doc_id)) = open_result_doc {
+            self.open_bot_result_document(ui, &project_id, &doc_id);
+        }
+        if let Some((project_id, topic)) = topic_filter_request {
+            if !project_id.trim().is_empty()
+                && self.selected_project.as_deref() != Some(project_id.as_str())
+            {
+                self.select_project(project_id);
+            }
+            self.active_tab = WorkspaceTab::Chat;
+            self.activate_topic_filter(topic);
+        }
     }
 
     fn chat_ui(&mut self, ui: &mut Ui<'_>) {
@@ -6983,6 +7920,43 @@ impl GTeamApp {
             || self.tutorial_open
             || self.member_modal_open
             || self.lightbox_image.is_some();
+        let active_topic_filter = self.active_topic_filter.clone();
+        let topic_filter_open = self.topic_filter_open;
+        let project_topics = self.project_topics.clone();
+        let topic_query_state = active_topic_query(&self.message_input);
+        let topic_query = topic_query_state
+            .as_ref()
+            .map(|(_, query)| query.clone())
+            .unwrap_or_default();
+        let topic_open = topic_query_state.is_some()
+            && !blocked_by_modal
+            && self.topic_dismissed_text.as_deref() != Some(self.message_input.as_str());
+        let topic_candidates = filter_topic_candidates(&self.project_topics, &topic_query);
+        let trimmed_topic_query = topic_query.trim();
+        let topic_create_candidate = if !trimmed_topic_query.is_empty()
+            && !self
+                .project_topics
+                .iter()
+                .any(|topic| normalize_topic_name(&topic.name).eq_ignore_ascii_case(trimmed_topic_query))
+            && !topic_candidates
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(trimmed_topic_query))
+        {
+            Some(trimmed_topic_query.to_string())
+        } else {
+            None
+        };
+        let topic_total = topic_candidates.len() + usize::from(topic_create_candidate.is_some());
+        let topic_highlight = self
+            .topic_highlight
+            .min(topic_total.saturating_sub(1));
+        let mut topic_fetch_request: Option<String> = None;
+        if let Some((_, query)) = active_topic_query(&self.message_input)
+            && self.topic_fetch_query.as_deref() != Some(query.as_str())
+        {
+            self.topic_fetch_query = Some(query.clone());
+            topic_fetch_request = Some(query);
+        }
 
         // P-07: Ctrl+V / Cmd+V on the chat view checks the clipboard for an image first. Text
         // paste is left untouched; when no image is present the background check stays silent.
@@ -7023,6 +7997,28 @@ impl GTeamApp {
                 mention_highlight_delta = 1;
             }
         }
+        let mut topic_pick: Option<String> = None;
+        let mut close_topic_popover = false;
+        let mut topic_highlight_delta: i32 = 0;
+        if !self.mention_picker_open && topic_open {
+            // While the `#` autocomplete is open, Enter/Tab complete the highlighted topic and
+            // never reach the textarea to send the message accidentally.
+            if ui.take_key(Key::Enter) || ui.take_key(Key::Tab) {
+                if topic_total > 0 {
+                    if topic_highlight < topic_candidates.len() {
+                        topic_pick = Some(topic_candidates[topic_highlight].clone());
+                    } else if let Some(create) = &topic_create_candidate {
+                        topic_pick = Some(create.clone());
+                    }
+                }
+            } else if ui.take_key(Key::Escape) {
+                close_topic_popover = true;
+            } else if topic_total > 0 && ui.take_key(Key::Up) {
+                topic_highlight_delta = -1;
+            } else if topic_total > 0 && ui.take_key(Key::Down) {
+                topic_highlight_delta = 1;
+            }
+        }
 
         let mut refresh = false;
         let mut send_requested = false;
@@ -7048,10 +8044,17 @@ impl GTeamApp {
         let mut copy_raw_text: Option<String> = None;
         let mut open_url_request: Option<String> = None;
         let mut save_attachment_request: Option<ChatAttachment> = None;
+        let mut open_bot_task_id: Option<String> = None;
+        let mut topic_filter_click: Option<String> = None;
+        let mut topic_filter_toggle = false;
+        let mut topic_filter_select: Option<String> = None;
+        let mut clear_topic_filter = false;
+        let mut topic_filter_anchor: Option<cpui::Rect> = None;
 
-        // Esc priority chain: mention popup (above) -> lightbox -> member modal (CPUI dialogs)
+        // Esc priority chain: mention/topic popup (above) -> lightbox -> member modal
         // -> cancel active reply quote.
         if !self.mention_picker_open
+            && !topic_open
             && !blocked_by_modal
             && self.reply_to_message.is_some()
             && ui.take_key(Key::Escape)
@@ -7096,6 +8099,21 @@ impl GTeamApp {
                         {
                             jump_mention_requested = true;
                         }
+                        let topic_filter_label = match active_topic_filter.as_deref() {
+                            Some(topic) if !topic.is_empty() => {
+                                format!("# 话题筛选 · #{topic}")
+                            }
+                            _ => "# 话题筛选".to_string(),
+                        };
+                        let topic_filter_button = ui
+                            .button(topic_filter_label)
+                            .small()
+                            .outline()
+                            .response();
+                        topic_filter_anchor = Some(topic_filter_button.rect());
+                        if topic_filter_button.clicked() {
+                            topic_filter_toggle = true;
+                        }
                         if ui
                             .button("刷新")
                             .small()
@@ -7107,6 +8125,89 @@ impl GTeamApp {
                         }
                     });
                 });
+
+            if topic_filter_open && let Some(anchor) = topic_filter_anchor {
+                let topics = filter_topic_candidates(&project_topics, "");
+                ui.overlay(Place::Below(anchor))
+                    .w(320.0)
+                    .p(6)
+                    .gap(4)
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text("话题筛选").text_sm().font_medium();
+                                ui.text("按最近使用排序").text_sm().muted();
+                            });
+                        if topics.is_empty() {
+                            ui.text("暂无话题，发送包含 #话题 的消息即可创建。")
+                                .text_sm()
+                                .muted();
+                        } else {
+                            ui.scroll().w_fill().max_h(240.0).children(|ui| {
+                                for topic in &topics {
+                                    let selected = active_topic_filter.as_deref().is_some_and(
+                                        |active| active.eq_ignore_ascii_case(topic),
+                                    );
+                                    let (_, row_response) = ui
+                                        .row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(6)
+                                        .px(8)
+                                        .py(4)
+                                        .rounded_md()
+                                        .when(selected, |style| {
+                                            style.bg(theme.accent.alpha(0.16))
+                                        })
+                                        .hover(|style| style.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("#{topic}")).text_sm();
+                                            if selected {
+                                                ui.spacer();
+                                                ui.badge("当前").primary();
+                                            }
+                                        });
+                                    if row_response.clicked() {
+                                        topic_filter_select = Some(topic.clone());
+                                    }
+                                }
+                            });
+                        }
+                    });
+            }
+
+            if let Some(topic) = active_topic_filter.as_deref() {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .p(8)
+                    .bg(theme.accent.alpha(0.10))
+                    .border(1, theme.accent.alpha(0.30))
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.text(format!("正在筛选话题：#{}", topic))
+                            .text_sm()
+                            .font_medium();
+                        ui.spacer();
+                        if ui
+                            .button("清除筛选")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .clicked()
+                        {
+                            clear_topic_filter = true;
+                        }
+                    });
+            }
 
             if let Some(task) = &active_task {
                 let elapsed_secs = now_ms.saturating_sub(task.started_at_ms) / 1000;
@@ -7283,6 +8384,12 @@ impl GTeamApp {
                         retry_attachment_fetches.extend(card.retry_attachment_fetches);
                         if card.open_docs {
                             open_docs_requested = true;
+                        }
+                        if let Some(task_id) = card.open_bot_task {
+                            open_bot_task_id = Some(task_id);
+                        }
+                        if let Some(topic) = card.topic_click {
+                            topic_filter_click = Some(topic);
                         }
                     }
                 });
@@ -7483,7 +8590,7 @@ impl GTeamApp {
                         .children(|ui| {
                             let textarea = ui
                                 .textarea(&mut self.message_input)
-                                .placeholder("输入消息… 输入 @ 提及成员或 Agent")
+                                .placeholder("输入消息… 输入 @ 提及成员或 Agent，输入 # 添加话题")
                                 .multiline(1)
                                 .max_rows(6)
                                 .w_fill()
@@ -7546,6 +8653,7 @@ impl GTeamApp {
                         for (index, candidate) in mention_candidates.iter().enumerate() {
                             if last_kind != Some(candidate.kind) {
                                 let title = match candidate.kind {
+                                    MentionCandidateKind::PersonalBot => "个人 Bot",
                                     MentionCandidateKind::Member => "项目成员",
                                     MentionCandidateKind::AgentSeat => "Agent 席位",
                                 };
@@ -7576,7 +8684,11 @@ impl GTeamApp {
                                         candidate_bitmap,
                                         false,
                                     );
-                                    if candidate.kind == MentionCandidateKind::AgentSeat {
+                                    if matches!(
+                                        candidate.kind,
+                                        MentionCandidateKind::AgentSeat
+                                            | MentionCandidateKind::PersonalBot
+                                    ) {
                                         ui.text("●")
                                             .text_size(10.0)
                                             .text_color(if candidate.online {
@@ -7586,7 +8698,22 @@ impl GTeamApp {
                                             });
                                     }
                                     ui.text(&candidate.label).text_sm();
-                                    if candidate.kind == MentionCandidateKind::AgentSeat {
+                                    if candidate.kind == MentionCandidateKind::PersonalBot {
+                                        ui.badge("个人 Bot").primary();
+                                    }
+                                    if candidate.kind == MentionCandidateKind::PersonalBot
+                                        && !candidate.handle.trim().is_empty()
+                                        && candidate.handle.trim() != candidate.label.trim()
+                                    {
+                                        ui.text(format!("@{}", candidate.handle.trim()))
+                                            .text_sm()
+                                            .muted();
+                                    }
+                                    if matches!(
+                                        candidate.kind,
+                                        MentionCandidateKind::AgentSeat
+                                            | MentionCandidateKind::PersonalBot
+                                    ) {
                                         ui.text(if candidate.online {
                                             "在线"
                                         } else {
@@ -7598,6 +8725,72 @@ impl GTeamApp {
                                 });
                             if row_response.clicked() {
                                 mention_clicked = Some(candidate.clone());
+                            }
+                        }
+                    });
+            }
+
+            if topic_open {
+                let place = Place::Anchored {
+                    anchor: composer_response.rect(),
+                    side: Side::Top,
+                    align: Align::Start,
+                };
+                ui.overlay_for(&composer_response, place)
+                    .w(340.0)
+                    .p(6)
+                    .gap(4)
+                    .bg_surface()
+                    .bordered()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .children(|ui| {
+                        ui.text("选择话题").text_sm().muted();
+                        if topic_candidates.is_empty() && topic_create_candidate.is_none() {
+                            ui.text("暂无话题，输入名称后按回车创建")
+                                .text_sm()
+                                .muted();
+                        }
+                        for (index, topic) in topic_candidates.iter().enumerate() {
+                            let selected = index == topic_highlight;
+                            let (_, row_response) = ui
+                                .row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .px(8)
+                                .py(4)
+                                .rounded_md()
+                                .when(selected, |style| style.bg(theme.accent.alpha(0.16)))
+                                .hover(|style| style.bg(theme.muted))
+                                .children_with_response(|ui| {
+                                    ui.text(format!("#{topic}")).text_sm();
+                                    ui.spacer();
+                                    ui.text("话题").text_sm().muted();
+                                });
+                            if row_response.clicked() {
+                                topic_pick = Some(topic.clone());
+                            }
+                        }
+                        if let Some(create) = &topic_create_candidate {
+                            let index = topic_candidates.len();
+                            let selected = index == topic_highlight;
+                            let label = format!("按回车直接创建新话题 #{create}");
+                            let (_, row_response) = ui
+                                .row()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .px(8)
+                                .py(4)
+                                .rounded_md()
+                                .when(selected, |style| style.bg(theme.accent.alpha(0.16)))
+                                .hover(|style| style.bg(theme.muted))
+                                .children_with_response(|ui| {
+                                    ui.text(label).text_sm().text_color(theme.accent);
+                                });
+                            if row_response.clicked() {
+                                topic_pick = Some(create.clone());
                             }
                         }
                     });
@@ -7695,6 +8888,54 @@ impl GTeamApp {
             }
         } else {
             self.mention_dismissed_text = None;
+        }
+        if let Some(query) = topic_fetch_request {
+            self.send_cmd(ClientCommand::FetchProjectTopics {
+                project_id: project_id.clone(),
+                query,
+                limit: 30,
+            });
+        }
+        if topic_filter_toggle {
+            self.topic_filter_open = !self.topic_filter_open;
+            if self.topic_filter_open {
+                self.send_cmd(ClientCommand::FetchProjectTopics {
+                    project_id: project_id.clone(),
+                    query: String::new(),
+                    limit: 30,
+                });
+            }
+        }
+        if let Some(topic) = topic_filter_select {
+            self.topic_filter_open = false;
+            self.activate_topic_filter(topic);
+        }
+        if clear_topic_filter {
+            self.clear_topic_filter();
+        }
+        if let Some(topic) = topic_pick {
+            self.apply_topic_completion_action(&topic);
+        }
+        if close_topic_popover {
+            self.topic_dismissed_text = Some(self.message_input.clone());
+            self.topic_highlight = 0;
+        }
+        if topic_highlight_delta != 0 && topic_open && topic_total > 0 {
+            let len = topic_total as i32;
+            let next = (topic_highlight as i32 + topic_highlight_delta).rem_euclid(len);
+            self.topic_highlight = next as usize;
+        } else if topic_open {
+            self.topic_highlight = topic_highlight;
+        }
+        if active_topic_query(&self.message_input).is_none() {
+            self.topic_dismissed_text = None;
+            self.topic_highlight = 0;
+        }
+        if let Some(task_id) = open_bot_task_id {
+            self.open_bot_task_from_reaction(task_id);
+        }
+        if let Some(topic) = topic_filter_click {
+            self.activate_topic_filter(topic);
         }
         if let Some((media_project_id, attachment)) = open_media_request {
             self.request_media_open(&media_project_id, &attachment);
@@ -7799,6 +9040,8 @@ impl GTeamApp {
         let mut copy_raw_text: Option<String> = None;
         let mut open_url_request: Option<String> = None;
         let mut save_attachment_request: Option<ChatAttachment> = None;
+        let mut open_bot_task_id: Option<String> = None;
+        let mut topic_filter_click: Option<String> = None;
 
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.row()
@@ -7859,6 +9102,12 @@ impl GTeamApp {
                     if card.open_docs {
                         open_docs_requested = true;
                     }
+                    if let Some(task_id) = card.open_bot_task {
+                        open_bot_task_id = Some(task_id);
+                    }
+                    if let Some(topic) = card.topic_click {
+                        topic_filter_click = Some(topic);
+                    }
                 }
             });
         });
@@ -7913,6 +9162,13 @@ impl GTeamApp {
             self.refresh_messages(filter.query());
         } else if refresh {
             self.refresh_messages(self.decision_filter.query());
+        }
+        if let Some(task_id) = open_bot_task_id {
+            self.open_bot_task_from_reaction(task_id);
+        }
+        if let Some(topic) = topic_filter_click {
+            self.active_tab = WorkspaceTab::Chat;
+            self.activate_topic_filter(topic);
         }
     }
 
@@ -10674,6 +11930,8 @@ struct MessageCardResult {
     open_chat_attachment: Option<ChatAttachment>,
     open_image: Option<(String, String)>,
     open_docs: bool,
+    open_bot_task: Option<String>,
+    topic_click: Option<String>,
 }
 
 impl MessageCardResult {
@@ -10689,6 +11947,8 @@ impl MessageCardResult {
             open_chat_attachment: None,
             open_image: None,
             open_docs: false,
+            open_bot_task: None,
+            topic_click: None,
         }
     }
 }
@@ -11987,6 +13247,132 @@ fn render_message_content(
             result.open_docs = true;
         }
     }
+    let topics = message_topics(message);
+    if !topics.is_empty() {
+        ui.flow().w_fill().gap(4).children(|ui| {
+            for topic in topics {
+                let (_, pill_response) = ui
+                    .row()
+                    .px(8)
+                    .py(2)
+                    .bg(theme.accent.alpha(0.12))
+                    .border(1, theme.accent.alpha(0.28))
+                    .rounded_full()
+                    .hover(|style| style.bg(theme.accent.alpha(0.22)))
+                    .children_with_response(|ui| {
+                        ui.text(format!("#{topic}"))
+                            .text_sm()
+                            .text_color(theme.accent);
+                    });
+                if pill_response.clicked() {
+                    result.topic_click = Some(topic);
+                }
+            }
+        });
+    }
+}
+
+/// Maps a reaction's semantic tone to the status-dot color used in chat bubbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReactionTone {
+    Success,
+    Progress,
+    Default,
+}
+
+fn reaction_tone(reaction: &ChatMessageReaction) -> ReactionTone {
+    let code = reaction.code.trim().to_ascii_lowercase();
+    let emoji = reaction.emoji.trim();
+    let label = reaction.label.trim();
+    if matches!(code.as_str(), "bot_completed" | "completed" | "done")
+        || emoji == "✅"
+        || label == "已产出"
+    {
+        ReactionTone::Success
+    } else if matches!(
+        code.as_str(),
+        "bot_in_progress" | "processing" | "in_progress"
+    ) || matches!(emoji, "⏳" | "🔄" | "🟡")
+        || label.contains("处理中")
+    {
+        ReactionTone::Progress
+    } else {
+        ReactionTone::Default
+    }
+}
+
+fn reaction_pill_text(reaction: &ChatMessageReaction) -> String {
+    let emoji = reaction.emoji.trim();
+    let label = if !reaction.label.trim().is_empty() {
+        reaction.label.trim()
+    } else if !reaction.code.trim().is_empty() {
+        reaction.code.trim()
+    } else {
+        "已收到"
+    };
+    let actor = if reaction.actor_name.trim().is_empty() {
+        "成员"
+    } else {
+        reaction.actor_name.trim()
+    };
+    if emoji.is_empty() {
+        format!("{label} · {actor}")
+    } else {
+        format!("{emoji} {label} · {actor}")
+    }
+}
+
+fn render_reaction_pills(
+    ui: &mut Ui<'_>,
+    reactions: &[ChatMessageReaction],
+    result: &mut MessageCardResult,
+) {
+    let theme = ui.theme();
+    ui.flow().gap(4).children(|ui| {
+        for reaction in reactions {
+            let dot_color = match reaction_tone(reaction) {
+                ReactionTone::Success => cpui::Color::hex(0x16A34A),
+                ReactionTone::Progress => cpui::Color::hex(0xD97706),
+                ReactionTone::Default => cpui::Color::hex(0x6366F1),
+            };
+            let label = reaction_pill_text(reaction);
+            let task_id = reaction
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let pill_bg = if task_id.is_some() {
+                theme.accent.alpha(0.08)
+            } else {
+                theme.muted
+            };
+            let pill_border = if task_id.is_some() {
+                theme.accent.alpha(0.25)
+            } else {
+                theme.border
+            };
+            let (_, pill_response) = ui
+                .row()
+                .items_center()
+                .gap(4)
+                .px(8)
+                .py(2)
+                .bg(pill_bg)
+                .border(1, pill_border)
+                .rounded_full()
+                .hover(|style| style.bg(theme.accent.alpha(0.14)))
+                .children_with_response(|ui| {
+                    ui.text("●").text_size(9.0).text_color(dot_color);
+                    ui.text(label).text_sm();
+                });
+            if pill_response.clicked()
+                && let Some(task_id) = task_id
+            {
+                result.open_bot_task = Some(task_id);
+            }
+        }
+    });
 }
 
 /// WeChat-style message row: own messages right-aligned with an accent bubble, others left-aligned
@@ -12114,6 +13500,9 @@ fn chat_message_bubble(
                                 );
                             });
                         message_context_menu(ui, &bubble_response, message, &mut result);
+                        if !message.reactions.is_empty() {
+                            render_reaction_pills(ui, &message.reactions, &mut result);
+                        }
                         ui.row()
                             .items_center()
                             .gap(6)
@@ -12222,6 +13611,9 @@ fn message_card(
                 self_mention_names,
                 &mut result,
             );
+            if !message.reactions.is_empty() {
+                render_reaction_pills(ui, &message.reactions, &mut result);
+            }
         });
     message_context_menu(ui, &card_response, message, &mut result);
     result
@@ -12229,7 +13621,7 @@ fn message_card(
 
 fn upsert_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
     if let Some(existing) = messages.iter_mut().find(|existing| existing.id == message.id) {
-        // Never wipe known attachments when a partial update arrives without them.
+        // Never wipe known attachments/reactions/topics when a partial update arrives without them.
         let preserved_attachments = if !existing.attachments.is_empty()
             && message.attachments.is_empty()
         {
@@ -12237,12 +13629,42 @@ fn upsert_message(messages: &mut Vec<ChatMessage>, message: ChatMessage) {
         } else {
             Vec::new()
         };
+        let preserved_reactions = if !existing.reactions.is_empty() && message.reactions.is_empty() {
+            std::mem::take(&mut existing.reactions)
+        } else {
+            Vec::new()
+        };
+        let preserved_topics = if !existing.topics.is_empty() && message.topics.is_empty() {
+            std::mem::take(&mut existing.topics)
+        } else {
+            Vec::new()
+        };
         *existing = message;
         if !preserved_attachments.is_empty() {
             existing.attachments = preserved_attachments;
         }
+        if !preserved_reactions.is_empty() {
+            existing.reactions = preserved_reactions;
+        }
+        if !preserved_topics.is_empty() {
+            existing.topics = preserved_topics;
+        }
     } else {
         messages.push(message);
+    }
+}
+
+/// Applies a realtime `chat:reaction_updated` payload to a matching message in `messages`.
+fn apply_reaction_update(
+    messages: &mut Vec<ChatMessage>,
+    message_id: &str,
+    reactions: &[ChatMessageReaction],
+) -> bool {
+    if let Some(message) = messages.iter_mut().find(|message| message.id == message_id) {
+        message.reactions = reactions.to_vec();
+        true
+    } else {
+        false
     }
 }
 
@@ -12762,7 +14184,8 @@ fn push_pending_mention(pending: &mut Vec<ChatMention>, mention: ChatMention) {
     }
 }
 
-/// Builds the grouped `@` candidates (human members first, then agent seats) for `query`.
+/// Builds the grouped `@` candidates: personal bots first (sorted by display name/handle),
+/// then human members, then regular agent seats.
 fn filtered_mention_candidates(
     members: &[TeamMember],
     seats: &[AgentSeat],
@@ -12770,7 +14193,57 @@ fn filtered_mention_candidates(
 ) -> Vec<MentionCandidate> {
     let needle = query.trim().to_ascii_lowercase();
     let matches = |name: &str| needle.is_empty() || name.to_ascii_lowercase().contains(&needle);
+    let mut personal_bots: Vec<MentionCandidate> = Vec::new();
+    let mut regular_seats: Vec<MentionCandidate> = Vec::new();
+    for seat in seats {
+        if seat.id.trim().is_empty() {
+            continue;
+        }
+        let display = seat.display_name.trim();
+        let handle = seat.handle.trim();
+        if seat.is_personal_bot {
+            if display.is_empty() && handle.is_empty() {
+                continue;
+            }
+            if !needle.is_empty() && !matches(display) && !matches(handle) {
+                continue;
+            }
+            let label = if !display.is_empty() {
+                display.to_string()
+            } else {
+                handle.to_string()
+            };
+            personal_bots.push(MentionCandidate {
+                kind: MentionCandidateKind::PersonalBot,
+                id: seat.id.clone(),
+                label,
+                handle: handle.to_string(),
+                online: seat.online,
+                avatar_url: None,
+            });
+        } else {
+            if display.is_empty() || !matches(display) {
+                continue;
+            }
+            regular_seats.push(MentionCandidate {
+                kind: MentionCandidateKind::AgentSeat,
+                id: seat.id.clone(),
+                label: display.to_string(),
+                handle: handle.to_string(),
+                online: seat.online,
+                avatar_url: None,
+            });
+        }
+    }
+    personal_bots.sort_by(|a, b| {
+        let key_a = a.label.to_ascii_lowercase();
+        let key_b = b.label.to_ascii_lowercase();
+        key_a
+            .cmp(&key_b)
+            .then_with(|| a.handle.to_ascii_lowercase().cmp(&b.handle.to_ascii_lowercase()))
+    });
     let mut candidates = Vec::new();
+    candidates.extend(personal_bots);
     for member in members {
         let is_agent = member.is_agent
             || member
@@ -12788,27 +14261,450 @@ fn filtered_mention_candidates(
             kind: MentionCandidateKind::Member,
             id: member.user_id.clone(),
             label: label.to_string(),
+            handle: String::new(),
             online: false,
             avatar_url: member.avatar_url.clone(),
         });
     }
-    for seat in seats {
-        if seat.id.trim().is_empty() {
-            continue;
-        }
-        let label = seat.display_name.trim();
-        if label.is_empty() || !matches(label) {
-            continue;
-        }
-        candidates.push(MentionCandidate {
-            kind: MentionCandidateKind::AgentSeat,
-            id: seat.id.clone(),
-            label: label.to_string(),
-            online: seat.online,
-            avatar_url: None,
-        });
-    }
+    candidates.extend(regular_seats);
     candidates
+}
+
+fn normalize_topic_name(name: &str) -> String {
+    name.trim().trim_start_matches('#').trim().to_string()
+}
+
+fn normalized_topics(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in raw {
+        let name = normalize_topic_name(item);
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_lowercase()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Topics attached to a message: explicit `topics` union tags extracted from content.
+fn message_topics(message: &ChatMessage) -> Vec<String> {
+    let extracted = extract_chat_topics(&message.content);
+    let mut topics = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in message
+        .topics
+        .iter()
+        .map(String::as_str)
+        .chain(extracted.iter().map(String::as_str))
+    {
+        let name = normalize_topic_name(raw);
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            topics.push(name);
+        }
+    }
+    topics
+}
+
+fn merge_project_topics(existing: &mut Vec<ChatTopic>, incoming: &[ChatTopic]) {
+    for topic in incoming {
+        let name = normalize_topic_name(&topic.name);
+        if name.is_empty() {
+            continue;
+        }
+        let mut topic = topic.clone();
+        topic.name = name;
+        if let Some(position) = existing
+            .iter()
+            .position(|candidate| candidate.name.eq_ignore_ascii_case(&topic.name))
+        {
+            let existing_last = existing[position]
+                .last_used_at
+                .as_deref()
+                .and_then(timestamp_utc_seconds)
+                .unwrap_or(i64::MIN);
+            let incoming_last = topic
+                .last_used_at
+                .as_deref()
+                .and_then(timestamp_utc_seconds)
+                .unwrap_or(i64::MIN);
+            if incoming_last >= existing_last {
+                existing[position] = topic;
+            } else if existing[position].message_count.is_none() {
+                existing[position].message_count = topic.message_count;
+            }
+        } else {
+            existing.push(topic);
+        }
+    }
+}
+
+/// Returns the byte offset of the active trailing `#topic` token and its query text.
+///
+/// The token is only recognized when `#` starts the input or follows whitespace/opening
+/// punctuation, is not part of a URL fragment, and is not inside a code block or inline code span.
+fn active_topic_query(input: &str) -> Option<(usize, String)> {
+    fn is_topic_char(ch: char) -> bool {
+        ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')
+    }
+
+    if input.is_empty() {
+        return None;
+    }
+    // Reject when the caret is inside an unclosed fenced code block.
+    let mut in_fence = false;
+    let lines: Vec<&str> = input.split('\n').collect();
+    let last_index = lines.len().saturating_sub(1);
+    for line in &lines[..last_index] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+    }
+    if in_fence {
+        return None;
+    }
+    let line = *lines.last().unwrap_or(&"");
+    let trimmed_line = line.trim_start();
+    if trimmed_line.starts_with("```") || trimmed_line.starts_with("~~~") {
+        return None;
+    }
+    let line_start = input.len().saturating_sub(line.len());
+
+    let run_start = line
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_topic_char(*ch))
+        .last()
+        .map(|(index, _)| index)
+        .unwrap_or(line.len());
+    if run_start == 0 {
+        return None;
+    }
+    let hash_index = run_start.checked_sub(1)?;
+    if line.as_bytes().get(hash_index) != Some(&b'#') {
+        return None;
+    }
+    let before = line[..hash_index].chars().next_back();
+    let boundary_ok = before.is_none_or(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | '（'
+                    | '['
+                    | '【'
+                    | '{'
+                    | '「'
+                    | '『'
+                    | '《'
+                    | '〈'
+                    | '，'
+                    | ','
+                    | '。'
+                    | '：'
+                    | ':'
+                    | '、'
+                    | '!'
+                    | '！'
+                    | '?'
+                    | '？'
+                    | ';'
+                    | '；'
+            )
+    });
+    if !boundary_ok {
+        return None;
+    }
+    if line[..hash_index].chars().filter(|ch| *ch == '`').count() % 2 == 1 {
+        return None;
+    }
+    let query = line[run_start..].to_string();
+    Some((line_start + hash_index, query))
+}
+
+/// Filters and orders topic names by most recently used first, matching prefix/substring
+/// case-insensitively.
+fn filter_topic_candidates(topics: &[ChatTopic], query: &str) -> Vec<String> {
+    let needle = query.trim().trim_start_matches('#').to_lowercase();
+    let mut ranked: Vec<(&ChatTopic, i64, usize)> = topics
+        .iter()
+        .enumerate()
+        .filter_map(|(index, topic)| {
+            let name = normalize_topic_name(&topic.name);
+            if name.is_empty() {
+                return None;
+            }
+            let stamp = topic
+                .last_used_at
+                .as_deref()
+                .and_then(timestamp_utc_seconds)
+                .or_else(|| topic.created_at.as_deref().and_then(timestamp_utc_seconds))
+                .unwrap_or(i64::MIN);
+            Some((topic, stamp, index))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (topic, _, _) in ranked {
+        let name = normalize_topic_name(&topic.name);
+        let key = name.to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// Replaces the active trailing `#prefix` with `#{topic_name} ` and returns the new text and the
+/// cursor byte offset right after the trailing space.
+fn apply_topic_completion(input: &str, topic_name: &str) -> (String, usize) {
+    let name = normalize_topic_name(topic_name);
+    if name.is_empty() {
+        return (input.to_string(), input.len());
+    }
+    let out = match active_topic_query(input) {
+        Some((start, _)) => {
+            let mut prefix = input[..start].to_string();
+            prefix.push('#');
+            prefix.push_str(&name);
+            prefix.push(' ');
+            prefix
+        }
+        None => {
+            let mut out = input.to_string();
+            if !out.is_empty() && !out.chars().last().is_some_and(|ch| ch.is_whitespace()) {
+                out.push(' ');
+            }
+            out.push('#');
+            out.push_str(&name);
+            out.push(' ');
+            out
+        }
+    };
+    let cursor = out.len();
+    (out, cursor)
+}
+
+fn parse_bot_task_stage(raw: &str) -> Option<BotTaskStage> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending_claim" | "pending" | "unclaimed" => Some(BotTaskStage::PendingClaim),
+        "in_progress" | "claimed" | "running" | "processing" | "dispatched" => {
+            Some(BotTaskStage::InProgress)
+        }
+        "ready_for_review" | "completed" | "ready" => Some(BotTaskStage::ReadyForReview),
+        "approved" | "accepted" => Some(BotTaskStage::Approved),
+        "dismissed" | "ignored" | "rejected" => Some(BotTaskStage::Dismissed),
+        _ => None,
+    }
+}
+
+fn bot_task_stage(task: &PersonalBotTask) -> BotTaskStage {
+    if let Some(stage) = parse_bot_task_stage(&task.decision_status) {
+        return stage;
+    }
+    parse_bot_task_stage(&task.status).unwrap_or(BotTaskStage::Unknown)
+}
+
+fn bot_task_key(task: &PersonalBotTask) -> String {
+    let id = task.id.trim();
+    if !id.is_empty() {
+        id.to_string()
+    } else {
+        task.task_id.trim().to_string()
+    }
+}
+
+fn merge_personal_bot_task(
+    existing: &PersonalBotTask,
+    incoming: PersonalBotTask,
+) -> PersonalBotTask {
+    let take_string = |new: &str, old: &str| {
+        if new.trim().is_empty() {
+            old.to_string()
+        } else {
+            new.to_string()
+        }
+    };
+    let take_opt = |new: &Option<String>, old: &Option<String>| {
+        if new
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        {
+            new.clone()
+        } else {
+            old.clone()
+        }
+    };
+    PersonalBotTask {
+        id: take_string(&incoming.id, &existing.id),
+        task_id: take_string(&incoming.task_id, &existing.task_id),
+        project_id: take_string(&incoming.project_id, &existing.project_id),
+        project_name: take_opt(&incoming.project_name, &existing.project_name),
+        team_id: take_string(&incoming.team_id, &existing.team_id),
+        seat_id: take_string(&incoming.seat_id, &existing.seat_id),
+        seat_display_name: take_opt(&incoming.seat_display_name, &existing.seat_display_name),
+        seat_handle: take_opt(&incoming.seat_handle, &existing.seat_handle),
+        owner_user_id: take_string(&incoming.owner_user_id, &existing.owner_user_id),
+        trigger_message_id: take_string(
+            &incoming.trigger_message_id,
+            &existing.trigger_message_id,
+        ),
+        trigger_content: take_opt(&incoming.trigger_content, &existing.trigger_content),
+        trigger_sender_name: take_opt(
+            &incoming.trigger_sender_name,
+            &existing.trigger_sender_name,
+        ),
+        trigger_topics: if incoming.trigger_topics.is_empty() {
+            existing.trigger_topics.clone()
+        } else {
+            incoming.trigger_topics
+        },
+        status: take_string(&incoming.status, &existing.status),
+        decision_status: take_string(&incoming.decision_status, &existing.decision_status),
+        summary: take_opt(&incoming.summary, &existing.summary),
+        result_markdown: take_opt(&incoming.result_markdown, &existing.result_markdown),
+        result_doc_id: take_opt(&incoming.result_doc_id, &existing.result_doc_id),
+        claimed_by: take_opt(&incoming.claimed_by, &existing.claimed_by),
+        claimed_at: take_opt(&incoming.claimed_at, &existing.claimed_at),
+        created_at: take_opt(&incoming.created_at, &existing.created_at),
+        updated_at: take_opt(&incoming.updated_at, &existing.updated_at),
+        completed_at: take_opt(&incoming.completed_at, &existing.completed_at),
+    }
+}
+
+fn resolve_bot_task_project_name(task: &PersonalBotTask, projects: &[Project]) -> Option<String> {
+    task.project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|project| project.id == task.project_id)
+                .map(|project| project.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        })
+}
+
+fn bot_task_seat_name(task: &PersonalBotTask) -> String {
+    let display = task
+        .seat_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let handle = task
+        .seat_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(display) = display {
+        display.to_string()
+    } else if let Some(handle) = handle {
+        handle.to_string()
+    } else {
+        "个人 Bot".to_string()
+    }
+}
+
+fn task_display_time(task: &PersonalBotTask) -> Option<String> {
+    [
+        task.updated_at.as_deref(),
+        task.completed_at.as_deref(),
+        task.created_at.as_deref(),
+        task.claimed_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .find_map(format_shanghai_time)
+}
+
+fn excerpt_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (index, ch) in trimmed.chars().enumerate() {
+        if index >= max_chars {
+            out.push('…');
+            break;
+        }
+        if ch == '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn compact_preview_lines(text: &str, max_lines: usize, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return lines;
+    }
+    for line in trimmed.lines() {
+        if lines.len() >= max_lines {
+            lines.push("…".to_string());
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        lines.push(excerpt_chars(line, max_chars));
+    }
+    lines
+}
+
+fn build_bot_task_prompt(task: &PersonalBotTask, project_name: &str, seat_name: &str) -> String {
+    let summary = task
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            task.trigger_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or("请处理该任务");
+    let trigger = task
+        .trigger_content
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("（无）");
+    let topics = normalized_topics(&task.trigger_topics);
+    let topics_line = if topics.is_empty() {
+        "无".to_string()
+    } else {
+        topics
+            .iter()
+            .map(|topic| format!("#{topic}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!(
+        "【GTeam 个人 Bot 任务指令】\n项目：{project_name}\n席位：{seat_name}\n任务摘要：{summary}\n触发消息：{trigger}\n关联话题：{topics_line}\n\n处理指引：\n1. 请使用 GTeam MCP 工具查询并认领该任务后再开始处理。\n2. 处理完成后通过 GTeam MCP 提交产出，并在客户端「待我拍板 / 产出」中确认。\n"
+    )
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -16436,6 +18332,7 @@ mod tests {
             kind: MentionCandidateKind::Member,
             id: "u1".into(),
             label: "小明".into(),
+            handle: String::new(),
             online: false,
             avatar_url: None,
         };
@@ -17011,4 +18908,322 @@ mod tests {
         assert_eq!(capped.docs_tree_width, 270.0);
     }
 
+    #[test]
+    fn topic_autocomplete_helpers_detect_filter_and_complete() {
+        assert_eq!(active_topic_query("#"), Some((0, String::new())));
+        assert_eq!(active_topic_query("hello #alpha"), Some((6, "alpha".into())));
+        assert_eq!(active_topic_query("讨论 #发版"), Some((7, "发版".into())));
+        assert_eq!(active_topic_query("hello\n#tag"), Some((6, "tag".into())));
+        assert_eq!(
+            active_topic_query("(#中文_1-2.x"),
+            Some((1, "中文_1-2.x".into()))
+        );
+        assert_eq!(active_topic_query("hello #"), Some((6, String::new())));
+
+        // Not active inside words, URL fragments, code fences or inline code spans.
+        assert_eq!(active_topic_query("hello #alpha beta"), None);
+        assert_eq!(active_topic_query("https://example.com/page#anchor"), None);
+        assert_eq!(active_topic_query("https://example.com/#点"), None);
+        assert_eq!(active_topic_query("see foo#bar"), None);
+        assert_eq!(active_topic_query("`#code"), None);
+        assert_eq!(active_topic_query("```\n#code"), None);
+        assert_eq!(active_topic_query("## 标题"), None);
+        assert_eq!(
+            active_topic_query("```\ncode\n```\n#after"),
+            Some((13, "after".into()))
+        );
+
+        let topics = vec![
+            ChatTopic {
+                name: "Alpha".into(),
+                last_used_at: Some("2026-01-01T00:00:00Z".into()),
+                ..ChatTopic::default()
+            },
+            ChatTopic {
+                name: "发版清单".into(),
+                last_used_at: Some("2026-01-03T00:00:00Z".into()),
+                ..ChatTopic::default()
+            },
+            ChatTopic {
+                name: "beta".into(),
+                last_used_at: Some("2026-01-02T00:00:00Z".into()),
+                ..ChatTopic::default()
+            },
+            ChatTopic {
+                name: "#alpha".into(),
+                last_used_at: Some("2025-12-01T00:00:00Z".into()),
+                ..ChatTopic::default()
+            },
+        ];
+        assert_eq!(
+            filter_topic_candidates(&topics, ""),
+            vec!["发版清单", "beta", "Alpha"]
+        );
+        assert_eq!(filter_topic_candidates(&topics, "#发"), vec!["发版清单"]);
+        assert_eq!(filter_topic_candidates(&topics, "AL"), vec!["Alpha"]);
+        assert_eq!(filter_topic_candidates(&topics, "ET"), vec!["beta"]);
+        assert!(filter_topic_candidates(&topics, "zzz").is_empty());
+
+        let (completed, cursor) = apply_topic_completion("讨论 #发", "发版清单");
+        assert_eq!(completed, "讨论 #发版清单 ");
+        assert_eq!(cursor, completed.len());
+        assert_eq!(cursor, "讨论 #发版清单 ".len());
+
+        let (appended, appended_cursor) = apply_topic_completion("hello", "#topic");
+        assert_eq!(appended, "hello #topic ");
+        assert_eq!(appended_cursor, appended.len());
+
+        let (unchanged, unchanged_cursor) = apply_topic_completion("hello", "#");
+        assert_eq!(unchanged, "hello");
+        assert_eq!(unchanged_cursor, "hello".len());
+    }
+
+    #[test]
+    fn upsert_message_preserves_reactions_and_topics_when_incoming_omits_them() {
+        let reaction = ChatMessageReaction {
+            id: Some("r1".into()),
+            message_id: "m1".into(),
+            emoji: "👀".into(),
+            code: "bot_received".into(),
+            label: "已收到".into(),
+            actor_name: "Hunter_bot".into(),
+            ..ChatMessageReaction::default()
+        };
+        let mut messages = vec![ChatMessage {
+            id: "m1".into(),
+            content: "old".into(),
+            reactions: vec![reaction.clone()],
+            topics: vec!["发版".into()],
+            ..ChatMessage::default()
+        }];
+        upsert_message(
+            &mut messages,
+            ChatMessage {
+                id: "m1".into(),
+                content: "new".into(),
+                ..ChatMessage::default()
+            },
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "new");
+        assert_eq!(messages[0].reactions, vec![reaction.clone()]);
+        assert_eq!(messages[0].topics, vec!["发版".to_string()]);
+
+        // Non-empty incoming values still replace the old ones.
+        let newer = ChatMessageReaction {
+            id: Some("r2".into()),
+            message_id: "m1".into(),
+            emoji: "✅".into(),
+            code: "bot_completed".into(),
+            label: "已产出".into(),
+            ..ChatMessageReaction::default()
+        };
+        upsert_message(
+            &mut messages,
+            ChatMessage {
+                id: "m1".into(),
+                content: "newer".into(),
+                reactions: vec![newer.clone()],
+                topics: vec!["新话题".into()],
+                ..ChatMessage::default()
+            },
+        );
+        assert_eq!(messages[0].reactions, vec![newer]);
+        assert_eq!(messages[0].topics, vec!["新话题".to_string()]);
+    }
+
+    #[test]
+    fn reaction_updated_event_merges_active_messages_and_cache() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        let base = ChatMessage {
+            id: "m1".into(),
+            project_id: "p1".into(),
+            content: "hi".into(),
+            ..ChatMessage::default()
+        };
+        app.chat_messages = vec![base.clone()];
+        app.chat_cache.insert("p1".into(), vec![base]);
+        app.chat_cache.insert(
+            "p2".into(),
+            vec![ChatMessage {
+                id: "m9".into(),
+                project_id: "p2".into(),
+                ..ChatMessage::default()
+            }],
+        );
+        let reactions = vec![ChatMessageReaction {
+            id: Some("r1".into()),
+            message_id: "m1".into(),
+            emoji: "👀".into(),
+            code: "bot_received".into(),
+            label: "已收到".into(),
+            actor_name: "Hunter_bot".into(),
+            task_id: Some("task-1".into()),
+            ..ChatMessageReaction::default()
+        }];
+        app.handle_event(ClientEvent::ReactionUpdated {
+            project_id: "p1".into(),
+            message_id: "m1".into(),
+            reactions: reactions.clone(),
+        });
+        assert_eq!(app.chat_messages[0].reactions, reactions);
+        assert_eq!(
+            app.chat_cache.get("p1").unwrap()[0].reactions,
+            reactions
+        );
+
+        let other_reactions = vec![ChatMessageReaction {
+            id: Some("r2".into()),
+            message_id: "m9".into(),
+            emoji: "🎉".into(),
+            ..ChatMessageReaction::default()
+        }];
+        app.handle_event(ClientEvent::ReactionUpdated {
+            project_id: "p2".into(),
+            message_id: "m9".into(),
+            reactions: other_reactions.clone(),
+        });
+        assert_eq!(app.chat_messages[0].reactions, reactions);
+        assert_eq!(
+            app.chat_cache.get("p2").unwrap()[0].reactions,
+            other_reactions
+        );
+    }
+
+    #[test]
+    fn mention_candidates_surface_personal_bots_with_handle_insertion() {
+        let members = vec![TeamMember {
+            user_id: "u1".into(),
+            name: "Alice".into(),
+            ..TeamMember::default()
+        }];
+        let seats = vec![
+            AgentSeat {
+                id: "s-regular".into(),
+                display_name: "Builder".into(),
+                ..AgentSeat::default()
+            },
+            AgentSeat {
+                id: "s-bot-1".into(),
+                display_name: "小助手".into(),
+                handle: "hunter_bot".into(),
+                is_personal_bot: true,
+                online: true,
+                ..AgentSeat::default()
+            },
+            AgentSeat {
+                id: "s-bot-2".into(),
+                display_name: "Alpha Bot".into(),
+                handle: "alpha_bot".into(),
+                is_personal_bot: true,
+                online: false,
+                ..AgentSeat::default()
+            },
+        ];
+        let all = filtered_mention_candidates(&members, &seats, "");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].kind, MentionCandidateKind::PersonalBot);
+        assert_eq!(all[0].label, "Alpha Bot");
+        assert_eq!(all[0].handle, "alpha_bot");
+        assert_eq!(all[1].kind, MentionCandidateKind::PersonalBot);
+        assert_eq!(all[1].label, "小助手");
+        assert_eq!(all[2].kind, MentionCandidateKind::Member);
+        assert_eq!(all[2].label, "Alice");
+        assert_eq!(all[3].kind, MentionCandidateKind::AgentSeat);
+        assert_eq!(all[3].label, "Builder");
+
+        // Search matches personal-bot handle and display name.
+        let by_handle = filtered_mention_candidates(&members, &seats, "hunter");
+        assert_eq!(by_handle.len(), 1);
+        assert_eq!(by_handle[0].id, "s-bot-1");
+        assert_eq!(by_handle[0].insert_label(), "hunter_bot");
+        assert_eq!(by_handle[0].to_mention().kind, "agent_seat");
+        assert_eq!(by_handle[0].to_mention().label, "hunter_bot");
+
+        let by_display = filtered_mention_candidates(&members, &seats, "alpha");
+        assert_eq!(by_display.len(), 1);
+        assert_eq!(by_display[0].insert_label(), "alpha_bot");
+
+        // Insertion uses the handle and keeps focus/caret at the end.
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.message_input = "你好 @hun".into();
+        app.apply_mention_candidate(&by_handle[0]);
+        assert_eq!(app.message_input, "你好 @hunter_bot ");
+        assert!(app.pending_focus_chat_input);
+        assert!(app.pending_chat_cursor_end);
+        assert_eq!(app.pending_mentions.len(), 1);
+        assert_eq!(app.pending_mentions[0].label, "hunter_bot");
+
+        // Empty handle falls back to the display name.
+        let fallback_seats = vec![AgentSeat {
+            id: "s-fallback".into(),
+            display_name: "Fallback Bot".into(),
+            is_personal_bot: true,
+            ..AgentSeat::default()
+        }];
+        let fallback = filtered_mention_candidates(&[], &fallback_seats, "fallback");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].insert_label(), "Fallback Bot");
+    }
+
+    #[test]
+    fn bot_task_stage_filters_use_decision_status() {
+        let task = |decision_status: &str, status: &str| PersonalBotTask {
+            id: "t1".into(),
+            decision_status: decision_status.into(),
+            status: status.into(),
+            ..PersonalBotTask::default()
+        };
+        assert_eq!(
+            bot_task_stage(&task("pending_claim", "pending")),
+            BotTaskStage::PendingClaim
+        );
+        assert_eq!(
+            bot_task_stage(&task("in_progress", "")),
+            BotTaskStage::InProgress
+        );
+        assert_eq!(
+            bot_task_stage(&task("ready_for_review", "completed")),
+            BotTaskStage::ReadyForReview
+        );
+        assert_eq!(
+            bot_task_stage(&task("approved", "")),
+            BotTaskStage::Approved
+        );
+        assert_eq!(
+            bot_task_stage(&task("dismissed", "")),
+            BotTaskStage::Dismissed
+        );
+        assert_eq!(
+            bot_task_stage(&task("none", "pending")),
+            BotTaskStage::PendingClaim
+        );
+
+        let open = task("ready_for_review", "");
+        assert!(BotTaskFilter::All.matches(&open));
+        assert!(BotTaskFilter::ReadyForReview.matches(&open));
+        assert!(!BotTaskFilter::Done.matches(&open));
+        assert!(BotTaskFilter::Done.matches(&task("approved", "")));
+        assert!(BotTaskFilter::Done.matches(&task("dismissed", "")));
+        assert!(BotTaskStage::PendingClaim.is_open());
+        assert!(!BotTaskStage::Approved.is_open());
+
+        let prompt = build_bot_task_prompt(
+            &PersonalBotTask {
+                summary: Some("整理发版清单".into()),
+                trigger_content: Some("请整理 #发版清单".into()),
+                trigger_topics: vec!["发版清单".into()],
+                ..PersonalBotTask::default()
+            },
+            "GTeam",
+            "Hunter",
+        );
+        assert!(prompt.contains("GTeam"));
+        assert!(prompt.contains("整理发版清单"));
+        assert!(prompt.contains("#发版清单"));
+        assert!(prompt.contains("MCP"));
+        assert!(!prompt.contains("Runner"));
+        assert!(!prompt.contains("token"));
+    }
 }
