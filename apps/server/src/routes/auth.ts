@@ -1,3 +1,4 @@
+import { syncUserPersonalBotName } from '../personalBots';
 import { Router } from 'express';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
@@ -264,6 +265,34 @@ router.post('/register', registerRateLimiter, async (req, res) => {
 });
 
 // 登录
+interface UserTeamSummary {
+  teamId: string;
+  teamName: string;
+  role: string | null;
+  isAdmin: boolean;
+}
+
+async function loadUserTeamSummaries(userId: string): Promise<UserTeamSummary[]> {
+  try {
+    const res = await query(
+      `SELECT tm.team_id, t.name AS team_name, tm.role, tm.is_admin
+       FROM team_members tm
+       JOIN teams t ON t.id = tm.team_id
+       WHERE tm.user_id = $1
+       ORDER BY t.created_at ASC, tm.team_id ASC`,
+      [userId]
+    );
+    return (res?.rows || []).map((row: any) => ({
+      teamId: String(row.team_id ?? row.teamId ?? ''),
+      teamName: String(row.team_name ?? row.teamName ?? ''),
+      role: row.role ?? null,
+      isAdmin: Boolean(row.is_admin ?? row.isAdmin)
+    })).filter((item: UserTeamSummary) => item.teamId);
+  } catch {
+    return [];
+  }
+}
+
 router.post('/login', loginRateLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -293,10 +322,14 @@ router.post('/login', loginRateLimiter, async (req, res) => {
     // 生成 JWT
     const token = signUserToken(user);
 
+    const teams = await loadUserTeamSummaries(String(user.id));
+    const isAdmin = teams.some((t) => t.isAdmin);
     res.json({
       success: true,
       data: {
-        user: mapUser(user),
+        user: { ...mapUser(user), teams, isAdmin },
+        teams,
+        isAdmin,
         token
       }
     });
@@ -343,7 +376,9 @@ router.get('/me', authenticateToken, async (req, res) => {
       return res.status(404).json({ success: false, error: '用户不存在' });
     }
 
-    res.json({ success: true, data: mapUser(result.rows[0]) });
+    const teams = await loadUserTeamSummaries(String(userId));
+    const isAdmin = teams.some((t) => t.isAdmin);
+    res.json({ success: true, data: { ...mapUser(result.rows[0]), teams, isAdmin } });
   } catch (error) {
     console.error('获取用户信息错误:', error);
     res.status(500).json({ success: false, error: '获取用户信息失败' });
@@ -357,6 +392,13 @@ async function handleUpdateMe(req: any, res: any) {
     if (!normalized.ok) {
       return res.status(400).json({ success: false, error: normalized.error });
     }
+    let previousName = '';
+    try {
+      const prev = await query('SELECT name FROM users WHERE id = $1', [userId]);
+      previousName = String(prev?.rows?.[0]?.name || '');
+    } catch {
+      previousName = '';
+    }
     const updated = await query(
       `UPDATE users
        SET name = $1, updated_at = CURRENT_TIMESTAMP
@@ -366,6 +408,9 @@ async function handleUpdateMe(req: any, res: any) {
     );
     if (updated.rows.length === 0) {
       return res.status(404).json({ success: false, error: '用户不存在' });
+    }
+    if (previousName && previousName !== normalized.name) {
+      await syncUserPersonalBotName(userId, previousName, normalized.name);
     }
     return res.json({ success: true, data: mapUser(updated.rows[0]) });
   } catch (error) {

@@ -186,7 +186,7 @@ router.post('/repair-mimes', async (req, res) => {
       if (updated.rows[0]) {
         const document = mapDocument(updated.rows[0]);
         repaired.push(document);
-        await emitDocumentEvent(access.access.projectId, WSEventType.DocumentUpdated, document, userId);
+        await emitDocumentEvent(access.access.projectId, WSEventType.DocumentUpdated, document, userId, access.access.teamId);
       }
     }
 
@@ -441,7 +441,7 @@ router.post('/', async (req, res) => {
     );
 
     const document = mapDocument(result.rows[0]);
-    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId);
+    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId, access.access.teamId);
     res.json({ success: true, data: document });
   } catch (error: any) {
     if (error?.code === '23505') {
@@ -553,7 +553,7 @@ async function handleUpload(req: any, res: any) {
       throw error;
     }
     const document = mapDocument(result.rows[0]);
-    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId);
+    await emitDocumentEvent(access.access.projectId, WSEventType.DocumentCreated, document, userId, access.access.teamId);
     res.json({ success: true, data: document });
   } catch (error: any) {
     if (error?.code === '23505') {

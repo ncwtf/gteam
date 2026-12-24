@@ -84,7 +84,7 @@ test('profile: 默认 compact 只暴露 8 个 gteam_* 工具', () => {
 
   const tools = compactTools.map((tool) => tool.name);
   assert.deepEqual(tools, [...COMPACT_TOOL_NAMES]);
-  assert.equal(tools.length, 8);
+  assert.equal(tools.length, 9);
   assert.ok(tools.every((name) => name.startsWith('gteam_')));
 
   const server = makeServer('http://127.0.0.1:1');
@@ -110,14 +110,14 @@ test('profile: full 同时包含 8 个 compact 工具和 legacy 工具', () => {
     assert.ok(names.includes(legacy), `缺少 legacy 工具 ${legacy}`);
   }
   assert.equal(new Set(names).size, names.length);
-  assert.ok(names.length > 8);
+  assert.ok(names.length > 9);
 
   const built = buildToolsForProfile(
     [{ name: 'legacy_tool', description: 'x', inputSchema: { type: 'object', properties: {} } }],
     'full'
   );
   assert.ok(built.some((tool) => tool.name === 'legacy_tool'));
-  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, 8);
+  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, 9);
 });
 
 test('gteam_context: 无 projectId 列出 teams/projects；有 projectId 拉取上下文/角色/席位/规则摘要', async () => {
