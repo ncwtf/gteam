@@ -56,19 +56,35 @@ export async function authorizeDocument(
   return true;
 }
 
+const MAX_WS_DOCUMENT_CONTENT_CHARS = 32 * 1024;
+
+function compactDocumentWsPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.content === 'string' && obj.content.length > MAX_WS_DOCUMENT_CONTENT_CHARS) {
+    return { ...obj, content: '', contentTruncated: true };
+  }
+  return payload;
+}
+
 export async function emitDocumentEvent(
   projectId: string,
   type: WSEventType,
   payload: unknown,
-  userId?: string
+  userId?: string,
+  knownTeamId?: string
 ) {
-  const projectData = await query('SELECT team_id FROM projects WHERE id = $1', [projectId]);
-  if (projectData.rows.length === 0) return;
+  let teamId = knownTeamId;
+  if (!teamId) {
+    const projectData = await query('SELECT team_id FROM projects WHERE id = $1', [projectId]);
+    if (projectData.rows.length === 0) return;
+    teamId = projectData.rows[0].team_id;
+  }
   broadcastEvent({
     type,
-    teamId: projectData.rows[0].team_id,
+    teamId: String(teamId),
     projectId,
-    payload,
+    payload: compactDocumentWsPayload(payload),
     timestamp: new Date(),
     userId
   });
