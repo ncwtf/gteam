@@ -27,6 +27,7 @@ import {
   personalBotHandleForName,
   upsertBotMessageReaction
 } from '../personalBots';
+import { dispatchChatOutgoingWebhooks } from '../outgoingWebhooks';
 import { contentDisposition, filenameFromPart } from '../files';
 import {
   MAX_CHAT_VIDEO_BYTES,
@@ -896,6 +897,23 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     if (taskRow) {
       emitTaskUpdated(projectId, access.teamId, taskRow);
     }
+
+    // 异步触发 Outgoing Webhook（不阻塞群聊发消息主链路）
+    void dispatchChatOutgoingWebhooks({
+      projectId,
+      teamId: access.teamId,
+      messageId: String(newRow.id),
+      senderUserId: userId,
+      senderName,
+      senderType,
+      content,
+      mentions,
+      replyToMessageId: parentRow ? String(parentRow.id) : null,
+      parentMessage: parentRow || null,
+      createdAt: newRow.created_at ? new Date(newRow.created_at).toISOString() : new Date().toISOString()
+    }).catch((err) => {
+      console.error('触发 Outgoing Webhook 异常:', err);
+    });
 
     // 任务派发与防循环：只有显式 @Agent（kind=agent 的提及或正文 @标签）
     // 或 handoff 才创建任务；普通闲聊/仅提及成员不产生任何任务。

@@ -888,6 +888,28 @@ export const initDatabase = async () => {
       );
       CREATE INDEX IF NOT EXISTS idx_chat_message_topics_project_topic
         ON chat_message_topics(project_id, topic_id);
+
+      CREATE TABLE IF NOT EXISTS outgoing_webhooks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name VARCHAR(120) NOT NULL DEFAULT '',
+        target_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        project_id UUID REFERENCES projects(id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        secret_enc TEXT,
+        events TEXT[] NOT NULL DEFAULT ARRAY['mention', 'reply']::TEXT[],
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        last_delivery_at TIMESTAMP WITH TIME ZONE,
+        last_delivery_status INTEGER,
+        last_delivery_duration_ms INTEGER,
+        last_delivery_error TEXT,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_target_enabled
+        ON outgoing_webhooks(target_user_id, enabled);
+      CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_project
+        ON outgoing_webhooks(project_id);
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
