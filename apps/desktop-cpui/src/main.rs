@@ -32,7 +32,9 @@ use crate::client::{
     ClientCommand, ClientEvent, ClientHandle, WsStatus, message_mentions_user,
 };
 use crate::native_io::{MediaKind, MediaTempCache, NativeIoEvent};
-use crate::live_markdown::{split_markdown_blocks, splice_markdown_block};
+use crate::live_markdown::{
+    apply_live_block_edit, normalize_newlines, split_markdown_blocks,
+};
 use crate::office_preview::OfficePreview;
 use crate::onboarding::{McpClient, McpPathMode, TutorialStep};
 use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
@@ -1212,6 +1214,8 @@ struct GTeamApp {
     docs_delete_target: Option<DocsManageTarget>,
     /// Block index currently expanded for in-place live editing (WYSIWYG Markdown view).
     docs_live_editing_block: Option<usize>,
+    /// Exact byte range `(start, end)` in `docs_content_text` owned by `docs_editor_buffer`.
+    docs_live_editing_range: Option<(usize, usize)>,
     /// Text buffer bound to the currently edited Markdown block.
     docs_editor_buffer: String,
     /// Secondary document windows keyed by window name (`project-doc-<doc_id>`).
@@ -1479,6 +1483,7 @@ impl GTeamApp {
             docs_rename_error: None,
             docs_delete_target: None,
             docs_live_editing_block: None,
+            docs_live_editing_range: None,
             docs_editor_buffer: String::new(),
             extra_doc_windows: HashMap::new(),
             runner_mode,
@@ -3797,6 +3802,7 @@ impl GTeamApp {
         self.docs_preview_kind = PreviewKind::Markdown;
         self.docs_markdown_parsed_text = None;
         self.docs_live_editing_block = None;
+        self.docs_live_editing_range = None;
         self.docs_editor_buffer.clear();
         self.docs_dirty = false;
         self.docs_saving = false;
@@ -3903,6 +3909,7 @@ impl GTeamApp {
         self.docs_media_kind = None;
         self.docs_markdown_parsed_text = None;
         self.docs_live_editing_block = None;
+        self.docs_live_editing_range = None;
         self.docs_editor_buffer.clear();
         self.docs_dirty = false;
         self.docs_save_error = None;
@@ -3974,6 +3981,7 @@ impl GTeamApp {
         self.docs_pdf_notice = None;
         self.docs_media_kind = None;
         self.docs_live_editing_block = None;
+        self.docs_live_editing_range = None;
         self.docs_editor_buffer.clear();
         let file_name = document_display_name(&document);
         let mime = document.mime_type.as_deref().unwrap_or("");
@@ -11245,6 +11253,7 @@ impl GTeamApp {
         }
         let _ = &self.docs_preview_engine;
         let live_editing_block = self.docs_live_editing_block;
+        let live_editing_range = self.docs_live_editing_range;
         let live_blocks = if current.is_some()
             && !loading_content
             && content_error.is_none()
@@ -11287,7 +11296,7 @@ impl GTeamApp {
         let mut delete_target: Option<DocsManageTarget> = None;
         let mut doc_edited = false;
         let mut link_clicks: Vec<DocLinkClick> = Vec::new();
-        let mut live_edit_request: Option<(usize, String)> = None;
+        let mut live_edit_request: Option<(usize, usize, usize, String)> = None;
         let mut live_edit_exit = false;
         let mut live_edit_lost_focus = false;
         let mut live_append_paragraph = false;
@@ -12248,12 +12257,21 @@ impl GTeamApp {
                                                                 .text_sm()
                                                                 .muted();
                                                             }
-                                                            for block in &live_blocks {
-                                                                let is_editing =
-                                                                    live_editing_block
-                                                                        == Some(block.index);
-                                                                ui.key(block.index, |ui| {
-                                                                    if is_editing {
+                                                            let active_edit_span = live_editing_block
+                                                                .and_then(|idx| {
+                                                                    live_editing_range.or_else(|| {
+                                                                        live_blocks
+                                                                            .get(idx)
+                                                                            .map(|b| (b.start, b.end))
+                                                                    })
+                                                                });
+                                                            let mut editor_rendered = false;
+                                                            let mut render_editor_card =
+                                                                |ui: &mut Ui<'_>,
+                                                                 edit_idx: usize,
+                                                                 edit_start: usize,
+                                                                 edit_end: usize| {
+                                                                    ui.key("live-block-editor", |ui| {
                                                                         ui.column()
                                                                             .w_fill()
                                                                             .p(8)
@@ -12269,7 +12287,7 @@ impl GTeamApp {
                                                                                     .children(|ui| {
                                                                                         ui.text(format!(
                                                                                             "正在编辑第 {} 段 · 点击其他区域或按 Esc 完成",
-                                                                                            block.index + 1
+                                                                                            edit_idx + 1
                                                                                         ))
                                                                                         .text_sm()
                                                                                         .muted();
@@ -12287,9 +12305,13 @@ impl GTeamApp {
                                                                                     .w_fill()
                                                                                     .response();
                                                                                 if resp.changed() {
+                                                                                    if self.docs_editor_buffer.contains('\r') {
+                                                                                        self.docs_editor_buffer =
+                                                                                            normalize_newlines(&self.docs_editor_buffer);
+                                                                                    }
                                                                                     live_splice = Some((
-                                                                                        block.start,
-                                                                                        block.end,
+                                                                                        edit_start,
+                                                                                        edit_end,
                                                                                         self.docs_editor_buffer
                                                                                             .clone(),
                                                                                     ));
@@ -12298,49 +12320,93 @@ impl GTeamApp {
                                                                                     live_edit_lost_focus = true;
                                                                                 }
                                                                             });
-                                                                    } else {
-                                                                        let link_count_before =
-                                                                            link_clicks.len();
-                                                                        let (_, block_resp) = ui
-                                                                            .row()
-                                                                            .w_fill()
-                                                                            .items_center()
-                                                                            .justify_start()
-                                                                            .gap(6)
-                                                                            .px(6)
-                                                                            .py(4)
-                                                                            .rounded_md()
-                                                                            .hover(|style| {
-                                                                                style.bg(theme.muted)
-                                                                            })
-                                                                            .children_with_response(
-                                                                                |ui| {
-                                                                                    ui.column()
-                                                                                        .w_fill()
-                                                                                        .gap(2)
-                                                                                        .children(|ui| {
-                                                                                            let parsed = winc_preview::markdown::parse(&block.raw);
-                                                                                            render_selectable_markdown(ui, &parsed.blocks, &mut link_clicks);
-                                                                                        });
-                                                                                    ui.icon(IconName::Edit)
-                                                                                        .size(12.0)
-                                                                                        .text_color(theme.muted_foreground);
-                                                                                },
+                                                                    });
+                                                                };
+
+                                                            for block in &live_blocks {
+                                                                if let (Some(edit_idx), Some((edit_start, edit_end))) =
+                                                                    (live_editing_block, active_edit_span)
+                                                                {
+                                                                    let overlaps_edit = block.start < edit_end
+                                                                        && block.end > edit_start;
+                                                                    if overlaps_edit {
+                                                                        if !editor_rendered {
+                                                                            render_editor_card(
+                                                                                ui,
+                                                                                edit_idx,
+                                                                                edit_start,
+                                                                                edit_end,
                                                                             );
-                                                                        if (block_resp.clicked()
-                                                                            || (block_resp.hovered()
-                                                                                && ui.input().released))
-                                                                            && link_clicks.len()
-                                                                                == link_count_before
-                                                                        {
-                                                                            clicked_block = true;
-                                                                            live_edit_request = Some((
-                                                                                block.index,
-                                                                                block.raw.clone(),
-                                                                            ));
+                                                                            editor_rendered = true;
                                                                         }
+                                                                        continue;
+                                                                    }
+                                                                    if !editor_rendered && block.start >= edit_start {
+                                                                        render_editor_card(
+                                                                            ui,
+                                                                            edit_idx,
+                                                                            edit_start,
+                                                                            edit_end,
+                                                                        );
+                                                                        editor_rendered = true;
+                                                                    }
+                                                                }
+                                                                ui.key(block.index, |ui| {
+                                                                    let link_count_before =
+                                                                        link_clicks.len();
+                                                                    let (_, block_resp) = ui
+                                                                        .row()
+                                                                        .w_fill()
+                                                                        .items_center()
+                                                                        .justify_start()
+                                                                        .gap(6)
+                                                                        .px(6)
+                                                                        .py(4)
+                                                                        .rounded_md()
+                                                                        .hover(|style| {
+                                                                            style.bg(theme.muted)
+                                                                        })
+                                                                        .children_with_response(
+                                                                            |ui| {
+                                                                                ui.column()
+                                                                                    .w_fill()
+                                                                                    .gap(2)
+                                                                                    .children(|ui| {
+                                                                                        let parsed = winc_preview::markdown::parse(&block.raw);
+                                                                                        render_selectable_markdown(ui, &parsed.blocks, &mut link_clicks);
+                                                                                    });
+                                                                                ui.icon(IconName::Edit)
+                                                                                    .size(12.0)
+                                                                                    .text_color(theme.muted_foreground);
+                                                                            },
+                                                                        );
+                                                                    if (block_resp.clicked()
+                                                                        || (block_resp.hovered()
+                                                                            && ui.input().released))
+                                                                        && link_clicks.len()
+                                                                            == link_count_before
+                                                                    {
+                                                                        clicked_block = true;
+                                                                        live_edit_request = Some((
+                                                                            block.index,
+                                                                            block.start,
+                                                                            block.end,
+                                                                            block.raw.clone(),
+                                                                        ));
                                                                     }
                                                                 });
+                                                            }
+                                                            if !editor_rendered {
+                                                                if let (Some(edit_idx), Some((edit_start, edit_end))) =
+                                                                    (live_editing_block, active_edit_span)
+                                                                {
+                                                                    render_editor_card(
+                                                                        ui,
+                                                                        edit_idx,
+                                                                        edit_start,
+                                                                        edit_end,
+                                                                    );
+                                                                }
                                                             }
                                                             let (_, append_resp) = ui
                                                                 .row()
@@ -12674,7 +12740,9 @@ impl GTeamApp {
         }
 
         if let Some((start, end, new_raw)) = live_splice {
-            let updated = splice_markdown_block(&self.docs_content_text, start, end, &new_raw);
+            let (updated, next_range) =
+                apply_live_block_edit(&self.docs_content_text, start, end, &new_raw);
+            self.docs_live_editing_range = Some(next_range);
             if updated != self.docs_content_text {
                 self.docs_content_text = updated;
                 self.mark_docs_edited();
@@ -12685,11 +12753,13 @@ impl GTeamApp {
         }
         if live_edit_exit || live_edit_lost_focus {
             self.docs_live_editing_block = None;
+            self.docs_live_editing_range = None;
             self.docs_editor_buffer.clear();
         }
-        if let Some((index, raw)) = live_edit_request {
+        if let Some((index, start, end, raw)) = live_edit_request {
             self.docs_live_editing_block = Some(index);
-            self.docs_editor_buffer = raw;
+            self.docs_live_editing_range = Some((start, end));
+            self.docs_editor_buffer = normalize_newlines(&raw);
         }
         if live_append_paragraph {
             if !self.docs_content_text.is_empty() {
@@ -12704,11 +12774,15 @@ impl GTeamApp {
             let blocks = split_markdown_blocks(&self.docs_content_text);
             if let Some(last) = blocks.last() {
                 self.docs_live_editing_block = Some(last.index);
-                self.docs_editor_buffer = last.raw.clone();
+                self.docs_live_editing_range = Some((last.start, last.end));
+                self.docs_editor_buffer = normalize_newlines(&last.raw);
             }
             self.mark_docs_edited();
         }
         if doc_edited {
+            if self.docs_content_text.contains('\r') {
+                self.docs_content_text = normalize_newlines(&self.docs_content_text);
+            }
             self.mark_docs_edited();
         }
         self.image_preview = image_preview;
@@ -12716,6 +12790,7 @@ impl GTeamApp {
         if toggle_edit && can_edit {
             self.docs_editing = !self.docs_editing;
             self.docs_live_editing_block = None;
+            self.docs_live_editing_range = None;
             self.docs_editor_buffer.clear();
             if !self.docs_editing
                 && self.docs_preview_kind == PreviewKind::Office
@@ -12727,6 +12802,7 @@ impl GTeamApp {
         if toggle_code_edit && code_preview_file {
             self.doc_code_edit_mode = !self.doc_code_edit_mode;
             self.docs_live_editing_block = None;
+            self.docs_live_editing_range = None;
             self.docs_editor_buffer.clear();
             self.image_preview.reset_fit();
         }

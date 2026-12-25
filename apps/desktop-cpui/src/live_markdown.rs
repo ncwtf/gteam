@@ -330,6 +330,61 @@ pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
+/// Normalizes CRLF (`\r\n`) and lone CR (`\r`) line endings to LF (`\n`).
+pub fn normalize_newlines(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Applies an incremental edit to a tracked live-editing byte range `start..end` in `src`.
+///
+/// Normalizes `\r\n`/`\r` to `\n` and returns `(updated_document, (next_start, next_end))`
+/// so subsequent keystrokes (including repeated Enter presses or blank lines that would otherwise
+/// split the block) always replace the exact same edited span instead of leaving trailing newlines
+/// outside `block.end`.
+pub fn apply_live_block_edit(
+    src: &str,
+    start: usize,
+    end: usize,
+    new_raw: &str,
+) -> (String, (usize, usize)) {
+    let mut start = start.min(src.len());
+    let mut end = end.min(src.len());
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    while start > 0 && !src.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end < src.len() && !src.is_char_boundary(end) {
+        end += 1;
+    }
+    if end < start {
+        end = start;
+    }
+    let normalized = normalize_newlines(new_raw);
+    let mut out = String::with_capacity(src.len() - (end - start) + normalized.len());
+    out.push_str(&src[..start]);
+    out.push_str(&normalized);
+    out.push_str(&src[end..]);
+    let next_end = start + normalized.len();
+    (out, (start, next_end))
+}
+
 /// Splices `new_raw` over the `start..end` byte range of `src`, returning the updated document.
 pub fn splice_markdown_block(src: &str, start: usize, end: usize, new_raw: &str) -> String {
     let mut start = start.min(src.len());
@@ -433,5 +488,47 @@ mod tests {
         assert_eq!(&crlf[blocks[1].start..blocks[1].end], "body");
         let spliced = splice_markdown_block(crlf, blocks[1].start, blocks[1].end, "new body");
         assert_eq!(spliced, "# A\r\n\r\nnew body\r\n");
+    }
+
+    #[test]
+    fn repeated_enter_presses_in_live_block_never_multiply_newlines() {
+        let initial = "## 系统信息\n\n默认密码：a9cL6CayE37HzEnH";
+        let blocks = split_markdown_blocks(initial);
+        let target = blocks.last().unwrap();
+        assert_eq!(target.raw, "默认密码：a9cL6CayE37HzEnH");
+
+        let mut doc = initial.to_string();
+        let mut range = (target.start, target.end);
+        let mut buf = target.raw.clone();
+
+        // Press Enter #1
+        buf.push('\n');
+        (doc, range) = apply_live_block_edit(&doc, range.0, range.1, &buf);
+        assert_eq!(doc, "## 系统信息\n\n默认密码：a9cL6CayE37HzEnH\n");
+
+        // Press Enter #2
+        buf.push('\n');
+        (doc, range) = apply_live_block_edit(&doc, range.0, range.1, &buf);
+        assert_eq!(doc, "## 系统信息\n\n默认密码：a9cL6CayE37HzEnH\n\n");
+
+        // Type text on the new paragraph after a blank line (which splits into 2 Markdown blocks)
+        buf.push_str("新的一行");
+        (doc, range) = apply_live_block_edit(&doc, range.0, range.1, &buf);
+        assert_eq!(doc, "## 系统信息\n\n默认密码：a9cL6CayE37HzEnH\n\n新的一行");
+
+        // Continue typing on the new paragraph — must NOT duplicate "新的一行" or add extra newlines
+        buf.push('!');
+        (doc, range) = apply_live_block_edit(&doc, range.0, range.1, &buf);
+        assert_eq!(doc, "## 系统信息\n\n默认密码：a9cL6CayE37HzEnH\n\n新的一行!");
+        assert_eq!(&doc[range.0..range.1], "默认密码：a9cL6CayE37HzEnH\n\n新的一行!");
+    }
+
+    #[test]
+    fn normalize_newlines_converts_crlf_and_cr_to_single_lf() {
+        assert_eq!(normalize_newlines("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(normalize_newlines("a\r\n\r\nb"), "a\n\nb");
+        let (doc, range) = apply_live_block_edit("hello", 0, 5, "hello\r\nworld\r!");
+        assert_eq!(doc, "hello\nworld\n!");
+        assert_eq!(range, (0, doc.len()));
     }
 }
