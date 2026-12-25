@@ -171,19 +171,53 @@ pub fn escape_windows_toast_xml(input: &str) -> String {
         .collect()
 }
 
-/// Builds the PowerShell WinRT toast script used on Windows (no console window).
+/// Environment variable names used to pass untrusted notification text safely
+/// into the static Windows PowerShell WinRT toast script (never interpolated into source).
 #[allow(dead_code)]
-pub fn build_windows_toast_script(title: &str, body: &str) -> String {
-    let title = escape_windows_toast_xml(title.trim());
-    let body = escape_windows_toast_xml(body.trim());
-    format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+pub const WINDOWS_TOAST_TITLE_ENV: &str = "GTEAM_NOTIFY_TITLE";
+#[allow(dead_code)]
+pub const WINDOWS_TOAST_BODY_ENV: &str = "GTEAM_NOTIFY_BODY";
+
+/// Static PowerShell WinRT toast script used on Windows (no console window).
+///
+/// Untrusted title and body strings are NEVER interpolated into PowerShell source code;
+/// they are passed via `GTEAM_NOTIFY_TITLE` and `GTEAM_NOTIFY_BODY` environment variables
+/// and inserted as DOM text nodes via `XmlDocument.CreateTextNode(...)`, eliminating both
+/// PowerShell quoting injection (including Unicode smart quotes `U+2018..=U+201B`) and XML injection.
+#[allow(dead_code)]
+pub const WINDOWS_TOAST_SCRIPT: &str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{title}</text><text id=\"2\">{body}</text></binding></visual></toast>'); \
+$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\"></text><text id=\"2\"></text></binding></visual></toast>'); \
+$nodes = $xml.GetElementsByTagName('text'); \
+$nodes.Item(0).AppendChild($xml.CreateTextNode($env:GTEAM_NOTIFY_TITLE)) | Out-Null; \
+$nodes.Item(1).AppendChild($xml.CreateTextNode($env:GTEAM_NOTIFY_BODY)) | Out-Null; \
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GTeam').Show($toast)"
-    )
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GTeam').Show($toast)";
+
+/// Normalizes notification title and body for safe transfer via Windows environment variables.
+#[allow(dead_code)]
+pub fn build_windows_toast_env(title: &str, body: &str) -> (String, String) {
+    let sanitize = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .map(|ch| {
+                if matches!(ch, '\n' | '\r' | '\t' | '\0') || ch.is_control() {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect()
+    };
+    let clean_title = sanitize(title);
+    let title_val = if clean_title.is_empty() {
+        "GTeam".to_string()
+    } else {
+        clean_title
+    };
+    let body_val = sanitize(body);
+    (title_val, body_val)
 }
 
 /// Escapes a string literal for double-quoted AppleScript strings.
@@ -233,11 +267,17 @@ pub fn build_linux_notify_send_args(
     } else {
         clean_title
     };
-    let clean_body: String = body
-        .trim()
-        .chars()
-        .map(|ch| if matches!(ch, '\n' | '\r' | '\t') { ' ' } else { ch })
-        .collect();
+    let mut clean_body = String::with_capacity(body.len());
+    for ch in body.trim().chars() {
+        match ch {
+            '&' => clean_body.push_str("&amp;"),
+            '<' => clean_body.push_str("&lt;"),
+            '>' => clean_body.push_str("&gt;"),
+            '\n' | '\r' | '\t' => clean_body.push(' '),
+            other if other.is_control() => clean_body.push(' '),
+            other => clean_body.push(other),
+        }
+    }
     vec![
         "--app-name=GTeam".to_string(),
         urgency_arg.to_string(),
@@ -259,7 +299,7 @@ pub fn send_os_notification(title: &str, body: &str, _urgency: AlertUrgency) {
     use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = build_windows_toast_script(title, body);
+    let (title_val, body_val) = build_windows_toast_env(title, body);
     let _ = std::thread::Builder::new()
         .name("gteam-notify".to_string())
         .spawn(move || {
@@ -270,8 +310,10 @@ pub fn send_os_notification(title: &str, body: &str, _urgency: AlertUrgency) {
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
-                    &script,
+                    WINDOWS_TOAST_SCRIPT,
                 ])
+                .env(WINDOWS_TOAST_TITLE_ENV, &title_val)
+                .env(WINDOWS_TOAST_BODY_ENV, &body_val)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -493,10 +535,19 @@ mod tests {
 
     #[test]
     fn platform_notification_builders_escape_special_characters() {
-        let win = build_windows_toast_script("A & B <C>", "Bob's \"quote\"\nline2");
-        assert!(win.contains("A &amp; B &lt;C&gt;"));
-        assert!(win.contains("Bob&apos;s &quot;quote&quot; line2"));
-        assert!(win.contains("CreateToastNotifier('GTeam')"));
+        let payload = "’); Start-Process calc.exe; (‘ ‘ ’ ‚ ‛ ' $(whoami)";
+        let (win_title, win_body) = build_windows_toast_env("A & B <C>", payload);
+        assert_eq!(win_title, "A & B <C>");
+        assert_eq!(win_body, payload);
+        // Static PowerShell script must never interpolate untrusted text or smart quotes.
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateTextNode($env:GTEAM_NOTIFY_TITLE)"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateTextNode($env:GTEAM_NOTIFY_BODY)"));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("CreateToastNotifier('GTeam')"));
+        for forbidden in ["Start-Process", "whoami", "‘", "’", "‚", "‛", "$("] {
+            assert!(!WINDOWS_TOAST_SCRIPT.contains(forbidden));
+        }
+        let (default_title, _) = build_windows_toast_env("   ", "hi\nnext");
+        assert_eq!(default_title, "GTeam");
 
         let mac = build_macos_notification_script("项目 \"A\"", "Hello \\ \"world\"\nnext");
         assert_eq!(
@@ -522,10 +573,17 @@ mod tests {
                 "line1 line2"
             ]
         );
-        let linux_norm = build_linux_notify_send_args("", "hi", AlertUrgency::Normal);
+        let linux_norm =
+            build_linux_notify_send_args("", "A & <b>hi</b>", AlertUrgency::Normal);
         assert_eq!(
             linux_norm,
-            vec!["--app-name=GTeam", "--urgency=normal", "--", "GTeam", "hi"]
+            vec![
+                "--app-name=GTeam",
+                "--urgency=normal",
+                "--",
+                "GTeam",
+                "A &amp; &lt;b&gt;hi&lt;/b&gt;"
+            ]
         );
     }
 }
