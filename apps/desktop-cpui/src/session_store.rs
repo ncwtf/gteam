@@ -20,6 +20,53 @@ use serde::{Deserialize, Serialize};
 /// Keyring service name, matching 0.3.8 `apps/desktop/src-tauri/src/keyring_store.rs`.
 pub const KEYRING_SERVICE: &str = "com.gteam.desktop";
 
+/// Non-secret saved server profile for quick server switching.
+///
+/// Tokens are NEVER stored here; they live in the OS keyring keyed by canonical URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerProfile {
+    pub url: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+impl ServerProfile {
+    /// Human-readable display title (custom label if set, otherwise host portion of URL).
+    pub fn display_name(&self) -> String {
+        let trimmed = self.label.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            server_display_host(&self.url)
+        }
+    }
+}
+
+/// Extracts a concise host[:port] label from a server URL for compact display.
+pub fn server_display_host(url: &str) -> String {
+    let trimmed = canonical_server_url(url);
+    if trimmed.is_empty() {
+        return "未配置服务器".to_string();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(&trimmed);
+    without_scheme
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(without_scheme)
+        .to_string()
+}
+
+/// Maximum number of remembered server profiles.
+pub const MAX_SAVED_SERVERS: usize = 20;
+
 /// Persisted non-secret application settings.
 ///
 /// This struct intentionally has no token/password/secret field; credentials are only stored
@@ -58,6 +105,9 @@ pub struct AppSettings {
     /// Persisted document-window folder tree width in logical pixels.
     #[serde(default)]
     pub docs_tree_width: Option<f32>,
+    /// Non-secret saved server profiles for quick server switching (most recent first).
+    #[serde(default)]
+    pub saved_servers: Vec<ServerProfile>,
 }
 
 impl Default for AppSettings {
@@ -82,6 +132,7 @@ impl Default for AppSettings {
             window_height: DEFAULT_WINDOW_HEIGHT,
             main_sidebar_width: None,
             docs_tree_width: None,
+            saved_servers: Vec::new(),
         }
     }
 }
@@ -188,6 +239,92 @@ impl AppSettings {
             DOCS_TREE_MIN_WIDTH,
             DOCS_TREE_MAX_WIDTH,
         ));
+    }
+
+    /// Inserts or updates a saved server profile and moves it to the front (MRU order).
+    /// Returns the canonical URL when non-empty.
+    pub fn upsert_server_profile(
+        &mut self,
+        raw_url: &str,
+        label: Option<&str>,
+        email: Option<&str>,
+    ) -> Option<String> {
+        let canonical = canonical_server_url(raw_url);
+        if canonical.is_empty() {
+            return None;
+        }
+        let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+        let clean_email = email.map(str::trim).filter(|s| !s.is_empty());
+
+        let existing = if let Some(pos) = self
+            .saved_servers
+            .iter()
+            .position(|entry| canonical_server_url(&entry.url).eq_ignore_ascii_case(&canonical))
+        {
+            Some(self.saved_servers.remove(pos))
+        } else {
+            None
+        };
+
+        let profile = ServerProfile {
+            url: canonical.clone(),
+            label: clean_label
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|p| p.label.clone()))
+                .unwrap_or_default(),
+            email: clean_email
+                .map(str::to_string)
+                .or_else(|| existing.as_ref().map(|p| p.email.clone()))
+                .unwrap_or_default(),
+        };
+        self.saved_servers.insert(0, profile);
+        self.saved_servers.truncate(MAX_SAVED_SERVERS);
+        Some(canonical)
+    }
+
+    /// Removes a saved server profile matching `raw_url` (canonical comparison).
+    pub fn remove_server_profile(&mut self, raw_url: &str) -> bool {
+        let canonical = canonical_server_url(raw_url);
+        if canonical.is_empty() {
+            return false;
+        }
+        let before = self.saved_servers.len();
+        self.saved_servers
+            .retain(|entry| !canonical_server_url(&entry.url).eq_ignore_ascii_case(&canonical));
+        self.saved_servers.len() != before
+    }
+
+    /// Looks up a saved server profile by canonical URL.
+    pub fn find_server_profile(&self, raw_url: &str) -> Option<&ServerProfile> {
+        let canonical = canonical_server_url(raw_url);
+        if canonical.is_empty() {
+            return None;
+        }
+        self.saved_servers
+            .iter()
+            .find(|entry| canonical_server_url(&entry.url).eq_ignore_ascii_case(&canonical))
+    }
+
+    /// Returns all saved server profiles, prepending the current `server_url` if it has not
+    /// been saved into `saved_servers` yet (e.g. upgrading from an earlier version).
+    pub fn server_profiles_with_current(&self) -> Vec<ServerProfile> {
+        let mut profiles = self.saved_servers.clone();
+        let current = canonical_server_url(&self.server_url);
+        if !current.is_empty()
+            && !profiles
+                .iter()
+                .any(|entry| canonical_server_url(&entry.url).eq_ignore_ascii_case(&current))
+        {
+            profiles.insert(
+                0,
+                ServerProfile {
+                    url: current,
+                    label: String::new(),
+                    email: self.email.trim().to_string(),
+                },
+            );
+        }
+        profiles
     }
 }
 
@@ -657,6 +794,7 @@ mod tests {
             "window_height",
             "main_sidebar_width",
             "docs_tree_width",
+            "saved_servers",
         ];
         for field in fields {
             assert!(object.contains_key(field), "missing settings field {field}");
@@ -738,5 +876,51 @@ mod tests {
         assert_eq!(legacy.docs_tree_width, None);
         assert_eq!(legacy.main_sidebar_width(), DEFAULT_MAIN_SIDEBAR_WIDTH);
         assert_eq!(legacy.docs_tree_width(), DEFAULT_DOCS_TREE_WIDTH);
+    }
+
+    #[test]
+    fn server_profiles_upsert_dedup_mru_and_remove() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            settings.upsert_server_profile("https://s5.qikangkang.com:18443/", Some("生产服"), Some("a@example.com")),
+            Some("https://s5.qikangkang.com:18443".to_string())
+        );
+        assert_eq!(
+            settings.upsert_server_profile("http://localhost:3000", Some("本地测试"), None),
+            Some("http://localhost:3000".to_string())
+        );
+        assert_eq!(settings.saved_servers.len(), 2);
+        assert_eq!(settings.saved_servers[0].url, "http://localhost:3000");
+
+        settings.upsert_server_profile("https://s5.qikangkang.com:18443///", None, None);
+        assert_eq!(settings.saved_servers.len(), 2);
+        assert_eq!(settings.saved_servers[0].url, "https://s5.qikangkang.com:18443");
+        assert_eq!(settings.saved_servers[0].label, "生产服");
+        assert_eq!(settings.saved_servers[0].email, "a@example.com");
+
+        assert!(settings.remove_server_profile("http://localhost:3000/"));
+        assert_eq!(settings.saved_servers.len(), 1);
+        assert!(!settings.remove_server_profile("http://nonexistent.local"));
+    }
+
+    #[test]
+    fn server_profiles_with_current_includes_legacy_server_url() {
+        let settings = AppSettings {
+            server_url: "https://s5.qikangkang.com:18443/".to_string(),
+            email: "hunter@example.com".to_string(),
+            ..AppSettings::default()
+        };
+        let list = settings.server_profiles_with_current();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].url, "https://s5.qikangkang.com:18443");
+        assert_eq!(list[0].email, "hunter@example.com");
+        assert_eq!(list[0].display_name(), "s5.qikangkang.com:18443");
+    }
+
+    #[test]
+    fn server_display_host_strips_scheme_and_path() {
+        assert_eq!(server_display_host("https://s5.qikangkang.com:18443/"), "s5.qikangkang.com:18443");
+        assert_eq!(server_display_host("http://127.0.0.1:3000/api"), "127.0.0.1:3000");
+        assert_eq!(server_display_host("   "), "未配置服务器");
     }
 }

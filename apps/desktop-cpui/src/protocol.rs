@@ -19,6 +19,9 @@ pub const WS_RUNNER_CANCEL: &str = "runner:cancel";
 pub const WS_CHAT_MESSAGE_CREATED: &str = "chat:message_created";
 pub const WS_CHAT_REACTION_UPDATED: &str = "chat:reaction_updated";
 pub const WS_AGENT_SEAT_PRESENCE: &str = "agent_seat:presence";
+pub const WS_PROJECT_CREATED: &str = "project:created";
+pub const WS_PROJECT_UPDATED: &str = "project:updated";
+pub const WS_PROJECT_DELETED: &str = "project:deleted";
 
 /// The common `{ success, data?, error?, message? }` response envelope.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -99,6 +102,25 @@ pub struct Project {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub archived_at: Option<String>,
+}
+
+impl Project {
+    /// Returns `true` when this project has been archived on the server.
+    pub fn is_archived(&self) -> bool {
+        self.archived_at
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
+/// Payload of a `project:deleted` WebSocket event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDeletedPayload {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Accepts JSON `null` for a defaultable field (e.g. server sends `thumbUrl: null` for audio/video).
@@ -2334,5 +2356,29 @@ mod tests {
         };
         let value = serde_json::to_value(&with_topics).unwrap();
         assert_eq!(value["topics"][0], "发版清单");
+    }
+
+    #[test]
+    fn project_is_archived_and_ws_deleted_payload_deserialize() {
+        let mut project = Project {
+            id: "p1".into(),
+            team_id: "t1".into(),
+            name: "测试项目".into(),
+            ..Project::default()
+        };
+        assert!(!project.is_archived());
+        project.archived_at = Some("2026-12-25T10:00:00Z".into());
+        assert!(project.is_archived());
+
+        let event: WsServerEvent = serde_json::from_value(serde_json::json!({
+            "type": WS_PROJECT_DELETED,
+            "projectId": "p1",
+            "payload": { "id": "p1", "name": "测试项目" }
+        }))
+        .expect("parse ws project:deleted");
+        assert_eq!(event.event_type, "project:deleted");
+        let payload: ProjectDeletedPayload = event.payload_as().expect("decode payload");
+        assert_eq!(payload.id, "p1");
+        assert_eq!(payload.name.as_deref(), Some("测试项目"));
     }
 }

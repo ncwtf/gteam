@@ -26,8 +26,9 @@ use crate::protocol::{
     ChatTopic, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
     PersonalBotTask, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
-    UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload, WS_AGENT_SEAT_PRESENCE,
-    WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED, WS_CHAT_REACTION_UPDATED,
+    ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
+    WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
+    WS_CHAT_REACTION_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED,
     WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
     auth_message, extract_chat_topics, parse_chat_topics_value, parse_personal_bot_tasks_value,
     runner_hello_message_with_mode, runner_task_status_message,
@@ -49,6 +50,26 @@ pub enum ClientCommand {
         token: String,
     },
     FetchProjects,
+    /// Creates a new project (`POST /api/projects`).
+    CreateProject {
+        team_id: String,
+        name: String,
+        description: Option<String>,
+        git_repo_url: Option<String>,
+    },
+    /// Updates project metadata (`PUT /api/projects/:id`).
+    UpdateProject {
+        project_id: String,
+        name: Option<String>,
+        description: Option<String>,
+        git_repo_url: Option<String>,
+    },
+    /// Archives a project (`POST /api/projects/:id/archive`).
+    ArchiveProject { project_id: String },
+    /// Unarchives a project (`POST /api/projects/:id/unarchive`).
+    UnarchiveProject { project_id: String },
+    /// Permanently deletes a project (`DELETE /api/projects/:id`).
+    DeleteProject { project_id: String },
     FetchMessages {
         project_id: String,
         filter: String,
@@ -381,6 +402,16 @@ pub enum ClientEvent {
     #[allow(dead_code)]
     AuthExpired(String),
     ProjectsLoaded(Vec<Project>),
+    ProjectCreated(Project),
+    ProjectUpdated(Project),
+    ProjectDeleted {
+        project_id: String,
+        name: Option<String>,
+    },
+    ProjectMutationFailed {
+        action: String,
+        error: String,
+    },
     MessagesLoaded {
         project_id: String,
         filter: String,
@@ -888,6 +919,74 @@ pub fn message_mentions_user(msg: &ChatMessage, me: &User) -> bool {
 }
 
 /// Validates a nickname: trimmed length must be 1..=60 Unicode scalar values.
+/// Validates a project name before sending a create/update request.
+pub fn validate_project_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("项目名称不能为空".into());
+    }
+    if trimmed.chars().count() > 100 {
+        return Err("项目名称不能超过 100 个字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Builds the JSON request body for `POST /api/projects`.
+pub(crate) fn build_create_project_body(
+    team_id: &str,
+    name: &str,
+    description: Option<&str>,
+    git_repo_url: Option<&str>,
+) -> Result<Value, String> {
+    let team_id = team_id.trim();
+    if team_id.is_empty() {
+        return Err("请选择所属团队".into());
+    }
+    let clean_name = validate_project_name(name)?;
+    let mut body = json!({
+        "teamId": team_id,
+        "name": clean_name,
+    });
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        body["description"] = json!(desc);
+    }
+    if let Some(git) = git_repo_url.map(str::trim).filter(|s| !s.is_empty()) {
+        body["gitRepoUrl"] = json!(git);
+    }
+    Ok(body)
+}
+
+/// Builds the JSON request body for `PUT /api/projects/:id`.
+pub(crate) fn build_update_project_body(
+    name: Option<&str>,
+    description: Option<&str>,
+    git_repo_url: Option<&str>,
+) -> Result<Value, String> {
+    let mut map = serde_json::Map::new();
+    if let Some(name) = name {
+        let clean_name = validate_project_name(name)?;
+        map.insert("name".into(), json!(clean_name));
+    }
+    if let Some(desc) = description {
+        let trimmed = desc.trim();
+        map.insert(
+            "description".into(),
+            if trimmed.is_empty() { Value::Null } else { json!(trimmed) },
+        );
+    }
+    if let Some(git) = git_repo_url {
+        let trimmed = git.trim();
+        map.insert(
+            "gitRepoUrl".into(),
+            if trimmed.is_empty() { Value::Null } else { json!(trimmed) },
+        );
+    }
+    if map.is_empty() {
+        return Err("没有可更新的字段".into());
+    }
+    Ok(Value::Object(map))
+}
+
 pub fn validate_nickname(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     let count = trimmed.chars().count();
@@ -3103,6 +3202,199 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 Err(error) => sink.emit(ClientEvent::Error(format!("获取项目组失败：{error}"))),
             }
         }
+        ClientCommand::CreateProject {
+            team_id,
+            name,
+            description,
+            git_repo_url,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "创建项目".into(),
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let body = match build_create_project_body(
+                &team_id,
+                &name,
+                description.as_deref(),
+                git_repo_url.as_deref(),
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    sink.emit(ClientEvent::ProjectMutationFailed {
+                        action: "创建项目".into(),
+                        error,
+                    });
+                    return;
+                }
+            };
+            match api_request::<Project>(
+                &shared.http,
+                reqwest::Method::POST,
+                &api_url(&state.server_url, "/api/projects"),
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(project) => sink.emit(ClientEvent::ProjectCreated(project)),
+                Err(error) => sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "创建项目".into(),
+                    error,
+                }),
+            }
+        }
+        ClientCommand::UpdateProject {
+            project_id,
+            name,
+            description,
+            git_repo_url,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "更新项目".into(),
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let body = match build_update_project_body(
+                name.as_deref(),
+                description.as_deref(),
+                git_repo_url.as_deref(),
+            ) {
+                Ok(body) => body,
+                Err(error) => {
+                    sink.emit(ClientEvent::ProjectMutationFailed {
+                        action: "更新项目".into(),
+                        error,
+                    });
+                    return;
+                }
+            };
+            let path = format!("/api/projects/{}", percent_encode_segment(&project_id));
+            match api_request::<Project>(
+                &shared.http,
+                reqwest::Method::PUT,
+                &api_url(&state.server_url, &path),
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(project) => sink.emit(ClientEvent::ProjectUpdated(project)),
+                Err(error) => sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "更新项目".into(),
+                    error,
+                }),
+            }
+        }
+        ClientCommand::ArchiveProject { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "归档项目".into(),
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let path = format!("/api/projects/{}/archive", percent_encode_segment(&project_id));
+            match api_request::<Project>(
+                &shared.http,
+                reqwest::Method::POST,
+                &api_url(&state.server_url, &path),
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(project) => sink.emit(ClientEvent::ProjectUpdated(project)),
+                Err(error) => sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "归档项目".into(),
+                    error,
+                }),
+            }
+        }
+        ClientCommand::UnarchiveProject { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "取消归档".into(),
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let path = format!("/api/projects/{}/unarchive", percent_encode_segment(&project_id));
+            match api_request::<Project>(
+                &shared.http,
+                reqwest::Method::POST,
+                &api_url(&state.server_url, &path),
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(project) => sink.emit(ClientEvent::ProjectUpdated(project)),
+                Err(error) => sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "取消归档".into(),
+                    error,
+                }),
+            }
+        }
+        ClientCommand::DeleteProject { project_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "删除项目".into(),
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let path = format!("/api/projects/{}", percent_encode_segment(&project_id));
+            let url = api_url(&state.server_url, &path);
+            let result = async {
+                let response = shared
+                    .http
+                    .delete(&url)
+                    .bearer_auth(&state.token)
+                    .send()
+                    .await
+                    .map_err(|error| format!("请求失败：{error}"))?;
+                let status = response.status();
+                check_unauthorized(status, &auth)?;
+                let text = response.text().await.unwrap_or_default();
+                if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(&text) {
+                    if !envelope.success {
+                        return Err(envelope
+                            .error
+                            .or(envelope.message)
+                            .unwrap_or_else(|| format!("删除项目失败（HTTP {}）", status.as_u16())));
+                    }
+                    if status.is_success() {
+                        return Ok(());
+                    }
+                }
+                if status.is_success() {
+                    Ok(())
+                } else {
+                    let snippet: String = text.chars().take(200).collect();
+                    Err(format!("删除项目失败（HTTP {}）：{}", status.as_u16(), snippet))
+                }
+            }
+            .await;
+            match result {
+                Ok(()) => sink.emit(ClientEvent::ProjectDeleted {
+                    project_id,
+                    name: None,
+                }),
+                Err(error) => sink.emit(ClientEvent::ProjectMutationFailed {
+                    action: "删除项目".into(),
+                    error,
+                }),
+            }
+        }
         ClientCommand::FetchMessages {
             project_id,
             filter,
@@ -5257,6 +5549,12 @@ async fn ws_session(
 }
 
 fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
+    if let Some(decoded) = decode_ws_event(event) {
+        sink.emit(decoded);
+    }
+}
+
+fn decode_ws_event(event: &WsServerEvent) -> Option<ClientEvent> {
     match event.event_type.as_str() {
         WS_CHAT_MESSAGE_CREATED => {
             if let Ok(mut message) = event.payload_as::<ChatMessage>() {
@@ -5265,7 +5563,7 @@ fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
                 {
                     message.project_id = project_id.to_string();
                 }
-                sink.emit(ClientEvent::MessageCreated(message));
+                return Some(ClientEvent::MessageCreated(message));
             }
         }
         WS_AGENT_SEAT_PRESENCE => {
@@ -5275,7 +5573,7 @@ fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
                 } else {
                     payload.project_id.clone()
                 };
-                sink.emit(ClientEvent::SeatPresence {
+                return Some(ClientEvent::SeatPresence {
                     project_id,
                     seat_id: payload.seat_id,
                     online: payload.online,
@@ -5284,7 +5582,7 @@ fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
         }
         WS_RUNNER_TASK_UPDATED => {
             if let Ok(task) = event.payload_as::<RunnerTask>() {
-                sink.emit(ClientEvent::TaskUpdated(task));
+                return Some(ClientEvent::TaskUpdated(task));
             }
         }
         WS_CHAT_REACTION_UPDATED => {
@@ -5294,17 +5592,46 @@ fn handle_ws_event(event: &WsServerEvent, sink: &EventSink) {
                 } else {
                     payload.project_id
                 };
-                sink.emit(ClientEvent::ReactionUpdated {
+                return Some(ClientEvent::ReactionUpdated {
                     project_id,
                     message_id: payload.message_id,
                     reactions: payload.reactions,
                 });
             }
         }
+        WS_PROJECT_CREATED => {
+            if let Ok(project) = event.payload_as::<Project>()
+                && !project.id.trim().is_empty()
+            {
+                return Some(ClientEvent::ProjectCreated(project));
+            }
+        }
+        WS_PROJECT_UPDATED => {
+            if let Ok(project) = event.payload_as::<Project>()
+                && !project.id.trim().is_empty()
+            {
+                return Some(ClientEvent::ProjectUpdated(project));
+            }
+        }
+        WS_PROJECT_DELETED => {
+            let payload = event.payload_as::<ProjectDeletedPayload>().ok();
+            let project_id = payload
+                .as_ref()
+                .map(|p| p.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .or_else(|| event.project_id.clone())
+                .unwrap_or_default();
+            if !project_id.is_empty() {
+                return Some(ClientEvent::ProjectDeleted {
+                    project_id,
+                    name: payload.and_then(|p| p.name),
+                });
+            }
+        }
         _ => {}
-    }
+    };
+    None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5985,5 +6312,81 @@ mod tests {
         assert_eq!(payload.project_id, "p1");
         assert_eq!(payload.message_id, "m1");
         assert_eq!(payload.reactions.len(), 1);
+    }
+
+    #[test]
+    fn project_validation_and_request_body_builders() {
+        assert!(validate_project_name("   ").is_err());
+        assert_eq!(validate_project_name("  浙江会务系统  ").unwrap(), "浙江会务系统");
+
+        let created = build_create_project_body(
+            "team-1",
+            " 浙江会务系统 ",
+            Some(" 会务管理平台 "),
+            Some(""),
+        )
+        .expect("create body");
+        assert_eq!(created["teamId"], "team-1");
+        assert_eq!(created["name"], "浙江会务系统");
+        assert_eq!(created["description"], "会务管理平台");
+        assert!(created.get("gitRepoUrl").is_none());
+
+        assert!(build_create_project_body("", "名称", None, None).is_err());
+
+        let updated = build_update_project_body(Some("新名称"), Some(""), None).expect("update body");
+        assert_eq!(updated["name"], "新名称");
+        assert!(updated["description"].is_null());
+        assert!(updated.get("gitRepoUrl").is_none());
+        assert!(build_update_project_body(None, None, None).is_err());
+    }
+
+    #[test]
+    fn ws_project_events_are_forwarded_as_typed_events() {
+        let created: WsServerEvent = serde_json::from_value(json!({
+            "type": WS_PROJECT_CREATED,
+            "projectId": "p-1",
+            "payload": { "id": "p-1", "teamId": "t-1", "name": "新建项目" }
+        }))
+        .unwrap();
+        match decode_ws_event(&created).expect("decode project:created") {
+            ClientEvent::ProjectCreated(p) => {
+                assert_eq!(p.id, "p-1");
+                assert_eq!(p.name, "新建项目");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let updated: WsServerEvent = serde_json::from_value(json!({
+            "type": WS_PROJECT_UPDATED,
+            "projectId": "p-1",
+            "payload": {
+                "id": "p-1",
+                "teamId": "t-1",
+                "name": "已归档项目",
+                "archivedAt": "2026-12-25T10:00:00Z"
+            }
+        }))
+        .unwrap();
+        match decode_ws_event(&updated).expect("decode project:updated") {
+            ClientEvent::ProjectUpdated(p) => {
+                assert_eq!(p.name, "已归档项目");
+                assert!(p.is_archived());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let deleted: WsServerEvent = serde_json::from_value(json!({
+            "type": WS_PROJECT_DELETED,
+            "projectId": "p-1",
+            "payload": { "id": "p-1", "name": "已归档项目" }
+        }))
+        .unwrap();
+        match decode_ws_event(&deleted).expect("decode project:deleted") {
+            ClientEvent::ProjectDeleted { project_id, name } => {
+                assert_eq!(project_id, "p-1");
+                assert_eq!(name.as_deref(), Some("已归档项目"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

@@ -331,11 +331,18 @@ enum OfficeViewAction {
     OpenSystem,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectModalMode {
+    Create,
+    Edit(String),
+}
+
 #[derive(Default)]
 struct SettingsActions {
     theme: Option<bool>,
     cleanup_cache: bool,
     open_tutorial: bool,
+    open_server_switcher: bool,
     select_role: Option<String>,
     copy: Option<(String, String)>,
     seat_toggle: Option<bool>,
@@ -1103,6 +1110,25 @@ struct GTeamApp {
     profile_open: bool,
     profile_feedback: Option<(bool, String)>,
 
+    // Project management modals (create / edit / delete) & archived toggle.
+    project_modal_mode: Option<ProjectModalMode>,
+    project_modal_name: String,
+    project_modal_desc: String,
+    project_modal_git_url: String,
+    project_modal_team_id: String,
+    project_modal_error: Option<String>,
+    project_modal_busy: bool,
+    project_delete_target: Option<(String, String)>,
+    project_delete_error: Option<String>,
+    project_delete_busy: bool,
+    show_archived_projects: bool,
+
+    // Multi-server switcher modal.
+    server_switcher_open: bool,
+    server_switcher_url: String,
+    server_switcher_label: String,
+    server_switcher_error: Option<String>,
+
     // Persisted sidebar / doc-tree widths + live drag state (start pointer x, start width).
     main_sidebar_width: f32,
     docs_tree_width: f32,
@@ -1368,6 +1394,21 @@ impl GTeamApp {
             settings_feedback: None,
             profile_open: false,
             profile_feedback: None,
+            project_modal_mode: None,
+            project_modal_name: String::new(),
+            project_modal_desc: String::new(),
+            project_modal_git_url: String::new(),
+            project_modal_team_id: String::new(),
+            project_modal_error: None,
+            project_modal_busy: false,
+            project_delete_target: None,
+            project_delete_error: None,
+            project_delete_busy: false,
+            show_archived_projects: false,
+            server_switcher_open: false,
+            server_switcher_url: String::new(),
+            server_switcher_label: String::new(),
+            server_switcher_error: None,
             main_sidebar_width,
             docs_tree_width,
             main_sidebar_drag: None,
@@ -2384,6 +2425,18 @@ impl GTeamApp {
         self.profile_open = false;
         self.profile_feedback = None;
         self.tutorial_feedback = None;
+        self.server_switcher_open = false;
+        self.server_switcher_error = None;
+        let profile_email = self.settings.email.clone();
+        self.settings.upsert_server_profile(
+            &normalized_server,
+            None,
+            if profile_email.trim().is_empty() {
+                None
+            } else {
+                Some(profile_email.as_str())
+            },
+        );
         self.save_settings();
         self.send_cmd(ClientCommand::FetchProjects);
         self.send_cmd(ClientCommand::FetchMemberRole { team_id: None });
@@ -2506,6 +2559,26 @@ impl GTeamApp {
                 self.reset_confirm.clear();
                 self.login_view = LoginView::Login;
                 self.set_auth_feedback(false, "密码已重置，请使用新密码登录。");
+            }
+            ClientEvent::ProjectCreated(project) => {
+                self.apply_project_created(project);
+            }
+            ClientEvent::ProjectUpdated(project) => {
+                self.apply_project_updated(project);
+            }
+            ClientEvent::ProjectDeleted { project_id, name } => {
+                self.apply_project_deleted(&project_id, name.as_deref());
+            }
+            ClientEvent::ProjectMutationFailed { action, error } => {
+                self.project_modal_busy = false;
+                self.project_delete_busy = false;
+                let msg = format!("{action}失败：{error}");
+                if self.project_modal_mode.is_some() {
+                    self.project_modal_error = Some(msg.clone());
+                } else if self.project_delete_target.is_some() {
+                    self.project_delete_error = Some(msg.clone());
+                }
+                self.status_message = Some(msg);
             }
             ClientEvent::ProjectsLoaded(projects) => {
                 self.projects = projects;
@@ -4474,6 +4547,17 @@ impl GTeamApp {
         self.pending_chat_preview_windows.clear();
         self.profile_open = false;
         self.profile_feedback = None;
+        self.project_modal_mode = None;
+        self.project_modal_name.clear();
+        self.project_modal_desc.clear();
+        self.project_modal_git_url.clear();
+        self.project_modal_team_id.clear();
+        self.project_modal_error = None;
+        self.project_modal_busy = false;
+        self.project_delete_target = None;
+        self.project_delete_error = None;
+        self.project_delete_busy = false;
+        self.show_archived_projects = false;
         self.main_sidebar_drag = None;
         self.docs_tree_drag = None;
         self.team_members.clear();
@@ -4508,6 +4592,238 @@ impl GTeamApp {
         self.settings_feedback = None;
         self.tutorial_feedback = None;
         self.clear_session_state();
+    }
+
+    /// Picks the best default team ID for creating a new project:
+    /// prefers an admin team matching the current project/role, then any admin team, then first team.
+    fn default_create_project_team_id(&self) -> String {
+        if let Some(current) = self.current_team_id() {
+            if self
+                .me
+                .teams
+                .iter()
+                .any(|t| t.team_id == current && t.is_admin)
+            {
+                return current;
+            }
+        }
+        if let Some(admin_team) = self.me.teams.iter().find(|t| t.is_admin && !t.team_id.trim().is_empty()) {
+            return admin_team.team_id.clone();
+        }
+        if let Some(current) = self.current_team_id() {
+            return current;
+        }
+        self.me
+            .teams
+            .first()
+            .map(|t| t.team_id.clone())
+            .unwrap_or_default()
+    }
+
+    fn open_create_project_modal(&mut self) {
+        self.project_modal_mode = Some(ProjectModalMode::Create);
+        self.project_modal_name.clear();
+        self.project_modal_desc.clear();
+        self.project_modal_git_url.clear();
+        self.project_modal_team_id = self.default_create_project_team_id();
+        self.project_modal_error = None;
+        self.project_modal_busy = false;
+    }
+
+    fn open_edit_project_modal(&mut self, project: &Project) {
+        self.project_modal_mode = Some(ProjectModalMode::Edit(project.id.clone()));
+        self.project_modal_name = project.name.clone();
+        self.project_modal_desc = project.description.clone().unwrap_or_default();
+        self.project_modal_git_url = project.git_repo_url.clone().unwrap_or_default();
+        self.project_modal_team_id = project.team_id.clone();
+        self.project_modal_error = None;
+        self.project_modal_busy = false;
+    }
+
+    fn open_delete_project_modal(&mut self, project: &Project) {
+        self.project_delete_target = Some((project.id.clone(), project.name.clone()));
+        self.project_delete_error = None;
+        self.project_delete_busy = false;
+    }
+
+    fn apply_project_created(&mut self, project: Project) {
+        let project_id = project.id.clone();
+        let project_name = project.name.clone();
+        if let Some(existing) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            *existing = project;
+        } else {
+            self.projects.insert(0, project);
+        }
+        let initiated_here = matches!(self.project_modal_mode, Some(ProjectModalMode::Create))
+            && self.project_modal_busy;
+        if initiated_here {
+            self.project_modal_mode = None;
+            self.project_modal_name.clear();
+            self.project_modal_desc.clear();
+            self.project_modal_git_url.clear();
+            self.project_modal_error = None;
+            self.project_modal_busy = false;
+            self.status_message = Some(format!("已创建项目「{project_name}」"));
+            self.select_project(project_id);
+        } else if self.selected_project.is_none() {
+            self.select_project(project_id);
+        }
+    }
+
+    fn apply_project_updated(&mut self, project: Project) {
+        let project_id = project.id.clone();
+        let project_name = project.name.clone();
+        let archived = project.is_archived();
+        let was_archived = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(Project::is_archived);
+        if let Some(existing) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            *existing = project;
+        } else {
+            self.projects.insert(0, project);
+        }
+        if matches!(&self.project_modal_mode, Some(ProjectModalMode::Edit(id)) if id == &project_id) {
+            self.project_modal_mode = None;
+            self.project_modal_name.clear();
+            self.project_modal_desc.clear();
+            self.project_modal_git_url.clear();
+            self.project_modal_error = None;
+            self.project_modal_busy = false;
+            self.status_message = Some(format!("已更新项目「{project_name}」"));
+        } else if was_archived == Some(false) && archived {
+            self.status_message = Some(format!("已归档项目「{project_name}」"));
+        } else if was_archived == Some(true) && !archived {
+            self.status_message = Some(format!("已取消归档项目「{project_name}」"));
+        }
+    }
+
+    fn apply_project_deleted(&mut self, project_id: &str, name: Option<&str>) {
+        let existing_name = self
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone());
+        self.projects.retain(|p| p.id != project_id);
+        self.chat_cache.remove(project_id);
+        self.chat_has_more_cache.remove(project_id);
+        self.unread_counts.remove(project_id);
+        self.unread_mentions.remove(project_id);
+        if self
+            .project_delete_target
+            .as_ref()
+            .is_some_and(|(id, _)| id == project_id)
+        {
+            self.project_delete_target = None;
+            self.project_delete_error = None;
+            self.project_delete_busy = false;
+        }
+        let label = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(existing_name)
+            .unwrap_or_else(|| "该项目".to_string());
+        self.status_message = Some(format!("已删除项目「{label}」"));
+        if self.selected_project.as_deref() == Some(project_id) {
+            let next_id = self
+                .projects
+                .iter()
+                .find(|p| !p.is_archived())
+                .or_else(|| self.projects.first())
+                .map(|p| p.id.clone());
+            if let Some(id) = next_id {
+                self.select_project(id);
+            } else {
+                self.selected_project = None;
+                self.chat_messages.clear();
+                self.decision_messages.clear();
+                self.seats.clear();
+                self.reset_docs_project_state();
+            }
+        }
+    }
+
+    fn open_server_switcher(&mut self) {
+        self.server_switcher_open = true;
+        self.server_switcher_url.clear();
+        self.server_switcher_label.clear();
+        self.server_switcher_error = None;
+    }
+
+    /// Switches the active server to `raw_url`:
+    /// 1. Normalizes & saves the server profile (non-secret).
+    /// 2. Cleanly disconnects the current WebSocket WITHOUT deleting the old server's keyring token.
+    /// 3. Restores any saved keyring token for the target server, or opens the login screen
+    ///    pre-filled with the new server URL and remembered email.
+    fn switch_to_server(&mut self, raw_url: &str, label: Option<&str>) -> Result<(), String> {
+        let normalized = client::normalize_server_url(raw_url);
+        if normalized.is_empty() {
+            return Err("服务器地址不能为空".into());
+        }
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err("服务器地址请以 http:// 或 https:// 开头".into());
+        }
+        let canonical = session_store::canonical_server_url(&normalized);
+        if !self.server_url.trim().is_empty() {
+            let prev_email = if !self.user_email.trim().is_empty() {
+                Some(self.user_email.as_str())
+            } else if !self.email.trim().is_empty() {
+                Some(self.email.as_str())
+            } else {
+                None
+            };
+            self.settings
+                .upsert_server_profile(&self.server_url, None, prev_email);
+        }
+        let remembered_email = self
+            .settings
+            .find_server_profile(&canonical)
+            .map(|p| p.email.clone())
+            .filter(|e| !e.trim().is_empty());
+        self.settings
+            .upsert_server_profile(&canonical, label, remembered_email.as_deref());
+
+        self.send_cmd(ClientCommand::Logout);
+        self.clear_session_state();
+        self.settings_open = false;
+        self.tutorial_open = false;
+        self.server_switcher_open = false;
+        self.server_switcher_error = None;
+        self.status_message = None;
+        self.settings_feedback = None;
+        self.tutorial_feedback = None;
+
+        self.server_url = canonical.clone();
+        self.settings.server_url = canonical.clone();
+        if let Some(email) = remembered_email {
+            self.email = email.clone();
+            self.settings.email = email;
+        }
+        self.password.clear();
+        self.save_settings();
+
+        self.screen = Screen::Login;
+        self.login_view = LoginView::Login;
+        self.login_loading = false;
+
+        match session_store::load_token(&canonical) {
+            Ok(Some(token)) if !token.trim().is_empty() => {
+                self.restoring_session = true;
+                self.auth_feedback = None;
+                self.send_cmd(ClientCommand::RestoreSession {
+                    server_url: canonical,
+                    token,
+                });
+            }
+            _ => {
+                self.restoring_session = false;
+                let host = session_store::server_display_host(&canonical);
+                self.set_auth_feedback(false, format!("已切换到服务器 {host}，请登录。"));
+            }
+        }
+        Ok(())
     }
 
     fn update_seat(&mut self, enabled: bool) {
@@ -5155,6 +5471,9 @@ impl GTeamApp {
         let now_ms = current_epoch_ms();
         let cooldown_remaining_ms = self.reset_cooldown_until_ms.saturating_sub(now_ms);
         let cooldown_secs = (cooldown_remaining_ms + 999) / 1000;
+        let saved_servers = self.settings.server_profiles_with_current();
+        let mut open_server_switcher = false;
+        let mut switch_server_target: Option<String> = None;
         let mut request_login = false;
         let mut request_join = false;
         let mut toggle_theme = false;
@@ -5232,9 +5551,31 @@ impl GTeamApp {
                             if restoring {
                                 ui.alert("正在恢复登录态…").warning();
                             }
-                            ui.text("服务器地址").text_sm().muted();
+                            ui.row().w_fill().items_center().justify_between().children(|ui| {
+                                ui.text("服务器地址").text_sm().muted();
+                                if ui.button("切换服务器").link().small().clicked() {
+                                    open_server_switcher = true;
+                                }
+                            });
                             ui.text_input(&mut self.server_url)
                                 .placeholder("https://gteam.example.com");
+                            if !saved_servers.is_empty() {
+                                ui.flow().w_fill().gap(6).children(|ui| {
+                                    for profile in &saved_servers {
+                                        let is_current = session_store::canonical_server_url(&self.server_url)
+                                            .eq_ignore_ascii_case(&session_store::canonical_server_url(&profile.url));
+                                        let chip_label = profile.display_name();
+                                        let clicked = if is_current {
+                                            ui.button(chip_label).primary().small().clicked()
+                                        } else {
+                                            ui.button(chip_label).outline().small().clicked()
+                                        };
+                                        if clicked && !is_current {
+                                            switch_server_target = Some(profile.url.clone());
+                                        }
+                                    }
+                                });
+                            }
                             ui.text("邮箱").text_sm().muted();
                             ui.text_input(&mut self.email).placeholder("you@example.com");
                             ui.text("密码").text_sm().muted();
@@ -5429,9 +5770,18 @@ impl GTeamApp {
         if request_join {
             self.submit_join_invite();
         }
+        if let Some(target_url) = switch_server_target {
+            if let Err(error) = self.switch_to_server(&target_url, None) {
+                self.set_auth_feedback(true, error);
+            }
+        }
+        if open_server_switcher {
+            self.open_server_switcher();
+        }
         if request_login {
             self.begin_login();
         }
+        self.server_switcher_modal_ui(ui);
     }
 
     // -----------------------------------------------------------------------
@@ -5589,6 +5939,9 @@ impl GTeamApp {
         self.settings_modal_ui(ui);
         self.profile_modal_ui(ui);
         self.tutorial_modal_ui(ui);
+        self.project_modal_ui(ui);
+        self.project_delete_modal_ui(ui);
+        self.server_switcher_modal_ui(ui);
     }
 
     fn refresh_member_list(&mut self) {
@@ -6075,9 +6428,21 @@ impl GTeamApp {
                     if ui.switch(&mut dark, "深色主题").changed() {
                         actions.theme = Some(dark);
                     }
-                    ui.text(format!("当前服务器：{server_url}"))
-                        .text_sm()
-                        .selectable();
+                    ui.row().w_fill().items_center().justify_between().gap(8).children(|ui| {
+                        ui.text(format!("当前服务器：{server_url}"))
+                            .text_sm()
+                            .selectable()
+                            .truncate();
+                        if ui
+                            .button("切换服务器")
+                            .outline()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .clicked()
+                        {
+                            actions.open_server_switcher = true;
+                        }
+                    });
                     ui.row().w_fill().gap(8).children(|ui| {
                         if ui.button("清理媒体缓存").outline().small().clicked() {
                             actions.cleanup_cache = true;
@@ -6390,6 +6755,12 @@ impl GTeamApp {
         if actions.cleanup_cache {
             self.media_cache.cleanup();
             self.set_settings_feedback(false, "已清理媒体缓存");
+        }
+        if actions.open_server_switcher {
+            self.settings_open = false;
+            ui.close_dialog("settings");
+            self.open_server_switcher();
+            return;
         }
         if actions.open_tutorial {
             self.settings_open = false;
@@ -7038,8 +7409,18 @@ impl GTeamApp {
                 info.role
             }
         };
+        let current_server_host = session_store::server_display_host(&self.server_url);
+        let mut show_archived = self.show_archived_projects;
+        let active_projects: Vec<&Project> = projects.iter().filter(|p| !p.is_archived()).collect();
+        let archived_projects: Vec<&Project> = projects.iter().filter(|p| p.is_archived()).collect();
         let mut select_project: Option<String> = None;
         let mut refresh_projects = false;
+        let mut create_project_requested = false;
+        let mut edit_project_target: Option<Project> = None;
+        let mut archive_project_target: Option<String> = None;
+        let mut unarchive_project_target: Option<String> = None;
+        let mut delete_project_target: Option<Project> = None;
+        let mut open_server_switcher = false;
         let mut open_settings_mcp = false;
         let mut open_settings_general = false;
         let mut open_profile_requested = false;
@@ -7061,64 +7442,209 @@ impl GTeamApp {
                         ui.text("GTeam").font_bold();
                     });
 
-                ui.row()
+                let (_, header_resp) = ui
+                    .row()
                     .w_fill()
                     .items_center()
                     .justify_between()
-                    .children(|ui| {
+                    .gap(4)
+                    .children_with_response(|ui| {
                         ui.sidebar_label("项目");
-                        if ui
-                            .button("刷新")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Refresh)
-                            .clicked()
-                        {
-                            refresh_projects = true;
-                        }
+                        ui.row().items_center().gap(2).children(|ui| {
+                            if ui
+                                .button("新建")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Plus)
+                                .tooltip("新建项目")
+                                .clicked()
+                            {
+                                create_project_requested = true;
+                            }
+                            if ui
+                                .button("刷新")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Refresh)
+                                .tooltip("刷新项目列表")
+                                .clicked()
+                            {
+                                refresh_projects = true;
+                            }
+                        });
                     });
-
-                ui.scroll().w_fill().h_fill().gap(4).children(|ui| {
-                    if projects.is_empty() {
-                        ui.text("暂无项目组").text_sm().muted();
+                ui.context_menu(&header_resp).children(|ui| {
+                    if ui.menu_item("新建项目").icon(IconName::Plus).clicked() {
+                        create_project_requested = true;
                     }
-                    for project in &projects {
-                        let is_selected = selected.as_deref() == Some(project.id.as_str());
-                        let mention_mark = unread_mentions
-                            .get(&project.id)
-                            .is_some_and(|ids| !ids.is_empty());
-                        let unread = unread_counts.get(&project.id).copied().unwrap_or(0);
-                        let (_, row_response) = ui
-                            .row()
-                            .w_fill()
-                            .items_center()
-                            .justify_start()
-                            .gap(6)
-                            .px(8)
-                            .py(5)
-                            .rounded_md()
-                            .when(is_selected, |style| style.bg(theme.accent.alpha(0.16)))
-                            .hover(|style| style.bg(theme.muted))
-                            .children_with_response(|ui| {
-                                ui.icon(IconName::Folders)
-                                    .size(14.0)
-                                    .text_color(if is_selected {
-                                        theme.accent
-                                    } else {
-                                        theme.muted_foreground
-                                    });
-                                ui.text(project.name.clone()).text_sm().truncate();
-                                ui.spacer();
-                                if mention_mark {
-                                    ui.badge("[有人@我]").danger();
+                    if ui
+                        .menu_item("刷新项目列表")
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        refresh_projects = true;
+                    }
+                });
+
+                let (_, list_area) = ui
+                    .scroll()
+                    .w_fill()
+                    .h_fill()
+                    .gap(4)
+                    .children_with_response(|ui| {
+                        if projects.is_empty() {
+                            ui.text("暂无项目组，点击「新建」或右键创建").text_sm().muted();
+                        }
+                        for project in &active_projects {
+                            let is_selected = selected.as_deref() == Some(project.id.as_str());
+                            let mention_mark = unread_mentions
+                                .get(&project.id)
+                                .is_some_and(|ids| !ids.is_empty());
+                            let unread = unread_counts.get(&project.id).copied().unwrap_or(0);
+                            let (_, row_response) = ui
+                                .row()
+                                .w_fill()
+                                .items_center()
+                                .justify_start()
+                                .gap(6)
+                                .px(8)
+                                .py(5)
+                                .rounded_md()
+                                .when(is_selected, |style| style.bg(theme.accent.alpha(0.16)))
+                                .hover(|style| style.bg(theme.muted))
+                                .children_with_response(|ui| {
+                                    ui.icon(IconName::Folders)
+                                        .size(14.0)
+                                        .text_color(if is_selected {
+                                            theme.accent
+                                        } else {
+                                            theme.muted_foreground
+                                        });
+                                    ui.text(project.name.clone()).text_sm().truncate();
+                                    ui.spacer();
+                                    if mention_mark {
+                                        ui.badge("[有人@我]").danger();
+                                    }
+                                    if unread > 0 {
+                                        ui.badge(format_unread_badge(unread)).danger();
+                                    }
+                                });
+                            if row_response.clicked() {
+                                select_project = Some(project.id.clone());
+                            }
+                            ui.context_menu(&row_response).children(|ui| {
+                                if ui.menu_item("新建项目").icon(IconName::Plus).clicked() {
+                                    create_project_requested = true;
                                 }
-                                if unread > 0 {
-                                    ui.badge(format_unread_badge(unread)).danger();
+                                if ui
+                                    .menu_item("重命名 / 编辑项目")
+                                    .icon(IconName::Edit)
+                                    .clicked()
+                                {
+                                    edit_project_target = Some((*project).clone());
+                                }
+                                if ui
+                                    .menu_item("归档项目")
+                                    .icon(IconName::FolderOpen)
+                                    .clicked()
+                                {
+                                    archive_project_target = Some(project.id.clone());
+                                }
+                                ui.menu_separator();
+                                if ui
+                                    .menu_item("删除项目")
+                                    .icon(IconName::Trash)
+                                    .danger()
+                                    .clicked()
+                                {
+                                    delete_project_target = Some((*project).clone());
                                 }
                             });
-                        if row_response.clicked() {
-                            select_project = Some(project.id.clone());
                         }
+
+                        if !archived_projects.is_empty() {
+                            let toggle_label = if show_archived {
+                                format!("▾ 已归档 ({})", archived_projects.len())
+                            } else {
+                                format!("▸ 已归档 ({})", archived_projects.len())
+                            };
+                            if ui.button(toggle_label).ghost().small().w_fill().clicked() {
+                                show_archived = !show_archived;
+                            }
+                            if show_archived {
+                                for project in &archived_projects {
+                                    let is_selected =
+                                        selected.as_deref() == Some(project.id.as_str());
+                                    let (_, row_response) = ui
+                                        .row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_start()
+                                        .gap(6)
+                                        .px(8)
+                                        .py(5)
+                                        .rounded_md()
+                                        .when(is_selected, |style| {
+                                            style.bg(theme.accent.alpha(0.16))
+                                        })
+                                        .hover(|style| style.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            ui.icon(IconName::Folders)
+                                                .size(14.0)
+                                                .text_color(theme.muted_foreground);
+                                            ui.text(project.name.clone())
+                                                .text_sm()
+                                                .muted()
+                                                .truncate();
+                                            ui.spacer();
+                                            ui.badge("已归档");
+                                        });
+                                    if row_response.clicked() {
+                                        select_project = Some(project.id.clone());
+                                    }
+                                    ui.context_menu(&row_response).children(|ui| {
+                                        if ui.menu_item("新建项目").icon(IconName::Plus).clicked()
+                                        {
+                                            create_project_requested = true;
+                                        }
+                                        if ui
+                                            .menu_item("重命名 / 编辑项目")
+                                            .icon(IconName::Edit)
+                                            .clicked()
+                                        {
+                                            edit_project_target = Some((*project).clone());
+                                        }
+                                        if ui
+                                            .menu_item("取消归档")
+                                            .icon(IconName::FolderOpen)
+                                            .clicked()
+                                        {
+                                            unarchive_project_target = Some(project.id.clone());
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("删除项目")
+                                            .icon(IconName::Trash)
+                                            .danger()
+                                            .clicked()
+                                        {
+                                            delete_project_target = Some((*project).clone());
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
+                ui.context_menu(&list_area).children(|ui| {
+                    if ui.menu_item("新建项目").icon(IconName::Plus).clicked() {
+                        create_project_requested = true;
+                    }
+                    if ui
+                        .menu_item("刷新项目列表")
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        refresh_projects = true;
                     }
                 });
 
@@ -7183,6 +7709,17 @@ impl GTeamApp {
                     open_profile_requested = true;
                 }
                 if ui
+                    .button(format!("服务器：{current_server_host}"))
+                    .ghost()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .w_fill()
+                    .tooltip("点击切换或管理服务器")
+                    .clicked()
+                {
+                    open_server_switcher = true;
+                }
+                if ui
                     .button("⚙️ 设置")
                     .outline()
                     .small()
@@ -7215,6 +7752,25 @@ impl GTeamApp {
                 self.open_profile();
             }
         }
+        self.show_archived_projects = show_archived;
+        if open_server_switcher {
+            self.open_server_switcher();
+        }
+        if create_project_requested {
+            self.open_create_project_modal();
+        }
+        if let Some(project) = edit_project_target {
+            self.open_edit_project_modal(&project);
+        }
+        if let Some(project_id) = archive_project_target {
+            self.send_cmd(ClientCommand::ArchiveProject { project_id });
+        }
+        if let Some(project_id) = unarchive_project_target {
+            self.send_cmd(ClientCommand::UnarchiveProject { project_id });
+        }
+        if let Some(project) = delete_project_target {
+            self.open_delete_project_modal(&project);
+        }
         if refresh_projects {
             self.send_cmd(ClientCommand::FetchProjects);
         }
@@ -7222,6 +7778,398 @@ impl GTeamApp {
             self.select_project(project_id);
         }
         persist
+    }
+
+    /// Create / edit project modal dialog.
+    fn project_modal_ui(&mut self, ui: &mut Ui<'_>) {
+        let Some(mode) = self.project_modal_mode.clone() else {
+            return;
+        };
+        ui.open_dialog("project-modal");
+        let is_create = matches!(mode, ProjectModalMode::Create);
+        let title = if is_create { "新建项目" } else { "编辑项目" };
+        let teams = self.me.teams.clone();
+        let mut selected_team_id = self.project_modal_team_id.clone();
+        let mut name = std::mem::take(&mut self.project_modal_name);
+        let mut desc = std::mem::take(&mut self.project_modal_desc);
+        let mut git_url = std::mem::take(&mut self.project_modal_git_url);
+        let error_msg = self.project_modal_error.clone();
+        let busy = self.project_modal_busy;
+        let has_admin_team = teams.iter().any(|t| t.is_admin) || self.is_admin;
+        let mut submit = false;
+        let mut cancel = false;
+
+        let dialog_res = ui
+            .dialog("project-modal")
+            .title(title)
+            .children(|ui| {
+                if is_create {
+                    if teams.len() > 1 {
+                        ui.text("所属团队").text_sm().muted();
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for team in &teams {
+                                let label = if team.team_name.trim().is_empty() {
+                                    team.team_id.clone()
+                                } else {
+                                    team.team_name.clone()
+                                };
+                                let active = selected_team_id == team.team_id;
+                                let clicked = if active {
+                                    ui.button(label).primary().small().clicked()
+                                } else {
+                                    ui.button(label).outline().small().clicked()
+                                };
+                                if clicked {
+                                    selected_team_id = team.team_id.clone();
+                                }
+                            }
+                        });
+                    } else if let Some(team) = teams.first() {
+                        let label = if team.team_name.trim().is_empty() {
+                            team.team_id.clone()
+                        } else {
+                            team.team_name.clone()
+                        };
+                        ui.text(format!("所属团队：{label}")).text_sm().muted();
+                    }
+                    if !has_admin_team {
+                        ui.alert("提示：创建项目通常需要团队管理员权限。").warning();
+                    }
+                }
+
+                if let Some(error) = &error_msg {
+                    ui.alert(error.clone()).danger();
+                }
+
+                ui.text("项目名称 *").text_sm().muted();
+                if ui
+                    .text_input(&mut name)
+                    .placeholder("例如：浙江会务系统")
+                    .autofocus()
+                    .submitted()
+                    && !busy
+                {
+                    submit = true;
+                }
+
+                ui.text("项目简介（可选）").text_sm().muted();
+                ui.text_input(&mut desc)
+                    .placeholder("简述项目目标或协作范围");
+
+                ui.text("Git 仓库地址（可选）").text_sm().muted();
+                ui.text_input(&mut git_url)
+                    .placeholder("https://github.com/org/repo.git");
+
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").ghost().small().disabled(busy).clicked() {
+                        cancel = true;
+                    }
+                    let btn_label = if busy {
+                        if is_create { "创建中…" } else { "保存中…" }
+                    } else if is_create {
+                        "创建项目"
+                    } else {
+                        "保存修改"
+                    };
+                    if ui
+                        .button(btn_label)
+                        .primary()
+                        .small()
+                        .loading(busy)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+
+        if ui.dialog_dismissed("project-modal") && !busy {
+            cancel = true;
+        }
+
+        if cancel {
+            self.project_modal_mode = None;
+            self.project_modal_name.clear();
+            self.project_modal_desc.clear();
+            self.project_modal_git_url.clear();
+            self.project_modal_error = None;
+            self.project_modal_busy = false;
+            ui.close_dialog("project-modal");
+        } else if dialog_res.is_some() && submit && !busy {
+            self.project_modal_team_id = selected_team_id.clone();
+            self.project_modal_name = name.clone();
+            self.project_modal_desc = desc.clone();
+            self.project_modal_git_url = git_url.clone();
+            match client::validate_project_name(&name) {
+                Err(err) => {
+                    self.project_modal_error = Some(err);
+                }
+                Ok(clean_name) => match mode {
+                    ProjectModalMode::Create => {
+                        let team_id = if selected_team_id.trim().is_empty() {
+                            self.default_create_project_team_id()
+                        } else {
+                            selected_team_id
+                        };
+                        if team_id.trim().is_empty() {
+                            self.project_modal_error = Some("未找到所属团队，请先刷新项目列表".into());
+                        } else {
+                            self.project_modal_error = None;
+                            self.project_modal_busy = true;
+                            self.send_cmd(ClientCommand::CreateProject {
+                                team_id,
+                                name: clean_name,
+                                description: Some(desc),
+                                git_repo_url: Some(git_url),
+                            });
+                        }
+                    }
+                    ProjectModalMode::Edit(project_id) => {
+                        self.project_modal_error = None;
+                        self.project_modal_busy = true;
+                        self.send_cmd(ClientCommand::UpdateProject {
+                            project_id,
+                            name: Some(clean_name),
+                            description: Some(desc),
+                            git_repo_url: Some(git_url),
+                        });
+                    }
+                },
+            }
+        } else {
+            self.project_modal_team_id = selected_team_id;
+            self.project_modal_name = name;
+            self.project_modal_desc = desc;
+            self.project_modal_git_url = git_url;
+        }
+    }
+
+    /// Confirmation modal before permanently deleting a project.
+    fn project_delete_modal_ui(&mut self, ui: &mut Ui<'_>) {
+        let Some((project_id, project_name)) = self.project_delete_target.clone() else {
+            return;
+        };
+        ui.open_dialog("project-delete-confirm");
+        let error_msg = self.project_delete_error.clone();
+        let busy = self.project_delete_busy;
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let dialog_res = ui
+            .dialog("project-delete-confirm")
+            .title("删除项目")
+            .children(|ui| {
+                ui.text(format!(
+                    "确定要永久删除项目「{project_name}」吗？删除后该项目下的聊天记录、文档与配置将无法恢复。"
+                ))
+                .text_sm();
+                if let Some(error) = &error_msg {
+                    ui.alert(error.clone()).danger();
+                }
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").ghost().small().disabled(busy).clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .button(if busy { "删除中…" } else { "确认删除" })
+                        .danger()
+                        .small()
+                        .loading(busy)
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if ui.dialog_dismissed("project-delete-confirm") && !busy {
+            cancel = true;
+        }
+        if cancel {
+            self.project_delete_target = None;
+            self.project_delete_error = None;
+            self.project_delete_busy = false;
+            ui.close_dialog("project-delete-confirm");
+        } else if dialog_res.is_some() && confirm && !busy {
+            self.project_delete_error = None;
+            self.project_delete_busy = true;
+            self.send_cmd(ClientCommand::DeleteProject { project_id });
+        }
+    }
+
+    /// Multi-server switcher modal dialog.
+    fn server_switcher_modal_ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.server_switcher_open {
+            return;
+        }
+        ui.open_dialog("server-switcher");
+        let theme = ui.theme().clone();
+        let current_canonical = session_store::canonical_server_url(&self.server_url);
+        let profiles = self.settings.server_profiles_with_current();
+        let mut new_url = std::mem::take(&mut self.server_switcher_url);
+        let mut new_label = std::mem::take(&mut self.server_switcher_label);
+        let error_msg = self.server_switcher_error.clone();
+        let mut switch_target: Option<(String, Option<String>)> = None;
+        let mut remove_target: Option<String> = None;
+        let mut submit_new = false;
+        let mut close = false;
+
+        let dialog_res = ui
+            .dialog("server-switcher")
+            .title("切换服务器")
+            .children(|ui| {
+                ui.text("选择已保存的服务器快速切换，或添加新的 GTeam 服务器地址。切换时会保留各服务器在系统钥匙串中的登录态。")
+                    .text_sm()
+                    .muted();
+
+                if let Some(error) = &error_msg {
+                    ui.alert(error.clone()).danger();
+                }
+
+                if !profiles.is_empty() {
+                    ui.text("已保存的服务器").font_semibold().text_sm();
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        for profile in &profiles {
+                            let is_current = session_store::canonical_server_url(&profile.url)
+                                .eq_ignore_ascii_case(&current_canonical);
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .gap(8)
+                                .p(8)
+                                .rounded_md()
+                                .border(
+                                    1,
+                                    if is_current {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    },
+                                )
+                                .children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.row().items_center().gap(6).children(|ui| {
+                                            ui.text(profile.display_name())
+                                                .font_medium()
+                                                .text_sm()
+                                                .truncate();
+                                            if is_current {
+                                                ui.badge("当前").success();
+                                            }
+                                        });
+                                        let sub = if profile.email.trim().is_empty() {
+                                            profile.url.clone()
+                                        } else {
+                                            format!("{} · {}", profile.url, profile.email)
+                                        };
+                                        ui.text(sub).text_sm().muted().truncate();
+                                    });
+                                    ui.row().items_center().gap(4).children(|ui| {
+                                        if !is_current
+                                            && ui.button("切换").primary().small().clicked()
+                                        {
+                                            switch_target = Some((profile.url.clone(), None));
+                                        }
+                                        if !is_current
+                                            && ui
+                                                .button("移除")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("从常用列表中移除该服务器")
+                                                .clicked()
+                                        {
+                                            remove_target = Some(profile.url.clone());
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                }
+
+                ui.separator();
+                ui.text("添加并切换到新服务器").font_semibold().text_sm();
+                ui.text("服务器地址 *").text_sm().muted();
+                if ui
+                    .text_input(&mut new_url)
+                    .placeholder("https://gteam.example.com")
+                    .submitted()
+                {
+                    submit_new = true;
+                }
+                ui.text("显示名称（可选）").text_sm().muted();
+                if ui
+                    .text_input(&mut new_label)
+                    .placeholder("例如：生产环境 / 测试服")
+                    .submitted()
+                {
+                    submit_new = true;
+                }
+
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("关闭").outline().small().clicked() {
+                        close = true;
+                    }
+                    if ui.button("添加并切换").primary().small().clicked() {
+                        submit_new = true;
+                    }
+                });
+            });
+
+        if ui.dialog_dismissed("server-switcher") {
+            close = true;
+        }
+
+        if let Some(url) = remove_target {
+            self.settings.remove_server_profile(&url);
+            self.save_settings();
+        }
+
+        if close {
+            self.server_switcher_open = false;
+            self.server_switcher_url.clear();
+            self.server_switcher_label.clear();
+            self.server_switcher_error = None;
+            ui.close_dialog("server-switcher");
+        } else if dialog_res.is_some() && submit_new {
+            let label = if new_label.trim().is_empty() {
+                None
+            } else {
+                Some(new_label.trim().to_string())
+            };
+            match self.switch_to_server(&new_url, label.as_deref()) {
+                Ok(()) => {
+                    self.server_switcher_url.clear();
+                    self.server_switcher_label.clear();
+                    self.server_switcher_error = None;
+                    ui.close_dialog("server-switcher");
+                }
+                Err(error) => {
+                    self.server_switcher_url = new_url;
+                    self.server_switcher_label = new_label;
+                    self.server_switcher_error = Some(error);
+                }
+            }
+        } else if let Some((url, label)) = switch_target {
+            match self.switch_to_server(&url, label.as_deref()) {
+                Ok(()) => {
+                    self.server_switcher_url.clear();
+                    self.server_switcher_label.clear();
+                    self.server_switcher_error = None;
+                    ui.close_dialog("server-switcher");
+                }
+                Err(error) => {
+                    self.server_switcher_url = new_url;
+                    self.server_switcher_label = new_label;
+                    self.server_switcher_error = Some(error);
+                }
+            }
+        } else {
+            self.server_switcher_url = new_url;
+            self.server_switcher_label = new_label;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -19225,5 +20173,106 @@ mod tests {
         assert!(prompt.contains("MCP"));
         assert!(!prompt.contains("Runner"));
         assert!(!prompt.contains("token"));
+    }
+
+    #[test]
+    fn project_crud_events_update_state_and_fallback_selection() {
+        let mut app = GTeamApp::new();
+        app.me = User {
+            id: "u1".into(),
+            email: "hunter@example.com".into(),
+            name: "Hunter".into(),
+            teams: vec![crate::protocol::UserTeamRole {
+                team_id: "t1".into(),
+                team_name: "核心团队".into(),
+                role: "负责人".into(),
+                is_admin: true,
+            }],
+            ..User::default()
+        };
+        assert_eq!(app.default_create_project_team_id(), "t1");
+
+        app.open_create_project_modal();
+        app.project_modal_busy = true;
+        app.handle_event(ClientEvent::ProjectCreated(Project {
+            id: "p1".into(),
+            team_id: "t1".into(),
+            name: "浙江会务系统".into(),
+            ..Project::default()
+        }));
+        assert!(app.project_modal_mode.is_none());
+        assert!(!app.project_modal_busy);
+        assert_eq!(app.projects.len(), 1);
+        assert_eq!(app.selected_project.as_deref(), Some("p1"));
+
+        app.handle_event(ClientEvent::ProjectCreated(Project {
+            id: "p2".into(),
+            team_id: "t1".into(),
+            name: "大兴安岭".into(),
+            ..Project::default()
+        }));
+        assert_eq!(app.projects.len(), 2);
+        assert_eq!(app.selected_project.as_deref(), Some("p1"));
+
+        app.handle_event(ClientEvent::ProjectUpdated(Project {
+            id: "p1".into(),
+            team_id: "t1".into(),
+            name: "浙江会务系统".into(),
+            archived_at: Some("2026-12-25T10:30:00Z".into()),
+            ..Project::default()
+        }));
+        assert!(app.projects.iter().find(|p| p.id == "p1").unwrap().is_archived());
+
+        app.open_delete_project_modal(&Project {
+            id: "p1".into(),
+            name: "浙江会务系统".into(),
+            ..Project::default()
+        });
+        app.project_delete_busy = true;
+        app.handle_event(ClientEvent::ProjectDeleted {
+            project_id: "p1".into(),
+            name: Some("浙江会务系统".into()),
+        });
+        assert!(app.project_delete_target.is_none());
+        assert!(!app.project_delete_busy);
+        assert_eq!(app.projects.len(), 1);
+        assert_eq!(app.selected_project.as_deref(), Some("p2"));
+
+        app.open_create_project_modal();
+        app.project_modal_busy = true;
+        app.handle_event(ClientEvent::ProjectMutationFailed {
+            action: "创建项目".into(),
+            error: "需要管理员权限".into(),
+        });
+        assert!(!app.project_modal_busy);
+        assert!(app
+            .project_modal_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("需要管理员权限"));
+    }
+
+    #[test]
+    fn switch_to_server_validates_and_updates_profiles() {
+        let mut app = GTeamApp::new();
+        assert!(app.switch_to_server("   ", None).is_err());
+        assert!(app.switch_to_server("ftp://bad.host", None).is_err());
+
+        app.server_url = "https://s5.qikangkang.com:18443".into();
+        app.user_email = "hunter@example.com".into();
+        app.settings.upsert_server_profile(
+            "https://staging.example.com",
+            Some("测试服"),
+            Some("test@example.com"),
+        );
+
+        app.switch_to_server("https://staging.example.com/", None)
+            .expect("switch to staging");
+        assert_eq!(app.server_url, "https://staging.example.com");
+        assert_eq!(app.email, "test@example.com");
+        assert_eq!(app.screen, Screen::Login);
+        assert_eq!(app.settings.saved_servers.len(), 2);
+        assert_eq!(app.settings.saved_servers[0].url, "https://staging.example.com");
+        assert_eq!(app.settings.saved_servers[1].url, "https://s5.qikangkang.com:18443");
     }
 }
