@@ -29,7 +29,7 @@ use crate::protocol::{
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
     WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
-    WS_CHAT_REACTION_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED,
+    WS_CHAT_REACTION_UPDATED, WS_FOLDER_CREATED, WS_FOLDER_DELETED, WS_FOLDER_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED, WS_USER_LEFT, WS_USER_UPDATED, WS_USER_UPDATED_DOT,
     WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
     auth_message, extract_chat_topics, parse_chat_topics_value, parse_personal_bot_tasks_value,
     runner_hello_message_with_mode, runner_task_status_message,
@@ -363,6 +363,12 @@ pub enum ClientCommand {
     DeleteBotWebhook { webhook_id: String },
     /// Sends a signed test delivery (POST /api/me/bot-webhooks/:id/test).
     TestBotWebhook { webhook_id: String },
+    /// Downloads a release asset to a temp directory, streaming progress events.
+    DownloadUpdate {
+        url: String,
+        file_name: String,
+        version: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -738,6 +744,19 @@ pub enum ClientEvent {
     },
     /// Saving, deleting or testing a personal Bot Webhook rule failed.
     BotWebhookActionFailed { error: String },
+    /// Streaming progress of an in-app update download.
+    UpdateDownloadProgress { downloaded: u64, total: Option<u64> },
+    /// Update package downloaded to path.
+    UpdateDownloaded { path: String, file_name: String },
+    /// Update download failed.
+    UpdateDownloadFailed { error: String },
+    /// Realtime user:updated.
+    UserUpdated(crate::protocol::UserUpdatedPayload),
+    /// Realtime user:left: the user was removed from the team.
+    UserLeft { user_id: String },
+    /// Realtime folder events from other members.
+    RemoteFolderUpserted { project_id: String, folder: ProjectFolder },
+    RemoteFolderDeleted { project_id: String, folder_id: String },
     WsStatus(WsStatus),
     Error(String),
     Info(String),
@@ -2264,7 +2283,80 @@ fn parse_update_check_info(value: &Value) -> Result<UpdateCheckInfo, String> {
         latest_version,
         release_url,
         notes,
+        assets: crate::update::parse_release_assets(value),
     })
+}
+
+
+/// Streams a release asset into the temp update directory, emitting progress events.
+async fn download_update_asset(
+    http: &reqwest::Client,
+    sink: &EventSink,
+    url: &str,
+    file_name: &str,
+    version: &str,
+) -> Result<std::path::PathBuf, String> {
+    use tokio::io::AsyncWriteExt;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("更新包下载地址无效".into());
+    }
+    let dir = crate::update::update_download_dir(version);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| format!("创建更新临时目录失败：{error}"))?;
+    let target = dir.join(crate::update::safe_asset_file_name(file_name));
+    let partial = target.with_extension("part");
+    let mut response = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "GTeam-Desktop")
+        .send()
+        .await
+        .map_err(|error| format!("下载更新失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("下载更新失败（HTTP {}）", response.status().as_u16()));
+    }
+    let total = response.content_length();
+    let mut file = tokio::fs::File::create(&partial)
+        .await
+        .map_err(|error| format!("创建更新文件失败：{error}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    sink.emit(ClientEvent::UpdateDownloadProgress { downloaded, total });
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|error| format!("写入更新文件失败：{error}"))?;
+                downloaded += chunk.len() as u64;
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    last_emit = std::time::Instant::now();
+                    sink.emit(ClientEvent::UpdateDownloadProgress { downloaded, total });
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(format!("下载更新中断：{error}"));
+            }
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|error| format!("写入更新文件失败：{error}"))?;
+    drop(file);
+    if downloaded == 0 {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err("下载的更新包为空".into());
+    }
+    tokio::fs::rename(&partial, &target)
+        .await
+        .map_err(|error| format!("保存更新文件失败：{error}"))?;
+    sink.emit(ClientEvent::UpdateDownloadProgress {
+        downloaded,
+        total: total.or(Some(downloaded)),
+    });
+    Ok(target)
 }
 
 fn is_ws_unauthorized_error(error: &tokio_tungstenite::tungstenite::Error) -> bool {
@@ -4525,6 +4617,20 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
             };
             sink.emit(ClientEvent::UpdateCheckCompleted(result));
         }
+        ClientCommand::DownloadUpdate {
+            url,
+            file_name,
+            version,
+        } => {
+            let result = download_update_asset(&shared.http, &sink, &url, &file_name, &version).await;
+            match result {
+                Ok(path) => sink.emit(ClientEvent::UpdateDownloaded {
+                    path: path.to_string_lossy().into_owned(),
+                    file_name,
+                }),
+                Err(error) => sink.emit(ClientEvent::UpdateDownloadFailed { error }),
+            }
+        }
         ClientCommand::UpdateNickname { name } => {
             let Some(state) = auth.current() else {
                 sink.emit(ClientEvent::ProfileUpdateFailed {
@@ -5811,6 +5917,82 @@ fn decode_ws_event(event: &WsServerEvent) -> Option<ClientEvent> {
                 return Some(ClientEvent::ProjectUpdated(project));
             }
         }
+        WS_USER_UPDATED | WS_USER_UPDATED_DOT => {
+            if let Some(payload) = crate::protocol::parse_user_updated_payload(&event.payload) {
+                return Some(ClientEvent::UserUpdated(payload));
+            }
+        }
+        WS_USER_LEFT => {
+            if let Some(user_id) =
+                crate::protocol::parse_user_left_payload(&event.payload, event.user_id.as_deref())
+            {
+                return Some(ClientEvent::UserLeft { user_id });
+            }
+        }
+        WS_FOLDER_CREATED | WS_FOLDER_UPDATED => {
+            let body = event
+                .payload
+                .get("folder")
+                .filter(|folder| folder.is_object())
+                .cloned()
+                .unwrap_or_else(|| event.payload.clone());
+            if let Ok(mut folder) = serde_json::from_value::<ProjectFolder>(body)
+                && !folder.id.trim().is_empty()
+            {
+                if folder.project_id.trim().is_empty() {
+                    let from_event = event
+                        .project_id
+                        .clone()
+                        .or_else(|| {
+                            event
+                                .payload
+                                .get("projectId")
+                                .or_else(|| event.payload.get("project_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
+                    if let Some(project_id) = from_event {
+                        folder.project_id = project_id;
+                    }
+                }
+                let project_id = if folder.project_id.trim().is_empty() {
+                    event.project_id.clone().unwrap_or_default()
+                } else {
+                    folder.project_id.clone()
+                };
+                return Some(ClientEvent::RemoteFolderUpserted { project_id, folder });
+            }
+        }
+        WS_FOLDER_DELETED => {
+            let folder_id = event
+                .payload
+                .get("id")
+                .or_else(|| event.payload.get("folderId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if !folder_id.is_empty() {
+                let project_id = event
+                    .payload
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| event.project_id.clone())
+                    .or_else(|| {
+                        event
+                            .payload
+                            .get("project_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                return Some(ClientEvent::RemoteFolderDeleted {
+                    project_id,
+                    folder_id,
+                });
+            }
+        }
         WS_PROJECT_DELETED => {
             let payload = event.payload_as::<ProjectDeletedPayload>().ok();
             let project_id = payload
@@ -6631,4 +6813,67 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+
+    #[test]
+    fn ws_user_and_folder_events_decode() {
+        let updated: WsServerEvent = serde_json::from_value(json!({
+            "type": "user:updated",
+            "payload": {
+                "userId": "u2",
+                "name": "通用小助手_Grokbot",
+                "avatarUrl": "/api/avatars/u2",
+                "personalBot": { "id": "s9", "handle": "grok_bot", "displayName": "Grok" }
+            }
+        }))
+        .unwrap();
+        match decode_ws_event(&updated).expect("decode user:updated") {
+            ClientEvent::UserUpdated(payload) => {
+                assert_eq!(payload.user_id, "u2");
+                assert_eq!(payload.name.as_deref(), Some("通用小助手_Grokbot"));
+                assert_eq!(payload.avatar_url, Some(Some("/api/avatars/u2".to_string())));
+                assert_eq!(payload.personal_bot.unwrap().handle, "grok_bot");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let left: WsServerEvent = serde_json::from_value(json!({
+            "type": "user:left",
+            "payload": { "id": "u3" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_ws_event(&left),
+            Some(ClientEvent::UserLeft { user_id }) if user_id == "u3"
+        ));
+        let folder: WsServerEvent = serde_json::from_value(json!({
+            "type": "folder:created",
+            "projectId": "p1",
+            "payload": { "id": "f1", "name": "资料", "ownerId": "u2" }
+        }))
+        .unwrap();
+        match decode_ws_event(&folder).expect("decode folder") {
+            ClientEvent::RemoteFolderUpserted { project_id, folder } => {
+                assert_eq!(project_id, "p1");
+                assert_eq!(folder.id, "f1");
+                assert_eq!(folder.project_id, "p1");
+                assert_eq!(folder.owner_id.as_deref(), Some("u2"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let deleted: WsServerEvent = serde_json::from_value(json!({
+            "type": "folder:deleted",
+            "projectId": "p1",
+            "payload": { "id": "f1", "folderIds": ["f1"] }
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_ws_event(&deleted),
+            Some(ClientEvent::RemoteFolderDeleted { folder_id, .. }) if folder_id == "f1"
+        ));
+        let project: Project = serde_json::from_value(json!({
+            "id": "p1", "name": "x", "owner_id": "u7"
+        }))
+        .unwrap();
+        assert_eq!(project.owner_id.as_deref(), Some("u7"));
+    }
+
 }

@@ -730,6 +730,428 @@ pub fn mark_tutorial_dismissed(settings: &mut AppSettings) {
     let _ = crate::session_store::save_settings(settings);
 }
 
+
+// ---------------------------------------------------------------------------
+// Auto-sync stale gteam-mcp command paths in existing agent configs
+// ---------------------------------------------------------------------------
+
+/// Result of scanning existing agent MCP configs for stale \`gteam-mcp\` paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpPathSyncReport {
+    /// Labels of clients whose config was rewritten.
+    pub updated: Vec<String>,
+    /// Errors encountered while reading/writing configs (never fatal).
+    pub errors: Vec<String>,
+}
+
+impl McpPathSyncReport {
+    pub fn notice(&self) -> Option<String> {
+        if self.updated.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "已自动同步 {} 的 GTeam MCP 路径至新版，请在 IDE 中重载 MCP 生效",
+            self.updated.join("、")
+        ))
+    }
+}
+
+/// Candidate config files for one client under \`home\`.
+fn sync_config_candidates(client: McpClient, home: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![agent_config_path_in_home(client, home)];
+    if client == McpClient::ClaudeCode {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    if client == McpClient::OpenCode {
+        paths.push(
+            home.join(".config")
+                .join("opencode")
+                .join("opencode.jsonc"),
+        );
+    }
+    paths
+}
+
+fn looks_like_wsl_command(command: &str) -> bool {
+    let normalized = command.replace('\\', "/");
+    normalized.starts_with("/mnt/")
+        || normalized.contains("unknown-linux-gnu")
+        || (normalized.starts_with("/home/") && cfg!(windows))
+}
+
+/// Scans existing agent configs and rewrites only the \`command\` of an existing \`gteam\` MCP
+/// entry when it points to a different \`gteam-mcp\` binary than the bundled one.
+///
+/// Never creates files, never touches configs without a \`gteam\` entry, and never modifies
+/// env vars, args or any other field.
+pub fn sync_stale_mcp_paths_in_home(
+    home: &Path,
+    native_binary: &str,
+    wsl_binary: &str,
+) -> McpPathSyncReport {
+    let mut report = McpPathSyncReport::default();
+    let native_ok = native_binary != "gteam-mcp" && !native_binary.trim().is_empty();
+    let wsl_ok = wsl_binary != "gteam-mcp" && !wsl_binary.trim().is_empty();
+    if !native_ok && !wsl_ok {
+        return report;
+    }
+    for client in McpClient::ALL {
+        for path in sync_config_candidates(client, home) {
+            if !path.is_file() {
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("读取 {} 失败：{error}", path.display()));
+                    continue;
+                }
+            };
+            let choose = |existing: &str| -> Option<String> {
+                if looks_like_wsl_command(existing) {
+                    wsl_ok.then(|| wsl_binary.to_string())
+                } else if native_ok {
+                    Some(native_binary.to_string())
+                } else {
+                    None
+                }
+            };
+            let rewritten = if client.is_toml_config() {
+                rewrite_toml_gteam_command(&text, &choose)
+            } else {
+                rewrite_json_gteam_command(&text, &choose)
+            };
+            if let Some(new_text) = rewritten
+                && new_text != text
+            {
+                match atomic_write_text(&path, &new_text) {
+                    Ok(()) => {
+                        let label = client.label().to_string();
+                        if !report.updated.contains(&label) {
+                            report.updated.push(label);
+                        }
+                    }
+                    Err(error) => report.errors.push(error),
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Startup / manual entry point: detects bundled binaries and scans the current user's configs.
+pub fn sync_stale_mcp_paths() -> McpPathSyncReport {
+    let native = detect_gteam_mcp_binary(McpPathMode::Native);
+    let wsl = detect_gteam_mcp_binary(McpPathMode::WslLinux);
+    let home = home_dir(McpPathMode::Native);
+    sync_stale_mcp_paths_in_home(&home, &native, &wsl)
+}
+
+fn same_command_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().replace('\\', "/").trim_end_matches('/').to_string();
+    let (a, b) = (norm(a), norm(b));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+/// JSON string literal for a command path.
+fn json_string_literal(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+}
+
+struct JsonToken {
+    start: usize,
+    end: usize,
+    kind: JsonTokenKind,
+}
+
+#[derive(PartialEq)]
+enum JsonTokenKind {
+    Str(String),
+    Open,
+    Close,
+    Colon,
+    Comma,
+    Other,
+}
+
+/// Lenient tokenizer (also tolerates JSONC comments) producing byte spans.
+fn json_tokens(text: &str) -> Option<Vec<JsonToken>> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let start = i;
+        match c {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+                let raw = &text[start..i];
+                let decoded = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string());
+                tokens.push(JsonToken {
+                    start,
+                    end: i,
+                    kind: JsonTokenKind::Str(decoded),
+                });
+            }
+            b'{' | b'[' => {
+                i += 1;
+                tokens.push(JsonToken { start, end: i, kind: JsonTokenKind::Open });
+            }
+            b'}' | b']' => {
+                i += 1;
+                tokens.push(JsonToken { start, end: i, kind: JsonTokenKind::Close });
+            }
+            b':' => {
+                i += 1;
+                tokens.push(JsonToken { start, end: i, kind: JsonTokenKind::Colon });
+            }
+            b',' => {
+                i += 1;
+                tokens.push(JsonToken { start, end: i, kind: JsonTokenKind::Comma });
+            }
+            _ => {
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"')
+                {
+                    i += 1;
+                }
+                tokens.push(JsonToken { start, end: i, kind: JsonTokenKind::Other });
+            }
+        }
+    }
+    Some(tokens)
+}
+
+/// Index of the token closing the container opened at \`open\`.
+fn matching_close(tokens: &[JsonToken], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        match token.kind {
+            JsonTokenKind::Open => depth += 1,
+            JsonTokenKind::Close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Rewrites the \`command\` of every existing \`gteam\` entry (inside any \`mcpServers\` / \`mcp\`
+/// object, including Claude Code per-project entries). Returns \`None\` when nothing changes.
+pub fn rewrite_json_gteam_command(
+    text: &str,
+    choose: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let tokens = json_tokens(text)?;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for index in 0..tokens.len() {
+        let JsonTokenKind::Str(key) = &tokens[index].kind else {
+            continue;
+        };
+        if key != "mcpServers" && key != "mcp" {
+            continue;
+        }
+        if tokens.get(index + 1).map(|t| &t.kind) != Some(&JsonTokenKind::Colon) {
+            continue;
+        }
+        let Some(servers_open) = tokens.get(index + 2) else {
+            continue;
+        };
+        if servers_open.kind != JsonTokenKind::Open || text.as_bytes()[servers_open.start] != b'{' {
+            continue;
+        }
+        let servers_close = matching_close(&tokens, index + 2)?;
+        // Iterate direct children of the servers object.
+        let mut cursor = index + 3;
+        while cursor < servers_close {
+            let is_gteam = matches!(&tokens[cursor].kind, JsonTokenKind::Str(name) if name == "gteam")
+                && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon)
+                && tokens.get(cursor + 2).is_some_and(|t| {
+                    t.kind == JsonTokenKind::Open && text.as_bytes()[t.start] == b'{'
+                });
+            if is_gteam {
+                let entry_open = cursor + 2;
+                let entry_close = matching_close(&tokens, entry_open)?;
+                if let Some(rep) = gteam_command_replacement(&tokens, text, entry_open, entry_close, choose) {
+                    replacements.push(rep);
+                }
+                cursor = entry_close + 1;
+                continue;
+            }
+            // Skip nested containers as a whole so nested keys are not mistaken for entries.
+            if tokens[cursor].kind == JsonTokenKind::Open {
+                cursor = matching_close(&tokens, cursor)? + 1;
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_by_key(|r| r.0);
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end, replacement) in replacements {
+        if start < last {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
+fn gteam_command_replacement(
+    tokens: &[JsonToken],
+    text: &str,
+    entry_open: usize,
+    entry_close: usize,
+    choose: &dyn Fn(&str) -> Option<String>,
+) -> Option<(usize, usize, String)> {
+    let mut cursor = entry_open + 1;
+    while cursor < entry_close {
+        let is_command = matches!(&tokens[cursor].kind, JsonTokenKind::Str(k) if k == "command")
+            && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon);
+        if is_command {
+            let value_index = cursor + 2;
+            let value = tokens.get(value_index)?;
+            match &value.kind {
+                JsonTokenKind::Str(existing) => {
+                    let target = choose(existing)?;
+                    if same_command_path(existing, &target) {
+                        return None;
+                    }
+                    return Some((value.start, value.end, json_string_literal(&target)));
+                }
+                JsonTokenKind::Open if text.as_bytes()[value.start] == b'[' => {
+                    let first = tokens.get(value_index + 1)?;
+                    if let JsonTokenKind::Str(existing) = &first.kind {
+                        let target = choose(existing)?;
+                        if same_command_path(existing, &target) {
+                            return None;
+                        }
+                        return Some((first.start, first.end, json_string_literal(&target)));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        if tokens[cursor].kind == JsonTokenKind::Open {
+            cursor = matching_close(&tokens, cursor)? + 1;
+        } else {
+            cursor += 1;
+        }
+    }
+    None
+}
+
+/// Rewrites \`command = "..."\` inside the \`[mcp_servers.gteam]\` TOML section only.
+pub fn rewrite_toml_gteam_command(
+    text: &str,
+    choose: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut in_section = false;
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if let Some(parts) = toml_section_parts(body) {
+            in_section = parts.len() == 2 && parts[0] == "mcp_servers" && parts[1] == "gteam";
+            out.push_str(line);
+            continue;
+        }
+        if in_section && !changed {
+            let trimmed = body.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("command") {
+                let rest_trimmed = rest.trim_start();
+                if let Some(value_part) = rest_trimmed.strip_prefix('=') {
+                    let value_part = value_part.trim();
+                    let quote = value_part.chars().next().filter(|c| *c == '"' || *c == '\'');
+                    if let Some(quote) = quote {
+                        let inner = &value_part[1..];
+                        if let Some(end) = inner.find(quote) {
+                            let raw = &inner[..end];
+                            let existing = if quote == '"' {
+                                serde_json::from_str::<String>(&format!("\"{raw}\""))
+                                    .unwrap_or_else(|_| raw.to_string())
+                            } else {
+                                raw.to_string()
+                            };
+                            if let Some(target) = choose(&existing)
+                                && !same_command_path(&existing, &target)
+                            {
+                                let indent = &body[..body.len() - trimmed.len()];
+                                let literal = if quote == '"' {
+                                    json_string_literal(&target)
+                                } else {
+                                    format!("'{target}'")
+                                };
+                                let tail_start = body.len() - trimmed.len()
+                                    + (trimmed.len() - value_part.len())
+                                    + 1
+                                    + end
+                                    + 1;
+                                out.push_str(indent);
+                                out.push_str("command = ");
+                                out.push_str(&literal);
+                                out.push_str(&body[tail_start.min(body.len())..]);
+                                out.push_str(&line[body.len()..]);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,5 +1631,141 @@ model = "o4-mini"
             .collect();
         assert_eq!(names, vec!["mcp.json".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod mcp_sync_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("gteam-mcp-sync-{tag}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const NEW: &str = "/opt/gteam/gteam-mcp";
+
+    #[test]
+    fn stale_cursor_path_updated_and_env_and_other_servers_preserved() {
+        let home = temp_home("cursor");
+        let path = home.join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{
+  "mcpServers": {
+    "other": { "command": "/old/zip/gteam-mcp", "env": { "X": "1" } },
+    "gteam": {
+      "command": "/old/zip/gteam-mcp",
+      "args": ["--flag"],
+      "env": {
+        "GTEAM_SERVER_URL": "https://s5.example.com:18443",
+        "GTEAM_TOKEN": "secret-token-value",
+        "EXTRA": "keep"
+      }
+    }
+  },
+  "otherRoot": true
+}
+"#;
+        std::fs::write(&path, original).unwrap();
+        let report = sync_stale_mcp_paths_in_home(&home, NEW, "gteam-mcp");
+        assert_eq!(report.updated, vec!["Cursor".to_string()]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["mcpServers"]["gteam"]["command"], NEW);
+        assert_eq!(value["mcpServers"]["other"]["command"], "/old/zip/gteam-mcp");
+        assert_eq!(value["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"], "secret-token-value");
+        assert_eq!(value["mcpServers"]["gteam"]["env"]["EXTRA"], "keep");
+        assert_eq!(value["mcpServers"]["gteam"]["args"][0], "--flag");
+        assert_eq!(value["otherRoot"], true);
+        assert_eq!(
+            text,
+            original.replace(
+                "\"command\": \"/old/zip/gteam-mcp\",\n      \"args\"",
+                &format!("\"command\": \"{NEW}\",\n      \"args\"")
+            )
+        );
+        assert!(report.notice().unwrap().contains("Cursor"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn missing_files_are_not_created_and_configs_without_gteam_untouched() {
+        let home = temp_home("missing");
+        let codex = home.join(".codex").join("config.toml");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        let toml = "[mcp_servers.other]\ncommand = \"/old/gteam-mcp\"\n";
+        std::fs::write(&codex, toml).unwrap();
+        let claude = home.join(".claude.json");
+        let claude_text = r#"{"mcpServers":{"github":{"command":"gh-mcp"}},"projects":{"/a":{"mcpServers":{}}}}"#;
+        std::fs::write(&claude, claude_text).unwrap();
+        let report = sync_stale_mcp_paths_in_home(&home, NEW, NEW);
+        assert!(report.updated.is_empty());
+        assert!(report.notice().is_none());
+        assert!(!home.join(".cursor").join("mcp.json").exists());
+        assert!(!home.join(".config").exists());
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), toml);
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), claude_text);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bare_bundled_name_never_rewrites_and_current_path_is_noop() {
+        let home = temp_home("noop");
+        let path = home.join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let stale = r#"{"mcpServers":{"gteam":{"command":"/old/gteam-mcp"}}}"#;
+        std::fs::write(&path, stale).unwrap();
+        let report = sync_stale_mcp_paths_in_home(&home, "gteam-mcp", "gteam-mcp");
+        assert!(report.updated.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        std::fs::write(&path, format!(r#"{{"mcpServers":{{"gteam":{{"command":"{NEW}"}}}}}}"#)).unwrap();
+        let report = sync_stale_mcp_paths_in_home(&home, NEW, NEW);
+        assert!(report.updated.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_toml_opencode_array_and_claude_project_entries_are_synced() {
+        let home = temp_home("multi");
+        let codex = home.join(".codex").join("config.toml");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex,
+            "model = \"x\"\n\n[mcp_servers.gteam]\ncommand = \"C:/old/gteam-mcp.exe\" # keep\nargs = []\n\n[mcp_servers.gteam.env]\nGTEAM_TOKEN = \"placeholder\"\n\n[mcp_servers.other]\ncommand = \"zzz\"\n",
+        )
+        .unwrap();
+        let opencode = home.join(".config").join("opencode").join("opencode.json");
+        std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+        std::fs::write(
+            &opencode,
+            "{\n  // comment\n  \"mcp\": { \"gteam\": { \"type\": \"local\", \"command\": [\"/old/gteam-mcp\", \"--x\"], \"environment\": { \"GTEAM_TOKEN\": \"placeholder\" } } }\n}\n",
+        )
+        .unwrap();
+        let claude = home.join(".claude.json");
+        std::fs::write(
+            &claude,
+            r#"{"projects":{"/work":{"mcpServers":{"gteam":{"command":"/old/claude/gteam-mcp","env":{"GTEAM_SERVER_URL":"https://a"}}}}}}"#,
+        )
+        .unwrap();
+        let report = sync_stale_mcp_paths_in_home(&home, NEW, "gteam-mcp");
+        assert_eq!(report.updated.len(), 3, "{report:?}");
+        let toml = std::fs::read_to_string(&codex).unwrap();
+        assert!(toml.contains(&format!("command = \"{NEW}\" # keep")), "{toml}");
+        assert!(toml.contains("command = \"zzz\""));
+        assert!(toml.contains("GTEAM_TOKEN = \"placeholder\""));
+        let oc = std::fs::read_to_string(&opencode).unwrap();
+        assert!(oc.contains(&format!("\"command\": [\"{NEW}\", \"--x\"]")), "{oc}");
+        assert!(oc.contains("// comment"));
+        let cl = std::fs::read_to_string(&claude).unwrap();
+        assert!(cl.contains(&format!("\"command\":\"{NEW}\"")), "{cl}");
+        assert!(cl.contains("\"GTEAM_SERVER_URL\":\"https://a\""));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

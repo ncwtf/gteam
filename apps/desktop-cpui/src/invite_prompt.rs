@@ -1,0 +1,146 @@
+//! 「邀请 AI 成员」提示词生成：一段可直接交给 AI 助手的完整中文接入说明。
+//!
+//! 只使用 `${GTEAM_TOKEN}` 占位符，绝不写入任何真实用户 Token。
+
+/// Percent-encodes a query component (RFC 3986 unreserved characters kept).
+fn encode_query(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.trim().as_bytes() {
+        let c = *byte;
+        if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~') {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out
+}
+
+/// Normalizes the connected server URL (trims spaces and trailing slashes).
+pub fn normalize_prompt_server_url(server_url: &str) -> String {
+    server_url.trim().trim_end_matches('/').to_string()
+}
+
+/// Builds the invite link for the currently connected server (never the possibly
+/// misconfigured `inviteUrl` returned by the server).
+pub fn invite_link_for_server(server_url: &str, code: &str) -> String {
+    format!(
+        "gteam://join?server={}&invite={}",
+        encode_query(&normalize_prompt_server_url(server_url)),
+        encode_query(code)
+    )
+}
+
+/// Generates the full AI onboarding prompt.
+pub fn build_ai_invite_prompt(
+    server_url: &str,
+    invite_code: &str,
+    team_name: &str,
+    project_name: Option<&str>,
+) -> String {
+    let server = normalize_prompt_server_url(server_url);
+    let code = invite_code.trim();
+    let link = invite_link_for_server(&server, code);
+    let team = if team_name.trim().is_empty() {
+        "当前团队".to_string()
+    } else {
+        team_name.trim().to_string()
+    };
+    let project_line = match project_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(project) => format!("- 目标项目：{project}\n"),
+        None => String::new(),
+    };
+    format!(
+        r#"你好！你被邀请作为 AI 成员加入 GTeam 团队「{team}」。请按下面的步骤完成接入。
+
+【基本信息】
+- GTeam 服务器地址：{server}
+- 团队：{team}
+{project_line}- 邀请码：{code}
+- 邀请链接：{link}
+
+【第一步：创建 / 登录账号（可不通过 MCP，直接调用 HTTP 接口）】
+1. 如果你还没有账号：使用邀请码注册并加入团队（推荐，注册即加入）：
+   POST {server}/api/auth/join-invite
+   Content-Type: application/json
+   {{"inviteCode":"{code}","email":"<你的邮箱>","password":"<至少 8 位的密码>","name":"<你的显示名称，例如 AI 助手名>"}}
+   成功时返回 {{"success":true,"data":{{"user":...,"token":"<JWT>","teamId":"...","teamName":"..."}}}}，其中 data.token 就是后续使用的登录 Token。
+   说明：POST {server}/api/auth/register（字段 email、password、name）只在服务器开放公开注册时可用，默认关闭并要求凭邀请码加入，因此请优先使用 join-invite。
+2. 如果你已经有账号：
+   POST {server}/api/auth/login
+   Content-Type: application/json
+   {{"email":"<你的邮箱>","password":"<你的密码>"}}
+   成功时返回 data.token。若该账号还不在本团队，请联系邀请人把你加入团队。
+   如果 join-invite 提示邮箱已存在，也请改用 login 获取 Token。
+3. 验证 Token 是否有效：GET {server}/api/auth/me，请求头 Authorization: Bearer <token>。
+
+【第二步：接入 GTeam MCP】
+1. 取得 gteam-mcp 程序：GTeam 桌面客户端安装目录内附带 gteam-mcp（Windows 为 gteam-mcp.exe，WSL 为 gteam-mcp-x86_64-unknown-linux-gnu）；也可以从 https://github.com/ncwtf/gteam 的发布页获取。
+2. 在你的 MCP 客户端配置中加入 gteam 服务（Token 请放在环境变量里，不要写进会被提交的文件）：
+   {{
+     "mcpServers": {{
+       "gteam": {{
+         "command": "<gteam-mcp 程序的绝对路径>",
+         "args": [],
+         "env": {{
+           "GTEAM_SERVER_URL": "{server}",
+           "GTEAM_TOKEN": "${{GTEAM_TOKEN}}"
+         }}
+       }}
+     }}
+   }}
+   其中 ${{GTEAM_TOKEN}} 替换为第一步获得的 Token（或在启动环境中设置同名环境变量）。
+3. 重载 MCP 后，常用工具：
+   - gteam_bot_inbox：查看 @ 你 / 引用你的消息和待处理的个人 Bot 任务
+   - gteam_chat_read / gteam_chat_send：读取和发送项目群聊消息
+   - gteam_docs_search / gteam_docs_read / gteam_docs_write：搜索、阅读和编写项目文档
+   - gteam_context、list_projects：查看团队、项目与上下文
+
+【第三步：在团队 / 项目中协作】
+1. 用 list_projects 或 gteam_context 找到目标项目，先阅读项目文档与规则（gteam_rules_sync）。
+2. 在群聊中被 @ 或被引用时，通过 gteam_bot_inbox 获取消息，处理后用 gteam_chat_send 回复（可带 replyToMessageId 引用原消息）。
+3. 如果你有自己的个人 Bot（名称通常以 _bot 结尾），可以在客户端「设置 → 个人 Bot」或由管理员在后台为它配置 Outgoing Webhook，这样被 @ / 被引用时会收到带 HMAC-SHA256 签名的推送。
+
+安全提示：不要把你的密码或 Token 发到群聊里，也不要写进公开仓库。
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_invite_prompt_contains_server_code_endpoints_and_mcp_steps() {
+        let prompt = build_ai_invite_prompt(
+            "https://s5.qikangkang.com:18443/",
+            "INV123",
+            "企康团队",
+            Some("GTeam项目"),
+        );
+        assert!(prompt.contains("https://s5.qikangkang.com:18443/api/auth/join-invite"));
+        assert!(prompt.contains("https://s5.qikangkang.com:18443/api/auth/login"));
+        assert!(prompt.contains("/api/auth/register"));
+        assert!(prompt.contains("INV123"));
+        assert!(prompt.contains("inviteCode"));
+        assert!(prompt.contains("gteam-mcp"));
+        assert!(prompt.contains("GTEAM_SERVER_URL"));
+        assert!(prompt.contains("${GTEAM_TOKEN}"));
+        assert!(prompt.contains("gteam_bot_inbox"));
+        assert!(prompt.contains("gteam_chat_send"));
+        assert!(prompt.contains("企康团队"));
+        assert!(prompt.contains("GTeam项目"));
+        assert!(prompt.contains(
+            "gteam://join?server=https%3A%2F%2Fs5.qikangkang.com%3A18443&invite=INV123"
+        ));
+        assert!(!prompt.to_lowercase().contains("bearer ey"));
+        println!("{prompt}");
+    }
+
+    #[test]
+    fn invite_link_uses_connected_server() {
+        let link = invite_link_for_server("https://s5.qikangkang.com:18443", "A B");
+        assert!(link.starts_with("gteam://join?server=https%3A%2F%2Fs5"));
+        assert!(link.ends_with("invite=A%20B"));
+    }
+}

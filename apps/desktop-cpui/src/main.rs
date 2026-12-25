@@ -14,7 +14,9 @@ mod protocol;
 mod runner_engine;
 mod runner_sandbox;
 mod session_store;
+mod invite_prompt;
 mod tray;
+mod update;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -431,6 +433,8 @@ struct SettingsActions {
     apply_runner: bool,
     preset: Option<CliPreset>,
     check_update: bool,
+    download_update: Option<(String, String, String)>,
+    sync_mcp_paths: bool,
     open_url: Option<String>,
     mcp_copy: bool,
     mcp_write: bool,
@@ -1119,6 +1123,26 @@ struct GTeamApp {
     message_input: String,
     /// Message id whose hover action bar was visible on the previous frame.
     hovered_chat_message_id: Option<String>,
+    /// Floating hover action bar rect from the previous frame (keeps it open while clicked).
+    hover_action_bar_rect: Option<cpui::Rect>,
+    /// Bubble rects of visible chat messages from the latest frame (jump-to-quote).
+    chat_message_rects: HashMap<String, cpui::Rect>,
+    /// Message to scroll to (clicked quote), retried while older pages load.
+    pending_jump_message_id: Option<String>,
+    pending_jump_loading: bool,
+    /// Temporarily highlighted message and when the highlight expires.
+    highlighted_message: Option<(String, std::time::Instant)>,
+    /// User has scrolled away from the newest message.
+    chat_scrolled_away: bool,
+    /// New messages that arrived while scrolled up.
+    chat_new_below_count: usize,
+    invite_ai_tab: bool,
+    update_downloading: bool,
+    update_downloaded_bytes: u64,
+    update_total_bytes: Option<u64>,
+    update_install_status: Option<(bool, String)>,
+    quit_for_update: bool,
+    mcp_sync_done: bool,
 
     // Personal-bot task queue（「待我拍板 / 产出」）.
     bot_tasks: Vec<PersonalBotTask>,
@@ -1457,6 +1481,20 @@ impl GTeamApp {
             decision_filter: DecisionFilter::Decisions,
             message_input: String::new(),
             hovered_chat_message_id: None,
+            hover_action_bar_rect: None,
+            chat_message_rects: HashMap::new(),
+            pending_jump_message_id: None,
+            pending_jump_loading: false,
+            highlighted_message: None,
+            chat_scrolled_away: false,
+            chat_new_below_count: 0,
+            invite_ai_tab: false,
+            update_downloading: false,
+            update_downloaded_bytes: 0,
+            update_total_bytes: None,
+            update_install_status: None,
+            quit_for_update: false,
+            mcp_sync_done: false,
             bot_tasks: Vec::new(),
             bot_tasks_filter: BotTaskFilter::All,
             bot_tasks_feedback: None,
@@ -2718,6 +2756,85 @@ impl GTeamApp {
             }
             ClientEvent::ProjectDeleted { project_id, name } => {
                 self.apply_project_deleted(&project_id, name.as_deref());
+            }
+            ClientEvent::UpdateDownloadProgress { downloaded, total } => {
+                self.update_downloading = true;
+                self.update_downloaded_bytes = downloaded;
+                self.update_total_bytes = total;
+            }
+            ClientEvent::UpdateDownloaded { path, file_name } => {
+                self.update_downloading = false;
+                self.install_downloaded_update(std::path::Path::new(&path), &file_name);
+            }
+            ClientEvent::UpdateDownloadFailed { error } => {
+                self.update_downloading = false;
+                self.update_install_status = Some((true, sanitize_user_feedback(&error)));
+            }
+            ClientEvent::UserUpdated(payload) => {
+                self.apply_realtime_user_updated(&payload);
+            }
+            ClientEvent::UserLeft { user_id } => {
+                self.apply_realtime_user_left(&user_id);
+            }
+            ClientEvent::RemoteFolderUpserted { project_id, folder } => {
+                let project_id = if project_id.trim().is_empty() {
+                    folder.project_id.clone()
+                } else {
+                    project_id
+                };
+                if self.selected_project.as_deref() == Some(project_id.as_str())
+                    || (project_id.trim().is_empty()
+                        && self.doc_folders.iter().any(|existing| existing.id == folder.id))
+                {
+                    if let Some(existing) = self
+                        .doc_folders
+                        .iter_mut()
+                        .find(|existing| existing.id == folder.id)
+                    {
+                        *existing = folder;
+                    } else {
+                        self.doc_folders.push(folder);
+                    }
+                }
+            }
+            ClientEvent::RemoteFolderDeleted {
+                project_id,
+                folder_id,
+            } => {
+                if project_id.trim().is_empty()
+                    || self.selected_project.as_deref() == Some(project_id.as_str())
+                {
+                    let mut deleted: HashSet<String> = HashSet::new();
+                    deleted.insert(folder_id);
+                    loop {
+                        let before = deleted.len();
+                        for folder in &self.doc_folders {
+                            if folder.parent_type.as_deref() == Some("folder")
+                                && folder
+                                    .parent_id
+                                    .as_deref()
+                                    .is_some_and(|parent| deleted.contains(parent))
+                            {
+                                deleted.insert(folder.id.clone());
+                            }
+                        }
+                        if deleted.len() == before {
+                            break;
+                        }
+                    }
+                    self.doc_folders
+                        .retain(|folder| !deleted.contains(&folder.id));
+                    for id in &deleted {
+                        self.expanded_folders.remove(id);
+                    }
+                    if self
+                        .docs_selected_folder
+                        .as_ref()
+                        .is_some_and(|id| deleted.contains(id))
+                    {
+                        self.docs_selected_folder = None;
+                    }
+                }
             }
             ClientEvent::ProjectMutationFailed { action, error } => {
                 self.project_modal_busy = false;
@@ -4907,6 +5024,377 @@ impl GTeamApp {
         self.project_delete_busy = false;
     }
 
+    /// Applies a realtime `user:updated` event to members, current user, seats and messages.
+    fn apply_realtime_user_updated(&mut self, payload: &crate::protocol::UserUpdatedPayload) {
+        let user_id = payload.user_id.trim().to_string();
+        if user_id.is_empty() {
+            return;
+        }
+        let is_me = user_id == self.user_id || user_id == self.me.id;
+        let new_name = payload
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let new_avatar: Option<Option<String>> = payload.avatar_url.clone();
+
+        for member in &mut self.team_members {
+            if member.user_id.trim() != user_id {
+                continue;
+            }
+            if let Some(name) = &new_name {
+                // Keep the mention text in sync when it mirrored the old display name.
+                if member
+                    .mention
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|mention| mention.is_empty() || mention == member.name.trim())
+                {
+                    member.mention = Some(name.clone());
+                }
+                member.name = name.clone();
+            }
+            if let Some(email) = payload.email.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                member.email = Some(email.to_string());
+            }
+            if let Some(avatar) = &new_avatar {
+                member.avatar_url = avatar.clone();
+            }
+            if let Some(role) = payload.role.as_deref().filter(|role| !role.trim().is_empty()) {
+                member.role = Some(role.to_string());
+            }
+        }
+
+        if is_me {
+            if let Some(name) = &new_name {
+                self.me.name = name.clone();
+                self.user_name = name.clone();
+                if !self.profile_open {
+                    self.nickname_input = name.clone();
+                }
+            }
+            if let Some(email) = payload.email.as_deref().filter(|e| !e.trim().is_empty()) {
+                self.me.email = email.to_string();
+                self.user_email = email.to_string();
+            }
+            if let Some(avatar) = &new_avatar {
+                self.me.avatar_url = avatar.clone();
+            }
+        }
+
+        let display_for_messages = new_name.clone().unwrap_or_else(|| {
+            self.team_members
+                .iter()
+                .find(|member| member.user_id.trim() == user_id)
+                .map(|member| member.name.clone())
+                .unwrap_or_default()
+        });
+        if !display_for_messages.trim().is_empty() {
+            let avatar_for_messages: Option<Option<String>> = new_avatar.clone();
+            let apply = |messages: &mut [ChatMessage]| {
+                for message in messages.iter_mut() {
+                    if message.is_agent() {
+                        continue;
+                    }
+                    if message
+                        .sender_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|sender| sender == user_id)
+                    {
+                        message.sender_name = display_for_messages.clone();
+                        if let Some(avatar) = &avatar_for_messages {
+                            message.sender_avatar_url = avatar.clone();
+                        }
+                    }
+                    if let Some(reply) = message.reply_to.as_mut()
+                        && reply
+                            .sender_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|sender| sender == user_id)
+                    {
+                        reply.sender_name = display_for_messages.clone();
+                    }
+                }
+            };
+            apply(&mut self.chat_messages);
+            apply(&mut self.decision_messages);
+            for cache in self.chat_cache.values_mut() {
+                apply(cache);
+            }
+        }
+
+        if let Some(bot) = &payload.personal_bot {
+            for seat in &mut self.seats {
+                let matches_bot = (!bot.id.trim().is_empty() && seat.id == bot.id)
+                    || (seat.is_personal_bot && seat.owner_user_id.trim() == user_id);
+                if matches_bot {
+                    if !bot.display_name.trim().is_empty() {
+                        seat.display_name = bot.display_name.trim().to_string();
+                    }
+                    if !bot.handle.trim().is_empty() {
+                        seat.handle = bot.handle.trim().to_string();
+                    }
+                }
+            }
+        }
+        if let Some(owner_name) = &new_name {
+            for seat in &mut self.seats {
+                if seat.owner_user_id.trim() == user_id {
+                    seat.owner_name = Some(owner_name.clone());
+                }
+            }
+        }
+
+        if let Some(Some(url)) = &new_avatar {
+            // Refresh cached bytes in case the avatar changed behind the same URL.
+            self.avatar_cache.remove(url);
+            self.avatar_fetching.remove(url);
+            self.request_avatar_fetch(url);
+        }
+        self.request_visible_avatars();
+    }
+
+    /// Applies a realtime `user:left` event: removes the user from members and owned seats.
+    fn apply_realtime_user_left(&mut self, user_id: &str) {
+        let user_id = user_id.trim();
+        if user_id.is_empty() {
+            return;
+        }
+        self.team_members
+            .retain(|member| member.user_id.trim() != user_id);
+        self.seats
+            .retain(|seat| !(seat.is_personal_bot && seat.owner_user_id.trim() == user_id));
+    }
+
+    /// Installs a downloaded update package for the current platform.
+    fn install_downloaded_update(&mut self, path: &std::path::Path, file_name: &str) {
+        use crate::update::{UpdateTarget, dir_is_writable, find_app_bundle, find_linux_binary};
+        let lower = file_name.to_ascii_lowercase();
+        let target = UpdateTarget::current();
+        let fail = |app: &mut Self, message: String| {
+            app.update_install_status = Some((true, message));
+        };
+        match target {
+            UpdateTarget::WindowsX64 if lower.ends_with(".exe") => {
+                match std::process::Command::new(path).spawn() {
+                    Ok(_) => {
+                        self.update_install_status =
+                            Some((false, "已启动安装程序，GTeam 即将退出以完成更新…".into()));
+                        self.quit_for_update = true;
+                    }
+                    Err(error) => fail(self, format!("启动安装程序失败：{error}")),
+                }
+            }
+            UpdateTarget::WindowsX64 => {
+                let dir = path.with_extension("").with_file_name(format!(
+                    "{}-extracted",
+                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("update")
+                ));
+                let _ = std::fs::create_dir_all(&dir);
+                let status = std::process::Command::new("tar")
+                    .arg("-xf")
+                    .arg(path)
+                    .arg("-C")
+                    .arg(&dir)
+                    .status();
+                let _ = open::that(&dir);
+                match status {
+                    Ok(status) if status.success() => self.update_install_status = Some((
+                        false,
+                        format!("已解压到 {}，请关闭 GTeam 后用新版文件覆盖原目录。", dir.display()),
+                    )),
+                    _ => fail(self, "解压更新包失败，请点击「打开下载页」手动下载安装。".into()),
+                }
+            }
+            UpdateTarget::MacOsAarch64 | UpdateTarget::MacOsX86_64 => {
+                let dir = path.parent().unwrap_or(std::path::Path::new(".")).join("extracted");
+                let _ = std::fs::remove_dir_all(&dir);
+                if std::fs::create_dir_all(&dir).is_err() {
+                    fail(self, "创建解压目录失败".into());
+                    return;
+                }
+                let status = std::process::Command::new("/usr/bin/ditto")
+                    .arg("-xk")
+                    .arg(path)
+                    .arg(&dir)
+                    .status();
+                if !matches!(status, Ok(status) if status.success()) {
+                    fail(self, "解压更新包失败，请点击「打开下载页」手动下载安装。".into());
+                    return;
+                }
+                let Some(new_app) = find_app_bundle(&dir) else {
+                    let _ = open::that(&dir);
+                    fail(self, "更新包中没有找到 GTeam.app，已打开解压目录，请手动替换。".into());
+                    return;
+                };
+                let current_bundle = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| crate::update::app_bundle_for_exe(&exe));
+                let destination = current_bundle.or_else(|| {
+                    let apps = std::path::PathBuf::from("/Applications/GTeam.app");
+                    apps.is_dir().then_some(apps)
+                });
+                let Some(destination) = destination else {
+                    let _ = open::that(&dir);
+                    self.update_install_status = Some((
+                        false,
+                        "已解压新版 GTeam.app，请退出 GTeam 后将它拖入「应用程序」文件夹替换旧版。".into(),
+                    ));
+                    return;
+                };
+                let parent_writable = destination.parent().is_some_and(dir_is_writable);
+                if !parent_writable {
+                    let _ = open::that(&dir);
+                    self.update_install_status = Some((
+                        false,
+                        format!(
+                            "没有权限替换 {}，已打开解压目录，请手动替换。",
+                            destination.display()
+                        ),
+                    ));
+                    return;
+                }
+                let script = dir.join("gteam-apply-update.sh");
+                if std::fs::write(&script, crate::update::MACOS_SWAP_SCRIPT).is_err() {
+                    fail(self, "写入更新脚本失败".into());
+                    return;
+                }
+                let spawned = std::process::Command::new("/bin/sh")
+                    .arg(&script)
+                    .arg(std::process::id().to_string())
+                    .arg(&new_app)
+                    .arg(&destination)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                match spawned {
+                    Ok(_) => {
+                        self.update_install_status =
+                            Some((false, "更新已准备好，GTeam 即将重启以完成更新…".into()));
+                        self.quit_for_update = true;
+                    }
+                    Err(error) => fail(self, format!("启动更新脚本失败：{error}")),
+                }
+            }
+            UpdateTarget::LinuxX86_64 => {
+                let dir = path.parent().unwrap_or(std::path::Path::new(".")).join("extracted");
+                let _ = std::fs::remove_dir_all(&dir);
+                if std::fs::create_dir_all(&dir).is_err() {
+                    fail(self, "创建解压目录失败".into());
+                    return;
+                }
+                let status = std::process::Command::new("tar")
+                    .arg("-xzf")
+                    .arg(path)
+                    .arg("-C")
+                    .arg(&dir)
+                    .status();
+                if !matches!(status, Ok(status) if status.success()) {
+                    fail(self, "解压更新包失败，请点击「打开下载页」手动下载安装。".into());
+                    return;
+                }
+                let Some(new_binary) = find_linux_binary(&dir) else {
+                    let _ = open::that(&dir);
+                    fail(self, "更新包中没有找到 gteam 程序，已打开解压目录，请手动替换。".into());
+                    return;
+                };
+                let Ok(current) = std::env::current_exe() else {
+                    let _ = open::that(&dir);
+                    fail(self, "无法确定当前程序路径，已打开解压目录，请手动替换。".into());
+                    return;
+                };
+                let parent = current.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                if !dir_is_writable(&parent) {
+                    let _ = open::that(&dir);
+                    self.update_install_status = Some((
+                        false,
+                        format!(
+                            "当前安装目录 {} 不可写，已打开解压目录，请手动替换 gteam 后重新启动。",
+                            parent.display()
+                        ),
+                    ));
+                    return;
+                }
+                let staged = parent.join(format!(".gteam-update-{}", std::process::id()));
+                let backup = current.with_extension("gteam-backup");
+                let result = (|| -> std::io::Result<()> {
+                    std::fs::copy(&new_binary, &staged)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+                    }
+                    let _ = std::fs::remove_file(&backup);
+                    std::fs::rename(&current, &backup)?;
+                    if let Err(error) = std::fs::rename(&staged, &current) {
+                        let _ = std::fs::rename(&backup, &current);
+                        return Err(error);
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        // Copy bundled MCP sidecar if the package ships one next to gteam.
+                        if let Some(src_dir) = new_binary.parent() {
+                            for sidecar in ["gteam-mcp", "gteam-mcp-x86_64-unknown-linux-gnu"] {
+                                let source = src_dir.join(sidecar);
+                                if source.is_file() {
+                                    let _ = std::fs::copy(&source, parent.join(sidecar));
+                                }
+                            }
+                        }
+                        match std::process::Command::new(&current).spawn() {
+                            Ok(_) => {
+                                self.update_install_status =
+                                    Some((false, "更新完成，正在重启 GTeam…".into()));
+                                self.quit_for_update = true;
+                            }
+                            Err(_) => self.update_install_status = Some((
+                                false,
+                                "更新完成，请重新启动 GTeam 以使用新版本。".into(),
+                            )),
+                        }
+                    }
+                    Err(error) => {
+                        let _ = open::that(&dir);
+                        fail(
+                            self,
+                            format!("替换程序失败：{error}。已打开解压目录，请手动替换。"),
+                        );
+                    }
+                }
+            }
+            UpdateTarget::Unsupported => {
+                if let Some(dir) = path.parent() {
+                    let _ = open::that(dir);
+                }
+                self.update_install_status =
+                    Some((false, "当前平台暂不支持自动安装，已打开下载目录，请手动安装。".into()));
+            }
+        }
+    }
+
+    /// Scans existing agent MCP configs and updates stale gteam-mcp command paths.
+    fn sync_mcp_paths(&mut self, manual: bool) {
+        let report = onboarding::sync_stale_mcp_paths();
+        if let Some(notice) = report.notice() {
+            self.status_message = Some(notice.clone());
+            if manual {
+                self.set_settings_feedback(false, notice);
+            }
+        } else if manual {
+            if report.errors.is_empty() {
+                self.set_settings_feedback(false, "本机 MCP 配置中的 GTeam 路径已是最新，无需同步");
+            } else {
+                self.set_settings_feedback(true, report.errors.join("；"));
+            }
+        }
+    }
+
     fn apply_project_created(&mut self, project: Project) {
         let project_id = project.id.clone();
         let project_name = project.name.clone();
@@ -6470,9 +6958,21 @@ impl GTeamApp {
                                 refresh_invites = true;
                             }
                         });
-                        ui.text("生成的邀请码可发给新成员，对方在登录页选择「凭邀请码加入」即可加入团队。")
-                            .text_sm()
-                            .muted();
+                        let mut invite_ai_tab = self.invite_ai_tab;
+                        ui.segmented(&mut invite_ai_tab).children(|group| {
+                            group.item(false, "邀请成员");
+                            group.item(true, "邀请 AI 成员");
+                        });
+                        self.invite_ai_tab = invite_ai_tab;
+                        if invite_ai_tab {
+                            ui.text("选择一个邀请码，一键复制完整的 AI 接入提示词：包含服务器地址、邀请码、创建账号（含直接调用接口注册）和接入 GTeam MCP 的步骤。")
+                                .text_sm()
+                                .muted();
+                        } else {
+                            ui.text("生成的邀请码可发给新成员，对方在登录页选择「凭邀请码加入」即可加入团队。")
+                                .text_sm()
+                                .muted();
+                        }
                         ui.row().w_fill().items_end().gap(8).children(|ui| {
                             ui.column().gap(2).children(|ui| {
                                 ui.text("有效期(天)").text_sm().muted();
@@ -6551,6 +7051,35 @@ impl GTeamApp {
                                             .selectable();
                                     }
                                     ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        if self.invite_ai_tab
+                                            && ui
+                                                .button("一键复制 AI 接入提示词")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Copy)
+                                                .disabled(invite.code.trim().is_empty())
+                                                .clicked()
+                                        {
+                                            let team_name = if invite.team_name.trim().is_empty() {
+                                                self.profile_team_info().team_name
+                                            } else {
+                                                invite.team_name.clone()
+                                            };
+                                            let project_name = self
+                                                .selected_project
+                                                .as_deref()
+                                                .and_then(|id| self.projects.iter().find(|p| p.id == id))
+                                                .map(|p| p.name.clone());
+                                            copy_invite = Some((
+                                                "已复制 AI 接入提示词".to_string(),
+                                                crate::invite_prompt::build_ai_invite_prompt(
+                                                    &self.server_url,
+                                                    &invite.code,
+                                                    &team_name,
+                                                    project_name.as_deref(),
+                                                ),
+                                            ));
+                                        }
                                         if ui
                                             .button("复制邀请码")
                                             .outline()
@@ -7078,6 +7607,10 @@ impl GTeamApp {
         let update_info = self.update_info.clone();
         let update_error = self.update_error.clone();
         let update_checking = self.update_checking;
+        let update_downloading = self.update_downloading;
+        let update_downloaded_bytes = self.update_downloaded_bytes;
+        let update_total_bytes = self.update_total_bytes;
+        let update_install_status = self.update_install_status.clone();
         let mut mcp_client = self.settings_mcp_client;
         let mut mcp_path_mode = self.settings_mcp_path_mode;
         let mut mcp_enable_channel = self.settings_mcp_enable_channel;
@@ -7280,6 +7813,17 @@ impl GTeamApp {
                     if panel.write {
                         actions.mcp_write = true;
                     }
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        if ui
+                            .button("一键同步本机 MCP 路径")
+                            .outline()
+                            .small()
+                            .tooltip("把已配置过 GTeam 的 AI 工具中旧的 gteam-mcp 路径更新为当前版本，保留原有环境变量")
+                            .clicked()
+                        {
+                            actions.sync_mcp_paths = true;
+                        }
+                    });
                     ui.separator();
                     ui.text("本机 Agent 席位").font_semibold();
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -7436,15 +7980,93 @@ impl GTeamApp {
                     if let Some(info) = &update_info {
                         ui.text(format!("最新版本：{}", info.latest_version))
                             .font_semibold();
+                        let newer = crate::update::is_newer_version(
+                            &info.latest_version,
+                            env!("CARGO_PKG_VERSION"),
+                        );
+                        let asset = crate::update::select_update_asset(
+                            &info.assets,
+                            crate::update::UpdateTarget::current(),
+                        );
+                        if newer {
+                            ui.badge("发现新版本").success();
+                        } else {
+                            ui.text("当前已是最新版本").text_sm().muted();
+                        }
                         if !info.notes.trim().is_empty() {
                             ui.scroll().w_fill().max_h(140).children(|ui| {
                                 ui.text(&info.notes).text_sm().selectable();
                             });
                         }
+                        if newer && let Some(asset) = &asset {
+                            let size = if asset.size > 0 {
+                                format!(" · {}", crate::update::format_bytes(asset.size))
+                            } else {
+                                String::new()
+                            };
+                            ui.text(format!("更新包：{}{size}", asset.name))
+                                .text_sm()
+                                .muted();
+                            if ui
+                                .button(if update_downloading {
+                                    "正在下载…"
+                                } else {
+                                    "立即下载并更新"
+                                })
+                                .primary()
+                                .small()
+                                .disabled(update_downloading)
+                                .clicked()
+                            {
+                                actions.download_update = Some((
+                                    asset.download_url.clone(),
+                                    asset.name.clone(),
+                                    info.latest_version.clone(),
+                                ));
+                            }
+                        } else if newer {
+                            ui.text("发布页暂无适用于当前平台的更新包，请打开下载页手动下载。")
+                                .text_sm()
+                                .muted();
+                        }
+                        if update_downloading || update_downloaded_bytes > 0 {
+                            let fraction = update_total_bytes
+                                .filter(|total| *total > 0)
+                                .map(|total| update_downloaded_bytes as f64 / total as f64);
+                            match fraction {
+                                Some(fraction) => {
+                                    ui.progress(fraction.clamp(0.0, 1.0));
+                                    ui.text(format!(
+                                        "已下载 {} / {}（{:.0}%）",
+                                        crate::update::format_bytes(update_downloaded_bytes),
+                                        crate::update::format_bytes(update_total_bytes.unwrap_or(0)),
+                                        fraction.clamp(0.0, 1.0) * 100.0
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                }
+                                None => {
+                                    ui.progress(None::<f64>);
+                                    ui.text(format!(
+                                        "已下载 {}",
+                                        crate::update::format_bytes(update_downloaded_bytes)
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                }
+                            }
+                        }
                         if !info.release_url.trim().is_empty()
                             && ui.button("打开下载页").outline().small().clicked()
                         {
                             actions.open_url = Some(info.release_url.clone());
+                        }
+                    }
+                    if let Some((is_error, message)) = &update_install_status {
+                        if *is_error {
+                            ui.alert(message.clone()).danger();
+                        } else {
+                            ui.alert(message.clone()).success();
                         }
                     }
                 }
@@ -7582,6 +8204,28 @@ impl GTeamApp {
             } else {
                 self.update_error = Some("客户端尚未就绪".into());
             }
+        }
+        if let Some((url, file_name, version)) = actions.download_update {
+            if self.ensure_client() {
+                self.update_downloading = true;
+                self.update_downloaded_bytes = 0;
+                self.update_total_bytes = None;
+                self.update_install_status = None;
+                self.send_cmd(ClientCommand::DownloadUpdate {
+                    url,
+                    file_name,
+                    version,
+                });
+            } else {
+                self.update_install_status = Some((true, "客户端尚未就绪".into()));
+            }
+        }
+        if actions.sync_mcp_paths {
+            self.sync_mcp_paths(true);
+        }
+        if self.quit_for_update {
+            self.quitting = true;
+            ui.quit();
         }
         if let Some(url) = actions.open_url {
             if let Err(error) = open::that(&url) {
@@ -8506,17 +9150,35 @@ impl GTeamApp {
                     open_profile_requested = true;
                 }
                 ui.row().w_fill().items_center().gap(4).children(|ui| {
-                    if ui
-                        .button(format!("服务器：{current_server_host}"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .tooltip("点击切换或管理服务器")
-                        .clicked()
-                    {
+                    // The server host truncates with an ellipsis so 「设置」 always keeps its slot,
+                    // even at the minimum sidebar width.
+                    let (_, server_response) = ui
+                        .row()
+                        .w_fill()
+                        .items_center()
+                        .gap(4)
+                        .px(6)
+                        .py(3)
+                        .rounded_md()
+                        .overflow_hidden()
+                        .hover(|style| style.bg(theme.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::ExternalLink).size(12.0);
+                            ui.text(format!("服务器：{current_server_host}"))
+                                .text_sm()
+                                .truncate()
+                                .w_fill();
+                        });
+                    ui.tooltip(
+                        &server_response,
+                        format!("服务器：{current_server_host}（点击切换或管理服务器）"),
+                    );
+                    if server_response.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if server_response.clicked() {
                         open_server_switcher = true;
                     }
-                    ui.spacer();
                     if ui
                         .button("设置")
                         .ghost()
@@ -8633,7 +9295,7 @@ impl GTeamApp {
                         ui.text(format!("所属团队：{label}")).text_sm().muted();
                     }
                     if !has_admin_team {
-                        ui.alert("提示：创建项目通常需要团队管理员权限。").warning();
+                        ui.text("任何团队成员都可以创建项目，创建者即为该项目的所有者。").text_sm().muted();
                     }
                 }
 
@@ -9871,6 +10533,9 @@ impl GTeamApp {
         let mut jump_mention_requested = false;
         let mut jump_target_id: Option<String> = None;
         let mut copy_raw_text: Option<String> = None;
+        let mut jump_to_quoted: Option<String> = None;
+        let mut floating_quote: Option<ChatMessage> = None;
+        let mut floating_copy: Option<String> = None;
         let mut open_url_request: Option<String> = None;
         let mut save_attachment_request: Option<ChatAttachment> = None;
         let mut open_bot_task_id: Option<String> = None;
@@ -10136,6 +10801,8 @@ impl GTeamApp {
                 .w_fill()
                 .h_fill()
                 .gap(10)
+                .pl(8)
+                .pr(18)
                 .stick_to_end()
                 .children_with_response(|ui| {
                     if messages_has_more {
@@ -10160,6 +10827,19 @@ impl GTeamApp {
                             .muted();
                     }
                     let mut next_hovered_chat_message: Option<String> = None;
+                    let mut frame_message_rects: HashMap<String, cpui::Rect> = HashMap::new();
+                    // Keep the floating action bar open while the pointer is over it.
+                    if let (Some(bar), Some((px, py)), Some(current)) = (
+                        self.hover_action_bar_rect,
+                        ui.pointer(),
+                        self.hovered_chat_message_id.clone(),
+                    ) && px >= bar.x
+                        && px <= bar.x + bar.w
+                        && py >= bar.y - 6.0
+                        && py <= bar.y + bar.h
+                    {
+                        next_hovered_chat_message = Some(current);
+                    }
                     for (index, message) in messages.iter().enumerate() {
                         let previous = index
                             .checked_sub(1)
@@ -10196,9 +10876,12 @@ impl GTeamApp {
                             .as_deref()
                             .and_then(|url| self.avatar_cache.get(url))
                             .and_then(|bitmap| bitmap.as_ref());
-                        let show_actions = self.hovered_chat_message_id.as_deref()
-                            == Some(message.id.as_str());
-                        let (card, bubble_hovered) = chat_message_bubble(
+                        let now = std::time::Instant::now();
+                        let highlighted = self
+                            .highlighted_message
+                            .as_ref()
+                            .is_some_and(|(id, until)| id == &message.id && *until > now);
+                        let (card, bubble_hovered, bubble_rect) = chat_message_bubble(
                             ui,
                             message,
                             &self.user_id,
@@ -10211,10 +10894,14 @@ impl GTeamApp {
                             &self_mention_names,
                             avatar_bitmap,
                             highlight_mention,
-                            show_actions,
+                            highlighted,
                         );
+                        frame_message_rects.insert(message.id.clone(), bubble_rect);
                         if bubble_hovered {
                             next_hovered_chat_message = Some(message.id.clone());
+                        }
+                        if let Some(target) = card.jump_to_message {
+                            jump_to_quoted = Some(target);
                         }
                         if card.quote_requested {
                             quote_target = Some(message.clone());
@@ -10251,7 +10938,87 @@ impl GTeamApp {
                         }
                     }
                     self.hovered_chat_message_id = next_hovered_chat_message;
+                    self.chat_message_rects = frame_message_rects;
                 });
+
+                // Floating hover action bar: drawn as an overlay so hovering never changes
+                // the message row height.
+                self.hover_action_bar_rect = None;
+                if let Some(hovered_id) = self.hovered_chat_message_id.clone()
+                    && let Some(bubble) = self.chat_message_rects.get(&hovered_id).copied()
+                    && let Some(hovered_message) =
+                        messages.iter().find(|message| message.id == hovered_id).cloned()
+                {
+                    let viewport = scroll_response.rect();
+                    let is_self = is_self_message(&hovered_message, &self.user_id);
+                    let exact = hovered_message
+                        .created_at
+                        .as_deref()
+                        .map(|created| {
+                            format_shanghai_datetime_seconds(created)
+                                .unwrap_or_else(|| created.to_string())
+                        })
+                        .unwrap_or_default();
+                    let estimated_w = 64.0 + exact.chars().count() as f32 * 7.2 + 96.0;
+                    let mut x = if is_self {
+                        bubble.x + bubble.w - estimated_w
+                    } else {
+                        bubble.x
+                    };
+                    x = x.clamp(viewport.x + 4.0, (viewport.x + viewport.w - estimated_w - 8.0).max(viewport.x + 4.0));
+                    let mut y = bubble.y + bubble.h + 2.0;
+                    if y + 30.0 > viewport.y + viewport.h {
+                        y = (bubble.y - 32.0).max(viewport.y + 2.0);
+                    }
+                    if bubble.y + bubble.h >= viewport.y && bubble.y <= viewport.y + viewport.h {
+                        let theme = ui.theme();
+                        let (_, bar_response) = ui
+                            .overlay(Place::At(x, y))
+                            .children_with_response(|ui| {
+                                ui.row()
+                                    .items_center()
+                                    .gap(4)
+                                    .p(2)
+                                    .bg(theme.surface)
+                                    .border(1, theme.border)
+                                    .rounded_md()
+                                    .shadow_lg()
+                                    .children(|ui| {
+                                        if !exact.is_empty() {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .rounded_md()
+                                                .bg(theme.foreground.alpha(0.88))
+                                                .children(|ui| {
+                                                    ui.text(&exact)
+                                                        .text_sm()
+                                                        .text_color(theme.surface);
+                                                });
+                                        }
+                                        if ui
+                                            .button("回复")
+                                            .ghost()
+                                            .small()
+                                            .tooltip("回复 / 引用")
+                                            .clicked()
+                                        {
+                                            floating_quote = Some(hovered_message.clone());
+                                        }
+                                        if ui
+                                            .button("复制")
+                                            .ghost()
+                                            .small()
+                                            .tooltip("复制原文")
+                                            .clicked()
+                                        {
+                                            floating_copy = Some(hovered_message.content.clone());
+                                        }
+                                    });
+                            });
+                        self.hover_action_bar_rect = Some(bar_response.rect());
+                    }
+                }
 
             if jump_mention_requested {
                 for id in &active_unread_mention_ids {
@@ -10263,6 +11030,65 @@ impl GTeamApp {
                 }
             }
 
+            // Jump to a quoted message (clicked reply header).
+            if let Some(target) = self.pending_jump_message_id.clone() {
+                match resolve_jump(&messages, &target, messages_has_more) {
+                    JumpResolution::Found(_) => {
+                        if let Some(rect) = self.chat_message_rects.get(&target).copied() {
+                            let viewport = ui
+                                .scroll_viewport(&scroll_response)
+                                .unwrap_or_else(|| scroll_response.rect());
+                            let offset = jump_scroll_offset(
+                                ui.scroll_offset(&scroll_response),
+                                rect.y,
+                                viewport.y,
+                                viewport.h,
+                            );
+                            ui.set_scroll_offset(&scroll_response, offset);
+                            self.highlighted_message = Some((
+                                target.clone(),
+                                std::time::Instant::now() + JUMP_HIGHLIGHT_DURATION,
+                            ));
+                            self.pending_jump_message_id = None;
+                            self.pending_jump_loading = false;
+                            if let Some(waker) = self.waker.clone() {
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(
+                                        JUMP_HIGHLIGHT_DURATION + std::time::Duration::from_millis(100),
+                                    );
+                                    waker.wake();
+                                });
+                            }
+                        }
+                    }
+                    JumpResolution::LoadOlder => {
+                        if !self.loading_older_messages
+                            && let Some(before_id) =
+                                self.chat_messages.first().map(|message| message.id.clone())
+                        {
+                            self.loading_older_messages = true;
+                            self.pending_jump_loading = true;
+                            self.send_cmd(ClientCommand::FetchOlderMessages {
+                                project_id: project_id.clone(),
+                                before_id,
+                            });
+                        }
+                    }
+                    JumpResolution::Missing => {
+                        self.pending_jump_message_id = None;
+                        self.pending_jump_loading = false;
+                        self.set_status("原消息已被删除或超出当前已加载范围");
+                    }
+                }
+            }
+            if self
+                .highlighted_message
+                .as_ref()
+                .is_some_and(|(_, until)| *until <= std::time::Instant::now())
+            {
+                self.highlighted_message = None;
+            }
+
             // Smart scroll: stick_to_end keeps the viewport pinned only while the user is at
             // the bottom. When they scrolled up, new arrivals raise a floating jump button.
             let at_end = ui.is_scrolled_to_end(&scroll_response);
@@ -10270,25 +11096,39 @@ impl GTeamApp {
             if latest_tail != self.chat_tail_id {
                 if self.chat_tail_id.is_some() && !at_end {
                     self.chat_has_new_below = true;
+                    let previous_index = self.chat_tail_id.as_deref().and_then(|tail| {
+                        messages.iter().position(|message| message.id == tail)
+                    });
+                    let added = match previous_index {
+                        Some(index) => messages.len().saturating_sub(index + 1),
+                        None => 1,
+                    };
+                    self.chat_new_below_count += added.max(1);
                 }
                 self.chat_tail_id = latest_tail;
             }
             if at_end {
                 self.chat_has_new_below = false;
+                self.chat_new_below_count = 0;
             }
-            if self.chat_has_new_below {
+            self.chat_scrolled_away = !at_end;
+            if back_to_latest_visible(at_end, !messages.is_empty()) {
                 let rect = scroll_response.rect();
-                let x = rect.x + ((rect.w - 116.0) * 0.5).max(8.0);
+                let label = back_to_latest_label(self.chat_new_below_count);
+                let width = 40.0 + label.chars().count() as f32 * 13.0;
+                let x = (rect.x + rect.w - width - 24.0).max(rect.x + 8.0);
                 let y = (rect.bottom() - 44.0).max(rect.y + 8.0);
                 let mut scroll_now = false;
                 ui.overlay(Place::At(x, y)).children(|ui| {
-                    if ui.button("↓ 新消息").primary().small().clicked() {
+                    if ui.button(label).primary().small().clicked() {
                         scroll_now = true;
                     }
                 });
                 if scroll_now {
                     ui.scroll_to_end(&scroll_response);
                     self.chat_has_new_below = false;
+                    self.chat_new_below_count = 0;
+                    self.chat_scrolled_away = false;
                 }
             }
 
@@ -10656,6 +11496,16 @@ impl GTeamApp {
             }
         });
 
+        if let Some(message) = floating_quote.take() {
+            quote_target = Some(message);
+        }
+        if let Some(text) = floating_copy.take() {
+            copy_raw_text = Some(text);
+        }
+        if let Some(target) = jump_to_quoted.take() {
+            self.pending_jump_message_id = Some(target);
+            self.pending_jump_loading = false;
+        }
         if let Some(message) = quote_target {
             self.reply_to_message = Some(message);
             self.focus_chat_input_at_end();
@@ -13843,12 +14693,15 @@ struct MessageCardResult {
     open_docs: bool,
     open_bot_task: Option<String>,
     topic_click: Option<String>,
+    /// Quoted message id to jump to (clicked reply header).
+    jump_to_message: Option<String>,
 }
 
 impl MessageCardResult {
     fn new() -> Self {
         Self {
             quote_requested: false,
+            jump_to_message: None,
             copy_raw: None,
             open_url: None,
             save_attachment: None,
@@ -15127,13 +15980,17 @@ fn render_message_content(
 ) {
     let theme = ui.theme();
     if let Some(reply) = &message.reply_to {
-        ui.column()
+        let target_id = reply.id.trim().to_string();
+        let clickable = !target_id.is_empty();
+        let (_, quote_response) = ui
+            .column()
             .w_fill()
             .p(6)
             .gap(2)
             .bg(theme.muted)
             .rounded_md()
-            .children(|ui| {
+            .when(clickable, |c| c.hover(|style| style.bg(theme.accent.alpha(0.16))))
+            .children_with_response(|ui| {
                 ui.text(format!(
                     "回复 {}：{}",
                     reply.sender_name, reply.excerpt
@@ -15141,6 +15998,15 @@ fn render_message_content(
                 .text_sm()
                 .muted();
             });
+        if clickable {
+            ui.tooltip(&quote_response, "点击跳转到原消息");
+            if quote_response.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if quote_response.clicked() {
+                result.jump_to_message = Some(target_id);
+            }
+        }
     }
     let images: Vec<&ChatAttachment> = message
         .attachments
@@ -15371,11 +16237,13 @@ fn chat_message_bubble(
     self_mention_names: &[String],
     avatar_bitmap: Option<&cpui::Bitmap>,
     highlight_mention: bool,
-    show_actions: bool,
-) -> (MessageCardResult, bool) {
+    highlighted: bool,
+) -> (MessageCardResult, bool, cpui::Rect) {
     let theme = ui.theme();
     let is_self = is_self_message(message, self_user_id);
     let mut bubble_hovered = false;
+    let mut bubble_rect = cpui::Rect::default();
+    let mut bubble_response_rect = cpui::Rect::default();
     let is_agent = message_is_agent(message);
     let sender_name = sender_display_name(message, self_user_id, self_user_name);
     let bubble_max = (ui.available_width() * 0.62).clamp(240.0, 560.0);
@@ -15445,14 +16313,18 @@ fn chat_message_bubble(
                                     }
                                 });
                         }
-                        let bubble_bg = if highlight_mention {
+                        let bubble_bg = if highlighted {
+                            theme.accent.alpha(0.28)
+                        } else if highlight_mention {
                             theme.warning.alpha(0.18)
                         } else if is_self {
                             theme.accent.alpha(0.14)
                         } else {
                             theme.surface
                         };
-                        let bubble_border = if highlight_mention {
+                        let bubble_border = if highlighted {
+                            theme.accent
+                        } else if highlight_mention {
                             theme.danger.alpha(0.55)
                         } else if is_self {
                             theme.accent.alpha(0.30)
@@ -15470,7 +16342,7 @@ fn chat_message_bubble(
                                     .p(10)
                                     .gap(6)
                                     .bg(bubble_bg)
-                                    .border(1, bubble_border)
+                                    .border(if highlighted { 2 } else { 1 }, bubble_border)
                                     .rounded_lg()
                                     .children_with_response(|ui| {
                                         render_message_content(
@@ -15485,6 +16357,7 @@ fn chat_message_bubble(
                                             &mut result,
                                         );
                                     });
+                                bubble_response_rect = bubble_response.rect();
                                 message_context_menu(ui, &bubble_response, message, &mut result);
                                 if let Some(created) = message.created_at.as_deref() {
                                     let exact = format_shanghai_datetime_seconds(created)
@@ -15494,34 +16367,9 @@ fn chat_message_bubble(
                                 if !message.reactions.is_empty() {
                                     render_reaction_pills(ui, &message.reactions, &mut result);
                                 }
-                                if show_actions {
-                                    ui.row()
-                                        .items_center()
-                                        .gap(4)
-                                        .when(is_self, |s| s.justify_end())
-                                        .children(|ui| {
-                                            if ui
-                                                .button("回复")
-                                                .ghost()
-                                                .small()
-                                                .tooltip("回复 / 引用")
-                                                .clicked()
-                                            {
-                                                result.quote_requested = true;
-                                            }
-                                            if ui
-                                                .button("复制")
-                                                .ghost()
-                                                .small()
-                                                .tooltip("复制原文")
-                                                .clicked()
-                                            {
-                                                result.copy_raw = Some(message.content.clone());
-                                            }
-                                        });
-                                }
                             });
                         bubble_hovered = hover_response.hovered();
+                        bubble_rect = bubble_response_rect;
                     });
                 if is_self {
                     let avatar_name = if sender_name.trim().is_empty() {
@@ -15546,7 +16394,7 @@ fn chat_message_bubble(
     } else {
         render(ui);
     }
-    (result, bubble_hovered)
+    (result, bubble_hovered, bubble_rect)
 }
 
 /// Clean card layout used by the 待我拍板 / 产出 view.
@@ -18983,6 +19831,10 @@ impl App for GTeamApp {
         self.pump_native_io();
         self.expire_stale_active_task(current_epoch_ms());
         self.open_pending_chat_preview_windows(ui);
+        if !self.mcp_sync_done {
+            self.mcp_sync_done = true;
+            self.sync_mcp_paths(false);
+        }
         if !self.startup_restore_done {
             self.startup_restore_done = true;
             if self.screen == Screen::Login {
@@ -21623,3 +22475,54 @@ mod tests {
         assert_eq!(notify::format_window_title(app.total_unread_count()), "(1) GTeam");
     }
 }
+
+/// Index of `target_id` in the currently loaded chat messages.
+fn resolve_jump_target_index(messages: &[ChatMessage], target_id: &str) -> Option<usize> {
+    let target_id = target_id.trim();
+    if target_id.is_empty() {
+        return None;
+    }
+    messages.iter().position(|message| message.id == target_id)
+}
+
+/// What to do when the user clicks a quoted message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpResolution {
+    Found(usize),
+    LoadOlder,
+    Missing,
+}
+
+fn resolve_jump(messages: &[ChatMessage], target_id: &str, has_more: bool) -> JumpResolution {
+    match resolve_jump_target_index(messages, target_id) {
+        Some(index) => JumpResolution::Found(index),
+        None if has_more => JumpResolution::LoadOlder,
+        None => JumpResolution::Missing,
+    }
+}
+
+/// Scroll offset that brings a message rect into view near the top of the viewport.
+fn jump_scroll_offset(
+    current_offset: f32,
+    message_top: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+) -> f32 {
+    let margin = (viewport_height * 0.25).clamp(16.0, 120.0);
+    (current_offset + (message_top - viewport_top) - margin).max(0.0)
+}
+
+/// 「回到最新消息」 is shown whenever the chat is scrolled away from the bottom.
+fn back_to_latest_visible(at_end: bool, has_messages: bool) -> bool {
+    has_messages && !at_end
+}
+
+fn back_to_latest_label(new_count: usize) -> String {
+    if new_count > 0 {
+        format!("↓ 回到最新消息 ({new_count})")
+    } else {
+        "↓ 回到最新消息".to_string()
+    }
+}
+
+const JUMP_HIGHLIGHT_DURATION: std::time::Duration = std::time::Duration::from_millis(2500);
