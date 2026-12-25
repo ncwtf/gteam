@@ -10,7 +10,11 @@
     activeTab: 'status',
     resetTarget: null,
     editingProject: null,
-    adminTeams: []
+    adminTeams: [],
+    editingWebhook: null,
+    webhookUsers: [],
+    webhookPersonalBots: [],
+    webhookProjects: []
   };
 
   const els = {
@@ -31,8 +35,36 @@
       settings: document.getElementById('tab-settings'),
       users: document.getElementById('tab-users'),
       invites: document.getElementById('tab-invites'),
-      projects: document.getElementById('tab-projects')
+      projects: document.getElementById('tab-projects'),
+      webhooks: document.getElementById('tab-webhooks')
     },
+    webhooksTotalBadge: document.getElementById('webhooks-total-badge'),
+    webhooksTbody: document.getElementById('webhooks-tbody'),
+    openCreateWebhookBtn: document.getElementById('open-create-webhook-btn'),
+    reloadWebhooksBtn: document.getElementById('reload-webhooks-btn'),
+    webhookModalBackdrop: document.getElementById('webhook-modal-backdrop'),
+    webhookModalTitle: document.getElementById('webhook-modal-title'),
+    webhookModalClose: document.getElementById('webhook-modal-close'),
+    webhookModalCancel: document.getElementById('webhook-modal-cancel'),
+    webhookModalError: document.getElementById('webhook-modal-error'),
+    webhookModalForm: document.getElementById('webhook-modal-form'),
+    webhookNameInput: document.getElementById('webhook-name-input'),
+    webhookTargetType: document.getElementById('webhook-target-type'),
+    webhookUserField: document.getElementById('webhook-user-field'),
+    webhookUserSelect: document.getElementById('webhook-user-select'),
+    webhookBotField: document.getElementById('webhook-bot-field'),
+    webhookBotSelect: document.getElementById('webhook-bot-select'),
+    webhookProjectSelect: document.getElementById('webhook-project-select'),
+    webhookUrlInput: document.getElementById('webhook-url-input'),
+    webhookEventMention: document.getElementById('webhook-event-mention'),
+    webhookEventReply: document.getElementById('webhook-event-reply'),
+    webhookEventBotTask: document.getElementById('webhook-event-bot-task'),
+    webhookSecretBadge: document.getElementById('webhook-secret-badge'),
+    webhookSecretInput: document.getElementById('webhook-secret-input'),
+    webhookClearSecretWrap: document.getElementById('webhook-clear-secret-wrap'),
+    webhookClearSecret: document.getElementById('webhook-clear-secret'),
+    webhookEnabledCheckbox: document.getElementById('webhook-enabled-checkbox'),
+    webhookModalSubmit: document.getElementById('webhook-modal-submit'),
     projectsTotalBadge: document.getElementById('projects-total-badge'),
     projectsTbody: document.getElementById('projects-tbody'),
     openCreateProjectBtn: document.getElementById('open-create-project-btn'),
@@ -216,7 +248,7 @@
     if (!value) return '-';
     const d = new Date(value);
     if (Number.isNaN(d.getTime())) return String(value);
-    return d.toLocaleString('zh-CN', { hour12: false });
+    return d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
   }
 
   function smtpSourceLabel(source) {
@@ -804,6 +836,435 @@
     });
   }
 
+  // ===== Tab 6: Outgoing Webhook 管理 =====
+  function webhookEventLabel(ev) {
+    if (ev === 'chat.mention' || ev === 'mention') return '@ 提及';
+    if (ev === 'chat.reply' || ev === 'reply') return '引用回复';
+    if (ev === 'bot_task.created') return '个人 Bot 任务';
+    return String(ev || '');
+  }
+
+  function syncWebhookTargetFields() {
+    const isBot = els.webhookTargetType.value === 'personal_bot';
+    els.webhookUserField.classList.toggle('hidden', isBot);
+    els.webhookUserSelect.required = !isBot;
+    els.webhookUserSelect.disabled = isBot;
+    els.webhookBotField.classList.toggle('hidden', !isBot);
+    els.webhookBotSelect.required = isBot;
+    els.webhookBotSelect.disabled = !isBot;
+  }
+
+  function openWebhookModal(webhook) {
+    state.editingWebhook = webhook || null;
+    els.webhookModalError.classList.add('hidden');
+    els.webhookModalError.textContent = '';
+    els.webhookModalTitle.textContent = webhook ? '编辑 Outgoing Webhook' : '新建 Outgoing Webhook';
+
+    els.webhookUserSelect.innerHTML = '';
+    (state.webhookUsers || []).forEach((u) => {
+      const opt = document.createElement('option');
+      opt.value = u.id;
+      opt.textContent = u.name + (u.email ? ' (' + u.email + ')' : '');
+      els.webhookUserSelect.appendChild(opt);
+    });
+
+    els.webhookBotSelect.innerHTML = '';
+    (state.webhookPersonalBots || []).forEach((b) => {
+      const opt = document.createElement('option');
+      opt.value = b.handle;
+      const ownerPart = b.ownerName ? (' · 主人：' + b.ownerName) : '';
+      opt.textContent = '@' + b.handle + (b.displayName && b.displayName !== b.handle ? (' (' + b.displayName + ')') : '') + ownerPart;
+      els.webhookBotSelect.appendChild(opt);
+    });
+    if ((state.webhookPersonalBots || []).length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '暂无可用个人 Bot';
+      els.webhookBotSelect.appendChild(opt);
+    }
+
+    const isBot = Boolean(webhook && webhook.targetType === 'personal_bot');
+    els.webhookTargetType.value = isBot ? 'personal_bot' : 'user';
+    if (webhook && webhook.targetUserId) {
+      els.webhookUserSelect.value = webhook.targetUserId;
+    }
+    if (webhook && webhook.targetBotHandle) {
+      els.webhookBotSelect.value = webhook.targetBotHandle;
+    }
+    syncWebhookTargetFields();
+
+    els.webhookProjectSelect.innerHTML = '';
+    const allOpt = document.createElement('option');
+    allOpt.value = '';
+    allOpt.textContent = '全部项目组';
+    els.webhookProjectSelect.appendChild(allOpt);
+    (state.webhookProjects || []).forEach((p) => {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name;
+      els.webhookProjectSelect.appendChild(opt);
+    });
+    els.webhookProjectSelect.value = (webhook && webhook.projectId) ? webhook.projectId : '';
+
+    els.webhookNameInput.value = webhook ? (webhook.name || '') : '';
+    els.webhookUrlInput.value = webhook ? (webhook.url || '') : '';
+
+    const events = (webhook && Array.isArray(webhook.events) && webhook.events.length > 0)
+      ? webhook.events
+      : (isBot ? ['chat.mention', 'bot_task.created'] : ['chat.mention', 'chat.reply']);
+    els.webhookEventMention.checked = events.includes('chat.mention') || events.includes('mention');
+    els.webhookEventReply.checked = events.includes('chat.reply') || events.includes('reply');
+    els.webhookEventBotTask.checked = events.includes('bot_task.created');
+
+    const hasSecret = Boolean(webhook && webhook.hasSecret);
+    els.webhookSecretInput.value = '';
+    els.webhookSecretInput.placeholder = hasSecret
+      ? ('已配置（' + (webhook.secretMask || '****') + '）；留空保留原密钥，输入新值可轮换')
+      : '可选，用于 X-GTeam-Signature HMAC-SHA256 签名';
+    els.webhookSecretBadge.textContent = hasSecret
+      ? ('已配置 ' + (webhook.secretMask || '****'))
+      : '已配置';
+    els.webhookSecretBadge.classList.toggle('hidden', !hasSecret);
+    els.webhookClearSecretWrap.classList.toggle('hidden', !hasSecret);
+    els.webhookClearSecret.checked = false;
+
+    els.webhookEnabledCheckbox.checked = webhook ? Boolean(webhook.enabled) : true;
+    els.webhookModalBackdrop.classList.remove('hidden');
+  }
+
+  function closeWebhookModal() {
+    state.editingWebhook = null;
+    els.webhookModalBackdrop.classList.add('hidden');
+  }
+
+  async function testWebhook(webhook, btn) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '推送中...';
+    }
+    try {
+      const result = await apiRequest('/api/admin/webhooks/' + encodeURIComponent(webhook.id) + '/test', {
+        method: 'POST'
+      });
+      if (result && result.ok) {
+        const statusPart = result.statusCode ? ('HTTP ' + result.statusCode) : '已送达';
+        const dur = typeof result.latencyMs === 'number' ? result.latencyMs : result.durationMs;
+        const durPart = typeof dur === 'number' ? ('，耗时 ' + dur + ' ms') : '';
+        showGlobalAlert('测试推送成功（' + statusPart + durPart + '）', 'success');
+      } else {
+        const errPart = (result && result.error) || '远端未返回 2xx';
+        const statusPart = result && result.statusCode ? ('HTTP ' + result.statusCode + ' · ') : '';
+        showGlobalAlert('测试推送失败：' + statusPart + errPart, 'error');
+      }
+      await loadWebhooks();
+    } catch (err) {
+      showGlobalAlert('测试推送失败：' + ((err && err.message) || '未知错误'), 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '测试推送';
+      }
+    }
+  }
+
+  async function toggleWebhookEnabled(webhook, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      await apiRequest('/api/admin/webhooks/' + encodeURIComponent(webhook.id), {
+        method: 'PUT',
+        body: { enabled: !webhook.enabled }
+      });
+      showGlobalAlert(webhook.enabled ? '已停用该 Webhook' : '已启用该 Webhook', 'success');
+      await loadWebhooks();
+    } catch (err) {
+      showGlobalAlert((err && err.message) || '切换状态失败', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function deleteWebhook(webhook, btn) {
+    const label = webhook.name || webhook.url;
+    if (!window.confirm('确认删除 Outgoing Webhook「' + label + '」吗？')) return;
+    if (btn) btn.disabled = true;
+    try {
+      await apiRequest('/api/admin/webhooks/' + encodeURIComponent(webhook.id), {
+        method: 'DELETE'
+      });
+      showGlobalAlert('Webhook 已删除', 'success');
+      await loadWebhooks();
+    } catch (err) {
+      showGlobalAlert((err && err.message) || '删除失败', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderWebhooks(data) {
+    const webhooks = (data && data.webhooks) || [];
+    state.webhookUsers = (data && data.users) || [];
+    state.webhookPersonalBots = (data && data.personalBots) || [];
+    state.webhookProjects = (data && data.projects) || [];
+    els.webhooksTotalBadge.textContent = String(webhooks.length);
+    els.webhooksTbody.innerHTML = '';
+
+    if (webhooks.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7;
+      td.className = 'hint';
+      td.textContent = '暂未配置 Outgoing Webhook';
+      tr.appendChild(td);
+      els.webhooksTbody.appendChild(tr);
+      return;
+    }
+
+    webhooks.forEach((w) => {
+      const tr = document.createElement('tr');
+
+      // 1. 规则名 & URL
+      const tdRule = document.createElement('td');
+      const titleEl = document.createElement('div');
+      titleEl.textContent = w.name || '未命名规则';
+      const urlEl = document.createElement('div');
+      urlEl.className = 'webhook-url';
+      urlEl.textContent = w.url || '-';
+      tdRule.appendChild(titleEl);
+      tdRule.appendChild(urlEl);
+      tr.appendChild(tdRule);
+
+      // 2. 绑定对象（普通账号 / 个人 Bot）
+      const tdTarget = document.createElement('td');
+      const isBot = w.targetType === 'personal_bot';
+      const typeBadge = document.createElement('span');
+      typeBadge.className = 'badge ' + (isBot ? 'badge-info' : '');
+      typeBadge.textContent = isBot ? '个人 Bot' : '账号';
+      typeBadge.style.marginRight = '6px';
+      const targetRow = document.createElement('div');
+      targetRow.appendChild(typeBadge);
+      targetRow.appendChild(document.createTextNode(
+        isBot
+          ? ('@' + (w.targetBotHandle || w.targetUserName || '-'))
+          : (w.targetUserName || w.targetUserEmail || '-')
+      ));
+      tdTarget.appendChild(targetRow);
+      if (isBot && w.targetUserName) {
+        const ownerEl = document.createElement('div');
+        ownerEl.className = 'webhook-meta';
+        ownerEl.textContent = '主人：' + w.targetUserName;
+        tdTarget.appendChild(ownerEl);
+      } else if (!isBot && w.targetUserEmail) {
+        const emailEl = document.createElement('div');
+        emailEl.className = 'webhook-meta';
+        emailEl.textContent = w.targetUserEmail;
+        tdTarget.appendChild(emailEl);
+      }
+      tr.appendChild(tdTarget);
+
+      // 3. 项目范围
+      const tdProj = document.createElement('td');
+      tdProj.textContent = w.projectId ? (w.projectName || '指定项目') : '全部项目组';
+      tr.appendChild(tdProj);
+
+      // 4. 订阅事件
+      const tdEvents = document.createElement('td');
+      const evList = Array.isArray(w.events) ? w.events : [];
+      tdEvents.textContent = evList.length > 0 ? evList.map(webhookEventLabel).join(' / ') : '-';
+      tr.appendChild(tdEvents);
+
+      // 5. 状态与密钥
+      const tdStatus = document.createElement('td');
+      const statusBadge = document.createElement('span');
+      statusBadge.className = 'badge ' + (w.enabled ? 'badge-ok' : 'badge-warn');
+      statusBadge.textContent = w.enabled ? '已启用' : '已停用';
+      tdStatus.appendChild(statusBadge);
+      const secMeta = document.createElement('div');
+      secMeta.className = 'webhook-meta';
+      secMeta.textContent = w.hasSecret
+        ? ('HMAC 签名：已配置（' + (w.secretMask || '****') + '）')
+        : 'HMAC 签名：未设密钥';
+      tdStatus.appendChild(secMeta);
+      tr.appendChild(tdStatus);
+
+      // 6. 最近投递
+      const tdDelivery = document.createElement('td');
+      const deliveredAt = w.lastDeliveredAt || w.lastDeliveryAt;
+      const statusCode = w.lastStatusCode !== undefined ? w.lastStatusCode : w.lastDeliveryStatus;
+      const latencyMs = w.lastLatencyMs !== undefined ? w.lastLatencyMs : w.lastDeliveryDurationMs;
+      const lastError = w.lastError !== undefined ? w.lastError : w.lastDeliveryError;
+
+      if (!deliveredAt) {
+        const noneEl = document.createElement('span');
+        noneEl.className = 'hint';
+        noneEl.textContent = '尚未投递';
+        tdDelivery.appendChild(noneEl);
+      } else {
+        const ok = !lastError && statusCode >= 200 && statusCode < 300;
+        const line1 = document.createElement('div');
+        line1.className = ok ? 'webhook-delivery-ok' : 'webhook-delivery-err';
+        const statusText = statusCode ? ('HTTP ' + statusCode) : '请求失败';
+        const durText = typeof latencyMs === 'number' ? (' · ' + latencyMs + ' ms') : '';
+        line1.textContent = statusText + durText;
+        tdDelivery.appendChild(line1);
+
+        const timeEl = document.createElement('div');
+        timeEl.className = 'webhook-meta';
+        timeEl.textContent = formatDateTime(deliveredAt);
+        tdDelivery.appendChild(timeEl);
+
+        if (lastError) {
+          const errEl = document.createElement('div');
+          errEl.className = 'webhook-meta webhook-delivery-err';
+          errEl.textContent = String(lastError).slice(0, 80);
+          errEl.title = String(lastError);
+          tdDelivery.appendChild(errEl);
+        }
+      }
+      tr.appendChild(tdDelivery);
+
+      // 7. 操作
+      const tdAct = document.createElement('td');
+      tdAct.className = 'col-action';
+      const group = document.createElement('div');
+      group.className = 'action-group';
+
+      const testBtn = document.createElement('button');
+      testBtn.type = 'button';
+      testBtn.className = 'btn btn-secondary btn-sm';
+      testBtn.textContent = '测试推送';
+      testBtn.addEventListener('click', () => void testWebhook(w, testBtn));
+      group.appendChild(testBtn);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-secondary btn-sm';
+      editBtn.textContent = '编辑';
+      editBtn.addEventListener('click', () => openWebhookModal(w));
+      group.appendChild(editBtn);
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'btn btn-secondary btn-sm';
+      toggleBtn.textContent = w.enabled ? '停用' : '启用';
+      toggleBtn.addEventListener('click', () => void toggleWebhookEnabled(w, toggleBtn));
+      group.appendChild(toggleBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-danger btn-sm';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', () => void deleteWebhook(w, delBtn));
+      group.appendChild(delBtn);
+
+      tdAct.appendChild(group);
+      tr.appendChild(tdAct);
+
+      els.webhooksTbody.appendChild(tr);
+    });
+  }
+
+  async function loadWebhooks() {
+    const data = await apiRequest('/api/admin/webhooks');
+    renderWebhooks(data);
+  }
+
+  if (els.openCreateWebhookBtn) {
+    els.openCreateWebhookBtn.addEventListener('click', () => openWebhookModal(null));
+  }
+  if (els.reloadWebhooksBtn) {
+    els.reloadWebhooksBtn.addEventListener('click', () => void loadWebhooks());
+  }
+  if (els.webhookModalClose) els.webhookModalClose.addEventListener('click', closeWebhookModal);
+  if (els.webhookModalCancel) els.webhookModalCancel.addEventListener('click', closeWebhookModal);
+  if (els.webhookTargetType) {
+    els.webhookTargetType.addEventListener('change', () => {
+      syncWebhookTargetFields();
+      if (!state.editingWebhook && els.webhookTargetType.value === 'personal_bot') {
+        els.webhookEventBotTask.checked = true;
+      }
+    });
+  }
+  if (els.webhookModalForm) {
+    els.webhookModalForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      els.webhookModalError.classList.add('hidden');
+
+      const events = [];
+      if (els.webhookEventMention.checked) events.push('chat.mention');
+      if (els.webhookEventReply.checked) events.push('chat.reply');
+      if (els.webhookEventBotTask.checked) events.push('bot_task.created');
+      if (events.length === 0) {
+        els.webhookModalError.textContent = '请至少选择一个订阅事件';
+        els.webhookModalError.classList.remove('hidden');
+        return;
+      }
+
+      const url = els.webhookUrlInput.value.trim();
+      if (!/^https?:\/\//i.test(url)) {
+        els.webhookModalError.textContent = 'Webhook URL 必须以 http:// 或 https:// 开头';
+        els.webhookModalError.classList.remove('hidden');
+        return;
+      }
+
+      const targetType = els.webhookTargetType.value === 'personal_bot' ? 'personal_bot' : 'user';
+      const body = {
+        name: els.webhookNameInput.value.trim(),
+        targetType,
+        projectId: els.webhookProjectSelect.value || null,
+        url,
+        events,
+        enabled: Boolean(els.webhookEnabledCheckbox.checked)
+      };
+
+      if (targetType === 'personal_bot') {
+        const handle = els.webhookBotSelect.value.trim();
+        if (!handle) {
+          els.webhookModalError.textContent = '请选择目标个人 Bot';
+          els.webhookModalError.classList.remove('hidden');
+          return;
+        }
+        const matched = (state.webhookPersonalBots || []).find((b) => b.handle === handle);
+        body.targetBotHandle = handle;
+        if (matched && matched.ownerUserId) {
+          body.targetUserId = matched.ownerUserId;
+        }
+      } else {
+        body.targetUserId = els.webhookUserSelect.value;
+      }
+
+      const secretVal = els.webhookSecretInput.value.trim();
+      if (state.editingWebhook && els.webhookClearSecret.checked) {
+        body.clearSecret = true;
+      } else if (secretVal) {
+        body.secret = secretVal;
+      }
+
+      els.webhookModalSubmit.disabled = true;
+      try {
+        if (state.editingWebhook) {
+          await apiRequest('/api/admin/webhooks/' + encodeURIComponent(state.editingWebhook.id), {
+            method: 'PUT',
+            body
+          });
+          showGlobalAlert('Webhook 规则已更新', 'success');
+        } else {
+          await apiRequest('/api/admin/webhooks', {
+            method: 'POST',
+            body
+          });
+          showGlobalAlert('Webhook 规则已创建', 'success');
+        }
+        closeWebhookModal();
+        await loadWebhooks();
+      } catch (err) {
+        els.webhookModalError.textContent = (err && err.message) || '保存失败';
+        els.webhookModalError.classList.remove('hidden');
+      } finally {
+        els.webhookModalSubmit.disabled = false;
+      }
+    });
+  }
+
   async function loadInvites() {
     const data = await apiRequest('/api/admin/invites');
     renderInvites(data);
@@ -822,6 +1283,8 @@
         await loadInvites();
       } else if (state.activeTab === 'projects') {
         await loadProjects();
+      } else if (state.activeTab === 'webhooks') {
+        await loadWebhooks();
       }
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) return;

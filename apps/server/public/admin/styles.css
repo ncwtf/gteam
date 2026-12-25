@@ -605,3 +605,43 @@ input:focus {
   border-color: #0f172a;
   box-shadow: 0 0 0 2px #fff inset;
 }
+
+/* Outgoing Webhook 管理 */
+.webhook-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+  margin-top: 2px;
+}
+.webhook-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+.webhook-events-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding-top: 4px;
+}
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.webhook-delivery-ok {
+  color: var(--ok-text);
+  font-weight: 500;
+}
+.webhook-delivery-err {
+  color: var(--err-text);
+  font-weight: 500;
+}
+.action-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

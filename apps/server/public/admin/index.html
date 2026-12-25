@@ -47,6 +47,7 @@
         <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
         <button type="button" class="tab-btn" data-tab="invites" role="tab" aria-selected="false">团队邀请</button>
         <button type="button" class="tab-btn" data-tab="projects" role="tab" aria-selected="false">项目组管理</button>
+        <button type="button" class="tab-btn" data-tab="webhooks" role="tab" aria-selected="false">Webhook 推送</button>
       </nav>
 
       <div id="global-alert" class="alert hidden" role="status"></div>
@@ -293,6 +294,38 @@
           </div>
         </div>
       </section>
+
+      <!-- Tab 6: Webhook 推送 -->
+      <section id="tab-webhooks" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Outgoing Webhook 列表 <span id="webhooks-total-badge" class="badge">0</span></h2>
+              <p class="hint">支持绑定普通账号或个人 *_bot；群聊 @ 提及、引用回复或新建个人 Bot 任务时，服务端异步发送 HMAC-SHA256 签名 POST 推送。</p>
+            </div>
+            <div class="header-actions">
+              <button id="open-create-webhook-btn" type="button" class="btn btn-primary btn-sm">新建 Webhook</button>
+              <button id="reload-webhooks-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>规则 / URL</th>
+                  <th>绑定对象</th>
+                  <th>项目范围</th>
+                  <th>订阅事件</th>
+                  <th>状态与密钥</th>
+                  <th>最近投递</th>
+                  <th class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="webhooks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -329,6 +362,84 @@
         <div class="modal-actions">
           <button id="project-modal-cancel" type="button" class="btn btn-secondary">取消</button>
           <button id="project-modal-submit" type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 创建 / 编辑 Outgoing Webhook 模态框 -->
+  <div id="webhook-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="webhook-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="webhook-modal-title">新建 Outgoing Webhook</h3>
+        <button id="webhook-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="webhook-modal-error" class="alert alert-error hidden" role="alert"></div>
+      <form id="webhook-modal-form" class="form-stack">
+        <div class="field">
+          <label for="webhook-name-input">规则名称（可选）</label>
+          <input id="webhook-name-input" type="text" maxlength="120" placeholder="例如 通用小助手实时触发 / 达分歧_bot 推送" />
+        </div>
+        <div class="field">
+          <label for="webhook-target-type">绑定对象类型</label>
+          <select id="webhook-target-type" required>
+            <option value="user">普通账号 / 助手账号</option>
+            <option value="personal_bot">个人 Bot（*_bot）</option>
+          </select>
+        </div>
+        <div class="field" id="webhook-user-field">
+          <label for="webhook-user-select">目标账号</label>
+          <select id="webhook-user-select" required></select>
+        </div>
+        <div class="field hidden" id="webhook-bot-field">
+          <label for="webhook-bot-select">目标个人 Bot（*_bot）</label>
+          <select id="webhook-bot-select"></select>
+        </div>
+        <div class="field">
+          <label for="webhook-project-select">项目范围</label>
+          <select id="webhook-project-select"></select>
+        </div>
+        <div class="field">
+          <label for="webhook-url-input">Webhook URL</label>
+          <input id="webhook-url-input" type="url" maxlength="1000" required placeholder="https://example.com/webhooks/gteam" />
+        </div>
+        <div class="field">
+          <label>订阅事件（至少选择一项）</label>
+          <div class="webhook-events-row">
+            <label class="checkbox-inline">
+              <input id="webhook-event-mention" type="checkbox" value="chat.mention" checked />
+              <span>@ 提及（chat.mention）</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="webhook-event-reply" type="checkbox" value="chat.reply" checked />
+              <span>引用回复（chat.reply）</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="webhook-event-bot-task" type="checkbox" value="bot_task.created" />
+              <span>个人 Bot 任务创建（bot_task.created）</span>
+            </label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="webhook-secret-input">
+            签名 Secret（可选，HMAC-SHA256，写入后不回显明文）
+            <span id="webhook-secret-badge" class="badge hidden">已配置</span>
+          </label>
+          <input id="webhook-secret-input" type="password" autocomplete="new-password" placeholder="留空则不签名；编辑时留空保留原密钥" />
+          <label id="webhook-clear-secret-wrap" class="checkbox-inline hidden">
+            <input id="webhook-clear-secret" type="checkbox" />
+            <span>清空已有 Secret</span>
+          </label>
+        </div>
+        <div class="field">
+          <label class="checkbox-inline">
+            <input id="webhook-enabled-checkbox" type="checkbox" checked />
+            <span>启用该 Webhook 规则</span>
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button id="webhook-modal-cancel" type="button" class="btn btn-secondary">取消</button>
+          <button id="webhook-modal-submit" type="submit" class="btn btn-primary">保存</button>
         </div>
       </form>
     </div>
