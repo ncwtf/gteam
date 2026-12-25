@@ -158,6 +158,7 @@ export function getEventLabel(type: WSEventType): string {
     [WSEventType.TeamUpdated]: '团队信息更新',
     [WSEventType.UserJoined]: '成员加入',
     [WSEventType.UserLeft]: '成员离开',
+    [WSEventType.UserUpdated]: '成员资料更新',
     [WSEventType.DocumentPublished]: '文档已发布',
     [WSEventType.NotificationCreated]: '新提醒',
     [WSEventType.ProgressUpdated]: 'AI 进度回填',
