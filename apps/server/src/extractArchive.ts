@@ -64,8 +64,8 @@ async function insertFolder(
   userId: string
 ) {
   const result = await db.query(
-    `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by, owner_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $6)
      RETURNING *`,
     [projectId, name, parent.parentType, parent.parentId, parent.stage, userId]
   );

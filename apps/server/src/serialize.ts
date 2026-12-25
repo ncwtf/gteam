@@ -126,7 +126,9 @@ export function mapProject(row: any) {
     linkedProjectIds: row.linkedProjectIds ?? row.linked_project_ids ?? [],
     createdAt: toIso(row.createdAt ?? row.created_at),
     updatedAt: toIso(row.updatedAt ?? row.updated_at),
-    archivedAt: toIso(row.archivedAt ?? row.archived_at)
+    archivedAt: toIso(row.archivedAt ?? row.archived_at),
+    ownerId: row.ownerId ?? row.owner_id ?? null,
+    accessMode: row.accessMode ?? row.access_mode ?? 'team'
   };
 }
 
@@ -181,6 +183,8 @@ export function mapProjectFolder(row: any) {
     parentId: row.parentId ?? row.parent_id ?? null,
     stage: row.stage ?? null,
     createdBy: row.createdBy ?? row.created_by ?? null,
+    ownerId: row.ownerId ?? row.owner_id ?? row.createdBy ?? row.created_by ?? null,
+    accessMode: row.accessMode ?? row.access_mode ?? 'team',
     createdAt: toIso(row.createdAt ?? row.created_at),
     updatedAt: toIso(row.updatedAt ?? row.updated_at)
   };

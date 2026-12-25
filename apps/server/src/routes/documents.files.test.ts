@@ -277,6 +277,10 @@ async function interpret(sql: string, params: any[] = []) {
     const hit = db.folders.find((folder) => folder.id === params[0] && folder.project_id === params[1]);
     return { rows: hit ? [{ id: hit.id }] : [] };
   }
+  if (text.startsWith('SELECT * FROM folders WHERE id')) {
+    const hit = db.folders.find((folder) => folder.id === params[0] && folder.project_id === params[1]);
+    return { rows: hit ? [hit] : [] };
+  }
   if (text.startsWith('SELECT * FROM folders')) {
     return { rows: db.folders.filter((folder) => folder.project_id === params[0]) };
   }

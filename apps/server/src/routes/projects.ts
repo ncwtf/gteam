@@ -5,6 +5,7 @@ import { authenticateToken } from './auth';
 import { PermissionChecker } from '../permissions';
 import { broadcastEvent } from '../websocket';
 import { mapProject } from '../serialize';
+import { isSystemAdminUser } from '../resourceOwnership';
 import { buildPatch, field, isUuid, sendPermission } from '../http';
 
 const router = Router();
@@ -88,7 +89,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// 创建项目（团队管理员）
+// 创建项目（团队任意成员；创建者成为 owner_id）
 router.post('/', async (req, res) => {
   try {
     const userId = (req as any).user.userId;
@@ -108,23 +109,28 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ success: false, error: '团队 ID 无效' });
     }
 
+    // v0.6.6：团队内任何成员都可以创建项目组，创建者即 owner_id。
     const memberCheck = await query(
-      'SELECT is_admin FROM team_members WHERE team_id = $1 AND user_id = $2',
+      'SELECT user_id FROM team_members WHERE team_id = $1 AND user_id = $2',
       [teamId, userId]
     );
 
-    if (memberCheck.rows.length === 0 || !memberCheck.rows[0].is_admin) {
-      return res.status(403).json({ success: false, error: '需要管理员权限' });
+    if (
+      memberCheck.rows.length === 0 &&
+      !(await isSystemAdminUser(userId, (req as any).user?.email))
+    ) {
+      return res.status(403).json({ success: false, error: '不是该团队成员' });
     }
 
     const result = await query(
-      'INSERT INTO projects (team_id, name, description, git_repo_url, accent_color) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      'INSERT INTO projects (team_id, name, description, git_repo_url, accent_color, owner_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
       [
         teamId,
         String(name).trim(),
         description ? String(description) : null,
         gitRepoUrl ? String(gitRepoUrl) : null,
-        accentColor.provided ? accentColor.value : null
+        accentColor.provided ? accentColor.value : null,
+        userId
       ]
     );
 
@@ -137,7 +143,7 @@ router.post('/', async (req, res) => {
   }
 });
 
-// 更新项目（团队管理员）
+// 更新项目（创建者、团队管理员、团队所有者或系统管理员）
 router.put('/:id', async (req, res) => {
   try {
     const userId = (req as any).user.userId;
@@ -255,7 +261,7 @@ router.post('/:id/migrate', async (req, res) => {
     }
 
     const project = mapProject(result.rows[0]);
-    emitProject(current.team_id, project.id, WSEventType.ProjectDeleted, { id: project.id, name: project.name }, userId);
+    emitProject(current.team_id, project.id, WSEventType.ProjectDeleted, { id: project.id, name: project.name, teamId: current.team_id, ownerId: project.ownerId ?? null }, userId);
     emitProject(String(teamId), project.id, WSEventType.ProjectCreated, project, userId);
     res.json({ success: true, data: project });
   } catch (error) {
@@ -358,7 +364,7 @@ router.post('/:id/unarchive', async (req, res) => {
   }
 });
 
-// 删除项目（团队管理员）
+// 删除项目（创建者、团队管理员、团队所有者或系统管理员）
 router.delete('/:id', async (req, res) => {
   try {
     const userId = (req as any).user.userId;
@@ -383,7 +389,7 @@ router.delete('/:id', async (req, res) => {
     }
 
     const row = result.rows[0];
-    emitProject(row.team_id, row.id, WSEventType.ProjectDeleted, { id: row.id, name: row.name }, userId);
+    emitProject(row.team_id, row.id, WSEventType.ProjectDeleted, { id: row.id, name: row.name, teamId: row.team_id, ownerId: row.owner_id ?? null }, userId);
     res.json({ success: true, message: '项目组已删除' });
   } catch (error) {
     console.error('删除项目错误:', error);

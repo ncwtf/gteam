@@ -99,6 +99,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261225_007_admin_delete_member_preserve_history',
     description: 'Relax historical user/seat foreign keys to ON DELETE SET NULL so admin member deletion keeps team history'
+  },
+  {
+    version: '20261225_008_project_folder_owner_and_permissions',
+    description: 'Add projects.owner_id and folders.owner_id (creator ownership), plus reserved access_mode columns and resource_permissions table for future fine-grained grants'
   }
 ];
 
@@ -971,6 +975,104 @@ export const initDatabase = async () => {
           );
         END LOOP;
       END $$;
+    `);
+
+    // v0.6.6 项目组 / 文件夹归属创建者（幂等，兼容已有老库，不删数据）。
+    // - projects.owner_id / folders.owner_id：创建者。用户被删除时置空（ON DELETE SET NULL），项目组和文件夹本身保留。
+    // - 回填：文件夹取 created_by；项目组没有 created_by，取该团队最早的所有者，其次最早的管理员，再次最早加入的成员。
+    //   只回填 owner_id 为空的行。
+    // - 预留后续细粒度授权（本次不做鉴权，只留结构）：
+    //   access_mode：'team'（默认，团队成员可见）/ 以后可扩展 'private'、'restricted' 等；
+    //   resource_permissions：所有者给某个主体（subject_type='user'|'team'）授予某个资源（resource_type='project'|'folder'）的权限（permission）。
+    await client.query(`
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id UUID;
+      ALTER TABLE folders ADD COLUMN IF NOT EXISTS owner_id UUID;
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS access_mode TEXT NOT NULL DEFAULT 'team';
+      ALTER TABLE folders ADD COLUMN IF NOT EXISTS access_mode TEXT NOT NULL DEFAULT 'team';
+
+      UPDATE folders
+      SET owner_id = created_by
+      WHERE owner_id IS NULL AND created_by IS NOT NULL;
+
+      UPDATE projects p
+      SET owner_id = COALESCE(
+        (
+          SELECT tm.user_id FROM team_members tm
+          WHERE tm.team_id = p.team_id AND tm.is_owner = TRUE
+          ORDER BY tm.joined_at ASC NULLS LAST, tm.id ASC
+          LIMIT 1
+        ),
+        (
+          SELECT tm.user_id FROM team_members tm
+          WHERE tm.team_id = p.team_id AND tm.is_admin = TRUE
+          ORDER BY tm.joined_at ASC NULLS LAST, tm.id ASC
+          LIMIT 1
+        ),
+        (
+          SELECT tm.user_id FROM team_members tm
+          WHERE tm.team_id = p.team_id
+          ORDER BY tm.joined_at ASC NULLS LAST, tm.id ASC
+          LIMIT 1
+        )
+      )
+      WHERE p.owner_id IS NULL;
+
+      DO $$
+      DECLARE
+        spec TEXT[];
+        spec_con RECORD;
+      BEGIN
+        FOREACH spec SLICE 1 IN ARRAY ARRAY[
+          ARRAY['projects', 'projects_owner_id_fkey'],
+          ARRAY['folders', 'folders_owner_id_fkey']
+        ] LOOP
+          IF NOT EXISTS (
+            SELECT 1
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+            WHERE c.contype = 'f'
+              AND c.conrelid = spec[1]::regclass
+              AND array_length(c.conkey, 1) = 1
+              AND a.attname = 'owner_id'
+              AND c.confdeltype = 'n'
+          ) THEN
+            FOR spec_con IN
+              SELECT c.conname
+              FROM pg_constraint c
+              JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+              WHERE c.contype = 'f'
+                AND c.conrelid = spec[1]::regclass
+                AND array_length(c.conkey, 1) = 1
+                AND a.attname = 'owner_id'
+            LOOP
+              EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', spec[1], spec_con.conname);
+            END LOOP;
+            EXECUTE format(
+              'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL',
+              spec[1], spec[2]
+            );
+          END IF;
+        END LOOP;
+      END $$;
+
+      CREATE INDEX IF NOT EXISTS idx_projects_owner_id ON projects(owner_id);
+      CREATE INDEX IF NOT EXISTS idx_folders_owner_id ON folders(owner_id);
+
+      CREATE TABLE IF NOT EXISTS resource_permissions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('project', 'folder')),
+        resource_id UUID NOT NULL,
+        subject_type VARCHAR(20) NOT NULL DEFAULT 'user' CHECK (subject_type IN ('user', 'team')),
+        subject_id UUID NOT NULL,
+        permission VARCHAR(20) NOT NULL DEFAULT 'write' CHECK (permission IN ('read', 'write', 'manage')),
+        granted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (resource_type, resource_id, subject_type, subject_id, permission)
+      );
+      CREATE INDEX IF NOT EXISTS idx_resource_permissions_resource
+        ON resource_permissions(resource_type, resource_id);
+      CREATE INDEX IF NOT EXISTS idx_resource_permissions_subject
+        ON resource_permissions(subject_type, subject_id);
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据

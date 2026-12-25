@@ -142,6 +142,14 @@ function installScenario(next: Scenario = {}) {
     if (text.includes('SELECT is_admin FROM team_members')) {
       return { rows: scenario.admin ? [{ is_admin: true }] : [] } as any;
     }
+    if (text.includes('SELECT user_id FROM team_members WHERE team_id')) {
+      // admin=false 且未显式 member=true 时视为非成员
+      const isMember = Boolean(scenario.admin) || scenario.member === true;
+      return { rows: isMember ? [{ user_id: USER }] : [] } as any;
+    }
+    if (text.includes('SELECT email FROM users')) {
+      return { rows: [{ email: 'user@example.com' }] } as any;
+    }
     if (text.includes('SELECT p.*, tm.is_admin')) {
       if (scenario.member === false || scenario.project == null) return { rows: [] } as any;
       return { rows: [{ ...scenario.project, is_admin: Boolean(scenario.admin) }] } as any;
@@ -354,12 +362,19 @@ describe('项目路由', () => {
     expect(res.body.error).toContain('缺少');
   });
 
-  it('非管理员不能创建项目', async () => {
-    installScenario({ admin: false });
+  it('非成员不能创建项目', async () => {
+    installScenario({ admin: false, member: false });
     const res = await call('POST', '/api/projects', { teamId: TEAM, name: '新项目' }, token);
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain('管理员');
+    expect(res.body.error).toContain('成员');
     expect(mockQuery.mock.calls.some((item) => String(item[0]).includes('INSERT INTO projects'))).toBe(false);
+  });
+
+  it('普通成员（非管理员）可以创建项目', async () => {
+    installScenario({ admin: false, member: true });
+    const res = await call('POST', '/api/projects', { teamId: TEAM, name: '成员项目' }, token);
+    expect(res.status).toBe(200);
+    expect(res.body.data.name).toBe('成员项目');
   });
 
   it('管理员创建项目并返回驼峰字段', async () => {

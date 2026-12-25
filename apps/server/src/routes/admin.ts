@@ -16,6 +16,7 @@ import {
 import { AiClientError, callAiChatCompletions } from '../aiClient';
 import { WSEventType } from '@gteam/shared';
 import { broadcastEvent, disconnectUser, getOnlineWebSocketCount } from '../websocket';
+import { broadcastUserLeft } from '../userEvents';
 import { mapProject } from '../serialize';
 import { parseAccentColor } from './projects';
 import {
@@ -613,6 +614,7 @@ router.delete('/users/:userId', async (req, res) => {
 
   const client = await getClient();
   let deleted: { email: string; name: string } | null = null;
+  let affectedTeamIds: string[] = [];
   try {
     await client.query('BEGIN');
     // 串行化后台删除，避免两个管理员并发互删导致没有系统管理员/团队所有者
@@ -622,6 +624,11 @@ router.delete('/users/:userId', async (req, res) => {
       `SELECT id, email, name, COALESCE(kind, 'human') AS kind FROM users WHERE id = $1 FOR UPDATE`,
       [targetUserId]
     );
+    const memberTeamsRes = await client.query(
+      'SELECT team_id FROM team_members WHERE user_id = $1',
+      [targetUserId]
+    );
+    affectedTeamIds = memberTeamsRes.rows.map((row: any) => String(row.team_id)).filter(Boolean);
     if (targetRes.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ success: false, error: '未找到指定用户' });
@@ -702,6 +709,13 @@ router.delete('/users/:userId', async (req, res) => {
   }
 
   disconnectUser(targetUserId, '账号已被管理员删除');
+  // 通知原所在团队的在线客户端：该成员已离开，成员列表和 @ 提及列表可以立即移除。
+  broadcastUserLeft(
+    affectedTeamIds,
+    { id: targetUserId, name: deleted?.name || '', email: deleted?.email || '' },
+    'deleted',
+    actor.userId
+  );
   console.log(
     `管理员 ${actor.userId} 删除了用户 ${targetUserId}（${deleted?.email || ''}）`
   );
@@ -886,8 +900,8 @@ router.post('/projects', async (req, res) => {
     }
 
     const inserted = await query(
-      'INSERT INTO projects (team_id, name, description, accent_color) VALUES ($1, $2, $3, $4) RETURNING *',
-      [teamId, name, description || null, accentColor.provided ? accentColor.value : null]
+      'INSERT INTO projects (team_id, name, description, accent_color, owner_id) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [teamId, name, description || null, accentColor.provided ? accentColor.value : null, actor.userId]
     );
     const project = mapProject(inserted.rows[0]);
     broadcastEvent({

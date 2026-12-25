@@ -1,3 +1,4 @@
+import { broadcastUserUpdated } from '../userEvents';
 import { Router } from 'express';
 import multer from 'multer';
 import { createReadStream, rmSync } from 'fs';
@@ -1324,6 +1325,7 @@ router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, 
     if (!row) {
       return res.status(500).json({ success: false, error: '保存 Agent 席位失败' });
     }
+    await broadcastUserUpdated(userId, 'personal_bot');
     res.json({ success: true, data: mapAgentSeat(row) });
   } catch (error) {
     console.error('保存 Agent 席位错误:', error);

@@ -4,6 +4,7 @@ import { getClient, query } from '../db';
 import { loadTeamAccess, sendAccessError } from '../access';
 import { mapTeamMember } from '../serialize';
 import { broadcastEvent, disconnectUser } from '../websocket';
+import { broadcastUserUpdated } from '../userEvents';
 import { generateTemporaryPassword } from './admin';
 import { isUuid } from '../http';
 import { authenticateToken } from './auth';
@@ -164,6 +165,7 @@ router.put('/:teamId/members/:userId/admin', async (req, res) => {
     }
 
     if (result.changed) {
+      await broadcastUserUpdated(targetId, 'admin', actorId);
       // 复用团队信息更新事件：成员客户端收到后重新拉 team-info，自己的管理员状态随之刷新（不用重新登录）
       broadcastEvent({
         type: WSEventType.TeamUpdated,

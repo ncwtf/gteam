@@ -102,15 +102,16 @@ describeDb('PUT /api/teams/:teamId/members/:userId/admin（真实 PostgreSQL）'
     await query('TRUNCATE team_members, teams, users CASCADE');
   });
 
-  it('管理员把普通成员设为管理员；对方随后就能创建项目组（不需要重新登录）', async () => {
+  it('管理员把普通成员设为管理员；对方的管理员状态立即生效（不需要重新登录）', async () => {
     const team = await makeTeam('A');
     const admin = await makeUser('admin');
     const member = await makeUser('member');
     await addMember(team, admin, true);
     await addMember(team, member, false);
 
+    // v0.6.6 起普通成员也能创建项目组
     const before = await call('POST', '/api/projects', member, { teamId: team, name: '项目一' });
-    expect(before.status).toBe(403);
+    expect(before.status).toBe(200);
 
     const res = await call('PUT', adminPath(team, member), admin, { isAdmin: true });
     expect(res.status).toBe(200);
@@ -136,7 +137,7 @@ describeDb('PUT /api/teams/:teamId/members/:userId/admin（真实 PostgreSQL）'
     expect(info.body.data.isAdmin).toBe(true);
   });
 
-  it('管理员取消另一个管理员；被取消的人随后创建项目组被拒', async () => {
+  it('管理员取消另一个管理员；被取消的人仍是普通成员，仍可创建项目组', async () => {
     const team = await makeTeam('A');
     const admin = await makeUser('admin');
     const other = await makeUser('other');
@@ -148,7 +149,7 @@ describeDb('PUT /api/teams/:teamId/members/:userId/admin（真实 PostgreSQL）'
     expect(res.body.data.isAdmin).toBe(false);
     expect(await isAdmin(team, other)).toBe(false);
     const create = await call('POST', '/api/projects', other, { teamId: team, name: 'x' });
-    expect(create.status).toBe(403);
+    expect(create.status).toBe(200);
   });
 
   it('普通成员不能设置或取消管理员：403，数据不变', async () => {

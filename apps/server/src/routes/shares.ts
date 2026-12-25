@@ -778,8 +778,8 @@ router.post('/:token/folders', publicShareWriteLimiter, async (req, res) => {
     const name = normalizeFolderName(field(req.body, 'name'));
     if (!name.ok) return res.status(400).json({ success: false, error: name.error });
     const created = await query(
-      `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by)
-       VALUES ($1, $2, 'folder', $3, NULL, $4)
+      `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by, owner_id)
+       VALUES ($1, $2, 'folder', $3, NULL, $4, $4)
        RETURNING *`,
       [parent.projectId, name.name, parent.folderId, share.createdBy]
     );

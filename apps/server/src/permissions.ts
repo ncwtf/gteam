@@ -1,4 +1,5 @@
 import { query } from './db';
+import { isSystemAdminUser } from './resourceOwnership';
 import { DocumentPartition } from '@gteam/shared';
 
 /**
@@ -124,10 +125,10 @@ export class PermissionChecker {
     action: 'read' | 'write' | 'delete' | 'admin'
   ): Promise<{ allowed: boolean; reason?: string }> {
     const projectResult = await query(
-      `SELECT p.*, tm.is_admin
+      `SELECT p.*, tm.is_admin, tm.is_owner, tm.user_id AS member_id
        FROM projects p
-       JOIN team_members tm ON p.team_id = tm.team_id
-       WHERE p.id = $1 AND tm.user_id = $2`,
+       LEFT JOIN team_members tm ON p.team_id = tm.team_id AND tm.user_id = $2
+       WHERE p.id = $1`,
       [projectId, userId]
     );
 
@@ -135,14 +136,34 @@ export class PermissionChecker {
       return { allowed: false, reason: '项目组不存在或您不是成员' };
     }
 
-    const isAdmin = projectResult.rows[0].is_admin;
+    const project = projectResult.rows[0];
+    // 旧单测 mock 不返回 member_id：此时沿用 INNER JOIN 语义，有行即成员。
+    const isMember = project.member_id === undefined ? true : Boolean(project.member_id);
+    const isAdmin = Boolean(project.is_admin);
+    if (!isMember) {
+      const systemAdmin = await isSystemAdminUser(userId);
+      if (!systemAdmin) {
+        return { allowed: false, reason: '项目组不存在或您不是成员' };
+      }
+      return { allowed: true };
+    }
 
     if (action === 'read') {
       return { allowed: true };
     }
 
+    // v0.6.6：团队管理员 / 团队所有者之外，项目组创建者（owner_id）也可以修改、归档和删除自己的项目组。
     if (action === 'write' || action === 'delete' || action === 'admin') {
-      return { allowed: isAdmin, reason: isAdmin ? undefined : '需要管理员权限' };
+      if (isAdmin || Boolean(project.is_owner)) {
+        return { allowed: true };
+      }
+      if (action !== 'admin' && project.owner_id && String(project.owner_id) === String(userId)) {
+        return { allowed: true };
+      }
+      if (await isSystemAdminUser(userId)) {
+        return { allowed: true };
+      }
+      return { allowed: false, reason: '只有项目组创建者、团队管理员或团队所有者可以操作' };
     }
 
     return { allowed: false, reason: '权限不足' };

@@ -7,6 +7,7 @@ import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectFolder } from '../serialize';
 import { cascadeDeleteFolder, normalizeFolderName, resolveFolderParent } from '../folders';
 import { broadcastEvent } from '../websocket';
+import { canManageOwnedResource } from '../resourceOwnership';
 
 const router = Router();
 
@@ -28,6 +29,21 @@ async function emitFolderEvent(
   });
 }
 
+
+// v0.6.6：文件夹的修改 / 删除只允许创建者（owner_id，旧数据回退 created_by）、团队管理员、团队所有者或系统管理员。
+async function canManageFolder(
+  req: any,
+  access: { teamId: string; isAdmin: boolean },
+  folder: { owner_id?: string | null; created_by?: string | null }
+): Promise<boolean> {
+  if (access.isAdmin) return true;
+  return canManageOwnedResource({
+    userId: userIdOf(req),
+    teamId: access.teamId,
+    ownerId: folder.owner_id ?? folder.created_by ?? null,
+    email: req.user?.email ?? null
+  });
+}
 
 router.use(authenticateToken);
 
@@ -122,8 +138,8 @@ router.post('/:projectId/folders', async (req, res) => {
     }
 
     const result = await query(
-      `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO folders (project_id, name, parent_type, parent_id, stage, created_by, owner_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)
        RETURNING *`,
       [
         access.access.projectId,
@@ -164,6 +180,9 @@ router.patch('/:projectId/folders/:folderId', async (req, res) => {
       return res.status(404).json({ success: false, error: '文件夹不存在' });
     }
     const current = found.rows[0];
+    if (!(await canManageFolder(req, access.access, current))) {
+      return res.status(403).json({ success: false, error: '只有文件夹创建者、团队管理员或团队所有者可以修改' });
+    }
 
     const nameField = field(req.body, 'name');
     let nextName = current.name as string;
@@ -295,11 +314,14 @@ router.delete('/:projectId/folders/:folderId', async (req, res) => {
     }
 
     const found = await query(
-      'SELECT id FROM folders WHERE id = $1 AND project_id = $2',
+      'SELECT * FROM folders WHERE id = $1 AND project_id = $2',
       [folderId, access.access.projectId]
     );
     if (found.rows.length === 0) {
       return res.status(404).json({ success: false, error: '文件夹不存在' });
+    }
+    if (!(await canManageFolder(req, access.access, found.rows[0]))) {
+      return res.status(403).json({ success: false, error: '只有文件夹创建者、团队管理员或团队所有者可以删除' });
     }
 
     const data = await cascadeDeleteFolder({ query }, access.access.projectId, folderId);

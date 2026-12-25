@@ -1,4 +1,5 @@
 import { syncUserPersonalBotName } from '../personalBots';
+import { broadcastUserUpdated } from '../userEvents';
 import { Router } from 'express';
 import multer from 'multer';
 import bcrypt from 'bcryptjs';
@@ -412,6 +413,7 @@ async function handleUpdateMe(req: any, res: any) {
     if (previousName && previousName !== normalized.name) {
       await syncUserPersonalBotName(userId, previousName, normalized.name);
     }
+    await broadcastUserUpdated(userId, 'profile');
     return res.json({ success: true, data: mapUser(updated.rows[0]) });
   } catch (error) {
     console.error('更新个人资料错误:', error);
@@ -478,6 +480,7 @@ router.post('/me/avatar', authenticateToken, parseAvatarUpload, async (req: any,
     if (previousKey && previousKey !== newStorageKey) {
       await removeAvatarFile(previousKey);
     }
+    await broadcastUserUpdated(userId, 'avatar');
     return res.json({ success: true, data: mapUser(updated.rows[0]) });
   } catch (error) {
     if (newStorageKey) {
@@ -512,6 +515,7 @@ router.delete('/me/avatar', authenticateToken, async (req: any, res: any) => {
     );
     if (previousKey) {
       await removeAvatarFile(previousKey);
+      await broadcastUserUpdated(userId, 'avatar');
     }
     return res.json({ success: true, data: mapUser(updated.rows[0]) });
   } catch (error) {
@@ -1032,6 +1036,7 @@ router.put('/member-role', authenticateToken, async (req, res) => {
       [role, membership.id, userId]
     );
     const row = updated.rows[0];
+    await broadcastUserUpdated(String(userId), 'role');
     res.json({
       success: true,
       data: { role: row.role, teamId: row.team_id, isAdmin: Boolean(row.is_admin) }

@@ -371,6 +371,8 @@ export enum WSEventType {
   // 系统事件
   UserJoined = 'user:joined',
   UserLeft = 'user:left',
+  // 成员资料变化（昵称、头像、角色、个人 Bot 席位名称），推给该用户所在的每个团队
+  UserUpdated = 'user:updated',
 
   DocumentPublished = 'document.published',
   NotificationCreated = 'notification.created',
