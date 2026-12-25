@@ -1366,6 +1366,108 @@ pub fn runner_task_status_message(task_id: &str, status: &str, error: Option<&st
     value.to_string()
 }
 
+/// The signed-in user's personal Bot summary returned by GET /api/me/bot-webhooks.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalBotSummary {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub handle: String,
+    #[serde(default, alias = "display_name", deserialize_with = "null_to_default")]
+    pub display_name: String,
+    #[serde(default, alias = "owner_user_id", deserialize_with = "null_to_default")]
+    pub owner_user_id: String,
+    #[serde(default, alias = "owner_name", deserialize_with = "null_to_default")]
+    pub owner_name: String,
+}
+
+/// A project option a personal Bot Webhook rule can be scoped to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhookProjectOption {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+}
+
+/// One outgoing Webhook rule bound to the signed-in user's personal Bot
+/// (public view: the secret is never echoed, only hasSecret + secretMask).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhook {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub name: String,
+    #[serde(default, alias = "target_type", deserialize_with = "null_to_default")]
+    pub target_type: String,
+    #[serde(default, alias = "target_bot_handle")]
+    pub target_bot_handle: Option<String>,
+    #[serde(default, alias = "project_id")]
+    pub project_id: Option<String>,
+    #[serde(default, alias = "project_name")]
+    pub project_name: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub events: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, alias = "has_secret")]
+    pub has_secret: bool,
+    #[serde(default, alias = "secret_mask")]
+    pub secret_mask: Option<String>,
+    #[serde(default, alias = "last_delivered_at")]
+    pub last_delivered_at: Option<String>,
+    #[serde(default, alias = "last_status_code")]
+    pub last_status_code: Option<i64>,
+    #[serde(default, alias = "last_latency_ms")]
+    pub last_latency_ms: Option<i64>,
+    #[serde(default, alias = "last_error")]
+    pub last_error: Option<String>,
+}
+
+/// Payload of GET /api/me/bot-webhooks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhooksData {
+    #[serde(default, alias = "personal_bot")]
+    pub personal_bot: PersonalBotSummary,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub webhooks: Vec<BotWebhook>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub projects: Vec<BotWebhookProjectOption>,
+}
+
+/// Result of POST /api/me/bot-webhooks/:webhookId/test.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhookTestResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, alias = "status_code")]
+    pub status_code: Option<i64>,
+    #[serde(default, alias = "latency_ms", deserialize_with = "null_to_default")]
+    pub latency_ms: i64,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, alias = "delivered_at")]
+    pub delivered_at: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub attempts: i64,
+}
+
+/// Result of DELETE /api/me/bot-webhooks/:webhookId.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BotWebhookDeleted {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

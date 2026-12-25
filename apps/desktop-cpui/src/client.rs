@@ -24,7 +24,8 @@ use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
     BotTaskDecisionResult, ChatMention, ChatMessage, ChatMessageReaction, ChatReactionUpdatedPayload,
     ChatTopic, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
-    PersonalBotTask, Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
+    BotWebhook, BotWebhookDeleted, BotWebhookTestResult, BotWebhooksData, PersonalBotTask,
+    Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
     WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
@@ -351,6 +352,17 @@ pub enum ClientCommand {
         project_id: String,
         topic: String,
     },
+    /// Loads the signed-in user's personal Bot Webhook rules (GET /api/me/bot-webhooks).
+    FetchBotWebhooks,
+    /// Creates (webhook_id = None, POST) or updates (PUT /api/me/bot-webhooks/:id) a rule.
+    SaveBotWebhook {
+        webhook_id: Option<String>,
+        payload: Value,
+    },
+    /// Deletes a personal Bot Webhook rule (DELETE /api/me/bot-webhooks/:id).
+    DeleteBotWebhook { webhook_id: String },
+    /// Sends a signed test delivery (POST /api/me/bot-webhooks/:id/test).
+    TestBotWebhook { webhook_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,6 +720,24 @@ pub enum ClientEvent {
         message_id: String,
         reactions: Vec<ChatMessageReaction>,
     },
+    /// Personal Bot Webhook rules of the signed-in user were loaded.
+    BotWebhooksLoaded(BotWebhooksData),
+    /// Loading personal Bot Webhook rules failed.
+    BotWebhooksFailed { error: String },
+    /// A personal Bot Webhook rule was created or updated.
+    BotWebhookSaved {
+        webhook: BotWebhook,
+        created: bool,
+    },
+    /// A personal Bot Webhook rule was deleted.
+    BotWebhookDeleted { webhook_id: String },
+    /// A personal Bot Webhook test delivery finished (success or downstream failure).
+    BotWebhookTested {
+        webhook_id: String,
+        result: BotWebhookTestResult,
+    },
+    /// Saving, deleting or testing a personal Bot Webhook rule failed.
+    BotWebhookActionFailed { error: String },
     WsStatus(WsStatus),
     Error(String),
     Info(String),
@@ -1278,6 +1308,20 @@ pub fn to_ws_url(server_url: &str) -> String {
 
 fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
+}
+
+/// Personal Bot Webhook endpoints (GET/POST /api/me/bot-webhooks, PUT/DELETE
+/// /api/me/bot-webhooks/:id, POST /api/me/bot-webhooks/:id/test).
+fn bot_webhooks_url(server_url: &str, webhook_id: Option<&str>, test: bool) -> String {
+    let mut path = "/api/me/bot-webhooks".to_string();
+    if let Some(webhook_id) = webhook_id.map(str::trim).filter(|value| !value.is_empty()) {
+        path.push('/');
+        path.push_str(&percent_encode_segment(webhook_id));
+        if test {
+            path.push_str("/test");
+        }
+    }
+    api_url(server_url, &path)
 }
 
 fn personal_bot_tasks_url(
@@ -4890,6 +4934,118 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 Err(error) => sink.emit(ClientEvent::Error(format!("获取话题消息失败：{error}"))),
             }
         }
+        ClientCommand::FetchBotWebhooks => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::BotWebhooksFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = bot_webhooks_url(&state.server_url, None, false);
+            match api_request::<BotWebhooksData>(
+                &shared.http,
+                reqwest::Method::GET,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(data) => sink.emit(ClientEvent::BotWebhooksLoaded(data)),
+                Err(error) => sink.emit(ClientEvent::BotWebhooksFailed {
+                    error: format!("获取个人 Bot Webhook 失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::SaveBotWebhook {
+            webhook_id,
+            payload,
+        } => {
+            let created = webhook_id.is_none();
+            let action = if created { "创建" } else { "保存" };
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = bot_webhooks_url(&state.server_url, webhook_id.as_deref(), false);
+            let method = if created {
+                reqwest::Method::POST
+            } else {
+                reqwest::Method::PUT
+            };
+            match api_request::<BotWebhook>(
+                &shared.http,
+                method,
+                &url,
+                Some(&state.token),
+                Some(&payload),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(webhook) => sink.emit(ClientEvent::BotWebhookSaved { webhook, created }),
+                Err(error) => sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: format!("{action}个人 Bot Webhook 失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::DeleteBotWebhook { webhook_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = bot_webhooks_url(&state.server_url, Some(&webhook_id), false);
+            match api_request::<BotWebhookDeleted>(
+                &shared.http,
+                reqwest::Method::DELETE,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(deleted) => sink.emit(ClientEvent::BotWebhookDeleted {
+                    webhook_id: if deleted.id.is_empty() {
+                        webhook_id
+                    } else {
+                        deleted.id
+                    },
+                }),
+                Err(error) => sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: format!("删除个人 Bot Webhook 失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::TestBotWebhook { webhook_id } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = bot_webhooks_url(&state.server_url, Some(&webhook_id), true);
+            match api_request::<BotWebhookTestResult>(
+                &shared.http,
+                reqwest::Method::POST,
+                &url,
+                Some(&state.token),
+                None,
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(result) => sink.emit(ClientEvent::BotWebhookTested { webhook_id, result }),
+                Err(error) => sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: format!("测试推送失败：{error}"),
+                }),
+            }
+        }
     }
 }
 
@@ -6244,6 +6400,42 @@ mod tests {
         )
         .expect_err("broken envelope data must return explicit error, not empty list");
         assert!(err.contains("解析响应数据失败"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bot_webhook_urls_follow_server_contract() {
+        let base = "https://team.example.com";
+        assert_eq!(
+            bot_webhooks_url(base, None, false),
+            "https://team.example.com/api/me/bot-webhooks"
+        );
+        assert_eq!(
+            bot_webhooks_url(base, Some("w 1"), false),
+            "https://team.example.com/api/me/bot-webhooks/w%201"
+        );
+        assert_eq!(
+            bot_webhooks_url(base, Some("w1"), true),
+            "https://team.example.com/api/me/bot-webhooks/w1/test"
+        );
+        let data: crate::protocol::BotWebhooksData = decode_envelope(
+            reqwest::StatusCode::OK,
+            r#"{"success":true,"data":{"personalBot":{"handle":"hunter_bot","displayName":"Hunter 的 Bot","ownerUserId":"u1","ownerName":"Hunter"},"webhooks":[{"id":"w1","name":"hook","targetType":"personal_bot","targetBotHandle":"hunter_bot","projectId":null,"projectName":null,"url":"https://example.com/hook","events":["chat.mention","bot_task.created"],"enabled":true,"hasSecret":true,"secretMask":"****abcd","lastDeliveredAt":"2026-12-25T06:00:00.000Z","lastStatusCode":200,"lastLatencyMs":42,"lastError":null}],"projects":[{"id":"p1","name":"项目一"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(data.personal_bot.handle, "hunter_bot");
+        assert_eq!(data.webhooks.len(), 1);
+        assert!(data.webhooks[0].project_id.is_none());
+        assert_eq!(data.webhooks[0].secret_mask.as_deref(), Some("****abcd"));
+        assert_eq!(data.webhooks[0].last_latency_ms, Some(42));
+        assert_eq!(data.projects[0].name, "项目一");
+        let result: crate::protocol::BotWebhookTestResult = decode_envelope(
+            reqwest::StatusCode::OK,
+            r#"{"success":true,"data":{"ok":false,"statusCode":null,"latencyMs":5001,"error":"timeout","deliveredAt":"2026-12-25T06:00:00.000Z","attempts":1}}"#,
+        )
+        .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.status_code, None);
+        assert_eq!(result.latency_ms, 5001);
     }
 
     #[test]

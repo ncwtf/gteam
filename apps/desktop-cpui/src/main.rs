@@ -40,7 +40,8 @@ use crate::onboarding::{McpClient, McpPathMode, TutorialStep};
 use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, ChatMessageReaction,
-    ChatTopic, PersonalBotTask, Project, ProjectDocument, ProjectFolder, RunnerTask, TeamInvite,
+    BotWebhook, BotWebhookProjectOption, BotWebhookTestResult, ChatTopic,
+    PersonalBotTask, PersonalBotSummary, Project, ProjectDocument, ProjectFolder, RunnerTask, TeamInvite,
     TeamMember, UpdateCheckInfo, User, WorkRole, extract_chat_topics, parse_gteam_invite_link,
 };
 use crate::runner_engine::RunnerProgress;
@@ -175,14 +176,16 @@ enum SettingsTab {
     General,
     RolesAndPrompts,
     McpAndAgent,
+    PersonalBot,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
         SettingsTab::RolesAndPrompts,
         SettingsTab::McpAndAgent,
+        SettingsTab::PersonalBot,
         SettingsTab::About,
     ];
 
@@ -191,6 +194,7 @@ impl SettingsTab {
             SettingsTab::General => "通用",
             SettingsTab::RolesAndPrompts => "角色与提示词",
             SettingsTab::McpAndAgent => "MCP 与本机 Agent",
+            SettingsTab::PersonalBot => "个人 Bot",
             SettingsTab::About => "关于与更新",
         }
     }
@@ -401,6 +405,15 @@ enum ProjectModalMode {
     Edit(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BotWebhookUiAction {
+    Refresh,
+    Select(Option<String>),
+    Save,
+    Delete,
+    Test,
+}
+
 #[derive(Default)]
 struct SettingsActions {
     theme: Option<bool>,
@@ -420,6 +433,8 @@ struct SettingsActions {
     mcp_copy: bool,
     mcp_write: bool,
     close: bool,
+    load_bot_webhooks: bool,
+    bot_webhook: Option<BotWebhookUiAction>,
 }
 
 #[derive(Default)]
@@ -1172,6 +1187,30 @@ struct GTeamApp {
     settings_mcp_enable_channel: bool,
     settings_feedback: Option<(bool, String)>,
 
+    // Personal Bot outgoing Webhook settings (设置 → 个人 Bot).
+    bot_webhooks_loading: bool,
+    bot_webhooks_loaded: bool,
+    bot_webhook_busy: bool,
+    bot_webhook_personal_bot: PersonalBotSummary,
+    bot_webhooks: Vec<BotWebhook>,
+    bot_webhook_projects: Vec<BotWebhookProjectOption>,
+    /// Selected rule id; None means "新建规则" draft.
+    bot_webhook_selected: Option<String>,
+    bot_webhook_name: String,
+    /// Empty string = all projects.
+    bot_webhook_project: String,
+    bot_webhook_url: String,
+    bot_webhook_enabled: bool,
+    bot_webhook_event_mention: bool,
+    bot_webhook_event_reply: bool,
+    bot_webhook_event_task: bool,
+    /// Write-only secret input; never filled from the server.
+    bot_webhook_secret: String,
+    bot_webhook_clear_secret: bool,
+    bot_webhook_delete_confirm: bool,
+    bot_webhook_feedback: Option<(bool, String)>,
+    bot_webhook_test_result: Option<(String, BotWebhookTestResult)>,
+
     // Personal profile popup (moved out of Settings to the bottom-left sidebar entry).
     profile_open: bool,
     profile_feedback: Option<(bool, String)>,
@@ -1462,6 +1501,25 @@ impl GTeamApp {
             settings_mcp_path_mode: McpPathMode::Native,
             settings_mcp_enable_channel: false,
             settings_feedback: None,
+            bot_webhooks_loading: false,
+            bot_webhooks_loaded: false,
+            bot_webhook_busy: false,
+            bot_webhook_personal_bot: PersonalBotSummary::default(),
+            bot_webhooks: Vec::new(),
+            bot_webhook_projects: Vec::new(),
+            bot_webhook_selected: None,
+            bot_webhook_name: String::new(),
+            bot_webhook_project: String::new(),
+            bot_webhook_url: String::new(),
+            bot_webhook_enabled: true,
+            bot_webhook_event_mention: true,
+            bot_webhook_event_reply: true,
+            bot_webhook_event_task: true,
+            bot_webhook_secret: String::new(),
+            bot_webhook_clear_secret: false,
+            bot_webhook_delete_confirm: false,
+            bot_webhook_feedback: None,
+            bot_webhook_test_result: None,
             profile_open: false,
             profile_feedback: None,
             project_modal_mode: None,
@@ -2038,6 +2096,9 @@ impl GTeamApp {
         self.settings_open = true;
         self.settings_tab = tab;
         self.settings_feedback = None;
+        if tab == SettingsTab::PersonalBot {
+            self.fetch_bot_webhooks();
+        }
         self.request_visible_avatars();
     }
 
@@ -3671,6 +3732,74 @@ impl GTeamApp {
                     self.request_visible_avatars();
                 }
             }
+            ClientEvent::BotWebhooksLoaded(data) => {
+                self.bot_webhooks_loading = false;
+                self.bot_webhooks_loaded = true;
+                self.bot_webhook_personal_bot = data.personal_bot;
+                self.bot_webhooks = data.webhooks;
+                self.bot_webhook_projects = data.projects;
+                let keep = self
+                    .bot_webhook_selected
+                    .clone()
+                    .filter(|id| self.bot_webhooks.iter().any(|hook| &hook.id == id));
+                let target = keep.or_else(|| self.bot_webhooks.first().map(|hook| hook.id.clone()));
+                self.select_bot_webhook(target);
+            }
+            ClientEvent::BotWebhooksFailed { error } => {
+                self.bot_webhooks_loading = false;
+                self.bot_webhook_feedback = Some((true, error));
+            }
+            ClientEvent::BotWebhookSaved { webhook, created } => {
+                self.bot_webhook_busy = false;
+                self.bot_webhook_selected = Some(webhook.id.clone());
+                if let Some(existing) = self.bot_webhooks.iter_mut().find(|h| h.id == webhook.id) {
+                    *existing = webhook.clone();
+                } else {
+                    self.bot_webhooks.insert(0, webhook.clone());
+                }
+                self.select_bot_webhook(Some(webhook.id));
+                self.bot_webhook_feedback = Some((
+                    false,
+                    if created {
+                        "已创建个人 Bot Webhook 规则".to_string()
+                    } else {
+                        "已保存个人 Bot Webhook 规则".to_string()
+                    },
+                ));
+            }
+            ClientEvent::BotWebhookDeleted { webhook_id } => {
+                self.bot_webhook_busy = false;
+                self.bot_webhooks.retain(|hook| hook.id != webhook_id);
+                if self
+                    .bot_webhook_test_result
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &webhook_id)
+                {
+                    self.bot_webhook_test_result = None;
+                }
+                let next = self.bot_webhooks.first().map(|hook| hook.id.clone());
+                self.select_bot_webhook(next);
+                self.bot_webhook_feedback = Some((false, "已删除个人 Bot Webhook 规则".to_string()));
+            }
+            ClientEvent::BotWebhookTested { webhook_id, result } => {
+                self.bot_webhook_busy = false;
+                if let Some(hook) = self.bot_webhooks.iter_mut().find(|h| h.id == webhook_id) {
+                    hook.last_status_code = result.status_code;
+                    hook.last_latency_ms = Some(result.latency_ms);
+                    hook.last_error = result.error.clone();
+                    hook.last_delivered_at = result.delivered_at.clone();
+                }
+                self.bot_webhook_feedback = Some(if result.ok {
+                    (false, "测试推送成功".to_string())
+                } else {
+                    (true, "测试推送未成功，请查看下方投递结果".to_string())
+                });
+                self.bot_webhook_test_result = Some((webhook_id, result));
+            }
+            ClientEvent::BotWebhookActionFailed { error } => {
+                self.bot_webhook_busy = false;
+                self.bot_webhook_feedback = Some((true, error));
+            }
             ClientEvent::ReactionUpdated {
                 project_id,
                 message_id,
@@ -4568,6 +4697,7 @@ impl GTeamApp {
         self.mention_dismissed_text = None;
         self.lightbox_image = None;
         self.clipboard_paste_latched = false;
+        self.reset_bot_webhook_settings();
         self.bot_tasks.clear();
         self.bot_tasks_filter = BotTaskFilter::All;
         self.bot_tasks_feedback = None;
@@ -6471,6 +6601,399 @@ impl GTeamApp {
         }
     }
 
+
+    fn reset_bot_webhook_settings(&mut self) {
+        self.bot_webhooks_loading = false;
+        self.bot_webhooks_loaded = false;
+        self.bot_webhook_busy = false;
+        self.bot_webhook_personal_bot = PersonalBotSummary::default();
+        self.bot_webhooks.clear();
+        self.bot_webhook_projects.clear();
+        self.bot_webhook_feedback = None;
+        self.bot_webhook_test_result = None;
+        self.select_bot_webhook(None);
+    }
+
+    fn fetch_bot_webhooks(&mut self) {
+        if !self.ensure_client() {
+            self.bot_webhook_feedback = Some((true, "客户端尚未就绪".to_string()));
+            return;
+        }
+        self.bot_webhooks_loading = true;
+        self.send_cmd(ClientCommand::FetchBotWebhooks);
+    }
+
+    /// Loads a rule (or a blank new-rule draft when id is None) into the edit form.
+    fn select_bot_webhook(&mut self, id: Option<String>) {
+        let hook = id
+            .as_deref()
+            .and_then(|id| self.bot_webhooks.iter().find(|hook| hook.id == id))
+            .cloned();
+        self.bot_webhook_secret.clear();
+        self.bot_webhook_clear_secret = false;
+        self.bot_webhook_delete_confirm = false;
+        match hook {
+            Some(hook) => {
+                self.bot_webhook_selected = Some(hook.id.clone());
+                self.bot_webhook_name = hook.name.clone();
+                self.bot_webhook_project = hook.project_id.clone().unwrap_or_default();
+                self.bot_webhook_url = hook.url.clone();
+                self.bot_webhook_enabled = hook.enabled;
+                self.bot_webhook_event_mention =
+                    hook.events.iter().any(|event| event == "chat.mention");
+                self.bot_webhook_event_reply = hook.events.iter().any(|event| event == "chat.reply");
+                self.bot_webhook_event_task =
+                    hook.events.iter().any(|event| event == "bot_task.created");
+            }
+            None => {
+                self.bot_webhook_selected = None;
+                self.bot_webhook_name.clear();
+                self.bot_webhook_project.clear();
+                self.bot_webhook_url.clear();
+                self.bot_webhook_enabled = true;
+                self.bot_webhook_event_mention = true;
+                self.bot_webhook_event_reply = true;
+                self.bot_webhook_event_task = true;
+            }
+        }
+    }
+
+    fn bot_webhook_form_events(&self) -> Vec<&'static str> {
+        let mut events = Vec::new();
+        if self.bot_webhook_event_mention {
+            events.push("chat.mention");
+        }
+        if self.bot_webhook_event_reply {
+            events.push("chat.reply");
+        }
+        if self.bot_webhook_event_task {
+            events.push("bot_task.created");
+        }
+        events
+    }
+
+    fn save_bot_webhook(&mut self) {
+        if self.bot_webhook_busy {
+            return;
+        }
+        let url = self.bot_webhook_url.trim().to_string();
+        let lower = url.to_ascii_lowercase();
+        if url.is_empty() {
+            self.bot_webhook_feedback = Some((true, "请填写 Webhook URL".to_string()));
+            return;
+        }
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            self.bot_webhook_feedback =
+                Some((true, "Webhook URL 必须以 http:// 或 https:// 开头".to_string()));
+            return;
+        }
+        let events = self.bot_webhook_form_events();
+        if events.is_empty() {
+            self.bot_webhook_feedback = Some((true, "请至少选择一个触发事件".to_string()));
+            return;
+        }
+        if !self.ensure_client() {
+            self.bot_webhook_feedback = Some((true, "客户端尚未就绪".to_string()));
+            return;
+        }
+        let project = self.bot_webhook_project.trim().to_string();
+        let mut payload = serde_json::json!({
+            "projectId": if project.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(project) },
+            "url": url,
+            "events": events,
+            "enabled": self.bot_webhook_enabled,
+        });
+        let name = self.bot_webhook_name.trim().to_string();
+        if !name.is_empty() {
+            payload["name"] = serde_json::Value::String(name);
+        }
+        let secret = self.bot_webhook_secret.trim().to_string();
+        if self.bot_webhook_selected.is_some() && self.bot_webhook_clear_secret {
+            payload["clearSecret"] = serde_json::Value::Bool(true);
+        } else if !secret.is_empty() {
+            payload["secret"] = serde_json::Value::String(secret);
+        }
+        self.bot_webhook_busy = true;
+        self.bot_webhook_feedback = Some((false, "正在保存…".to_string()));
+        self.send_cmd(ClientCommand::SaveBotWebhook {
+            webhook_id: self.bot_webhook_selected.clone(),
+            payload,
+        });
+    }
+
+    fn delete_bot_webhook(&mut self) {
+        let Some(webhook_id) = self.bot_webhook_selected.clone() else {
+            return;
+        };
+        if !self.bot_webhook_delete_confirm {
+            self.bot_webhook_delete_confirm = true;
+            self.bot_webhook_feedback =
+                Some((true, "再次点击「确认删除」将删除该 Webhook 规则".to_string()));
+            return;
+        }
+        if self.bot_webhook_busy || !self.ensure_client() {
+            return;
+        }
+        self.bot_webhook_delete_confirm = false;
+        self.bot_webhook_busy = true;
+        self.bot_webhook_feedback = Some((false, "正在删除…".to_string()));
+        self.send_cmd(ClientCommand::DeleteBotWebhook { webhook_id });
+    }
+
+    fn test_bot_webhook(&mut self) {
+        let Some(webhook_id) = self.bot_webhook_selected.clone() else {
+            self.bot_webhook_feedback = Some((true, "请先保存规则后再测试推送".to_string()));
+            return;
+        };
+        if self.bot_webhook_busy || !self.ensure_client() {
+            return;
+        }
+        self.bot_webhook_busy = true;
+        self.bot_webhook_feedback = Some((false, "正在发送测试推送…".to_string()));
+        self.send_cmd(ClientCommand::TestBotWebhook { webhook_id });
+    }
+
+    fn personal_bot_webhook_settings_ui(&mut self, ui: &mut Ui<'_>) -> Option<BotWebhookUiAction> {
+        let mut action = None;
+        let selected = self.bot_webhook_selected.clone();
+        let selected_hook = selected
+            .as_deref()
+            .and_then(|id| self.bot_webhooks.iter().find(|hook| hook.id == id))
+            .cloned();
+        let busy = self.bot_webhook_busy;
+
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text("个人 Bot Webhook").font_semibold();
+            ui.spacer();
+            if ui
+                .button(if self.bot_webhooks_loading { "刷新中…" } else { "刷新" })
+                .outline()
+                .small()
+                .disabled(self.bot_webhooks_loading)
+                .clicked()
+            {
+                action = Some(BotWebhookUiAction::Refresh);
+            }
+        });
+        ui.text("当群聊 @ 你的个人 Bot、引用它的消息，或为它新建任务时，GTeam 服务端会把事件以带 HMAC-SHA256 签名的 JSON 异步推送到你配置的地址，便于外部助手秒级响应。")
+            .text_sm()
+            .muted();
+
+        let bot = &self.bot_webhook_personal_bot;
+        let bot_label = if bot.handle.trim().is_empty() {
+            if self.bot_webhooks_loading {
+                "正在加载…".to_string()
+            } else {
+                "暂未获取到个人 Bot".to_string()
+            }
+        } else if !bot.display_name.trim().is_empty() && bot.display_name != bot.handle {
+            format!("@{}（{}）", bot.handle.trim(), bot.display_name.trim())
+        } else {
+            format!("@{}", bot.handle.trim())
+        };
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            ui.text("绑定的个人 Bot").text_sm().muted();
+            ui.badge(bot_label).primary();
+        });
+
+        if let Some((is_error, message)) = &self.bot_webhook_feedback {
+            if *is_error {
+                ui.alert(message.clone()).danger();
+            } else {
+                ui.alert(message.clone()).success();
+            }
+        }
+
+        ui.separator();
+        ui.text("规则列表").font_semibold();
+        ui.flow().w_fill().gap(6).children(|ui| {
+            for hook in &self.bot_webhooks {
+                let scope = hook
+                    .project_name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if hook.project_id.is_some() { "指定项目".to_string() } else { "全部项目".to_string() }
+                    });
+                let name = if hook.name.trim().is_empty() { hook.url.clone() } else { hook.name.clone() };
+                let label = format!(
+                    "{}{} · {}",
+                    if hook.enabled { "" } else { "（停用）" },
+                    name,
+                    scope
+                );
+                let is_selected = selected.as_deref() == Some(hook.id.as_str());
+                let clicked = if is_selected {
+                    ui.button(label).primary().small().clicked()
+                } else {
+                    ui.button(label).outline().small().clicked()
+                };
+                if clicked {
+                    action = Some(BotWebhookUiAction::Select(Some(hook.id.clone())));
+                }
+            }
+            let new_clicked = if selected.is_none() {
+                ui.button("＋ 新建规则").primary().small().clicked()
+            } else {
+                ui.button("＋ 新建规则").outline().small().clicked()
+            };
+            if new_clicked {
+                action = Some(BotWebhookUiAction::Select(None));
+            }
+        });
+        if self.bot_webhooks.is_empty() && self.bot_webhooks_loaded {
+            ui.text("尚未配置 Webhook 规则，填写下方表单并保存即可创建。")
+                .text_sm()
+                .muted();
+        }
+
+        ui.separator();
+        ui.text(if selected.is_some() { "编辑规则" } else { "新建规则" })
+            .font_semibold();
+        ui.text("规则名称（可选）").text_sm().muted();
+        ui.text_input(&mut self.bot_webhook_name)
+            .placeholder("例如：推送到我的助手")
+            .small()
+            .w_fill();
+
+        ui.text("项目范围").text_sm().muted();
+        let mut project_options: Vec<(String, String)> = vec![(String::new(), "全部项目".to_string())];
+        for project in &self.bot_webhook_projects {
+            project_options.push((project.id.clone(), project.name.clone()));
+        }
+        if !self.bot_webhook_project.is_empty()
+            && !project_options.iter().any(|(id, _)| id == &self.bot_webhook_project)
+        {
+            let label = selected_hook
+                .as_ref()
+                .and_then(|hook| hook.project_name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "当前指定项目".to_string());
+            project_options.push((self.bot_webhook_project.clone(), label));
+        }
+        ui.select(&mut self.bot_webhook_project, &project_options).w_fill();
+
+        ui.text("Webhook URL").text_sm().muted();
+        ui.text_input(&mut self.bot_webhook_url)
+            .placeholder("https://example.com/gteam-webhook")
+            .mono()
+            .small()
+            .w_fill();
+
+        ui.switch(&mut self.bot_webhook_enabled, "启用此规则");
+
+        ui.text("触发事件").text_sm().muted();
+        ui.checkbox(&mut self.bot_webhook_event_mention, "群聊 @ 提及个人 Bot（chat.mention）");
+        ui.checkbox(&mut self.bot_webhook_event_reply, "引用个人 Bot 的消息回复（chat.reply）");
+        ui.checkbox(&mut self.bot_webhook_event_task, "个人 Bot 新任务创建（bot_task.created）");
+
+        ui.text("签名 Secret").text_sm().muted();
+        let has_secret = selected_hook.as_ref().is_some_and(|hook| hook.has_secret);
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            if has_secret {
+                ui.badge("已配置").success();
+                if let Some(mask) = selected_hook
+                    .as_ref()
+                    .and_then(|hook| hook.secret_mask.clone())
+                    .filter(|mask| !mask.trim().is_empty())
+                {
+                    ui.text(mask).text_sm().mono().muted();
+                }
+            } else {
+                ui.badge("未配置");
+            }
+        });
+        ui.text_input(&mut self.bot_webhook_secret)
+            .password()
+            .placeholder(if has_secret {
+                "留空保留原 Secret；填写则替换"
+            } else {
+                "可选：用于 HMAC-SHA256 签名"
+            })
+            .small()
+            .w_fill();
+        if has_secret {
+            ui.checkbox(&mut self.bot_webhook_clear_secret, "清空已保存的 Secret");
+        }
+
+        ui.row().w_fill().gap(6).children(|ui| {
+            if ui
+                .button(if busy { "处理中…" } else { "保存" })
+                .primary()
+                .small()
+                .disabled(busy)
+                .clicked()
+            {
+                action = Some(BotWebhookUiAction::Save);
+            }
+            if selected.is_some() {
+                if ui
+                    .button("测试推送")
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    action = Some(BotWebhookUiAction::Test);
+                }
+                let delete_label = if self.bot_webhook_delete_confirm { "确认删除" } else { "删除" };
+                if ui.button(delete_label).danger().small().disabled(busy).clicked() {
+                    action = Some(BotWebhookUiAction::Delete);
+                }
+            }
+        });
+
+        if let Some(hook) = &selected_hook {
+            ui.separator();
+            ui.text("最近投递").font_semibold();
+            let test = self
+                .bot_webhook_test_result
+                .as_ref()
+                .filter(|(id, _)| id == &hook.id)
+                .map(|(_, result)| result.clone());
+            let (status, latency, error, delivered) = match &test {
+                Some(result) => (
+                    result.status_code,
+                    Some(result.latency_ms),
+                    result.error.clone(),
+                    result.delivered_at.clone(),
+                ),
+                None => (
+                    hook.last_status_code,
+                    hook.last_latency_ms,
+                    hook.last_error.clone(),
+                    hook.last_delivered_at.clone(),
+                ),
+            };
+            if delivered.is_none() && status.is_none() && error.is_none() {
+                ui.text("暂无投递记录").text_sm().muted();
+            } else {
+                let status_text = status
+                    .map(|code| format!("HTTP {code}"))
+                    .unwrap_or_else(|| "HTTP —（未收到响应）".to_string());
+                let latency_text = latency
+                    .map(|ms| format!("{ms} ms"))
+                    .unwrap_or_else(|| "— ms".to_string());
+                let time_text = delivered
+                    .as_deref()
+                    .map(|value| {
+                        format_shanghai_datetime_seconds(value).unwrap_or_else(|| value.to_string())
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+                ui.text(format!(
+                    "{} · {} · {}（北京时间）",
+                    status_text, latency_text, time_text
+                ))
+                .text_sm()
+                .selectable();
+                if let Some(error) = error.filter(|error| !error.trim().is_empty()) {
+                    ui.text(format!("错误：{error}")).text_sm().selectable();
+                }
+            }
+        }
+        action
+    }
+
     fn settings_modal_ui(&mut self, ui: &mut Ui<'_>) {
         if !self.settings_open {
             return;
@@ -6523,6 +7046,9 @@ impl GTeamApp {
                     };
                     if clicked {
                         tab = entry;
+                        if entry == SettingsTab::PersonalBot && !self.bot_webhooks_loaded {
+                            actions.load_bot_webhooks = true;
+                        }
                     }
                 }
             });
@@ -6793,6 +7319,13 @@ impl GTeamApp {
                         actions.apply_runner = true;
                     }
                 }
+                SettingsTab::PersonalBot => {
+                    ui.scroll().w_fill().max_h(520.0).children(|ui| {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            actions.bot_webhook = self.personal_bot_webhook_settings_ui(ui);
+                        });
+                    });
+                }
                 SettingsTab::About => {
                     ui.row().w_fill().items_center().gap(12).children(|ui| {
                         ui.image(&self.logo)
@@ -6964,6 +7497,16 @@ impl GTeamApp {
             if let Err(error) = open::that(&url) {
                 self.set_settings_feedback(true, format!("打开下载页失败：{error}"));
             }
+        }
+        if actions.load_bot_webhooks || actions.bot_webhook == Some(BotWebhookUiAction::Refresh) {
+            self.fetch_bot_webhooks();
+        }
+        match actions.bot_webhook {
+            Some(BotWebhookUiAction::Select(id)) => self.select_bot_webhook(id),
+            Some(BotWebhookUiAction::Save) => self.save_bot_webhook(),
+            Some(BotWebhookUiAction::Delete) => self.delete_bot_webhook(),
+            Some(BotWebhookUiAction::Test) => self.test_bot_webhook(),
+            Some(BotWebhookUiAction::Refresh) | None => {}
         }
         if actions.close {
             self.sync_runner_settings();
@@ -19345,7 +19888,6 @@ mod tests {
         assert_eq!(ids, vec!["m1", "m2", "m3"]);
     }
 
-    #[test]
     #[test]
     fn inline_topic_split_marks_hash_topics_and_skips_hex_colors() {
         let pieces = split_inline_topics("讨论 #发版清单 和颜色 #fff 以及 #接口对齐");
