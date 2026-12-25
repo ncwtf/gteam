@@ -20,6 +20,7 @@ import adminRoutes from './admin';
 import aiProxyRoutes from './aiProxy';
 import chatRoutes from './chat';
 import meBotTasksRoutes from './meBotTasks';
+import meBotWebhooksRoutes from './meBotWebhooks';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
@@ -46,5 +47,6 @@ export function setupRoutes(app: Express) {
   app.use('/api/progress', progressRoutes);
   app.use('/api/ai', aiProxyRoutes);
   app.use('/api/me', meBotTasksRoutes);
+  app.use('/api/me', meBotWebhooksRoutes);
   app.use('/api/admin', adminRoutes);
 }

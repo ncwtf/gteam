@@ -19,12 +19,15 @@ import { broadcastEvent, disconnectUser, getOnlineWebSocketCount } from '../webs
 import { mapProject } from '../serialize';
 import { parseAccentColor } from './projects';
 import {
+  buildSecretMask,
   encryptWebhookSecret,
   mapOutgoingWebhookRow,
   normalizeWebhookEvents,
+  normalizeWebhookTargetType,
   sendTestOutgoingWebhook,
   validateWebhookUrl
 } from '../outgoingWebhooks';
+import { personalBotHandleForName } from '../personalBots';
 import { avatarUrlForUser, normalizeDisplayName } from '../avatars';
 import { authenticateToken, buildInvitePayload, isAgentScopedToken, resolveInviteServerUrl } from './auth';
 
@@ -812,7 +815,7 @@ router.put('/projects/:projectId', async (req, res) => {
 // GET /api/admin/webhooks
 router.get('/webhooks', async (_req, res) => {
   try {
-    const [webhooksRes, usersRes, projectsRes] = await Promise.all([
+    const [webhooksRes, usersRes, projectsRes, seatsRes] = await Promise.all([
       query(
         `SELECT w.*,
                 u.name AS target_user_name,
@@ -824,18 +827,57 @@ router.get('/webhooks', async (_req, res) => {
          ORDER BY w.created_at DESC`
       ),
       query('SELECT id, name, email FROM users ORDER BY created_at ASC'),
-      query('SELECT id, name FROM projects WHERE archived_at IS NULL ORDER BY updated_at DESC')
+      query('SELECT id, name FROM projects WHERE archived_at IS NULL ORDER BY updated_at DESC'),
+      query(
+        `SELECT DISTINCT ON (s.owner_user_id)
+                s.owner_user_id, s.handle, s.display_name, u.name AS owner_name, u.email AS owner_email
+         FROM project_agent_seats s
+         JOIN users u ON u.id = s.owner_user_id
+         WHERE s.is_personal_bot = TRUE
+         ORDER BY s.owner_user_id, s.updated_at DESC NULLS LAST, s.created_at ASC`
+      )
     ]);
+
+    const users = (usersRes.rows || []).map((u: any) => ({
+      id: String(u.id),
+      name: String(u.name || u.email || ''),
+      email: String(u.email || '')
+    }));
+
+    const botByOwner = new Map<
+      string,
+      { handle: string; displayName: string; ownerUserId: string; ownerName: string }
+    >();
+    for (const s of seatsRes.rows || []) {
+      const ownerId = String(s.owner_user_id);
+      const ownerName = String(s.owner_name || s.owner_email || '');
+      const handle = String(s.handle || personalBotHandleForName(ownerName || 'member')).trim();
+      botByOwner.set(ownerId, {
+        handle,
+        displayName: String(s.display_name || handle),
+        ownerUserId: ownerId,
+        ownerName
+      });
+    }
+    for (const u of users) {
+      if (!botByOwner.has(u.id)) {
+        const handle = personalBotHandleForName(u.name || u.email || 'member');
+        botByOwner.set(u.id, {
+          handle,
+          displayName: handle,
+          ownerUserId: u.id,
+          ownerName: u.name
+        });
+      }
+    }
+
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       success: true,
       data: {
         webhooks: (webhooksRes.rows || []).map(mapOutgoingWebhookRow),
-        users: (usersRes.rows || []).map((u: any) => ({
-          id: String(u.id),
-          name: String(u.name || u.email || ''),
-          email: String(u.email || '')
-        })),
+        users,
+        personalBots: Array.from(botByOwner.values()),
         projects: (projectsRes.rows || []).map((p: any) => ({
           id: String(p.id),
           name: String(p.name || '')
@@ -853,7 +895,17 @@ router.post('/webhooks', async (req, res) => {
   try {
     const actor = (req as any).adminActor as AdminActor;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
-    const targetUserId = String(req.body?.targetUserId ?? req.body?.target_user_id ?? '').trim();
+    const targetTypeCheck = normalizeWebhookTargetType(req.body?.targetType ?? req.body?.target_type);
+    if (!targetTypeCheck.ok) {
+      return res.status(400).json({ success: false, error: targetTypeCheck.error });
+    }
+    const targetType = targetTypeCheck.targetType;
+    let targetUserId = String(req.body?.targetUserId ?? req.body?.target_user_id ?? '').trim();
+    let targetBotHandle: string | null =
+      typeof (req.body?.targetBotHandle ?? req.body?.target_bot_handle) === 'string'
+        ? String(req.body?.targetBotHandle ?? req.body?.target_bot_handle).trim() || null
+        : null;
+
     const rawProjectId = req.body?.projectId ?? req.body?.project_id;
     const projectId =
       rawProjectId === undefined || rawProjectId === null || String(rawProjectId).trim() === ''
@@ -862,8 +914,22 @@ router.post('/webhooks', async (req, res) => {
     const enabled = req.body?.enabled !== false;
     const secretRaw = typeof req.body?.secret === 'string' ? req.body.secret.trim() : '';
 
+    // 若绑定 personal_bot 仅传了 targetBotHandle，自动反查 owner_user_id
+    if (targetType === 'personal_bot' && !targetUserId && targetBotHandle) {
+      const seatLookup = await query(
+        `SELECT owner_user_id, handle FROM project_agent_seats
+         WHERE is_personal_bot = TRUE AND LOWER(handle) = LOWER($1)
+         LIMIT 1`,
+        [targetBotHandle]
+      );
+      if (seatLookup.rows.length > 0) {
+        targetUserId = String(seatLookup.rows[0].owner_user_id);
+        targetBotHandle = String(seatLookup.rows[0].handle);
+      }
+    }
+
     if (!targetUserId || !isUuid(targetUserId)) {
-      return res.status(400).json({ success: false, error: '请选择有效的目标账号' });
+      return res.status(400).json({ success: false, error: '请选择有效的目标账号或个人 Bot' });
     }
     if (projectId !== null && !isUuid(projectId)) {
       return res.status(400).json({ success: false, error: '项目组 ID 无效' });
@@ -872,7 +938,11 @@ router.post('/webhooks', async (req, res) => {
     if (!urlCheck.ok) {
       return res.status(400).json({ success: false, error: urlCheck.error });
     }
-    const eventsCheck = normalizeWebhookEvents(req.body?.events);
+    const defaultEvents =
+      targetType === 'personal_bot'
+        ? (['bot_task.created', 'chat.mention', 'chat.reply'] as const)
+        : (['chat.mention', 'chat.reply'] as const);
+    const eventsCheck = normalizeWebhookEvents(req.body?.events, [...defaultEvents]);
     if (!eventsCheck.ok) {
       return res.status(400).json({ success: false, error: eventsCheck.error });
     }
@@ -881,6 +951,13 @@ router.post('/webhooks', async (req, res) => {
     if (userRes.rows.length === 0) {
       return res.status(404).json({ success: false, error: '目标账号不存在' });
     }
+    if (targetType === 'personal_bot' && !targetBotHandle) {
+      targetBotHandle = personalBotHandleForName(userRes.rows[0].name || userRes.rows[0].email || 'member');
+    }
+    if (targetType === 'user') {
+      targetBotHandle = null;
+    }
+
     let projectName: string | null = null;
     if (projectId) {
       const projRes = await query('SELECT id, name FROM projects WHERE id = $1', [projectId]);
@@ -891,12 +968,25 @@ router.post('/webhooks', async (req, res) => {
     }
 
     const secretEnc = secretRaw ? encryptWebhookSecret(secretRaw) : null;
+    const secretMask = secretRaw ? buildSecretMask(secretRaw) : null;
     const inserted = await query(
       `INSERT INTO outgoing_webhooks (
-         name, target_user_id, project_id, url, secret_enc, events, enabled, created_by
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         name, target_type, target_user_id, target_bot_handle, project_id, url, secret_enc, secret_mask, events, enabled, created_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        RETURNING *`,
-      [name, targetUserId, projectId, urlCheck.url, secretEnc, eventsCheck.events, enabled, actor.userId]
+      [
+        name,
+        targetType,
+        targetUserId,
+        targetBotHandle,
+        projectId,
+        urlCheck.url,
+        secretEnc,
+        secretMask,
+        eventsCheck.events,
+        enabled,
+        actor.userId
+      ]
     );
     const row = {
       ...inserted.rows[0],
@@ -927,6 +1017,18 @@ router.put('/webhooks/:webhookId', async (req, res) => {
       params.push(typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 120) : '');
       sets.push(`name = $${params.length}`);
     }
+    if (req.body?.targetType !== undefined || req.body?.target_type !== undefined) {
+      const ttCheck = normalizeWebhookTargetType(req.body?.targetType ?? req.body?.target_type);
+      if (!ttCheck.ok) {
+        return res.status(400).json({ success: false, error: ttCheck.error });
+      }
+      params.push(ttCheck.targetType);
+      sets.push(`target_type = $${params.length}`);
+      if (ttCheck.targetType === 'user') {
+        params.push(null);
+        sets.push(`target_bot_handle = $${params.length}`);
+      }
+    }
     const rawTarget = req.body?.targetUserId ?? req.body?.target_user_id;
     if (rawTarget !== undefined) {
       const targetUserId = String(rawTarget || '').trim();
@@ -939,6 +1041,12 @@ router.put('/webhooks/:webhookId', async (req, res) => {
       }
       params.push(targetUserId);
       sets.push(`target_user_id = $${params.length}`);
+    }
+    if (req.body?.targetBotHandle !== undefined || req.body?.target_bot_handle !== undefined) {
+      const handleRaw = req.body?.targetBotHandle ?? req.body?.target_bot_handle;
+      const handleVal = typeof handleRaw === 'string' && handleRaw.trim() ? handleRaw.trim().slice(0, 128) : null;
+      params.push(handleVal);
+      sets.push(`target_bot_handle = $${params.length}`);
     }
     if ('projectId' in (req.body || {}) || 'project_id' in (req.body || {})) {
       const rawProj = req.body?.projectId ?? req.body?.project_id;
@@ -981,9 +1089,14 @@ router.put('/webhooks/:webhookId', async (req, res) => {
     if (req.body?.clearSecret === true) {
       params.push(null);
       sets.push(`secret_enc = $${params.length}`);
+      params.push(null);
+      sets.push(`secret_mask = $${params.length}`);
     } else if (typeof req.body?.secret === 'string' && req.body.secret.trim()) {
-      params.push(encryptWebhookSecret(req.body.secret.trim()));
+      const secretVal = req.body.secret.trim();
+      params.push(encryptWebhookSecret(secretVal));
       sets.push(`secret_enc = $${params.length}`);
+      params.push(buildSecretMask(secretVal));
+      sets.push(`secret_mask = $${params.length}`);
     }
 
     if (sets.length === 0) {

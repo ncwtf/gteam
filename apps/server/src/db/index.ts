@@ -892,11 +892,14 @@ export const initDatabase = async () => {
       CREATE TABLE IF NOT EXISTS outgoing_webhooks (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         name VARCHAR(120) NOT NULL DEFAULT '',
+        target_type VARCHAR(24) NOT NULL DEFAULT 'user',
         target_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_bot_handle VARCHAR(128),
         project_id UUID REFERENCES projects(id) ON DELETE CASCADE,
         url TEXT NOT NULL,
         secret_enc TEXT,
-        events TEXT[] NOT NULL DEFAULT ARRAY['mention', 'reply']::TEXT[],
+        secret_mask VARCHAR(32),
+        events TEXT[] NOT NULL DEFAULT ARRAY['chat.mention', 'chat.reply']::TEXT[],
         enabled BOOLEAN NOT NULL DEFAULT TRUE,
         last_delivery_at TIMESTAMP WITH TIME ZONE,
         last_delivery_status INTEGER,
@@ -906,8 +909,13 @@ export const initDatabase = async () => {
         created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
+      ALTER TABLE outgoing_webhooks ADD COLUMN IF NOT EXISTS target_type VARCHAR(24) NOT NULL DEFAULT 'user';
+      ALTER TABLE outgoing_webhooks ADD COLUMN IF NOT EXISTS target_bot_handle VARCHAR(128);
+      ALTER TABLE outgoing_webhooks ADD COLUMN IF NOT EXISTS secret_mask VARCHAR(32);
       CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_target_enabled
         ON outgoing_webhooks(target_user_id, enabled);
+      CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_target_type_enabled
+        ON outgoing_webhooks(target_type, target_user_id, enabled);
       CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_project
         ON outgoing_webhooks(project_id);
     `);

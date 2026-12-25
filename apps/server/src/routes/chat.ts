@@ -27,7 +27,7 @@ import {
   personalBotHandleForName,
   upsertBotMessageReaction
 } from '../personalBots';
-import { dispatchChatOutgoingWebhooks } from '../outgoingWebhooks';
+import { dispatchBotTaskCreatedWebhooks, dispatchChatOutgoingWebhooks } from '../outgoingWebhooks';
 import { contentDisposition, filenameFromPart } from '../files';
 import {
   MAX_CHAT_VIDEO_BYTES,
@@ -1035,6 +1035,31 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
         );
         if (!taskInsert.rows || taskInsert.rows.length === 0) continue;
         let currentTask = taskInsert.rows[0];
+
+        // 异步触发个人 Bot 的 bot_task.created Webhook（不阻塞任务创建与派发）
+        const targetBotHandle = String(
+          targetSeat.handle || personalBotHandleForName(String(targetSeat.display_name || 'bot'))
+        );
+        void dispatchBotTaskCreatedWebhooks({
+          taskId: String(currentTask.id),
+          projectId,
+          teamId: access.teamId,
+          seatId: targetSeatId,
+          ownerUserId: targetOwnerId,
+          botHandle: targetBotHandle,
+          botDisplayName: String(targetSeat.display_name || targetBotHandle),
+          messageId: String(newRow.id),
+          replyToMessageId: parentRow ? String(parentRow.id) : null,
+          senderUserId: userId,
+          senderName,
+          senderType,
+          content,
+          createdAt: currentTask.created_at
+            ? new Date(currentTask.created_at).toISOString()
+            : new Date().toISOString()
+        }).catch((err) => {
+          console.error('触发 bot_task.created Webhook 异常:', err);
+        });
 
         if (runnerIsOnline(targetOwnerId, projectId)) {
           const claim = await query(

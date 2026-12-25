@@ -2,26 +2,31 @@ import { createHmac, randomUUID } from 'crypto';
 import { query } from './db';
 import { isUuid } from './http';
 import { mentionLabelForName, mentionLabelsFromText } from './mentions';
+import { personalBotHandleForName } from './personalBots';
 import { decryptSecret, encryptSecret } from './settings';
 
-export type OutgoingWebhookEvent = 'mention' | 'reply';
+export type OutgoingWebhookTargetType = 'user' | 'personal_bot';
+export type OutgoingWebhookEvent = 'chat.mention' | 'chat.reply' | 'bot_task.created';
 
 export interface OutgoingWebhookPublic {
   id: string;
   name: string;
+  targetType: OutgoingWebhookTargetType;
   targetUserId: string;
   targetUserName: string | null;
   targetUserEmail: string | null;
+  targetBotHandle: string | null;
   projectId: string | null;
   projectName: string | null;
   url: string;
   events: OutgoingWebhookEvent[];
   enabled: boolean;
   hasSecret: boolean;
-  lastDeliveryAt: string | null;
-  lastDeliveryStatus: number | null;
-  lastDeliveryDurationMs: number | null;
-  lastDeliveryError: string | null;
+  secretMask: string | null;
+  lastDeliveredAt: string | null;
+  lastStatusCode: number | null;
+  lastLatencyMs: number | null;
+  lastError: string | null;
   createdAt: string | null;
   updatedAt: string | null;
 }
@@ -29,7 +34,7 @@ export interface OutgoingWebhookPublic {
 export interface WebhookDeliveryResult {
   ok: boolean;
   statusCode: number | null;
-  durationMs: number;
+  latencyMs: number;
   error: string | null;
   deliveredAt: string;
   attempts: number;
@@ -49,7 +54,32 @@ export interface ChatWebhookDispatchInput {
   createdAt: string;
 }
 
-const VALID_EVENTS = new Set<OutgoingWebhookEvent>(['mention', 'reply']);
+export interface BotTaskWebhookDispatchInput {
+  taskId: string;
+  projectId: string;
+  teamId: string;
+  seatId: string;
+  ownerUserId: string;
+  botHandle: string;
+  botDisplayName: string;
+  messageId: string;
+  replyToMessageId: string | null;
+  senderUserId: string | null;
+  senderName: string;
+  senderType: string;
+  content: string;
+  createdAt: string;
+}
+
+const VALID_EVENTS = new Set<OutgoingWebhookEvent>(['chat.mention', 'chat.reply', 'bot_task.created']);
+const EVENT_ALIASES: Record<string, OutgoingWebhookEvent> = {
+  mention: 'chat.mention',
+  'chat.mention': 'chat.mention',
+  reply: 'chat.reply',
+  'chat.reply': 'chat.reply',
+  'bot_task.created': 'bot_task.created'
+};
+
 const BLOCKED_METADATA_HOSTS = new Set([
   '169.254.169.254',
   '100.100.100.200',
@@ -60,6 +90,18 @@ const BLOCKED_METADATA_HOSTS = new Set([
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_RETRY_DELAYS_MS = [0, 500, 1500];
+
+export function normalizeWebhookTargetType(
+  raw: unknown
+): { ok: true; targetType: OutgoingWebhookTargetType } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, targetType: 'user' };
+  }
+  const val = String(raw).trim().toLowerCase();
+  if (val === 'user') return { ok: true, targetType: 'user' };
+  if (val === 'bot' || val === 'personal_bot') return { ok: true, targetType: 'personal_bot' };
+  return { ok: false, error: '绑定对象类型无效（仅支持 user 或 personal_bot）' };
+}
 
 export function validateWebhookUrl(raw: unknown): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -89,30 +131,42 @@ export function validateWebhookUrl(raw: unknown): { ok: true; url: string } | { 
 }
 
 export function normalizeWebhookEvents(
-  raw: unknown
+  raw: unknown,
+  defaultEvents: OutgoingWebhookEvent[] = ['chat.mention', 'chat.reply']
 ): { ok: true; events: OutgoingWebhookEvent[] } | { ok: false; error: string } {
   if (raw === undefined || raw === null) {
-    return { ok: true, events: ['mention', 'reply'] };
+    return { ok: true, events: [...defaultEvents] };
   }
   if (!Array.isArray(raw)) {
-    return { ok: false, error: '事件类型必须为数组（可选 mention、reply）' };
+    return { ok: false, error: '事件类型必须为数组（可选 chat.mention、chat.reply、bot_task.created）' };
   }
   const result: OutgoingWebhookEvent[] = [];
   const seen = new Set<OutgoingWebhookEvent>();
   for (const item of raw) {
-    const val = String(item ?? '').trim().toLowerCase() as OutgoingWebhookEvent;
-    if (!VALID_EVENTS.has(val)) {
+    const key = String(item ?? '').trim().toLowerCase();
+    const mapped = EVENT_ALIASES[key];
+    if (!mapped || !VALID_EVENTS.has(mapped)) {
       return { ok: false, error: `不支持的事件类型：${String(item ?? '')}` };
     }
-    if (!seen.has(val)) {
-      seen.add(val);
-      result.push(val);
+    if (!seen.has(mapped)) {
+      seen.add(mapped);
+      result.push(mapped);
     }
   }
   if (result.length === 0) {
-    return { ok: false, error: '请至少选择一个触发事件（mention 或 reply）' };
+    return { ok: false, error: '请至少选择一个触发事件' };
   }
   return { ok: true, events: result };
+}
+
+/** 生成密钥末位掩码（零明文回显） */
+export function buildSecretMask(plaintext: string): string {
+  const trimmed = plaintext.trim();
+  if (!trimmed) return '';
+  if (trimmed.length >= 8) {
+    return `****${trimmed.slice(-4)}`;
+  }
+  return '****';
 }
 
 /** Stripe-compatible HMAC-SHA256 signature header: `t=<unix>,v1=<hex>` over `${unix}.${rawBody}` */
@@ -127,33 +181,52 @@ export function buildWebhookSignatureHeader(
   return `t=${unixSeconds},v1=${sig}`;
 }
 
+function normalizeStoredEvents(raw: any): OutgoingWebhookEvent[] {
+  const list = Array.isArray(raw) ? raw : ['chat.mention', 'chat.reply'];
+  const out: OutgoingWebhookEvent[] = [];
+  const seen = new Set<OutgoingWebhookEvent>();
+  for (const item of list) {
+    const mapped = EVENT_ALIASES[String(item ?? '').trim().toLowerCase()];
+    if (mapped && !seen.has(mapped)) {
+      seen.add(mapped);
+      out.push(mapped);
+    }
+  }
+  return out.length > 0 ? out : ['chat.mention', 'chat.reply'];
+}
+
 export function mapOutgoingWebhookRow(row: any): OutgoingWebhookPublic {
-  const rawEvents = Array.isArray(row.events) ? row.events : ['mention', 'reply'];
-  const events = rawEvents
-    .map((e: any) => String(e).trim().toLowerCase())
-    .filter((e: string): e is OutgoingWebhookEvent => VALID_EVENTS.has(e as OutgoingWebhookEvent));
+  const targetType: OutgoingWebhookTargetType =
+    String(row.target_type ?? row.targetType ?? 'user').toLowerCase() === 'personal_bot' ||
+    String(row.target_type ?? row.targetType ?? 'user').toLowerCase() === 'bot'
+      ? 'personal_bot'
+      : 'user';
+  const hasSecret = Boolean(row.secret_enc && String(row.secret_enc).trim().length > 0);
   return {
     id: String(row.id ?? ''),
     name: String(row.name ?? ''),
+    targetType,
     targetUserId: String(row.target_user_id ?? row.targetUserId ?? ''),
     targetUserName: row.target_user_name ?? null,
     targetUserEmail: row.target_user_email ?? null,
+    targetBotHandle: row.target_bot_handle ? String(row.target_bot_handle) : null,
     projectId: row.project_id ? String(row.project_id) : null,
     projectName: row.project_name ?? null,
     url: String(row.url ?? ''),
-    events: events.length > 0 ? events : ['mention', 'reply'],
+    events: normalizeStoredEvents(row.events),
     enabled: row.enabled !== false,
-    hasSecret: Boolean(row.secret_enc && String(row.secret_enc).trim().length > 0),
-    lastDeliveryAt: row.last_delivery_at ? new Date(row.last_delivery_at).toISOString() : null,
-    lastDeliveryStatus:
+    hasSecret,
+    secretMask: hasSecret ? String(row.secret_mask || '****') : null,
+    lastDeliveredAt: row.last_delivery_at ? new Date(row.last_delivery_at).toISOString() : null,
+    lastStatusCode:
       row.last_delivery_status === null || row.last_delivery_status === undefined
         ? null
         : Number(row.last_delivery_status),
-    lastDeliveryDurationMs:
+    lastLatencyMs:
       row.last_delivery_duration_ms === null || row.last_delivery_duration_ms === undefined
         ? null
         : Number(row.last_delivery_duration_ms),
-    lastDeliveryError: row.last_delivery_error ? String(row.last_delivery_error) : null,
+    lastError: row.last_delivery_error ? String(row.last_delivery_error) : null,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null
   };
@@ -196,7 +269,7 @@ export async function postWebhookPayload(options: {
   const rawBody = JSON.stringify(payload);
   let lastStatus: number | null = null;
   let lastError: string | null = null;
-  let lastDurationMs = 0;
+  let lastLatencyMs = 0;
   let attempts = 0;
 
   for (let i = 0; i < retryDelaysMs.length; i++) {
@@ -222,13 +295,13 @@ export async function postWebhookPayload(options: {
         body: rawBody,
         signal: controller.signal
       });
-      lastDurationMs = Math.max(0, Date.now() - started);
+      lastLatencyMs = Math.max(0, Date.now() - started);
       lastStatus = response.status;
       if (response.ok) {
         return {
           ok: true,
           statusCode: response.status,
-          durationMs: lastDurationMs,
+          latencyMs: lastLatencyMs,
           error: null,
           deliveredAt: new Date().toISOString(),
           attempts
@@ -237,12 +310,11 @@ export async function postWebhookPayload(options: {
       const text = await response.text().catch(() => '');
       const snippet = text.trim().slice(0, 200);
       lastError = `HTTP ${response.status}${snippet ? `: ${snippet}` : ''}`;
-      // 4xx (except 429) is permanent client error; do not retry
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
         break;
       }
     } catch (err: any) {
-      lastDurationMs = Math.max(0, Date.now() - started);
+      lastLatencyMs = Math.max(0, Date.now() - started);
       lastStatus = null;
       if (err?.name === 'AbortError') {
         lastError = `请求超时（>${timeoutMs}ms）`;
@@ -257,7 +329,7 @@ export async function postWebhookPayload(options: {
   return {
     ok: false,
     statusCode: lastStatus,
-    durationMs: lastDurationMs,
+    latencyMs: lastLatencyMs,
     error: lastError || '投递失败',
     deliveredAt: new Date().toISOString(),
     attempts
@@ -274,28 +346,52 @@ async function recordDeliveryResult(webhookId: string, result: WebhookDeliveryRe
            last_delivery_error = $5,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $1`,
-      [webhookId, result.deliveredAt, result.statusCode, result.durationMs, result.error]
+      [webhookId, result.deliveredAt, result.statusCode, result.latencyMs, result.error]
     );
   } catch (err) {
-    console.error('记录 Webhook 投递结果失败:', err);
+    if (!String((err as any)?.message || '').includes('未模拟的 SQL')) {
+      console.error('记录 Webhook 投递结果失败:', err);
+    }
   }
 }
 
 export function doesMessageMentionTargetUser(
-  targetUser: { id: string; name?: string | null; email?: string | null },
+  targetUser: { id: string; name?: string | null; email?: string | null; botHandle?: string | null },
   mentions: any[],
-  content: string
+  content: string,
+  targetType: OutgoingWebhookTargetType = 'user'
 ): boolean {
   const targetId = String(targetUser.id || '').toLowerCase();
   if (!targetId) return false;
 
+  const botHandleNorm = String(targetUser.botHandle || '').trim().toLowerCase();
+  const derivedBotHandle = targetUser.name
+    ? personalBotHandleForName(targetUser.name).toLowerCase()
+    : '';
+
   if (Array.isArray(mentions)) {
     for (const item of mentions) {
       if (typeof item === 'string') {
-        if (item.trim().toLowerCase() === targetId) return true;
+        if (targetType === 'user' && item.trim().toLowerCase() === targetId) return true;
+        if (
+          targetType === 'personal_bot' &&
+          (item.trim().toLowerCase() === botHandleNorm || item.trim().toLowerCase() === derivedBotHandle)
+        ) {
+          return true;
+        }
       } else if (item && typeof item === 'object') {
+        const kind = String(item.kind ?? item.type ?? '').toLowerCase();
+        const label = String(item.handle ?? item.label ?? item.name ?? '').trim().toLowerCase();
         const candidates = [item.userId, item.user_id, item.ownerUserId, item.owner_user_id, item.id];
-        if (candidates.some((v) => typeof v === 'string' && v.trim().toLowerCase() === targetId)) {
+        if (targetType === 'personal_bot') {
+          if (label && (label === botHandleNorm || label === derivedBotHandle)) return true;
+          if (
+            kind === 'agent' &&
+            candidates.some((v) => typeof v === 'string' && v.trim().toLowerCase() === targetId)
+          ) {
+            return true;
+          }
+        } else if (candidates.some((v) => typeof v === 'string' && v.trim().toLowerCase() === targetId)) {
           return true;
         }
       }
@@ -306,20 +402,25 @@ export function doesMessageMentionTargetUser(
   if (labels.length === 0) return false;
 
   const targetKeys = new Set<string>();
-  const name = String(targetUser.name || '').trim();
-  const email = String(targetUser.email || '').trim();
-  if (name) {
-    const normalized = mentionLabelForName(name).toLowerCase();
-    if (normalized) {
-      targetKeys.add(normalized);
-      if (!normalized.endsWith('_bot')) targetKeys.add(`${normalized}_bot`);
+  if (targetType === 'personal_bot') {
+    if (botHandleNorm) targetKeys.add(botHandleNorm);
+    if (derivedBotHandle) targetKeys.add(derivedBotHandle);
+  } else {
+    const name = String(targetUser.name || '').trim();
+    const email = String(targetUser.email || '').trim();
+    if (name) {
+      const normalized = mentionLabelForName(name).toLowerCase();
+      if (normalized) {
+        targetKeys.add(normalized);
+        if (!normalized.endsWith('_bot')) targetKeys.add(`${normalized}_bot`);
+      }
+      targetKeys.add(name.toLowerCase());
     }
-    targetKeys.add(name.toLowerCase());
-  }
-  if (email) {
-    targetKeys.add(email.toLowerCase());
-    const localPart = email.split('@')[0]?.trim().toLowerCase();
-    if (localPart) targetKeys.add(localPart);
+    if (email) {
+      targetKeys.add(email.toLowerCase());
+      const localPart = email.split('@')[0]?.trim().toLowerCase();
+      if (localPart) targetKeys.add(localPart);
+    }
   }
 
   return labels.some((label) => targetKeys.has(label));
@@ -344,7 +445,9 @@ export async function dispatchChatOutgoingWebhooks(
     );
     rows = res?.rows || [];
   } catch (err) {
-    if (!String((err as any)?.message || '').includes('未模拟的 SQL')) console.error('查询 Outgoing Webhooks 失败:', err);
+    if (!String((err as any)?.message || '').includes('未模拟的 SQL')) {
+      console.error('查询 Outgoing Webhooks 失败:', err);
+    }
     return 0;
   }
 
@@ -353,38 +456,63 @@ export async function dispatchChatOutgoingWebhooks(
   const parentSenderId = input.parentMessage
     ? String(input.parentMessage.sender_user_id ?? input.parentMessage.senderUserId ?? '')
     : '';
+  const parentSenderType = input.parentMessage
+    ? String(input.parentMessage.sender_type ?? input.parentMessage.senderType ?? 'user').toLowerCase()
+    : 'user';
 
   const jobs: Promise<void>[] = [];
 
   for (const row of rows) {
     const targetUserId = String(row.target_user_id ?? '');
     if (!targetUserId) continue;
-    // 防自触发死循环：发送者是目标账号本人时跳过
-    if (input.senderUserId && input.senderUserId === targetUserId) continue;
 
-    const events = Array.isArray(row.events)
-      ? row.events.map((e: any) => String(e).toLowerCase())
-      : ['mention', 'reply'];
+    const targetType: OutgoingWebhookTargetType =
+      String(row.target_type ?? 'user').toLowerCase() === 'personal_bot' ||
+      String(row.target_type ?? 'user').toLowerCase() === 'bot'
+        ? 'personal_bot'
+        : 'user';
 
-    const matchedTypes: OutgoingWebhookEvent[] = [];
+    // 防自触发死循环：
+    // - 普通账号：发送者是目标账号本人时跳过
+    // - 个人 Bot：仅当以 agent 身份发言且属于该 Bot 主人时跳过（允许主人自己 @ 自己的 *_bot 触发）
+    if (targetType === 'user' && input.senderUserId && input.senderUserId === targetUserId) continue;
     if (
-      events.includes('mention') &&
+      targetType === 'personal_bot' &&
+      input.senderType === 'agent' &&
+      input.senderUserId &&
+      input.senderUserId === targetUserId
+    ) {
+      continue;
+    }
+
+    const events = normalizeStoredEvents(row.events);
+    const botHandle =
+      row.target_bot_handle ||
+      (targetType === 'personal_bot'
+        ? personalBotHandleForName(row.target_user_name || row.target_user_email || 'bot')
+        : null);
+
+    const matchedEvents: OutgoingWebhookEvent[] = [];
+    if (
+      events.includes('chat.mention') &&
       doesMessageMentionTargetUser(
-        { id: targetUserId, name: row.target_user_name, email: row.target_user_email },
+        { id: targetUserId, name: row.target_user_name, email: row.target_user_email, botHandle },
         input.mentions,
-        input.content
+        input.content,
+        targetType
       )
     ) {
-      matchedTypes.push('mention');
+      matchedEvents.push('chat.mention');
     }
-    if (events.includes('reply') && parentSenderId && parentSenderId === targetUserId) {
-      matchedTypes.push('reply');
+    if (events.includes('chat.reply') && parentSenderId && parentSenderId === targetUserId) {
+      if (targetType === 'user' || parentSenderType === 'agent') {
+        matchedEvents.push('chat.reply');
+      }
     }
 
-    if (matchedTypes.length === 0) continue;
+    if (matchedEvents.length === 0) continue;
 
-    const triggerType = matchedTypes[0];
-    const event = triggerType === 'mention' ? 'chat.mention' : 'chat.reply';
+    const primaryEvent = matchedEvents[0];
     const eventId = randomUUID();
     let secret = '';
     try {
@@ -395,9 +523,11 @@ export async function dispatchChatOutgoingWebhooks(
 
     const payload: Record<string, unknown> = {
       eventId,
-      event,
-      triggerType,
-      triggerTypes: matchedTypes,
+      event: primaryEvent,
+      triggerType: primaryEvent === 'chat.mention' ? 'mention' : 'reply',
+      triggerTypes: matchedEvents,
+      targetType,
+      botHandle,
       timestamp: input.createdAt || new Date().toISOString(),
       projectId: input.projectId,
       projectName: row.project_name ?? null,
@@ -428,7 +558,101 @@ export async function dispatchChatOutgoingWebhooks(
       (async () => {
         const result = await postWebhookPayload({
           url: String(row.url),
-          event,
+          event: primaryEvent,
+          eventId,
+          payload,
+          secret,
+          timeoutMs: options?.timeoutMs,
+          retryDelaysMs: options?.retryDelaysMs,
+          fetchImpl: options?.fetchImpl
+        });
+        await recordDeliveryResult(String(row.id), result);
+      })()
+    );
+  }
+
+  if (jobs.length > 0) {
+    await Promise.allSettled(jobs);
+  }
+  return jobs.length;
+}
+
+export async function dispatchBotTaskCreatedWebhooks(
+  input: BotTaskWebhookDispatchInput,
+  options?: { fetchImpl?: typeof fetch; timeoutMs?: number; retryDelaysMs?: number[] }
+): Promise<number> {
+  if (!input.projectId || !isUuid(input.projectId) || !input.ownerUserId) return 0;
+
+  let rows: any[] = [];
+  try {
+    const res = await query(
+      `SELECT w.*, u.name AS target_user_name, u.email AS target_user_email, p.name AS project_name
+       FROM outgoing_webhooks w
+       JOIN users u ON u.id = w.target_user_id
+       LEFT JOIN projects p ON p.id = $1
+       WHERE w.enabled = TRUE
+         AND w.target_type = 'personal_bot'
+         AND w.target_user_id = $2
+         AND (w.project_id IS NULL OR w.project_id = $1)`,
+      [input.projectId, input.ownerUserId]
+    );
+    rows = res?.rows || [];
+  } catch (err) {
+    if (!String((err as any)?.message || '').includes('未模拟的 SQL')) {
+      console.error('查询个人 Bot Task Webhook 失败:', err);
+    }
+    return 0;
+  }
+
+  if (rows.length === 0) return 0;
+
+  const jobs: Promise<void>[] = [];
+  for (const row of rows) {
+    const events = normalizeStoredEvents(row.events);
+    if (!events.includes('bot_task.created')) continue;
+
+    // 若规则指定了 target_bot_handle，校验与本次任务 Bot handle 一致（忽略大小写）
+    const configuredHandle = String(row.target_bot_handle || '').trim().toLowerCase();
+    const actualHandle = String(input.botHandle || '').trim().toLowerCase();
+    if (configuredHandle && actualHandle && configuredHandle !== actualHandle) continue;
+
+    const eventId = randomUUID();
+    let secret = '';
+    try {
+      secret = decryptWebhookSecret(row.secret_enc);
+    } catch (err) {
+      console.error(`解密 Webhook(${row.id}) Secret 失败:`, err);
+    }
+
+    const payload: Record<string, unknown> = {
+      eventId,
+      event: 'bot_task.created',
+      triggerType: 'bot_task.created',
+      targetType: 'personal_bot',
+      timestamp: input.createdAt || new Date().toISOString(),
+      taskId: input.taskId,
+      projectId: input.projectId,
+      projectName: row.project_name ?? null,
+      teamId: input.teamId,
+      messageId: input.messageId,
+      replyToMessageId: input.replyToMessageId,
+      seatId: input.seatId,
+      botHandle: input.botHandle,
+      botDisplayName: input.botDisplayName,
+      ownerUserId: input.ownerUserId,
+      sender: {
+        id: input.senderUserId,
+        name: input.senderName,
+        type: input.senderType
+      },
+      content: input.content
+    };
+
+    jobs.push(
+      (async () => {
+        const result = await postWebhookPayload({
+          url: String(row.url),
+          event: 'bot_task.created',
           eventId,
           payload,
           secret,
@@ -461,6 +685,8 @@ export async function sendTestOutgoingWebhook(
     eventId,
     event: 'webhook.test',
     triggerType: 'test',
+    targetType: webhookRow.target_type || 'user',
+    botHandle: webhookRow.target_bot_handle || null,
     timestamp: new Date().toISOString(),
     webhookId: String(webhookRow.id ?? ''),
     webhookName: String(webhookRow.name ?? ''),
