@@ -22,6 +22,13 @@ pub const WS_AGENT_SEAT_PRESENCE: &str = "agent_seat:presence";
 pub const WS_PROJECT_CREATED: &str = "project:created";
 pub const WS_PROJECT_UPDATED: &str = "project:updated";
 pub const WS_PROJECT_DELETED: &str = "project:deleted";
+pub const WS_FOLDER_CREATED: &str = "folder:created";
+pub const WS_FOLDER_UPDATED: &str = "folder:updated";
+pub const WS_FOLDER_DELETED: &str = "folder:deleted";
+pub const WS_USER_UPDATED: &str = "user:updated";
+/// Dot-separated alias some servers may emit.
+pub const WS_USER_UPDATED_DOT: &str = "user.updated";
+pub const WS_USER_LEFT: &str = "user:left";
 
 /// The common `{ success, data?, error?, message? }` response envelope.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -104,6 +111,9 @@ pub struct Project {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub archived_at: Option<String>,
+    /// Creator of the project (v0.6.6+ servers). Optional for older servers.
+    #[serde(default, alias = "owner_id")]
+    pub owner_id: Option<String>,
 }
 
 impl Project {
@@ -291,6 +301,9 @@ pub struct ProjectFolder {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub stage: Option<String>,
+    /// Creator of the folder (v0.6.6+ servers). Optional for older servers.
+    #[serde(default, alias = "owner_id", alias = "created_by", alias = "createdBy")]
+    pub owner_id: Option<String>,
 }
 
 /// `GET /api/documents` entry (`mapDocument`).
@@ -534,6 +547,9 @@ pub struct UpdateCheckInfo {
     #[serde(alias = "releaseUrl")]
     pub release_url: String,
     pub notes: String,
+    /// Downloadable files attached to the release (filled from GitHub assets).
+    #[serde(default)]
+    pub assets: Vec<crate::update::ReleaseAsset>,
 }
 
 /// `data` of `POST /api/projects/:projectId/chat/attachments`.
@@ -1304,7 +1320,7 @@ pub struct WsServerEvent {
     pub event_type: String,
     #[serde(default)]
     pub team_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "projectId")]
     pub project_id: Option<String>,
     #[serde(default)]
     pub payload: Value,
@@ -2491,4 +2507,92 @@ mod tests {
         assert_eq!(payload.id, "p1");
         assert_eq!(payload.name.as_deref(), Some("测试项目"));
     }
+}
+
+/// Personal bot summary carried by user:updated.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserUpdatedPersonalBot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default, alias = "display_name")]
+    pub display_name: String,
+}
+
+/// Payload of the realtime user:updated event (nickname / avatar / personal bot changes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UserUpdatedPayload {
+    pub user_id: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// Some(None) means the avatar was removed; None means the field was absent.
+    pub avatar_url: Option<Option<String>>,
+    pub role: Option<String>,
+    pub personal_bot: Option<UserUpdatedPersonalBot>,
+}
+
+fn json_str(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Parses user:updated, accepting flat objects, { user: {...} } and id / userId aliases.
+pub fn parse_user_updated_payload(payload: &Value) -> Option<UserUpdatedPayload> {
+    let body = payload
+        .get("user")
+        .filter(|user| user.is_object())
+        .unwrap_or(payload);
+    let user_id = json_str(body, &["id", "userId", "user_id"])
+        .or_else(|| json_str(payload, &["userId", "user_id", "id"]))?;
+    let avatar_url = if body.get("avatarUrl").is_some() || body.get("avatar_url").is_some() {
+        let raw = body
+            .get("avatarUrl")
+            .or_else(|| body.get("avatar_url"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        Some(
+            raw.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        )
+    } else {
+        None
+    };
+    let bot_value = body
+        .get("personalBot")
+        .or_else(|| body.get("personal_bot"))
+        .or_else(|| payload.get("personalBot"));
+    let personal_bot = bot_value
+        .filter(|bot| bot.is_object())
+        .and_then(|bot| serde_json::from_value::<UserUpdatedPersonalBot>(bot.clone()).ok());
+    Some(UserUpdatedPayload {
+        user_id,
+        name: json_str(body, &["name", "displayName", "nickname"]),
+        email: json_str(body, &["email"]),
+        avatar_url,
+        role: json_str(body, &["role"]),
+        personal_bot,
+    })
+}
+
+/// Parses user:left and returns the id of the user who left / was removed.
+pub fn parse_user_left_payload(payload: &Value, fallback_user_id: Option<&str>) -> Option<String> {
+    let body = payload
+        .get("user")
+        .filter(|user| user.is_object())
+        .unwrap_or(payload);
+    json_str(body, &["id", "userId", "user_id"])
+        .or_else(|| json_str(payload, &["userId", "user_id"]))
+        .or_else(|| {
+            fallback_user_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
 }
