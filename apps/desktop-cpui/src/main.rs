@@ -1305,6 +1305,9 @@ struct GTeamApp {
 
     // Independent 「项目文档」 window state.
     docs_loaded_project: Option<String>,
+    /// Set when the folder/document list fetch failed for the selected project, so the
+    /// 「项目文档」 window leaves the loading state and shows the error (「刷新」 retries).
+    docs_load_error: Option<(String, String)>,
     doc_folders: Vec<ProjectFolder>,
     doc_documents: Vec<ProjectDocument>,
     docs_search: String,
@@ -1618,6 +1621,7 @@ impl GTeamApp {
             main_opened: false,
             main_hidden: false,
             docs_loaded_project: None,
+            docs_load_error: None,
             doc_folders: Vec::new(),
             doc_documents: Vec::new(),
             docs_search: String::new(),
@@ -3350,6 +3354,7 @@ impl GTeamApp {
                     self.doc_folders = folders;
                     self.doc_documents = documents;
                     self.docs_loaded_project = Some(project_id);
+                    self.docs_load_error = None;
                     for folder_id in root_folders {
                         self.expanded_folders.insert(folder_id);
                     }
@@ -3773,6 +3778,19 @@ impl GTeamApp {
                     self.clear_active_task(None);
                 }
             }
+            ClientEvent::ProjectDocsFailed { project_id, error } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    let message = sanitize_user_feedback(&error);
+                    self.docs_load_error = Some((project_id, message.clone()));
+                    self.docs_status = Some(format!("{message} · 点击「刷新」重试"));
+                    if self.pending_open_bot_doc_id.take().is_some() {
+                        self.set_bot_tasks_feedback(
+                            true,
+                            "加载产出文档失败，请在项目文档窗口点击「刷新」重试",
+                        );
+                    }
+                }
+            }
             ClientEvent::Error(message) => {
                 self.loading_older_messages = false;
                 if self.login_loading || self.restoring_session {
@@ -4182,6 +4200,7 @@ impl GTeamApp {
         self.doc_folders.clear();
         self.doc_documents.clear();
         self.docs_loaded_project = None;
+        self.docs_load_error = None;
         self.expanded_folders.clear();
         self.docs_selected_folder = None;
         self.docs_office_cache.clear();
@@ -4200,6 +4219,7 @@ impl GTeamApp {
         };
         if self.docs_loaded_project.as_deref() != Some(project_id.as_str()) {
             self.docs_status = Some("正在加载项目文档…".into());
+            self.docs_load_error = None;
             self.send_cmd(ClientCommand::FetchProjectDocs { project_id });
         }
     }
@@ -10833,10 +10853,10 @@ impl GTeamApp {
                         self.hover_action_bar_rect,
                         ui.pointer(),
                         self.hovered_chat_message_id.clone(),
-                    ) && px >= bar.x
-                        && px <= bar.x + bar.w
+                    ) && px >= bar.x - 8.0
+                        && px <= bar.x + bar.w + 8.0
                         && py >= bar.y - 6.0
-                        && py <= bar.y + bar.h
+                        && py <= bar.y + bar.h + 6.0
                     {
                         next_hovered_chat_message = Some(current);
                     }
@@ -10942,7 +10962,13 @@ impl GTeamApp {
                 });
 
                 // Floating hover action bar: drawn as an overlay so hovering never changes
-                // the message row height.
+                // the message row height. It sits in the blank margin beside the bubble
+                // (left of own messages, right of others' messages), top-aligned with the
+                // bubble, so it never covers the bubble text or the neighbouring messages.
+                let previous_bar_size = self
+                    .hover_action_bar_rect
+                    .map(|rect| (rect.w, rect.h))
+                    .filter(|(w, h)| *w > 1.0 && *h > 1.0);
                 self.hover_action_bar_rect = None;
                 if let Some(hovered_id) = self.hovered_chat_message_id.clone()
                     && let Some(bubble) = self.chat_message_rects.get(&hovered_id).copied()
@@ -10959,17 +10985,10 @@ impl GTeamApp {
                                 .unwrap_or_else(|| created.to_string())
                         })
                         .unwrap_or_default();
-                    let estimated_w = 64.0 + exact.chars().count() as f32 * 7.2 + 96.0;
-                    let mut x = if is_self {
-                        bubble.x + bubble.w - estimated_w
-                    } else {
-                        bubble.x
-                    };
-                    x = x.clamp(viewport.x + 4.0, (viewport.x + viewport.w - estimated_w - 8.0).max(viewport.x + 4.0));
-                    let mut y = bubble.y + bubble.h + 2.0;
-                    if y + 30.0 > viewport.y + viewport.h {
-                        y = (bubble.y - 32.0).max(viewport.y + 2.0);
-                    }
+                    let estimated_w = 24.0 + exact.chars().count() as f32 * 7.2 + 96.0;
+                    let (bar_w, bar_h) = previous_bar_size.unwrap_or((estimated_w, 30.0));
+                    let (x, y) =
+                        hover_action_bar_position(bubble, viewport, is_self, bar_w, bar_h);
                     if bubble.y + bubble.h >= viewport.y && bubble.y <= viewport.y + viewport.h {
                         let theme = ui.theme();
                         let (_, bar_response) = ui
@@ -10977,24 +10996,18 @@ impl GTeamApp {
                             .children_with_response(|ui| {
                                 ui.row()
                                     .items_center()
-                                    .gap(4)
-                                    .p(2)
+                                    .gap(2)
+                                    .px(4)
+                                    .py(2)
                                     .bg(theme.surface)
                                     .border(1, theme.border)
                                     .rounded_md()
-                                    .shadow_lg()
+                                    .shadow_md()
                                     .children(|ui| {
                                         if !exact.is_empty() {
-                                            ui.row()
-                                                .px(6)
-                                                .py(2)
-                                                .rounded_md()
-                                                .bg(theme.foreground.alpha(0.88))
-                                                .children(|ui| {
-                                                    ui.text(&exact)
-                                                        .text_sm()
-                                                        .text_color(theme.surface);
-                                                });
+                                            ui.row().px(6).py(2).children(|ui| {
+                                                ui.text(&exact).text_sm().muted();
+                                            });
                                         }
                                         if ui
                                             .button("回复")
@@ -12935,6 +12948,16 @@ impl GTeamApp {
             .as_deref()
             .map(sanitize_user_feedback);
         let docs_loaded = self.docs_loaded_project.as_deref() == Some(project_id.as_str());
+        let docs_load_failed = !docs_loaded
+            && self
+                .docs_load_error
+                .as_ref()
+                .is_some_and(|(failed_project, _)| failed_project == &project_id);
+        let docs_load_error_text = self
+            .docs_load_error
+            .as_ref()
+            .map(|(_, message)| message.clone())
+            .unwrap_or_default();
         let office = self.docs_office.as_ref();
         let office_markdown = match (current, office) {
             (Some(doc), Some(OfficePreview::DocxMarkdown { markdown, .. }))
@@ -13137,6 +13160,8 @@ impl GTeamApp {
                                 if rows.is_empty() {
                                     if docs_loaded {
                                         ui.text("暂无文档").text_sm().muted();
+                                    } else if docs_load_failed {
+                                        ui.text("加载失败").text_sm().text_color(theme.danger);
                                     } else {
                                         ui.text("加载中…").text_sm().muted();
                                     }
@@ -13401,6 +13426,11 @@ impl GTeamApp {
                             if docs_loaded {
                                 ui.empty("请选择文档")
                                     .description("从左侧目录选择一篇文档进行预览或编辑。");
+                            } else if docs_load_failed {
+                                ui.empty("加载失败")
+                                    .description(format!(
+                                        "{docs_load_error_text}。点击右上角「刷新」重试。"
+                                    ));
                             } else {
                                 ui.empty("加载中…")
                                     .description("正在加载项目文档…");
@@ -14571,6 +14601,7 @@ impl GTeamApp {
         if fetch_docs {
             self.docs_status = Some("正在刷新项目文档…".into());
             self.docs_loaded_project = None;
+            self.docs_load_error = None;
             self.send_cmd(ClientCommand::FetchProjectDocs {
                 project_id: project_id.clone(),
             });
@@ -15989,7 +16020,13 @@ fn render_message_content(
             .gap(2)
             .bg(theme.muted)
             .rounded_md()
-            .when(clickable, |c| c.hover(|style| style.bg(theme.accent.alpha(0.16))))
+            .when(clickable, |c| {
+                c.hover(|style| {
+                    style
+                        .bg(theme.accent.alpha(0.16))
+                        .border(1, theme.accent.alpha(0.45))
+                })
+            })
             .children_with_response(|ui| {
                 ui.text(format!(
                     "回复 {}：{}",
@@ -15999,7 +16036,6 @@ fn render_message_content(
                 .muted();
             });
         if clickable {
-            ui.tooltip(&quote_response, "点击跳转到原消息");
             if quote_response.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
             }
@@ -16218,6 +16254,45 @@ fn render_reaction_pills(
             }
         }
     });
+}
+
+/// Places the floating hover action bar in the blank margin beside `bubble`, top-aligned
+/// with it: on the left for own messages, on the right for others. When that side has no
+/// room inside `viewport`, the bar is tucked just above the bubble's top edge (or just
+/// below it when there is no room above). The result is always clamped into `viewport`.
+fn hover_action_bar_position(
+    bubble: cpui::Rect,
+    viewport: cpui::Rect,
+    is_self: bool,
+    bar_w: f32,
+    bar_h: f32,
+) -> (f32, f32) {
+    const GAP: f32 = 6.0;
+    const PAD: f32 = 4.0;
+    let min_x = viewport.x + PAD;
+    let max_x = (viewport.x + viewport.w - bar_w - PAD).max(min_x);
+    let min_y = viewport.y + PAD;
+    let max_y = (viewport.y + viewport.h - bar_h - PAD).max(min_y);
+    let side_x = if is_self {
+        bubble.x - GAP - bar_w
+    } else {
+        bubble.x + bubble.w + GAP
+    };
+    if side_x >= min_x && side_x <= max_x {
+        return (side_x, bubble.y.clamp(min_y, max_y));
+    }
+    let aligned_x = if is_self {
+        bubble.x + bubble.w - bar_w
+    } else {
+        bubble.x
+    };
+    let x = aligned_x.clamp(min_x, max_x);
+    let above = bubble.y - GAP - bar_h;
+    if above >= min_y {
+        return (x, above);
+    }
+    let below = bubble.y + bubble.h + GAP;
+    (x, below.clamp(min_y, max_y))
 }
 
 /// WeChat-style message row: own messages right-aligned with an accent bubble, others left-aligned
@@ -22526,3 +22601,51 @@ fn back_to_latest_label(new_count: usize) -> String {
 }
 
 const JUMP_HIGHLIGHT_DURATION: std::time::Duration = std::time::Duration::from_millis(2500);
+
+#[cfg(test)]
+mod hover_action_bar_tests {
+    use super::hover_action_bar_position;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> cpui::Rect {
+        cpui::Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn hover_bar_sits_beside_bubble_and_never_below_it() {
+        let viewport = rect(0.0, 0.0, 900.0, 600.0);
+        // Own message on the right: bar goes to the left of the bubble, top-aligned.
+        let own = rect(520.0, 200.0, 300.0, 80.0);
+        let (x, y) = hover_action_bar_position(own, viewport, true, 220.0, 30.0);
+        assert!(x + 220.0 <= own.x, "bar must end before the bubble starts");
+        assert_eq!(y, own.y);
+        assert!(y + 30.0 <= own.y + own.h, "bar must not spill below the bubble");
+
+        // Other person's message on the left: bar goes to the right of the bubble.
+        let other = rect(60.0, 320.0, 300.0, 60.0);
+        let (x, y) = hover_action_bar_position(other, viewport, false, 220.0, 30.0);
+        assert!(x >= other.x + other.w, "bar must start after the bubble ends");
+        assert_eq!(y, other.y);
+    }
+
+    #[test]
+    fn hover_bar_falls_back_above_bubble_and_stays_in_viewport() {
+        let viewport = rect(0.0, 0.0, 500.0, 600.0);
+        // Wide own bubble leaves no room on its left: tuck above the top edge.
+        let wide = rect(20.0, 200.0, 460.0, 80.0);
+        let (x, y) = hover_action_bar_position(wide, viewport, true, 220.0, 30.0);
+        assert!(y + 30.0 <= wide.y);
+        assert!(x >= viewport.x && x + 220.0 <= viewport.x + viewport.w);
+
+        // No room beside and no room above: below, still inside the viewport.
+        let top = rect(20.0, 0.0, 460.0, 80.0);
+        let (x, y) = hover_action_bar_position(top, viewport, true, 220.0, 30.0);
+        assert!(y >= top.y + top.h);
+        assert!(x >= viewport.x && x + 220.0 <= viewport.x + viewport.w);
+        assert!(y + 30.0 <= viewport.y + viewport.h);
+
+        // Bubble partly scrolled above the viewport: bar is clamped into view.
+        let partial = rect(520.0, -20.0, 300.0, 80.0);
+        let (_, y) = hover_action_bar_position(partial, viewport, true, 220.0, 30.0);
+        assert!(y >= viewport.y);
+    }
+}

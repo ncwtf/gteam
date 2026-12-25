@@ -521,6 +521,12 @@ pub enum ClientEvent {
         folders: Vec<ProjectFolder>,
         documents: Vec<ProjectDocument>,
     },
+    /// Folder or document list fetch for the 「项目文档」 window failed.
+    #[allow(dead_code)]
+    ProjectDocsFailed {
+        project_id: String,
+        error: String,
+    },
     #[allow(dead_code)]
     FolderCreated {
         project_id: String,
@@ -4085,7 +4091,10 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
         }
         ClientCommand::FetchProjectDocs { project_id } => {
             let Some(state) = auth.current() else {
-                sink.emit(ClientEvent::Error("尚未登录".into()));
+                sink.emit(ClientEvent::ProjectDocsFailed {
+                    project_id,
+                    error: "尚未登录".into(),
+                });
                 return;
             };
             let folders_url = api_url(
@@ -4120,12 +4129,14 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                     folders,
                     documents,
                 }),
-                (Err(error), _) => {
-                    sink.emit(ClientEvent::Error(format!("获取项目文件夹失败：{error}")))
-                }
-                (_, Err(error)) => {
-                    sink.emit(ClientEvent::Error(format!("获取项目文档失败：{error}")))
-                }
+                (Err(error), _) => sink.emit(ClientEvent::ProjectDocsFailed {
+                    project_id,
+                    error: format!("获取项目文件夹失败：{error}"),
+                }),
+                (_, Err(error)) => sink.emit(ClientEvent::ProjectDocsFailed {
+                    project_id,
+                    error: format!("获取项目文档失败：{error}"),
+                }),
             }
         }
         ClientCommand::FetchDocumentContent { document } => {
@@ -6847,7 +6858,7 @@ mod tests {
         let folder: WsServerEvent = serde_json::from_value(json!({
             "type": "folder:created",
             "projectId": "p1",
-            "payload": { "id": "f1", "name": "资料", "ownerId": "u2" }
+            "payload": { "id": "f1", "name": "资料", "ownerId": "u2", "createdBy": "u2" }
         }))
         .unwrap();
         match decode_ws_event(&folder).expect("decode folder") {

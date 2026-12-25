@@ -286,7 +286,7 @@ pub struct TeamMember {
 
 /// `GET /api/projects/:projectId/folders` entry (`mapProjectFolder`).
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFolder {
     #[serde(default, deserialize_with = "null_to_default")]
@@ -302,8 +302,59 @@ pub struct ProjectFolder {
     #[serde(default)]
     pub stage: Option<String>,
     /// Creator of the folder (v0.6.6+ servers). Optional for older servers.
-    #[serde(default, alias = "owner_id", alias = "created_by", alias = "createdBy")]
+    ///
+    /// Deserialized by hand (see below): v0.6.6 servers emit BOTH `ownerId` and
+    /// `createdBy` on every folder, and mapping both onto one field through serde
+    /// aliases fails with `duplicate field`. `ownerId`/`owner_id` wins when present
+    /// and non-empty; otherwise `createdBy`/`created_by` is used.
+    #[serde(default)]
     pub owner_id: Option<String>,
+}
+
+/// Wire shape of [`ProjectFolder`] that keeps `ownerId` and `createdBy` as separate
+/// fields so a payload carrying both never trips serde's duplicate-field check.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFolderWire {
+    #[serde(default, deserialize_with = "null_to_default")]
+    id: String,
+    #[serde(default, alias = "project_id", deserialize_with = "null_to_default")]
+    project_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    name: String,
+    #[serde(default, alias = "parent_type")]
+    parent_type: Option<String>,
+    #[serde(default, alias = "parent_id")]
+    parent_id: Option<String>,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default, alias = "owner_id")]
+    owner_id: Option<String>,
+    #[serde(default, alias = "created_by")]
+    created_by: Option<String>,
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+impl<'de> Deserialize<'de> for ProjectFolder {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ProjectFolderWire::deserialize(deserializer)?;
+        let owner_id = non_empty(wire.owner_id).or_else(|| non_empty(wire.created_by));
+        Ok(ProjectFolder {
+            id: wire.id,
+            project_id: wire.project_id,
+            name: wire.name,
+            parent_type: wire.parent_type,
+            parent_id: wire.parent_id,
+            stage: wire.stage,
+            owner_id,
+        })
+    }
 }
 
 /// `GET /api/documents` entry (`mapDocument`).
@@ -2507,6 +2558,120 @@ mod tests {
         assert_eq!(payload.id, "p1");
         assert_eq!(payload.name.as_deref(), Some("测试项目"));
     }
+
+    #[test]
+    fn project_folder_accepts_both_owner_id_and_created_by() {
+        // v0.6.6 servers emit both `ownerId` and `createdBy` on every folder.
+        let folder: ProjectFolder = serde_json::from_value(json!({
+            "id": "f1", "projectId": "p1", "name": "全局",
+            "createdBy": "creator", "ownerId": "owner"
+        }))
+        .expect("both ownerId and createdBy must parse");
+        assert_eq!(folder.owner_id.as_deref(), Some("owner"));
+
+        // snake_case spellings of both keys together.
+        let snake: ProjectFolder = serde_json::from_value(json!({
+            "id": "f1", "project_id": "p1", "name": "全局",
+            "created_by": "creator", "owner_id": "owner"
+        }))
+        .expect("both owner_id and created_by must parse");
+        assert_eq!(snake.owner_id.as_deref(), Some("owner"));
+
+        // Mixed spellings.
+        let mixed: ProjectFolder = serde_json::from_value(json!({
+            "id": "f1", "created_by": "creator", "ownerId": "owner"
+        }))
+        .unwrap();
+        assert_eq!(mixed.owner_id.as_deref(), Some("owner"));
+
+        // Empty / null owner falls back to the creator.
+        let empty_owner: ProjectFolder = serde_json::from_value(json!({
+            "id": "f1", "createdBy": "creator", "ownerId": null
+        }))
+        .unwrap();
+        assert_eq!(empty_owner.owner_id.as_deref(), Some("creator"));
+        let blank_owner: ProjectFolder = serde_json::from_value(json!({
+            "id": "f1", "createdBy": "creator", "ownerId": ""
+        }))
+        .unwrap();
+        assert_eq!(blank_owner.owner_id.as_deref(), Some("creator"));
+    }
+
+    #[test]
+    fn project_folder_falls_back_to_created_by_and_accepts_owner_only() {
+        let created_only: ProjectFolder = serde_json::from_value(json!({
+            "id": "f2", "projectId": "p1", "name": "旧目录", "createdBy": "creator"
+        }))
+        .unwrap();
+        assert_eq!(created_only.owner_id.as_deref(), Some("creator"));
+        let created_only_snake: ProjectFolder = serde_json::from_value(json!({
+            "id": "f2", "created_by": "creator"
+        }))
+        .unwrap();
+        assert_eq!(created_only_snake.owner_id.as_deref(), Some("creator"));
+
+        let owner_only: ProjectFolder = serde_json::from_value(json!({
+            "id": "f3", "projectId": "p1", "name": "目录", "ownerId": "owner"
+        }))
+        .unwrap();
+        assert_eq!(owner_only.owner_id.as_deref(), Some("owner"));
+        let owner_only_snake: ProjectFolder =
+            serde_json::from_value(json!({ "id": "f3", "owner_id": "owner" })).unwrap();
+        assert_eq!(owner_only_snake.owner_id.as_deref(), Some("owner"));
+
+        let none: ProjectFolder = serde_json::from_value(json!({ "id": "f4" })).unwrap();
+        assert_eq!(none.owner_id, None);
+    }
+
+    #[test]
+    fn project_folder_parses_real_s5_response_shape() {
+        // Captured from s5 (v0.6.6) `GET /api/projects/:id/folders`.
+        let raw = r#"{"success":true,"data":[{"id":"6beaa6d6-a87b-44d1-aa9d-2844408337aa","projectId":"a8ac31ab-8d59-46f9-915a-8f7396fea67b","name":"全局","parentType":"project","parentId":null,"stage":null,"createdBy":"3cd25fa8-be50-486f-b6f8-48d355109025","ownerId":"3cd25fa8-be50-486f-b6f8-48d355109025","accessMode":"team","createdAt":"2026-12-25T07:10:22.086Z","updatedAt":"2026-12-25T07:10:22.086Z"},{"id":"70c5dbdb-6bd6-4d79-ae33-67e7c553b64a","projectId":"a8ac31ab-8d59-46f9-915a-8f7396fea67b","name":"运营后台","parentType":"folder","parentId":"6beaa6d6-a87b-44d1-aa9d-2844408337aa","stage":null,"createdBy":"3cd25fa8-be50-486f-b6f8-48d355109025","ownerId":"3cd25fa8-be50-486f-b6f8-48d355109025","accessMode":"team","createdAt":"2026-12-25T07:10:44.233Z","updatedAt":"2026-12-25T07:10:44.233Z"}]}"#;
+        let env: ApiEnvelope<Vec<ProjectFolder>> =
+            serde_json::from_str(raw).expect("s5 folder list must parse");
+        let folders = env.data.expect("data");
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].name, "全局");
+        assert_eq!(folders[1].parent_id.as_deref(), Some("6beaa6d6-a87b-44d1-aa9d-2844408337aa"));
+        for folder in &folders {
+            assert_eq!(
+                folder.owner_id.as_deref(),
+                Some("3cd25fa8-be50-486f-b6f8-48d355109025")
+            );
+        }
+        // Single folder returned by create / rename.
+        let single: ProjectFolder = serde_json::from_value(json!({
+            "id": "n1", "projectId": "p1", "name": "新文件夹", "parentType": "project",
+            "parentId": null, "stage": null,
+            "createdBy": "u1", "ownerId": "u1", "accessMode": "team"
+        }))
+        .expect("created folder must parse");
+        assert_eq!(single.owner_id.as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn other_owner_structs_accept_owner_and_creator_keys_together() {
+        let project: Project = serde_json::from_value(json!({
+            "id": "p1", "teamId": "t1", "name": "现代企业制度(江苏)",
+            "ownerId": "u1", "createdBy": "u1", "accessMode": "team"
+        }))
+        .expect("project with ownerId + createdBy must parse");
+        assert_eq!(project.owner_id.as_deref(), Some("u1"));
+
+        let doc: ProjectDocument = serde_json::from_value(json!({
+            "id": "d1", "projectId": "p1", "title": "接口文档.md", "content": "",
+            "ownerId": "u1", "createdBy": "u1", "updatedAt": "2026-12-25T08:33:31.414Z"
+        }))
+        .expect("document with ownerId + createdBy must parse");
+        assert_eq!(doc.id, "d1");
+
+        let invite: TeamInvite = serde_json::from_value(json!({
+            "id": "inv1", "teamId": "t1", "code": "abc", "createdBy": "u1"
+        }))
+        .unwrap();
+        assert_eq!(invite.created_by, "u1");
+    }
+
 }
 
 /// Personal bot summary carried by user:updated.
