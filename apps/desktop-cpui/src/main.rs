@@ -1090,6 +1090,8 @@ struct GTeamApp {
     active_tab: WorkspaceTab,
     decision_filter: DecisionFilter,
     message_input: String,
+    /// Message id whose hover action bar was visible on the previous frame.
+    hovered_chat_message_id: Option<String>,
 
     // Personal-bot task queue（「待我拍板 / 产出」）.
     bot_tasks: Vec<PersonalBotTask>,
@@ -1398,6 +1400,7 @@ impl GTeamApp {
             active_tab: WorkspaceTab::Chat,
             decision_filter: DecisionFilter::Decisions,
             message_input: String::new(),
+            hovered_chat_message_id: None,
             bot_tasks: Vec::new(),
             bot_tasks_filter: BotTaskFilter::All,
             bot_tasks_feedback: None,
@@ -7806,8 +7809,9 @@ impl GTeamApp {
                     .row()
                     .w_fill()
                     .items_center()
-                    .gap(8)
-                    .p(6)
+                    .gap(6)
+                    .px(4)
+                    .py(3)
                     .rounded_md()
                     .hover(|style| style.bg(theme.surface))
                     .children_with_response(|ui| {
@@ -7857,26 +7861,28 @@ impl GTeamApp {
                 if user_entry_response.clicked() && !open_settings_mcp {
                     open_profile_requested = true;
                 }
-                if ui
-                    .button(format!("服务器：{current_server_host}"))
-                    .ghost()
-                    .small()
-                    .icon(IconName::ExternalLink)
-                    .w_fill()
-                    .tooltip("点击切换或管理服务器")
-                    .clicked()
-                {
-                    open_server_switcher = true;
-                }
-                if ui
-                    .button("⚙️ 设置")
-                    .outline()
-                    .small()
-                    .w_fill()
-                    .clicked()
-                {
-                    open_settings_general = true;
-                }
+                ui.row().w_fill().items_center().gap(4).children(|ui| {
+                    if ui
+                        .button(format!("服务器：{current_server_host}"))
+                        .ghost()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .tooltip("点击切换或管理服务器")
+                        .clicked()
+                    {
+                        open_server_switcher = true;
+                    }
+                    ui.spacer();
+                    if ui
+                        .button("设置")
+                        .ghost()
+                        .small()
+                        .tooltip("打开设置")
+                        .clicked()
+                    {
+                        open_settings_general = true;
+                    }
+                });
             });
 
         let persist = sidebar_resize_handle_ui(
@@ -9307,13 +9313,21 @@ impl GTeamApp {
                         if topic_filter_button.clicked() {
                             topic_filter_toggle = true;
                         }
-                        if ui
-                            .button("刷新")
-                            .small()
-                            .outline()
-                            .icon(IconName::Refresh)
-                            .clicked()
-                        {
+                        let refresh_clicked = if self.ws_status == WsStatus::Authenticated {
+                            ui.button("")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Refresh)
+                                .tooltip("刷新消息")
+                                .clicked()
+                        } else {
+                            ui.button("刷新")
+                                .small()
+                                .outline()
+                                .icon(IconName::Refresh)
+                                .clicked()
+                        };
+                        if refresh_clicked {
                             refresh = true;
                         }
                     });
@@ -9501,6 +9515,7 @@ impl GTeamApp {
                         ui.text("暂无消息。在下方输入消息，输入 @ 可提及成员或 Agent。")
                             .muted();
                     }
+                    let mut next_hovered_chat_message: Option<String> = None;
                     for (index, message) in messages.iter().enumerate() {
                         let previous = index
                             .checked_sub(1)
@@ -9537,7 +9552,9 @@ impl GTeamApp {
                             .as_deref()
                             .and_then(|url| self.avatar_cache.get(url))
                             .and_then(|bitmap| bitmap.as_ref());
-                        let card = chat_message_bubble(
+                        let show_actions = self.hovered_chat_message_id.as_deref()
+                            == Some(message.id.as_str());
+                        let (card, bubble_hovered) = chat_message_bubble(
                             ui,
                             message,
                             &self.user_id,
@@ -9550,7 +9567,11 @@ impl GTeamApp {
                             &self_mention_names,
                             avatar_bitmap,
                             highlight_mention,
+                            show_actions,
                         );
+                        if bubble_hovered {
+                            next_hovered_chat_message = Some(message.id.clone());
+                        }
                         if card.quote_requested {
                             quote_target = Some(message.clone());
                         }
@@ -9585,6 +9606,7 @@ impl GTeamApp {
                             topic_filter_click = Some(topic);
                         }
                     }
+                    self.hovered_chat_message_id = next_hovered_chat_message;
                 });
 
             if jump_mention_requested {
@@ -9785,7 +9807,7 @@ impl GTeamApp {
                                 .textarea(&mut self.message_input)
                                 .placeholder("输入消息… 输入 @ 提及成员或 Agent，输入 # 添加话题")
                                 .multiline(1)
-                                .max_rows(6)
+                                .max_rows(5)
                                 .w_fill()
                                 .response();
                             if std::mem::take(&mut self.pending_focus_chat_input) {
@@ -13701,10 +13723,45 @@ fn render_chat_md_lines(
                         continue;
                     }
                     let is_self = run_is_self_mention(run, self_mention_names);
+                    if run.link.is_none() && !run.style.code && !is_self && !run.style.mention {
+                        let pieces = split_inline_topics(&run.text);
+                        if pieces.iter().any(|piece| piece.1) {
+                            for (piece, is_topic) in pieces {
+                                if piece.is_empty() {
+                                    continue;
+                                }
+                                let mut text_run = if is_topic {
+                                    let topic = piece.trim_start_matches('#').to_string();
+                                    t.tag(piece.as_str(), format!("topic:{topic}"))
+                                        .bg(theme.accent.alpha(0.18))
+                                        .text_color(theme.accent)
+                                } else {
+                                    t.text(piece.as_str())
+                                };
+                                if force_bold || run.style.bold {
+                                    text_run = text_run.font_bold();
+                                }
+                                if run.style.italic {
+                                    text_run = text_run.italic();
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     let mut text_run = if let Some(url) = &run.link {
                         t.link(run.text.as_str(), url.clone())
                     } else if run.style.code {
                         t.code(run.text.as_str())
+                            .bg(if theme.is_dark() {
+                                cpui::Color::hex(0x0f172a).alpha(0.55)
+                            } else {
+                                cpui::Color::hex(0xffffff).alpha(0.78)
+                            })
+                            .text_color(if theme.is_dark() {
+                                cpui::Color::hex(0xf8fafc)
+                            } else {
+                                cpui::Color::hex(0x0f172a)
+                            })
                     } else if is_self {
                         t.tag(run.text.as_str(), run.text.clone())
                             .bg(theme.warning.alpha(0.26))
@@ -13728,11 +13785,16 @@ fn render_chat_md_lines(
     if let Some(size) = text_size {
         paragraph = paragraph.text_size(size);
     }
+    paragraph = paragraph.line_height(22.0);
     let (clicked, response) = paragraph.key_with_response();
-    if let Some(key) = clicked
-        && let Some(url) = chat_markdown::safe_link_url(&key)
-    {
-        result.open_url = Some(url);
+    if let Some(key) = clicked {
+        if let Some(topic) = key.strip_prefix("topic:") {
+            if !topic.is_empty() {
+                result.topic_click = Some(topic.to_string());
+            }
+        } else if let Some(url) = chat_markdown::safe_link_url(&key) {
+            result.open_url = Some(url);
+        }
     }
     message_context_menu(ui, &response, message, result);
 }
@@ -13805,21 +13867,41 @@ fn render_chat_md_blocks(
                     });
             }
             ChatMdBlock::Quote(inner) => {
-                ui.row().w_fill().items_stretch().gap(8).children(|ui| {
-                    ui.column()
-                        .w(3.0)
-                        .bg(theme.muted_foreground.alpha(0.45))
-                        .rounded_full();
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        render_chat_md_blocks(
-                            ui,
-                            inner,
-                            self_mention_names,
-                            message,
-                            result,
-                        );
+                let dark = theme.is_dark();
+                ui.row()
+                    .w_fill()
+                    .items_stretch()
+                    .gap(8)
+                    .p(8)
+                    .bg(if dark {
+                        cpui::Color::hex(0x0f172a).alpha(0.42)
+                    } else {
+                        cpui::Color::hex(0xffffff).alpha(0.72)
+                    })
+                    .border(
+                        1,
+                        if dark {
+                            theme.accent.alpha(0.55)
+                        } else {
+                            theme.accent.alpha(0.38)
+                        },
+                    )
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.column()
+                            .w(3.0)
+                            .bg(theme.accent.alpha(if dark { 0.9 } else { 0.75 }))
+                            .rounded_full();
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            render_chat_md_blocks(
+                                ui,
+                                inner,
+                                self_mention_names,
+                                message,
+                                result,
+                            );
+                        });
                     });
-                });
             }
             ChatMdBlock::List {
                 ordered,
@@ -14492,7 +14574,15 @@ fn render_message_content(
             result.open_docs = true;
         }
     }
-    let topics = message_topics(message);
+    let inline_topics = extract_chat_topics(&message.content);
+    let topics: Vec<String> = message_topics(message)
+        .into_iter()
+        .filter(|topic| {
+            !inline_topics
+                .iter()
+                .any(|inline| inline.eq_ignore_ascii_case(topic))
+        })
+        .collect();
     if !topics.is_empty() {
         ui.flow().w_fill().gap(4).children(|ui| {
             for topic in topics {
@@ -14637,9 +14727,11 @@ fn chat_message_bubble(
     self_mention_names: &[String],
     avatar_bitmap: Option<&cpui::Bitmap>,
     highlight_mention: bool,
-) -> MessageCardResult {
+    show_actions: bool,
+) -> (MessageCardResult, bool) {
     let theme = ui.theme();
     let is_self = is_self_message(message, self_user_id);
+    let mut bubble_hovered = false;
     let is_agent = message_is_agent(message);
     let sender_name = sender_display_name(message, self_user_id, self_user_name);
     let bubble_max = (ui.available_width() * 0.62).clamp(240.0, 560.0);
@@ -14723,40 +14815,69 @@ fn chat_message_bubble(
                         } else {
                             theme.border
                         };
-                        let (_, bubble_response) = ui
+                        let (_, hover_response) = ui
                             .column()
-                            .max_w(bubble_max)
-                            .p(10)
-                            .gap(6)
-                            .bg(bubble_bg)
-                            .border(1, bubble_border)
-                            .rounded_lg()
+                            .gap(2)
+                            .when(is_self, |s| s.items_end())
                             .children_with_response(|ui| {
-                                render_message_content(
-                                    ui,
-                                    message,
-                                    bitmaps,
-                                    bitmap_errors,
-                                    open_errors,
-                                    media_downloading,
-                                    markdown,
-                                    self_mention_names,
-                                    &mut result,
-                                );
-                            });
-                        message_context_menu(ui, &bubble_response, message, &mut result);
-                        if !message.reactions.is_empty() {
-                            render_reaction_pills(ui, &message.reactions, &mut result);
-                        }
-                        ui.row()
-                            .items_center()
-                            .gap(6)
-                            .when(is_self, |s| s.justify_end())
-                            .children(|ui| {
-                                if ui.button("回复 / 引用").ghost().small().clicked() {
-                                    result.quote_requested = true;
+                                let (_, bubble_response) = ui
+                                    .column()
+                                    .max_w(bubble_max)
+                                    .p(10)
+                                    .gap(6)
+                                    .bg(bubble_bg)
+                                    .border(1, bubble_border)
+                                    .rounded_lg()
+                                    .children_with_response(|ui| {
+                                        render_message_content(
+                                            ui,
+                                            message,
+                                            bitmaps,
+                                            bitmap_errors,
+                                            open_errors,
+                                            media_downloading,
+                                            markdown,
+                                            self_mention_names,
+                                            &mut result,
+                                        );
+                                    });
+                                message_context_menu(ui, &bubble_response, message, &mut result);
+                                if let Some(created) = message.created_at.as_deref() {
+                                    let exact = format_shanghai_datetime_seconds(created)
+                                        .unwrap_or_else(|| created.to_string());
+                                    ui.tooltip(&bubble_response, exact);
+                                }
+                                if !message.reactions.is_empty() {
+                                    render_reaction_pills(ui, &message.reactions, &mut result);
+                                }
+                                if show_actions {
+                                    ui.row()
+                                        .items_center()
+                                        .gap(4)
+                                        .when(is_self, |s| s.justify_end())
+                                        .children(|ui| {
+                                            if ui
+                                                .button("回复")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("回复 / 引用")
+                                                .clicked()
+                                            {
+                                                result.quote_requested = true;
+                                            }
+                                            if ui
+                                                .button("复制")
+                                                .ghost()
+                                                .small()
+                                                .tooltip("复制原文")
+                                                .clicked()
+                                            {
+                                                result.copy_raw = Some(message.content.clone());
+                                            }
+                                        });
                                 }
                             });
+                        bubble_hovered = hover_response.hovered();
                     });
                 if is_self {
                     let avatar_name = if sender_name.trim().is_empty() {
@@ -14781,7 +14902,7 @@ fn chat_message_bubble(
     } else {
         render(ui);
     }
-    result
+    (result, bubble_hovered)
 }
 
 /// Clean card layout used by the 待我拍板 / 产出 view.
@@ -16066,6 +16187,88 @@ fn format_shanghai_time(timestamp: &str) -> Option<String> {
     Some(format!(
         "{out_month:02}-{out_day:02} {out_hour:02}:{out_minute:02}"
     ))
+}
+
+fn format_shanghai_datetime_seconds(timestamp: &str) -> Option<String> {
+    let utc_seconds = timestamp_utc_seconds(timestamp)?;
+    let shanghai_seconds = utc_seconds + 8 * 3600;
+    let day_number = shanghai_seconds.div_euclid(86400);
+    let second_of_day = shanghai_seconds.rem_euclid(86400);
+    let (out_year, out_month, out_day) = civil_from_days(day_number);
+    let out_hour = second_of_day / 3600;
+    let out_minute = (second_of_day % 3600) / 60;
+    let out_second = second_of_day % 60;
+    Some(format!(
+        "{out_year:04}-{out_month:02}-{out_day:02} {out_hour:02}:{out_minute:02}:{out_second:02}"
+    ))
+}
+
+/// Splits plain text into pieces so `#话题` can be rendered as a clickable tag.
+fn split_inline_topics(text: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '#' {
+            let prev_ok = index == 0 || is_topic_boundary(chars[index - 1]);
+            let mut end = index + 1;
+            while end < chars.len() && is_topic_char(chars[end]) {
+                end += 1;
+            }
+            let len = end - (index + 1);
+            if prev_ok && len > 0 && len <= 40 {
+                let topic: String = chars[index + 1..end].iter().collect();
+                if !looks_like_hex_color(&topic) {
+                    if !plain.is_empty() {
+                        out.push((std::mem::take(&mut plain), false));
+                    }
+                    out.push((format!("#{topic}"), true));
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        plain.push(chars[index]);
+        index += 1;
+    }
+    if !plain.is_empty() {
+        out.push((plain, false));
+    }
+    out
+}
+
+fn is_topic_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')
+}
+
+fn is_topic_boundary(prev: char) -> bool {
+    prev.is_whitespace()
+        || matches!(
+            prev,
+            '(' | '（'
+                | '['
+                | '【'
+                | '{'
+                | '「'
+                | '『'
+                | '《'
+                | '〈'
+                | '，'
+                | ','
+                | '。'
+                | '：'
+                | '、'
+                | '!'
+                | '！'
+                | '？'
+                | '；'
+        )
+}
+
+fn looks_like_hex_color(topic: &str) -> bool {
+    let len = topic.len();
+    (len == 3 || len == 4 || len == 6 || len == 8) && topic.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn format_shanghai_datetime(timestamp: &str) -> Option<String> {
@@ -19140,6 +19343,22 @@ mod tests {
         prepend_older_messages(&mut timeline, older);
         let ids: Vec<&str> = timeline.iter().map(|message| message.id.as_str()).collect();
         assert_eq!(ids, vec!["m1", "m2", "m3"]);
+    }
+
+    #[test]
+    #[test]
+    fn inline_topic_split_marks_hash_topics_and_skips_hex_colors() {
+        let pieces = split_inline_topics("讨论 #发版清单 和颜色 #fff 以及 #接口对齐");
+        let topics: Vec<String> = pieces
+            .iter()
+            .filter(|(_, is_topic)| *is_topic)
+            .map(|(text, _)| text.clone())
+            .collect();
+        assert_eq!(topics, vec!["#发版清单".to_string(), "#接口对齐".to_string()]);
+        assert_eq!(
+            format_shanghai_datetime_seconds("2026-12-25T05:40:28.000Z").as_deref(),
+            Some("2026-12-25 13:40:28")
+        );
     }
 
     #[test]
