@@ -6,6 +6,7 @@ mod cli_adapter;
 mod client;
 mod live_markdown;
 mod native_io;
+mod notify;
 mod office_preview;
 mod onboarding;
 mod preview;
@@ -45,7 +46,7 @@ use crate::protocol::{
     TeamMember, UpdateCheckInfo, User, WorkRole, extract_chat_topics, parse_gteam_invite_link,
 };
 use crate::runner_engine::RunnerProgress;
-use crate::session_store::AppSettings;
+use crate::session_store::{AppSettings, NotificationMode};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../desktop/src-tauri/icons/128x128.png");
 
@@ -417,6 +418,7 @@ enum BotWebhookUiAction {
 #[derive(Default)]
 struct SettingsActions {
     theme: Option<bool>,
+    notification_mode: Option<NotificationMode>,
     cleanup_cache: bool,
     open_tutorial: bool,
     open_server_switcher: bool,
@@ -1096,6 +1098,16 @@ struct GTeamApp {
     active_unread_mention_ids: Vec<String>,
     unread_counts: HashMap<String, usize>,
     unread_mentions: HashMap<String, Vec<String>>,
+    /// Whether the main window currently has OS keyboard focus and is visible.
+    window_focused: bool,
+    /// Pending cross-platform window attention request while unfocused.
+    pending_attention: Option<cpui::Attention>,
+    /// Requests `ui.cancel_attention()` on the next frame (e.g. when focus returns).
+    pending_cancel_attention: bool,
+    /// Last window title sent to CPUI, to avoid redundant OS title updates.
+    last_window_title: String,
+    /// Last Dock / taskbar badge sent to CPUI, to avoid redundant OS badge updates.
+    last_badge_text: Option<String>,
     /// Messages cache for the 待我拍板 / 产出 view, filtered by `decision_filter`.
     decision_messages: Vec<ChatMessage>,
     seats: Vec<AgentSeat>,
@@ -1431,6 +1443,11 @@ impl GTeamApp {
             active_unread_mention_ids: Vec::new(),
             unread_counts: HashMap::new(),
             unread_mentions: HashMap::new(),
+            window_focused: true,
+            pending_attention: None,
+            pending_cancel_attention: false,
+            last_window_title: "GTeam".to_string(),
+            last_badge_text: None,
             decision_messages: Vec::new(),
             seats: Vec::new(),
             tasks: Vec::new(),
@@ -2804,7 +2821,19 @@ impl GTeamApp {
                     self.user_id.clone()
                 };
                 let own = is_self_message(&message, &self_id);
-                let mention = !own && message_mentions_user(&message, &self.me);
+                let window_in_foreground = self.window_focused && !self.main_hidden;
+                let known_messages: &[ChatMessage] = if active {
+                    self.chat_messages.as_slice()
+                } else {
+                    self.chat_cache
+                        .get(&project_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                };
+                let is_mention = !own && message_mentions_user(&message, &self.me);
+                let is_reply_to_me =
+                    !own && notify::message_replies_to_user(&message, &self.me, known_messages);
+                let is_mention_or_reply = is_mention || is_reply_to_me;
                 if active {
                     upsert_message(&mut self.chat_messages, message.clone());
                     if self.active_topic_filter.is_none() {
@@ -2819,8 +2848,10 @@ impl GTeamApp {
                     if self.decision_filter.matches(&message) {
                         upsert_message(&mut self.decision_messages, message.clone());
                     }
-                    self.record_project_last_read(&project_id, &message);
-                    if mention
+                    if window_in_foreground {
+                        self.record_project_last_read(&project_id, &message);
+                    }
+                    if is_mention_or_reply
                         && !message.id.is_empty()
                         && !self.active_unread_mention_ids.contains(&message.id)
                     {
@@ -2832,16 +2863,28 @@ impl GTeamApp {
                         message.clone(),
                     );
                 }
-                if !active && !own {
+                if !own && (!active || !window_in_foreground) {
                     *self.unread_counts.entry(project_id.clone()).or_insert(0) += 1;
-                    if mention && !message.id.is_empty() {
+                    if is_mention_or_reply && !message.id.is_empty() {
                         let list = self.unread_mentions.entry(project_id.clone()).or_default();
                         if !list.contains(&message.id) {
                             list.push(message.id.clone());
                         }
                     }
                 }
-                if mention && (!active || self.main_hidden) {
+                let alert = notify::evaluate_incoming_alert(
+                    self.settings.notification_mode,
+                    own,
+                    is_mention_or_reply,
+                    window_in_foreground,
+                );
+                if alert.should_notify {
+                    let wanted = notify::attention_for_urgency(alert.urgency);
+                    self.pending_attention = Some(match self.pending_attention {
+                        Some(cpui::Attention::Critical) => cpui::Attention::Critical,
+                        _ => wanted,
+                    });
+                    self.pending_cancel_attention = false;
                     let project_name = self
                         .projects
                         .iter()
@@ -2854,8 +2897,15 @@ impl GTeamApp {
                     } else {
                         message.sender_name.trim()
                     };
-                    let body = format!("{sender}: {}", message_excerpt(&message, 80));
-                    notify_desktop(&project_name, &body);
+                    let prefix = if is_mention {
+                        "[@我] "
+                    } else if is_reply_to_me {
+                        "[回复我] "
+                    } else {
+                        ""
+                    };
+                    let body = format!("{prefix}{sender}: {}", message_excerpt(&message, 80));
+                    notify::send_os_notification(&project_name, &body, alert.urgency);
                 }
                 let avatar_url = message
                     .sender_avatar_url
@@ -7034,6 +7084,7 @@ impl GTeamApp {
         let mut mode = self.runner_mode;
         let preset = self.cli_preset;
         let mut dark = self.dark;
+        let notification_mode = self.settings.notification_mode;
         let version = env!("CARGO_PKG_VERSION");
 
         ui.dialog("settings").title("设置").children(|ui| {
@@ -7065,6 +7116,36 @@ impl GTeamApp {
                     if ui.switch(&mut dark, "深色主题").changed() {
                         actions.theme = Some(dark);
                     }
+                    ui.separator();
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text("消息提醒").font_semibold();
+                        ui.text("窗口在后台或未聚焦时触发系统通知、任务栏 / Dock 提醒与未读角标；切回窗口后自动停止。")
+                            .text_sm()
+                            .muted();
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            let mentions_active =
+                                notification_mode == NotificationMode::MentionsAndReplies;
+                            let mentions_clicked = if mentions_active {
+                                ui.button("仅被 @ / 引用提醒").primary().small().clicked()
+                            } else {
+                                ui.button("仅被 @ / 引用提醒").outline().small().clicked()
+                            };
+                            if mentions_clicked && !mentions_active {
+                                actions.notification_mode =
+                                    Some(NotificationMode::MentionsAndReplies);
+                            }
+                            let all_active = notification_mode == NotificationMode::AllMessages;
+                            let all_clicked = if all_active {
+                                ui.button("所有新消息提醒").primary().small().clicked()
+                            } else {
+                                ui.button("所有新消息提醒").outline().small().clicked()
+                            };
+                            if all_clicked && !all_active {
+                                actions.notification_mode = Some(NotificationMode::AllMessages);
+                            }
+                        });
+                    });
+                    ui.separator();
                     ui.row().w_fill().items_center().justify_between().gap(8).children(|ui| {
                         ui.text(format!("当前服务器：{server_url}"))
                             .text_sm()
@@ -7395,6 +7476,15 @@ impl GTeamApp {
         }
         if let Some(dark) = actions.theme {
             self.apply_theme(dark);
+        }
+        if let Some(notify_mode) = actions.notification_mode {
+            self.settings.notification_mode = notify_mode;
+            self.save_settings();
+            let label = match notify_mode {
+                NotificationMode::MentionsAndReplies => "已切换为「仅被 @ / 引用提醒」",
+                NotificationMode::AllMessages => "已切换为「所有新消息提醒」",
+            };
+            self.set_settings_feedback(false, label);
         }
         if actions.cleanup_cache {
             self.media_cache.cleanup();
@@ -8211,10 +8301,21 @@ impl GTeamApp {
                                     }
                                     ui.spacer();
                                     if mention_mark {
-                                        ui.badge("[有人@我]").danger();
+                                        ui.badge("@我").danger();
                                     }
                                     if unread > 0 {
-                                        ui.badge(format_unread_badge(unread)).danger();
+                                        ui.row()
+                                            .items_center()
+                                            .gap(4)
+                                            .children(|ui| {
+                                                ui.row()
+                                                    .w(6.0)
+                                                    .h(6.0)
+                                                    .rounded_full()
+                                                    .bg(theme.danger)
+                                                    .children(|_| {});
+                                                ui.badge(format_unread_badge(unread)).danger();
+                                            });
                                     }
                                 });
                             if row_response.clicked() {
@@ -15982,59 +16083,7 @@ fn member_rows_section(
     }
 }
 
-/// Shows a non-blocking desktop notification for an `@我` message.
-#[cfg(windows)]
-fn notify_desktop(title: &str, body: &str) {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
 
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    fn xml_escape(input: &str) -> String {
-        input
-            .chars()
-            .map(|ch| match ch {
-                '&' => "&amp;".to_string(),
-                '<' => "&lt;".to_string(),
-                '>' => "&gt;".to_string(),
-                '"' => "&quot;".to_string(),
-                '\'' => "&apos;".to_string(),
-                '\n' | '\r' | '\t' => " ".to_string(),
-                other => other.to_string(),
-            })
-            .collect()
-    }
-
-    let title = xml_escape(title.trim());
-    let body = xml_escape(body.trim());
-    let script = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{title}</text><text id=\"2\">{body}</text></binding></visual></toast>'); $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GTeam').Show($toast)"
-    );
-    let _ = std::thread::Builder::new()
-        .name("gteam-toast".to_string())
-        .spawn(move || {
-            let _ = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &script,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map(|mut child| {
-                    let _ = child.wait();
-                });
-        });
-}
-
-#[cfg(not(windows))]
-fn notify_desktop(_title: &str, _body: &str) {}
 
 /// Adds newly fetched older messages to the front of the timeline, deduplicating by message id.
 fn prepend_older_messages(existing: &mut Vec<ChatMessage>, older: Vec<ChatMessage>) {
@@ -18866,6 +18915,60 @@ impl Drop for GTeamApp {
     }
 }
 
+impl GTeamApp {
+    /// Total unread message count across all projects.
+    fn total_unread_count(&self) -> usize {
+        self.unread_counts.values().copied().sum()
+    }
+
+    /// Updates focus state; regaining foreground focus automatically stops flashing/attention
+    /// and clears unread badges for the currently viewed project.
+    fn handle_window_focus_change(&mut self, focused_now: bool) {
+        if focused_now && !self.window_focused {
+            self.pending_attention = None;
+            self.pending_cancel_attention = true;
+            if let Some(active_id) = self.selected_project.clone() {
+                self.unread_counts.remove(&active_id);
+                self.unread_mentions.remove(&active_id);
+                if let Some(latest) = self.chat_messages.last().cloned() {
+                    self.record_project_last_read(&active_id, &latest);
+                }
+            }
+        }
+        self.window_focused = focused_now;
+    }
+
+    /// Pushes unread title, Dock/taskbar badge, Windows tray red-dot, and attention state to CPUI.
+    fn sync_native_window_alerts(&mut self, ui: &mut Ui<'_>) {
+        let total_unread = self.total_unread_count();
+        let title = notify::format_window_title(total_unread);
+        if title != self.last_window_title {
+            ui.set_title(&title);
+            self.last_window_title = title;
+        }
+        let badge = notify::format_dock_badge(total_unread);
+        if badge != self.last_badge_text {
+            match badge.as_deref() {
+                Some(text) => ui.set_badge(text),
+                None => ui.clear_badge(),
+            }
+            self.last_badge_text = badge;
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_unread_count(total_unread);
+        }
+        if self.pending_cancel_attention || self.window_focused {
+            if self.pending_cancel_attention {
+                ui.cancel_attention();
+                self.pending_cancel_attention = false;
+            }
+            self.pending_attention = None;
+        } else if let Some(attention) = self.pending_attention {
+            ui.request_attention(attention);
+        }
+    }
+}
+
 impl App for GTeamApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if self.waker.is_none() {
@@ -18913,6 +19016,12 @@ impl App for GTeamApp {
             ui.empty("窗口已关闭")
                 .description("请关闭此窗口，返回主窗口继续操作。");
             return;
+        }
+        // Track window focus transitions and synchronize title bar, Dock/taskbar badge,
+        // system tray red-dot, and OS window attention (FlashWindowEx / Dock bounce / urgency).
+        if ui.window() == Window::MAIN {
+            self.handle_window_focus_change(ui.window_focused() && !self.main_hidden);
+            self.sync_native_window_alerts(ui);
         }
         // Persist main-window geometry (clamped) while it changes, throttled to avoid disk churn
         // during drag-resize.
@@ -19005,8 +19114,10 @@ impl App for GTeamApp {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.pump_native_io();
+        let total_unread = self.total_unread_count();
         self.tray
-            .get_or_insert_with(|| tray::TrayHandle::new(app.waker().clone()));
+            .get_or_insert_with(|| tray::TrayHandle::new(app.waker().clone()))
+            .set_unread_count(total_unread);
         let mut opened_main_now = false;
         if !self.main_opened {
             self.main_opened = true;
@@ -21411,5 +21522,104 @@ mod tests {
             Some(DecisionFilter::Artifacts)
         );
         assert_eq!(BotTaskFilter::All.decision_filter(), None);
+    }
+
+    #[test]
+    fn background_messages_trigger_alerts_by_mode_and_focus_regain_clears_active_unread() {
+        let mut app = GTeamApp::new();
+        app.user_id = "u1".to_string();
+        app.me = User {
+            id: "u1".to_string(),
+            name: "Hunter".to_string(),
+            email: "hunter@example.com".to_string(),
+            ..User::default()
+        };
+        app.selected_project = Some("p1".to_string());
+        app.chat_messages.push(ChatMessage {
+            id: "m0".to_string(),
+            project_id: "p1".to_string(),
+            sender_user_id: Some("u1".to_string()),
+            sender_name: "Hunter".to_string(),
+            content: "我发的消息".to_string(),
+            ..ChatMessage::default()
+        });
+        assert_eq!(
+            app.settings.notification_mode,
+            NotificationMode::MentionsAndReplies
+        );
+
+        // Foreground focused window does not trigger attention even on @mention.
+        app.window_focused = true;
+        app.handle_event(ClientEvent::MessageCreated(ChatMessage {
+            id: "m1".to_string(),
+            project_id: "p1".to_string(),
+            sender_user_id: Some("u2".to_string()),
+            sender_name: "Bob".to_string(),
+            content: "@Hunter 前台消息".to_string(),
+            ..ChatMessage::default()
+        }));
+        assert_eq!(app.pending_attention, None);
+        assert_eq!(app.total_unread_count(), 0);
+
+        // Switch window to background/unfocused.
+        app.handle_window_focus_change(false);
+
+        // Regular message in default MentionsAndReplies mode: increments unread, no attention.
+        app.handle_event(ClientEvent::MessageCreated(ChatMessage {
+            id: "m2".to_string(),
+            project_id: "p1".to_string(),
+            sender_user_id: Some("u2".to_string()),
+            sender_name: "Bob".to_string(),
+            content: "普通群聊消息".to_string(),
+            ..ChatMessage::default()
+        }));
+        assert_eq!(app.pending_attention, None);
+        assert_eq!(app.unread_counts.get("p1").copied(), Some(1));
+        assert_eq!(notify::format_window_title(app.total_unread_count()), "(1) GTeam");
+
+        // Quoted reply to my message triggers Critical attention and marks unread_mentions.
+        app.handle_event(ClientEvent::MessageCreated(ChatMessage {
+            id: "m3".to_string(),
+            project_id: "p1".to_string(),
+            sender_user_id: Some("u2".to_string()),
+            sender_name: "Bob".to_string(),
+            content: "同意这个方案".to_string(),
+            reply_to: Some(crate::protocol::ChatReplyPreview {
+                id: "m0".to_string(),
+                sender_name: "Hunter".to_string(),
+                ..crate::protocol::ChatReplyPreview::default()
+            }),
+            ..ChatMessage::default()
+        }));
+        assert_eq!(app.pending_attention, Some(cpui::Attention::Critical));
+        assert_eq!(app.unread_counts.get("p1").copied(), Some(2));
+        assert_eq!(
+            app.unread_mentions.get("p1").cloned(),
+            Some(vec!["m3".to_string()])
+        );
+
+        // Another project also receives a regular message under AllMessages mode.
+        app.settings.notification_mode = NotificationMode::AllMessages;
+        app.pending_attention = None;
+        app.handle_event(ClientEvent::MessageCreated(ChatMessage {
+            id: "m4".to_string(),
+            project_id: "p2".to_string(),
+            sender_user_id: Some("u3".to_string()),
+            sender_name: "Carol".to_string(),
+            content: "项目二新进展".to_string(),
+            ..ChatMessage::default()
+        }));
+        assert_eq!(app.pending_attention, Some(cpui::Attention::Informational));
+        assert_eq!(app.total_unread_count(), 3);
+        assert_eq!(notify::format_window_title(app.total_unread_count()), "(3) GTeam");
+
+        // Regaining focus stops attention and clears active project p1 unread, keeping p2 unread.
+        app.handle_window_focus_change(true);
+        assert_eq!(app.pending_attention, None);
+        assert!(app.pending_cancel_attention);
+        assert_eq!(app.unread_counts.get("p1").copied(), None);
+        assert!(!app.unread_mentions.contains_key("p1"));
+        assert_eq!(app.unread_counts.get("p2").copied(), Some(1));
+        assert_eq!(notify::format_window_title(app.total_unread_count()), "(1) GTeam");
     }
 }

@@ -192,6 +192,8 @@ pub struct ChatAttachment {
 pub struct ChatReplyPreview {
     #[serde(default)]
     pub id: String,
+    #[serde(default, alias = "sender_user_id")]
+    pub sender_user_id: Option<String>,
     #[serde(default)]
     pub sender_name: String,
     #[serde(default)]

@@ -67,6 +67,17 @@ pub fn server_display_host(url: &str) -> String {
 /// Maximum number of remembered server profiles.
 pub const MAX_SAVED_SERVERS: usize = 20;
 
+/// Desktop notification trigger policy persisted in `settings.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    /// Only notify when the user is `@` mentioned or replied to (default).
+    #[default]
+    MentionsAndReplies,
+    /// Notify on every incoming message from other users or agents.
+    AllMessages,
+}
+
 /// Persisted non-secret application settings.
 ///
 /// This struct intentionally has no token/password/secret field; credentials are only stored
@@ -108,6 +119,9 @@ pub struct AppSettings {
     /// Non-secret saved server profiles for quick server switching (most recent first).
     #[serde(default)]
     pub saved_servers: Vec<ServerProfile>,
+    /// Desktop notification trigger policy (`"mentions_and_replies"` default, or `"all_messages"`).
+    #[serde(default)]
+    pub notification_mode: NotificationMode,
 }
 
 impl Default for AppSettings {
@@ -133,6 +147,7 @@ impl Default for AppSettings {
             main_sidebar_width: None,
             docs_tree_width: None,
             saved_servers: Vec::new(),
+            notification_mode: NotificationMode::MentionsAndReplies,
         }
     }
 }
@@ -795,6 +810,7 @@ mod tests {
             "main_sidebar_width",
             "docs_tree_width",
             "saved_servers",
+            "notification_mode",
         ];
         for field in fields {
             assert!(object.contains_key(field), "missing settings field {field}");
@@ -922,5 +938,22 @@ mod tests {
         assert_eq!(server_display_host("https://s5.qikangkang.com:18443/"), "s5.qikangkang.com:18443");
         assert_eq!(server_display_host("http://127.0.0.1:3000/api"), "127.0.0.1:3000");
         assert_eq!(server_display_host("   "), "未配置服务器");
+    }
+
+    #[test]
+    fn notification_mode_defaults_to_mentions_and_replies_and_round_trips() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.notification_mode, NotificationMode::MentionsAndReplies);
+
+        // Legacy settings.json without notification_mode must default safely.
+        let legacy: AppSettings = serde_json::from_str(r#"{"dark_mode":true}"#).unwrap();
+        assert_eq!(legacy.notification_mode, NotificationMode::MentionsAndReplies);
+
+        let mut all = AppSettings::default();
+        all.notification_mode = NotificationMode::AllMessages;
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(json.contains(r#""notification_mode":"all_messages""#));
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.notification_mode, NotificationMode::AllMessages);
     }
 }
