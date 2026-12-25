@@ -73,6 +73,13 @@ export function generateTemporaryPassword(length = 16): string {
   return chars.join('');
 }
 
+export function configuredSystemAdminEmails(env: NodeJS.ProcessEnv = process.env): string[] {
+  return (env.SYSTEM_ADMIN_EMAILS || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export function isConfiguredSystemAdminEmail(
   email: string | undefined,
   env: NodeJS.ProcessEnv = process.env
@@ -318,6 +325,25 @@ router.get('/users', async (req, res) => {
       )
     ]);
 
+    // 删除按钮的可用性：与 DELETE /users/:userId 的校验保持一致
+    const adminEmails = configuredSystemAdminEmails();
+    const [soleOwnerRes, systemAdminCountRes] = await Promise.all([
+      query(
+        `SELECT DISTINCT tm.user_id
+         FROM team_members tm
+         WHERE tm.is_owner = TRUE
+           AND NOT EXISTS (
+             SELECT 1 FROM team_members other
+             WHERE other.team_id = tm.team_id AND other.is_owner = TRUE AND other.user_id <> tm.user_id
+           )`
+      ),
+      adminEmails.length > 0
+        ? query(`SELECT COUNT(*)::int AS n FROM users WHERE LOWER(email) = ANY($1::text[])`, [adminEmails])
+        : Promise.resolve({ rows: [{ n: 0 }] } as any)
+    ]);
+    const soleOwnerIds = new Set(soleOwnerRes.rows.map((row: any) => String(row.user_id)));
+    const systemAdminCount = Number(systemAdminCountRes.rows[0]?.n || 0);
+
     const users = usersRes.rows.map((row: any) => {
       const kind = String(row.kind || 'human').toLowerCase();
       const isOwner = Boolean(row.is_owner);
@@ -325,6 +351,19 @@ router.get('/users', async (req, res) => {
       const isSelf = String(row.id) === actor.userId;
       const canResetPassword =
         kind === 'human' && (!isOwner || isSelf || actor.isSystemAdminEmail);
+      const isSystemAdmin = isConfiguredSystemAdminEmail(String(row.email || ''));
+      let deleteBlockedReason: string | null = null;
+      if (isSelf) {
+        deleteBlockedReason = '不能删除当前登录的管理员账号';
+      } else if (isSystemAdmin && !actor.isSystemAdminEmail) {
+        deleteBlockedReason = '不能删除系统管理员';
+      } else if (isOwner && !actor.isSystemAdminEmail) {
+        deleteBlockedReason = '不能删除团队所有者';
+      } else if (isSystemAdmin && systemAdminCount <= 1) {
+        deleteBlockedReason = '不能删除最后一个系统管理员';
+      } else if (soleOwnerIds.has(String(row.id))) {
+        deleteBlockedReason = '不能删除团队的最后一个所有者';
+      }
       return {
         id: String(row.id),
         email: String(row.email || ''),
@@ -334,6 +373,10 @@ router.get('/users', async (req, res) => {
         isOwner,
         isAdmin,
         canResetPassword,
+        isSelf,
+        isSystemAdmin,
+        canDelete: deleteBlockedReason === null,
+        deleteBlockedReason,
         teams: Array.isArray(row.teams) ? row.teams : [],
         createdAt: row.created_at
       };
@@ -554,6 +597,123 @@ router.post('/users/:userId/reset-password', async (req, res) => {
   } finally {
     client.release();
   }
+});
+
+
+// DELETE /api/admin/users/:userId
+// 删除成员账号：清理其团队成员关系、个人 Bot 席位、Outgoing Webhook、重置码/令牌等个人数据；
+// 历史聊天、文档、需求、问题、Bot 任务等团队记录保留（相关用户/席位引用置空，发送者名称等快照仍在）。
+router.delete('/users/:userId', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const actor = (req as any).adminActor as AdminActor;
+  const targetUserId = String(req.params.userId || '');
+  if (!isUuid(targetUserId)) {
+    return res.status(400).json({ success: false, error: '用户 ID 无效' });
+  }
+
+  const client = await getClient();
+  let deleted: { email: string; name: string } | null = null;
+  try {
+    await client.query('BEGIN');
+    // 串行化后台删除，避免两个管理员并发互删导致没有系统管理员/团队所有者
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gteam_admin_delete_user'))`);
+
+    const targetRes = await client.query(
+      `SELECT id, email, name, COALESCE(kind, 'human') AS kind FROM users WHERE id = $1 FOR UPDATE`,
+      [targetUserId]
+    );
+    if (targetRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: '未找到指定用户' });
+    }
+    const target = targetRes.rows[0];
+
+    if (targetUserId === actor.userId) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: '不能删除当前登录的管理员账号' });
+    }
+
+    const targetIsSystemAdmin = isConfiguredSystemAdminEmail(String(target.email || ''));
+    if (targetIsSystemAdmin && !actor.isSystemAdminEmail) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, error: '不能删除系统管理员' });
+    }
+    const ownerFlagRes = await client.query(
+      'SELECT COALESCE(BOOL_OR(is_owner), FALSE) AS is_owner FROM team_members WHERE user_id = $1',
+      [targetUserId]
+    );
+    const targetIsOwner = Boolean(ownerFlagRes.rows[0]?.is_owner);
+    if (targetIsOwner && !actor.isSystemAdminEmail) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, error: '不能删除团队所有者' });
+    }
+
+    if (targetIsSystemAdmin) {
+      const adminEmails = configuredSystemAdminEmails();
+      const remaining = await client.query(
+        `SELECT COUNT(*)::int AS n FROM users WHERE LOWER(email) = ANY($1::text[]) AND id <> $2`,
+        [adminEmails, targetUserId]
+      );
+      if (Number(remaining.rows[0]?.n || 0) === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, error: '不能删除最后一个系统管理员' });
+      }
+    }
+
+    const ownerlessRes = await client.query(
+      `SELECT t.name
+       FROM team_members tm
+       JOIN teams t ON t.id = tm.team_id
+       WHERE tm.user_id = $1
+         AND tm.is_owner = TRUE
+         AND NOT EXISTS (
+           SELECT 1 FROM team_members other
+           WHERE other.team_id = tm.team_id
+             AND other.is_owner = TRUE
+             AND other.user_id <> $1
+         )
+       ORDER BY t.created_at ASC
+       LIMIT 1`,
+      [targetUserId]
+    );
+    if (ownerlessRes.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        error: `不能删除团队「${String(ownerlessRes.rows[0].name || '')}」的最后一个所有者，请先转移团队所有权`
+      });
+    }
+
+    // 显式清理个人数据（其余由外键级联/置空处理）
+    await client.query('DELETE FROM outgoing_webhooks WHERE target_user_id = $1', [targetUserId]);
+    await client.query('DELETE FROM project_agent_seats WHERE owner_user_id = $1', [targetUserId]);
+    await client.query('DELETE FROM team_members WHERE user_id = $1', [targetUserId]);
+    await client.query('DELETE FROM password_reset_codes WHERE user_id = $1', [targetUserId]);
+    await client.query('DELETE FROM users WHERE id = $1', [targetUserId]);
+
+    await client.query('COMMIT');
+    deleted = { email: String(target.email || ''), name: String(target.name || '') };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('管理员删除用户失败:', error instanceof Error ? error.message : 'unknown');
+    return res.status(500).json({ success: false, error: '删除用户失败' });
+  } finally {
+    client.release();
+  }
+
+  disconnectUser(targetUserId, '账号已被管理员删除');
+  console.log(
+    `管理员 ${actor.userId} 删除了用户 ${targetUserId}（${deleted?.email || ''}）`
+  );
+
+  return res.json({
+    success: true,
+    data: {
+      userId: targetUserId,
+      email: deleted?.email || '',
+      name: deleted?.name || ''
+    }
+  });
 });
 
 

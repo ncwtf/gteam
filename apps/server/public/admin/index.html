@@ -533,6 +533,33 @@
     </div>
   </div>
 
+  <div id="delete-user-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="delete-user-title" aria-describedby="delete-user-desc">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="delete-user-title">删除成员</h3>
+        <button id="delete-user-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="delete-user-error" class="alert alert-error hidden" role="alert"></div>
+      <form id="delete-user-form" class="form-stack">
+        <p id="delete-user-target" class="delete-user-target"></p>
+        <p id="delete-user-desc" class="hint">此操作不可撤销。删除后将：</p>
+        <ul class="delete-user-effects">
+          <li>删除该成员的 GTeam 账号，并立即断开其在线连接；</li>
+          <li>移除其在所有团队中的成员关系，以及其个人 Bot 席位和 Outgoing Webhook 绑定；</li>
+          <li>保留团队的历史聊天记录、文档、任务与决策记录（发送者显示为原昵称）。</li>
+        </ul>
+        <label class="checkbox-inline">
+          <input id="delete-user-ack" type="checkbox" />
+          <span>我已了解上述影响，确认删除该成员</span>
+        </label>
+        <div class="modal-actions">
+          <button id="delete-user-cancel" type="button" class="btn btn-secondary">取消</button>
+          <button id="delete-user-submit" type="submit" class="btn btn-danger" disabled>确认删除</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script src="/admin/app.js" defer></script>
 </body>
 </html>

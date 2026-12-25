@@ -95,6 +95,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261225_006_personal_bot_reactions_topics',
     description: 'Add personal bot seat flags, chat_message_reactions, runner task decision/output fields, and chat_topics'
+  },
+  {
+    version: '20261225_007_admin_delete_member_preserve_history',
+    description: 'Relax historical user/seat foreign keys to ON DELETE SET NULL so admin member deletion keeps team history'
   }
 ];
 
@@ -918,6 +922,55 @@ export const initDatabase = async () => {
         ON outgoing_webhooks(target_type, target_user_id, enabled);
       CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_project
         ON outgoing_webhooks(project_id);
+    `);
+
+
+    // 管理后台删除成员：历史内容（文档、需求、问题、聊天反应、Bot 任务、发布动态等）
+    // 不能随用户或个人 Bot 席位一起被级联删除，统一改为 ON DELETE SET NULL；
+    // 原本 NOT NULL 的历史引用列放开为空。成员关系、席位、Webhook、令牌等个人临时数据仍级联清理。
+    await client.query(`
+      DO $$
+      DECLARE
+        spec TEXT[];
+        specs TEXT[][] := ARRAY[
+          ARRAY['organizations', 'owner_id', 'users'],
+          ARRAY['documents', 'owner_id', 'users'],
+          ARRAY['requirements', 'created_by', 'users'],
+          ARRAY['git_progress', 'user_id', 'users'],
+          ARRAY['issues', 'created_by', 'users'],
+          ARRAY['issue_replies', 'user_id', 'users'],
+          ARRAY['invites', 'created_by', 'users'],
+          ARRAY['messages', 'author_id', 'users'],
+          ARRAY['item_progress', 'author_id', 'users'],
+          ARRAY['chat_message_reactions', 'actor_user_id', 'users'],
+          ARRAY['agent_runner_tasks', 'owner_user_id', 'users'],
+          ARRAY['agent_runner_tasks', 'seat_id', 'project_agent_seats'],
+          ARRAY['chat_message_reactions', 'actor_seat_id', 'project_agent_seats']
+        ];
+        con RECORD;
+      BEGIN
+        FOREACH spec SLICE 1 IN ARRAY specs LOOP
+          IF spec[2] IN ('author_id', 'owner_user_id', 'seat_id') AND spec[1] IN ('messages', 'item_progress', 'agent_runner_tasks') THEN
+            EXECUTE format('ALTER TABLE %I ALTER COLUMN %I DROP NOT NULL', spec[1], spec[2]);
+          END IF;
+          FOR con IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+            WHERE c.contype = 'f'
+              AND c.conrelid = spec[1]::regclass
+              AND c.confrelid = spec[3]::regclass
+              AND array_length(c.conkey, 1) = 1
+              AND a.attname = spec[2]
+          LOOP
+            EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', spec[1], con.conname);
+          END LOOP;
+          EXECUTE format(
+            'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(id) ON DELETE SET NULL',
+            spec[1], spec[1] || '_' || spec[2] || '_fkey', spec[2], spec[3]
+          );
+        END LOOP;
+      END $$;
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据

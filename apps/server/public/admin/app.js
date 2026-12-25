@@ -14,7 +14,9 @@
     editingWebhook: null,
     webhookUsers: [],
     webhookPersonalBots: [],
-    webhookProjects: []
+    webhookProjects: [],
+    deleteTarget: null,
+    deleteBusy: false
   };
 
   const els = {
@@ -143,6 +145,14 @@
     createUserTempPassword: document.getElementById('create-user-temp-password'),
     createUserCopyBtn: document.getElementById('create-user-copy-btn'),
     createUserDoneBtn: document.getElementById('create-user-done-btn'),
+    deleteUserBackdrop: document.getElementById('delete-user-backdrop'),
+    deleteUserTarget: document.getElementById('delete-user-target'),
+    deleteUserError: document.getElementById('delete-user-error'),
+    deleteUserForm: document.getElementById('delete-user-form'),
+    deleteUserAck: document.getElementById('delete-user-ack'),
+    deleteUserClose: document.getElementById('delete-user-close'),
+    deleteUserCancel: document.getElementById('delete-user-cancel'),
+    deleteUserSubmit: document.getElementById('delete-user-submit'),
     resetBackdrop: document.getElementById('reset-modal-backdrop'),
     resetTitle: document.getElementById('reset-modal-title'),
     resetClose: document.getElementById('reset-modal-close'),
@@ -455,18 +465,51 @@
 
       const actionTd = document.createElement('td');
       actionTd.className = 'col-action';
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
+      actionTd.appendChild(actions);
       if (user.canResetPassword) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn btn-secondary btn-sm';
         btn.textContent = '重置密码';
         btn.addEventListener('click', () => openResetModal(user));
-        actionTd.appendChild(btn);
+        actions.appendChild(btn);
       } else {
         const muted = document.createElement('span');
         muted.className = 'hint';
         muted.textContent = user.kind !== 'human' ? 'AI 成员' : '受保护';
-        actionTd.appendChild(muted);
+        actions.appendChild(muted);
+      }
+      const isSelfUser =
+        user.isSelf === true ||
+        Boolean(state.userEmail && user.email && String(user.email).toLowerCase() === String(state.userEmail).toLowerCase());
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-danger-outline btn-sm';
+      delBtn.textContent = '删除';
+      const blockedReason = isSelfUser
+        ? '不能删除当前登录的管理员账号'
+        : user.canDelete === false
+          ? user.deleteBlockedReason || '该成员不可删除'
+          : '';
+      if (blockedReason) {
+        delBtn.disabled = true;
+        delBtn.title = blockedReason;
+        delBtn.setAttribute('aria-label', '删除（' + blockedReason + '）');
+      } else {
+        delBtn.title = '删除该成员';
+        delBtn.addEventListener('click', () => openDeleteUserModal(user));
+      }
+      if (blockedReason) {
+        // disabled 按钮本身不触发 hover，提示挂在外层 span 上
+        const wrap = document.createElement('span');
+        wrap.title = blockedReason;
+        wrap.className = 'disabled-action-wrap';
+        wrap.appendChild(delBtn);
+        actions.appendChild(wrap);
+      } else {
+        actions.appendChild(delBtn);
       }
       tr.appendChild(actionTd);
 
@@ -1305,6 +1348,62 @@
     void loadActiveTab();
   }
 
+
+  // ---- 删除成员 ----
+  function openDeleteUserModal(user) {
+    if (!els.deleteUserBackdrop) return;
+    state.deleteTarget = user;
+    state.deleteBusy = false;
+    const name = user.name || user.email || '该成员';
+    els.deleteUserTarget.textContent =
+      '即将删除成员「' + name + '」（' + (user.email || '无邮箱') + '）';
+    els.deleteUserError.classList.add('hidden');
+    els.deleteUserError.textContent = '';
+    els.deleteUserAck.checked = false;
+    els.deleteUserSubmit.disabled = true;
+    els.deleteUserSubmit.textContent = '确认删除';
+    els.deleteUserBackdrop.classList.remove('hidden');
+    els.deleteUserAck.focus();
+  }
+
+  function closeDeleteUserModal(force) {
+    if (state.deleteBusy && !force) return;
+    state.deleteTarget = null;
+    if (els.deleteUserBackdrop) els.deleteUserBackdrop.classList.add('hidden');
+  }
+
+  async function submitDeleteUser(event) {
+    event.preventDefault();
+    const target = state.deleteTarget;
+    if (!target || state.deleteBusy || !els.deleteUserAck.checked) return;
+    state.deleteBusy = true;
+    els.deleteUserSubmit.disabled = true;
+    els.deleteUserSubmit.textContent = '删除中...';
+    els.deleteUserError.classList.add('hidden');
+    try {
+      await apiRequest('/api/admin/users/' + encodeURIComponent(target.id), {
+        method: 'DELETE',
+        skipAuthRedirect: true
+      });
+      state.deleteBusy = false;
+      closeDeleteUserModal(true);
+      showGlobalAlert('已删除成员「' + (target.name || target.email) + '」。', 'success');
+      await Promise.all([loadUsers(), loadStatus()]);
+    } catch (err) {
+      state.deleteBusy = false;
+      if (err && err.status === 401) {
+        closeDeleteUserModal(true);
+        setSession('', '');
+        showLoginView(err.message || '登录状态已失效，请重新登录');
+        return;
+      }
+      els.deleteUserError.textContent = (err && err.message) || '删除成员失败';
+      els.deleteUserError.classList.remove('hidden');
+      els.deleteUserSubmit.disabled = !els.deleteUserAck.checked;
+      els.deleteUserSubmit.textContent = '确认删除';
+    }
+  }
+
   function openResetModal(user) {
     state.resetTarget = user;
     els.resetTitle.textContent = '重置密码 · ' + (user.name || user.email);
@@ -1485,6 +1584,26 @@
       if (err && (err.status === 401 || err.status === 403)) return;
       showGlobalAlert(err.message || '搜索用户失败', 'error');
     });
+  });
+
+
+  if (els.deleteUserAck) {
+    els.deleteUserAck.addEventListener('change', () => {
+      els.deleteUserSubmit.disabled = state.deleteBusy || !els.deleteUserAck.checked;
+    });
+  }
+  if (els.deleteUserClose) els.deleteUserClose.addEventListener('click', () => closeDeleteUserModal(false));
+  if (els.deleteUserCancel) els.deleteUserCancel.addEventListener('click', () => closeDeleteUserModal(false));
+  if (els.deleteUserForm) els.deleteUserForm.addEventListener('submit', (event) => void submitDeleteUser(event));
+  if (els.deleteUserBackdrop) {
+    els.deleteUserBackdrop.addEventListener('click', (event) => {
+      if (event.target === els.deleteUserBackdrop) closeDeleteUserModal(false);
+    });
+  }
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && els.deleteUserBackdrop && !els.deleteUserBackdrop.classList.contains('hidden')) {
+      closeDeleteUserModal(false);
+    }
   });
 
   els.resetClose.addEventListener('click', closeResetModal);

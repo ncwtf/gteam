@@ -645,3 +645,44 @@ input:focus {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* 用户管理：删除成员 */
+.col-action {
+  width: 210px;
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 6px;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.btn-danger-outline {
+  background: #fff;
+  color: var(--danger);
+  border: 1px solid var(--danger);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.btn-danger-outline:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.delete-user-target {
+  margin: 0;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.delete-user-effects {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-muted, #475569);
+}
