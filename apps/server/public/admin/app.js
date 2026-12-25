@@ -589,6 +589,26 @@
     '#DC2626', '#7C3AED', '#DB2777', '#4F46E5'
   ];
 
+  // 与桌面客户端 apps/desktop-cpui 的 deterministic_project_accent_hex 一致：
+  // 对 project.id 的 UTF-8 字节做 FNV-1a 64 位哈希，再对 8 个预设色取模。
+  function deterministicProjectAccentHex(projectId) {
+    const FNV_PRIME = 0x100000001b3n;
+    const MASK64 = 0xffffffffffffffffn;
+    let hash = 0xcbf29ce484222325n;
+    const bytes = new TextEncoder().encode(String(projectId || ''));
+    for (const b of bytes) {
+      hash ^= BigInt(b);
+      hash = (hash * FNV_PRIME) & MASK64;
+    }
+    return PROJECT_COLOR_PRESETS[Number(hash % BigInt(PROJECT_COLOR_PRESETS.length))];
+  }
+
+  function projectDisplayColor(project) {
+    const explicit = project && project.accentColor ? String(project.accentColor).trim().toUpperCase() : '';
+    if (/^#[0-9A-F]{6}$/.test(explicit)) return explicit;
+    return deterministicProjectAccentHex(project && project.id);
+  }
+
   function renderProjectColorSwatches(selectedHex) {
     if (!els.projectColorSwatches) return;
     els.projectColorSwatches.innerHTML = '';
@@ -614,6 +634,9 @@
     els.projectModalError.textContent = '';
     els.projectModalTitle.textContent = project ? '编辑项目组' : '新建项目组';
     els.projectTeamField.classList.toggle('hidden', Boolean(project));
+    // 编辑态隐藏所属团队：隐藏的 required 控件会阻止表单提交，所以编辑时取消 required 并禁用。
+    els.projectTeamSelect.required = !project;
+    els.projectTeamSelect.disabled = Boolean(project);
     if (!project) {
       els.projectTeamSelect.innerHTML = '';
       (state.adminTeams || []).forEach((t) => {
@@ -627,7 +650,9 @@
     els.projectDescInput.value = project ? (project.description || '') : '';
     const color = project && project.accentColor ? String(project.accentColor).toUpperCase() : '';
     els.projectColorInput.value = color;
-    els.projectColorPicker.value = /^#[0-9A-F]{6}$/.test(color) ? color : '#2563EB';
+    els.projectColorPicker.value = /^#[0-9A-F]{6}$/.test(color)
+      ? color
+      : (project ? deterministicProjectAccentHex(project.id) : PROJECT_COLOR_PRESETS[0]);
     renderProjectColorSwatches(color);
     els.projectModalBackdrop.classList.remove('hidden');
   }
@@ -658,7 +683,7 @@
       const tdName = document.createElement('td');
       const dot = document.createElement('span');
       dot.className = 'project-color-dot';
-      dot.style.backgroundColor = p.accentColor || '#2563EB';
+      dot.style.backgroundColor = projectDisplayColor(p);
       dot.style.marginRight = '8px';
       tdName.appendChild(dot);
       tdName.appendChild(document.createTextNode(p.name || '未命名项目'));
@@ -669,7 +694,7 @@
       pill.className = 'project-color-pill';
       const pillDot = document.createElement('span');
       pillDot.className = 'project-color-dot';
-      pillDot.style.backgroundColor = p.accentColor || '#94A3B8';
+      pillDot.style.backgroundColor = projectDisplayColor(p);
       pill.appendChild(pillDot);
       pill.appendChild(document.createTextNode(p.accentColor || '默认'));
       tdColor.appendChild(pill);
@@ -731,6 +756,11 @@
   if (els.projectColorClear) {
     els.projectColorClear.addEventListener('click', () => {
       els.projectColorInput.value = '';
+      // 取色器同步显示「默认」实际会用的颜色（编辑态按 project.id 哈希，新建态用首个预设色）。
+      const fallback = state.editingProject
+        ? deterministicProjectAccentHex(state.editingProject.id)
+        : PROJECT_COLOR_PRESETS[0];
+      els.projectColorPicker.value = fallback;
       renderProjectColorSwatches('');
     });
   }
@@ -740,7 +770,14 @@
       els.projectModalError.classList.add('hidden');
       const name = els.projectNameInput.value.trim();
       const description = els.projectDescInput.value.trim();
-      const accentColor = els.projectColorInput.value.trim() || null;
+      const rawColor = els.projectColorInput.value.trim();
+      if (rawColor && !/^#[0-9A-Fa-f]{6}$/.test(rawColor)) {
+        els.projectModalError.textContent = '主题关键色格式无效，请使用 #RRGGBB，例如 #2563EB';
+        els.projectModalError.classList.remove('hidden');
+        els.projectColorInput.focus();
+        return;
+      }
+      const accentColor = rawColor ? rawColor.toUpperCase() : null;
       els.projectModalSubmit.disabled = true;
       try {
         if (state.editingProject) {

@@ -761,16 +761,16 @@ router.put('/projects/:projectId', async (req, res) => {
     const params: any[] = [];
     if (nameRaw !== undefined) {
       params.push(String(nameRaw).trim());
-      sets.push(`name = ${params.length}`);
+      sets.push(`name = $${params.length}`);
     }
     if (descriptionRaw !== undefined) {
       const desc = typeof descriptionRaw === 'string' ? descriptionRaw.trim() : '';
       params.push(desc || null);
-      sets.push(`description = ${params.length}`);
+      sets.push(`description = $${params.length}`);
     }
     if (accentColor.provided) {
       params.push(accentColor.value);
-      sets.push(`accent_color = ${params.length}`);
+      sets.push(`accent_color = $${params.length}`);
     }
     if (sets.length === 0) {
       return res.status(400).json({ success: false, error: '没有可更新的字段' });
@@ -779,7 +779,7 @@ router.put('/projects/:projectId', async (req, res) => {
     params.push(projectId);
 
     const updated = await query(
-      `UPDATE projects SET ${sets.join(', ')} WHERE id = ${params.length} RETURNING *`,
+      `UPDATE projects SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`,
       params
     );
     if (updated.rows.length === 0) {

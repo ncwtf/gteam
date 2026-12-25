@@ -230,6 +230,58 @@ describe('/api/admin routes & /admin static page', () => {
     expect(otherOwnerRes.status).toBe(403);
   });
 
+
+  test('PUT /api/admin/projects/:projectId generates $1..$n placeholders (never bare numbers)', async () => {
+    const PROJECT_ID = '66666666-6666-4666-8666-666666666666';
+    const updates: Array<{ sql: string; params?: any[] }> = [];
+    const base = mockQuery.getMockImplementation()!;
+    mockQuery.mockImplementation(async (sql: any, params?: any[]) => {
+      const text = String(sql).replace(/\s+/g, ' ').trim();
+      if (text.startsWith('UPDATE projects SET')) {
+        updates.push({ sql: text, params });
+        return {
+          rows: [{
+            id: PROJECT_ID,
+            team_id: '77777777-7777-4777-8777-777777777777',
+            name: params?.[0],
+            description: params?.[1],
+            accent_color: params?.[2],
+            created_at: new Date('2026-12-01T00:00:00Z'),
+            updated_at: new Date('2026-12-25T00:00:00Z')
+          }]
+        } as any;
+      }
+      return base(sql, params);
+    });
+
+    const res = await request('PUT', `/api/admin/projects/${PROJECT_ID}`, ownerToken, {
+      name: '改名项目',
+      description: '新描述',
+      accentColor: '#0891b2'
+    });
+    expect(res.status).toBe(200);
+    expect(updates).toHaveLength(1);
+    const { sql, params } = updates[0];
+    expect(sql).toBe(
+      'UPDATE projects SET name = $1, description = $2, accent_color = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4 RETURNING *'
+    );
+    // 每个占位符都必须带 $，不能出现 "name = 1" 这类裸数字
+    expect(sql).not.toMatch(/=\s*\d+(\s|,|$)/);
+    const placeholders = Array.from(sql.matchAll(/\$(\d+)/g)).map((m) => Number(m[1]));
+    expect(placeholders).toEqual([1, 2, 3, 4]);
+    expect(params).toEqual(['改名项目', '新描述', '#0891B2', PROJECT_ID]);
+
+    // 只改一个字段时，WHERE 的占位符编号要跟着参数个数走
+    updates.length = 0;
+    const single = await request('PUT', `/api/admin/projects/${PROJECT_ID}`, ownerToken, { description: '只改描述' });
+    expect(single.status).toBe(200);
+    expect(updates[0].sql).toBe(
+      'UPDATE projects SET description = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *'
+    );
+    expect(updates[0].sql).not.toMatch(/=\s*\d+(\s|,|$)/);
+    expect(updates[0].params).toEqual(['只改描述', PROJECT_ID]);
+  });
+
   test('GET /admin serves static admin page with strict security headers', async () => {
     const res = await request('GET', '/admin');
     expect(res.status).toBe(200);
