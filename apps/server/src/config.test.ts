@@ -82,7 +82,7 @@ describe('config 安全基线与运行配置', () => {
   });
 
   it('/health 返回 DB 探活、版本、commit、能力与安全响应头，DB 异常返回 503', async () => {
-    expect(getServerVersion()).toBe('0.6.6');
+    expect(getServerVersion()).toBe('0.6.7');
 
     const okRes = await buildHealthResponse({
       checkDb: async () => ({ ok: true, latencyMs: 3 }),
@@ -93,7 +93,7 @@ describe('config 安全基线与运行配置', () => {
       expect.objectContaining({
         status: 'ok',
         db: 'ok',
-        version: '0.6.6',
+        version: '0.6.7',
         commit: 'abc1234',
         capabilities: { progress: true, shares: true, ws: true }
       })
@@ -109,7 +109,7 @@ describe('config 安全基线与运行配置', () => {
         status: 'degraded',
         db: 'error',
         error: '连接超时',
-        version: '0.6.6'
+        version: '0.6.7'
       })
     );
 
