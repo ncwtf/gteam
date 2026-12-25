@@ -32,7 +32,15 @@ export async function ensureProjectPersonalBots(projectId: string, teamId: strin
         `INSERT INTO project_agent_seats (
            project_id, team_id, owner_user_id, display_name, handle, role_label, runner_mode, enabled, is_personal_bot
          ) VALUES ($1, $2, $3, $4, $5, $6, 'builtin_readonly', TRUE, TRUE)
-         ON CONFLICT (project_id, owner_user_id) DO NOTHING`,
+         ON CONFLICT (project_id, owner_user_id) DO UPDATE
+         SET handle = CASE
+               WHEN project_agent_seats.handle IS NULL OR TRIM(project_agent_seats.handle) = ''
+                 THEN EXCLUDED.handle
+               ELSE project_agent_seats.handle
+             END,
+             is_personal_bot = TRUE,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE project_agent_seats.handle IS NULL OR TRIM(project_agent_seats.handle) = ''`,
         [projectId, teamId, uid, handle, handle, roleLabel]
       );
     }

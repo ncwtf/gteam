@@ -14,7 +14,10 @@ import {
   updateAdminSettings
 } from '../settings';
 import { AiClientError, callAiChatCompletions } from '../aiClient';
-import { disconnectUser, getOnlineWebSocketCount } from '../websocket';
+import { WSEventType } from '@gteam/shared';
+import { broadcastEvent, disconnectUser, getOnlineWebSocketCount } from '../websocket';
+import { mapProject } from '../serialize';
+import { parseAccentColor } from './projects';
 import { avatarUrlForUser, normalizeDisplayName } from '../avatars';
 import { authenticateToken, buildInvitePayload, isAgentScopedToken, resolveInviteServerUrl } from './auth';
 
@@ -653,6 +656,149 @@ router.delete('/invites/:inviteId', async (req, res) => {
   } catch (error) {
     console.error('管理员撤销邀请码失败:', error);
     return res.status(500).json({ success: false, error: '撤销邀请码失败' });
+  }
+});
+
+// GET /api/admin/projects
+router.get('/projects', async (_req, res) => {
+  try {
+    const [projectsRes, teamsRes] = await Promise.all([
+      query(
+        `SELECT p.*, t.name AS team_name
+         FROM projects p
+         LEFT JOIN teams t ON t.id = p.team_id
+         ORDER BY p.archived_at IS NOT NULL ASC, p.updated_at DESC`
+      ),
+      query('SELECT id, name FROM teams ORDER BY created_at ASC')
+    ]);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      data: {
+        projects: (projectsRes.rows || []).map((row: any) => ({
+          ...mapProject(row),
+          teamName: row.team_name ?? null
+        })),
+        teams: (teamsRes.rows || []).map((t: any) => ({
+          id: String(t.id),
+          name: String(t.name || 'Team')
+        }))
+      }
+    });
+  } catch (error) {
+    console.error('管理员获取项目组列表失败:', error);
+    return res.status(500).json({ success: false, error: '获取项目组列表失败' });
+  }
+});
+
+// POST /api/admin/projects
+router.post('/projects', async (req, res) => {
+  try {
+    const actor = (req as any).adminActor as AdminActor;
+    const teamId = typeof req.body?.teamId === 'string' ? req.body.teamId.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const accentColor = parseAccentColor(req.body?.accentColor ?? req.body?.accent_color);
+
+    if (!teamId || !isUuid(teamId)) {
+      return res.status(400).json({ success: false, error: '请选择有效的团队' });
+    }
+    if (!name) {
+      return res.status(400).json({ success: false, error: '项目组名称不能为空' });
+    }
+    if (accentColor.invalid) {
+      return res.status(400).json({ success: false, error: '项目主题色格式无效，请使用 #RRGGBB 十六进制颜色' });
+    }
+
+    const teamRes = await query('SELECT id, name FROM teams WHERE id = $1', [teamId]);
+    if (teamRes.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '团队不存在' });
+    }
+
+    const inserted = await query(
+      'INSERT INTO projects (team_id, name, description, accent_color) VALUES ($1, $2, $3, $4) RETURNING *',
+      [teamId, name, description || null, accentColor.provided ? accentColor.value : null]
+    );
+    const project = mapProject(inserted.rows[0]);
+    broadcastEvent({
+      type: WSEventType.ProjectCreated,
+      teamId,
+      projectId: project.id,
+      payload: project,
+      timestamp: new Date(),
+      userId: actor.userId
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      data: { ...project, teamName: String(teamRes.rows[0].name || 'Team') }
+    });
+  } catch (error) {
+    console.error('管理员创建项目组失败:', error);
+    return res.status(500).json({ success: false, error: '创建项目组失败' });
+  }
+});
+
+// PUT /api/admin/projects/:projectId
+router.put('/projects/:projectId', async (req, res) => {
+  try {
+    const actor = (req as any).adminActor as AdminActor;
+    const projectId = String(req.params.projectId || '').trim();
+    if (!isUuid(projectId)) {
+      return res.status(400).json({ success: false, error: '项目组 ID 无效' });
+    }
+    const nameRaw = req.body?.name;
+    const descriptionRaw = req.body?.description;
+    const accentColor = parseAccentColor(req.body?.accentColor ?? req.body?.accent_color);
+    if (nameRaw !== undefined && (typeof nameRaw !== 'string' || !nameRaw.trim())) {
+      return res.status(400).json({ success: false, error: '项目组名称不能为空' });
+    }
+    if (accentColor.invalid) {
+      return res.status(400).json({ success: false, error: '项目主题色格式无效，请使用 #RRGGBB 十六进制颜色' });
+    }
+
+    const sets: string[] = [];
+    const params: any[] = [];
+    if (nameRaw !== undefined) {
+      params.push(String(nameRaw).trim());
+      sets.push(`name = ${params.length}`);
+    }
+    if (descriptionRaw !== undefined) {
+      const desc = typeof descriptionRaw === 'string' ? descriptionRaw.trim() : '';
+      params.push(desc || null);
+      sets.push(`description = ${params.length}`);
+    }
+    if (accentColor.provided) {
+      params.push(accentColor.value);
+      sets.push(`accent_color = ${params.length}`);
+    }
+    if (sets.length === 0) {
+      return res.status(400).json({ success: false, error: '没有可更新的字段' });
+    }
+    sets.push('updated_at = CURRENT_TIMESTAMP');
+    params.push(projectId);
+
+    const updated = await query(
+      `UPDATE projects SET ${sets.join(', ')} WHERE id = ${params.length} RETURNING *`,
+      params
+    );
+    if (updated.rows.length === 0) {
+      return res.status(404).json({ success: false, error: '项目组不存在' });
+    }
+    const project = mapProject(updated.rows[0]);
+    broadcastEvent({
+      type: WSEventType.ProjectUpdated,
+      teamId: project.teamId,
+      projectId: project.id,
+      payload: project,
+      timestamp: new Date(),
+      userId: actor.userId
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ success: true, data: project });
+  } catch (error) {
+    console.error('管理员更新项目组失败:', error);
+    return res.status(500).json({ success: false, error: '更新项目组失败' });
   }
 });
 

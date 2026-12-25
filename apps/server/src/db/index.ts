@@ -824,6 +824,26 @@ export const initDatabase = async () => {
       ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS claimed_by VARCHAR(64);
       ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP WITH TIME ZONE;
       ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS decision_status VARCHAR(24) NOT NULL DEFAULT 'pending_claim';
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS accent_color VARCHAR(16);
+
+      -- 回填历史个人 Bot 席位缺失的 handle（避免 @<昵称>_bot 无法匹配旧席位）
+      UPDATE project_agent_seats s
+      SET handle = CASE
+            WHEN LOWER(COALESCE(NULLIF(TRIM(s.display_name), ''), u.name, u.email, 'member')) LIKE '%_bot'
+              THEN LEFT(REGEXP_REPLACE(COALESCE(NULLIF(TRIM(s.display_name), ''), u.name, u.email, 'member'), '\s+', '', 'g'), 120)
+            ELSE LEFT(REGEXP_REPLACE(COALESCE(NULLIF(TRIM(s.display_name), ''), u.name, u.email, 'member'), '\s+', '', 'g'), 116) || '_bot'
+          END,
+          updated_at = CURRENT_TIMESTAMP
+      FROM users u
+      WHERE s.owner_user_id = u.id
+        AND (s.handle IS NULL OR TRIM(s.handle) = '');
+
+      -- 同步历史已取消/失败任务的 decision_status，避免残留为 pending_claim
+      UPDATE agent_runner_tasks
+      SET decision_status = 'dismissed',
+          updated_at = CURRENT_TIMESTAMP
+      WHERE status IN ('canceled', 'cancelled', 'failed', 'timed_out')
+        AND COALESCE(decision_status, 'pending_claim') IN ('pending_claim', 'in_progress');
 
       CREATE TABLE IF NOT EXISTS chat_message_reactions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

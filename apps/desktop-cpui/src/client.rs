@@ -56,6 +56,7 @@ pub enum ClientCommand {
         name: String,
         description: Option<String>,
         git_repo_url: Option<String>,
+        accent_color: Option<String>,
     },
     /// Updates project metadata (`PUT /api/projects/:id`).
     UpdateProject {
@@ -63,6 +64,7 @@ pub enum ClientCommand {
         name: Option<String>,
         description: Option<String>,
         git_repo_url: Option<String>,
+        accent_color: Option<String>,
     },
     /// Archives a project (`POST /api/projects/:id/archive`).
     ArchiveProject { project_id: String },
@@ -931,12 +933,26 @@ pub fn validate_project_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates an optional project accent color (`#RRGGBB`). Empty string clears to default.
+pub fn validate_accent_color(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some(trimmed.to_ascii_uppercase()));
+    }
+    Err("项目主题色格式无效，请使用 #RRGGBB 十六进制颜色".into())
+}
+
 /// Builds the JSON request body for `POST /api/projects`.
 pub(crate) fn build_create_project_body(
     team_id: &str,
     name: &str,
     description: Option<&str>,
     git_repo_url: Option<&str>,
+    accent_color: Option<&str>,
 ) -> Result<Value, String> {
     let team_id = team_id.trim();
     if team_id.is_empty() {
@@ -953,6 +969,11 @@ pub(crate) fn build_create_project_body(
     if let Some(git) = git_repo_url.map(str::trim).filter(|s| !s.is_empty()) {
         body["gitRepoUrl"] = json!(git);
     }
+    if let Some(color_raw) = accent_color {
+        if let Some(color) = validate_accent_color(color_raw)? {
+            body["accentColor"] = json!(color);
+        }
+    }
     Ok(body)
 }
 
@@ -961,6 +982,7 @@ pub(crate) fn build_update_project_body(
     name: Option<&str>,
     description: Option<&str>,
     git_repo_url: Option<&str>,
+    accent_color: Option<&str>,
 ) -> Result<Value, String> {
     let mut map = serde_json::Map::new();
     if let Some(name) = name {
@@ -980,6 +1002,16 @@ pub(crate) fn build_update_project_body(
             "gitRepoUrl".into(),
             if trimmed.is_empty() { Value::Null } else { json!(trimmed) },
         );
+    }
+    if let Some(color_raw) = accent_color {
+        match validate_accent_color(color_raw)? {
+            Some(color) => {
+                map.insert("accentColor".into(), json!(color));
+            }
+            None => {
+                map.insert("accentColor".into(), Value::Null);
+            }
+        }
     }
     if map.is_empty() {
         return Err("没有可更新的字段".into());
@@ -3207,6 +3239,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
             name,
             description,
             git_repo_url,
+            accent_color,
         } => {
             let Some(state) = auth.current() else {
                 sink.emit(ClientEvent::ProjectMutationFailed {
@@ -3220,6 +3253,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 &name,
                 description.as_deref(),
                 git_repo_url.as_deref(),
+                accent_color.as_deref(),
             ) {
                 Ok(body) => body,
                 Err(error) => {
@@ -3252,6 +3286,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
             name,
             description,
             git_repo_url,
+            accent_color,
         } => {
             let Some(state) = auth.current() else {
                 sink.emit(ClientEvent::ProjectMutationFailed {
@@ -3264,6 +3299,7 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 name.as_deref(),
                 description.as_deref(),
                 git_repo_url.as_deref(),
+                accent_color.as_deref(),
             ) {
                 Ok(body) => body,
                 Err(error) => {
@@ -4675,9 +4711,15 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 }
             };
             if status == reqwest::StatusCode::CONFLICT {
+                let raw_error = response_error_text_from_raw(status, &text);
+                let error = if raw_error.trim().is_empty() {
+                    "该任务已被其他终端认领".to_string()
+                } else {
+                    raw_error
+                };
                 sink.emit(ClientEvent::PersonalBotTaskClaimFailed {
                     task_id,
-                    error: "该任务已被其他终端认领".into(),
+                    error,
                     conflict: true,
                 });
                 return;
@@ -6319,25 +6361,33 @@ mod tests {
         assert!(validate_project_name("   ").is_err());
         assert_eq!(validate_project_name("  浙江会务系统  ").unwrap(), "浙江会务系统");
 
+        assert_eq!(validate_accent_color("").unwrap(), None);
+        assert_eq!(validate_accent_color(" #059669 ").unwrap(), Some("#059669".into()));
+        assert!(validate_accent_color("green").is_err());
+
         let created = build_create_project_body(
             "team-1",
             " 浙江会务系统 ",
             Some(" 会务管理平台 "),
             Some(""),
+            Some("#2563eb"),
         )
         .expect("create body");
         assert_eq!(created["teamId"], "team-1");
         assert_eq!(created["name"], "浙江会务系统");
         assert_eq!(created["description"], "会务管理平台");
+        assert_eq!(created["accentColor"], "#2563EB");
         assert!(created.get("gitRepoUrl").is_none());
 
-        assert!(build_create_project_body("", "名称", None, None).is_err());
+        assert!(build_create_project_body("", "名称", None, None, None).is_err());
+        assert!(build_create_project_body("team-1", "名称", None, None, Some("bad")).is_err());
 
-        let updated = build_update_project_body(Some("新名称"), Some(""), None).expect("update body");
+        let updated = build_update_project_body(Some("新名称"), Some(""), None, Some("")).expect("update body");
         assert_eq!(updated["name"], "新名称");
         assert!(updated["description"].is_null());
+        assert!(updated["accentColor"].is_null());
         assert!(updated.get("gitRepoUrl").is_none());
-        assert!(build_update_project_body(None, None, None).is_err());
+        assert!(build_update_project_body(None, None, None, None).is_err());
     }
 
     #[test]

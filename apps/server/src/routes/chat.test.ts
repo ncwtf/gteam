@@ -1459,7 +1459,7 @@ describe('Runner 任务状态回调 handleRunnerTaskStatus', () => {
     );
     expect(statusSql).toBeTruthy();
     expect(String(statusSql![0])).toContain(
-      "$1::text IN ('failed', 'canceled')"
+      "$1::text IN ('failed', 'canceled', 'timed_out')"
     );
   });
 });

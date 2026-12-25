@@ -46,6 +46,7 @@
         <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数、SMTP 与 AI 模型</button>
         <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
         <button type="button" class="tab-btn" data-tab="invites" role="tab" aria-selected="false">团队邀请</button>
+        <button type="button" class="tab-btn" data-tab="projects" role="tab" aria-selected="false">项目组管理</button>
       </nav>
 
       <div id="global-alert" class="alert hidden" role="status"></div>
@@ -264,6 +265,72 @@
           </div>
         </div>
       </section>
+
+      <!-- Tab 5: 项目组管理 -->
+      <section id="tab-projects" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <h2>项目组列表 <span id="projects-total-badge" class="badge">0</span></h2>
+            <div class="header-actions">
+              <button id="open-create-project-btn" type="button" class="btn btn-primary btn-sm">新建项目组</button>
+              <button id="reload-projects-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>项目组</th>
+                  <th>主题色</th>
+                  <th>所属团队</th>
+                  <th>简介</th>
+                  <th>状态</th>
+                  <th class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="projects-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 创建 / 编辑项目组模态框 -->
+  <div id="project-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="project-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="project-modal-title">新建项目组</h3>
+        <button id="project-modal-close" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+      <div id="project-modal-error" class="alert alert-error hidden" role="alert"></div>
+      <form id="project-modal-form" class="form-stack">
+        <div class="field" id="project-team-field">
+          <label for="project-team-select">所属团队</label>
+          <select id="project-team-select" required></select>
+        </div>
+        <div class="field">
+          <label for="project-name-input">项目组名称</label>
+          <input id="project-name-input" type="text" maxlength="100" required placeholder="例如 浙江会务系统" />
+        </div>
+        <div class="field">
+          <label for="project-desc-input">简介（可选）</label>
+          <input id="project-desc-input" type="text" maxlength="300" placeholder="一句话说明项目目标" />
+        </div>
+        <div class="field">
+          <label for="project-color-input">主题关键色（可选，#RRGGBB）</label>
+          <div class="color-row">
+            <input id="project-color-picker" type="color" value="#2563EB" class="color-picker" />
+            <input id="project-color-input" type="text" maxlength="7" placeholder="留空则使用默认色，如 #2563EB" />
+            <button id="project-color-clear" type="button" class="btn btn-secondary btn-sm">默认</button>
+          </div>
+          <div id="project-color-swatches" class="color-swatches"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="project-modal-cancel" type="button" class="btn btn-secondary">取消</button>
+          <button id="project-modal-submit" type="submit" class="btn btn-primary">保存</button>
+        </div>
+      </form>
     </div>
   </div>
 

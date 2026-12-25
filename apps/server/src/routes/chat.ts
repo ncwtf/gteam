@@ -37,7 +37,7 @@ import {
   normalizeChatAttachmentFilename,
   parseSingleByteRange,
   removeChatAttachmentFile,
-  resolveChatAttachmentPath,
+  resolveExistingChatAttachmentPath,
   sanitizeDownloadMime
 } from '../chatAttachments';
 
@@ -149,6 +149,13 @@ export function mapAgentSeat(row: any, online?: boolean) {
 }
 
 export function mapRunnerTask(row: any) {
+  const status = String(row.status ?? 'queued');
+  const rawDecision = String(row.decision_status ?? row.decisionStatus ?? 'pending_claim');
+  const decisionStatus =
+    ['canceled', 'cancelled', 'failed', 'timed_out'].includes(status.toLowerCase()) &&
+    (rawDecision === 'pending_claim' || rawDecision === 'in_progress')
+      ? 'dismissed'
+      : rawDecision;
   return {
     id: String(row.id ?? ''),
     taskId: String(row.id ?? ''),
@@ -162,8 +169,8 @@ export function mapRunnerTask(row: any) {
     replyToMessageId: row.reply_to_message_id ?? row.replyToMessageId ?? null,
     rootThreadId: row.root_thread_id ?? row.rootThreadId ?? null,
     round: Number(row.round ?? 1),
-    status: String(row.status ?? 'queued'),
-    decisionStatus: String(row.decision_status ?? row.decisionStatus ?? 'pending_claim'),
+    status,
+    decisionStatus,
     summary: row.summary ?? null,
     resultMarkdown: row.result_markdown ?? row.resultMarkdown ?? null,
     resultDocId: row.result_doc_id ?? row.resultDocId ?? null,
@@ -483,12 +490,19 @@ function resolveTargetSeats(seats: any[], mentions: any[], content: string): any
     for (const seat of seats) {
       const seatId = String(seat.id ?? '').toLowerCase();
       const ownerId = String(seat.owner_user_id ?? seat.ownerUserId ?? '').toLowerCase();
-      const displayName = normalizeMentionLabel(String(seat.display_name ?? seat.displayName ?? ''));
+      const rawDisplayName = String(seat.display_name ?? seat.displayName ?? '');
+      const displayName = normalizeMentionLabel(rawDisplayName);
       const handle = normalizeMentionLabel(String(seat.handle ?? ''));
+      const isPersonalBot = seat.is_personal_bot !== false && seat.isPersonalBot !== false;
+      const derivedPersonalHandle =
+        isPersonalBot && rawDisplayName.trim()
+          ? normalizeMentionLabel(personalBotHandleForName(rawDisplayName))
+          : '';
       if (
         (isUuid(raw) && (raw.toLowerCase() === seatId || raw.toLowerCase() === ownerId)) ||
         (displayName && normalized === displayName) ||
-        (handle && normalized === handle)
+        (handle && normalized === handle) ||
+        (derivedPersonalHandle && normalized === derivedPersonalHandle)
       ) {
         allowed.add(String(seat.id));
       }
@@ -1332,7 +1346,10 @@ router.post('/:projectId/runner-tasks/:taskId/cancel', requireProjectAccess, asy
 
     const updated = await query(
       `UPDATE agent_runner_tasks
-       SET status = 'canceled', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       SET status = 'canceled',
+           decision_status = 'dismissed',
+           completed_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
        WHERE id = $1 AND project_id = $2 AND status IN ('queued', 'dispatched', 'running')
        RETURNING *`,
       [taskId, projectId]
@@ -1518,9 +1535,9 @@ router.get('/:projectId/chat/attachments/:attachmentId', requireProjectAccess, a
     let filePath: string;
     let totalSize: number;
     try {
-      filePath = resolveChatAttachmentPath(String(row.storage_key));
-      const fileStat = await statFile(filePath);
-      totalSize = fileStat.size;
+      const resolved = await resolveExistingChatAttachmentPath(String(row.storage_key));
+      filePath = resolved.filePath;
+      totalSize = resolved.size;
     } catch {
       return res.status(404).json({ success: false, error: '附件文件不存在' });
     }
@@ -1667,10 +1684,16 @@ export async function handleRunnerTaskStatus(userId: string, update: RunnerTaskS
     const updated = await query(
       `UPDATE agent_runner_tasks
        SET status = $1::text,
+           decision_status = CASE
+             WHEN $1::text IN ('failed', 'canceled', 'timed_out')
+               AND COALESCE(decision_status, 'pending_claim') IN ('pending_claim', 'in_progress')
+               THEN 'dismissed'
+             ELSE decision_status
+           END,
            error_message = $2,
            updated_at = CURRENT_TIMESTAMP,
            completed_at = CASE
-             WHEN $1::text IN ('failed', 'canceled') THEN CURRENT_TIMESTAMP
+             WHEN $1::text IN ('failed', 'canceled', 'timed_out') THEN CURRENT_TIMESTAMP
              ELSE completed_at
            END
        WHERE id = $3 AND owner_user_id = $4 AND status IN ('dispatched', 'running')
@@ -1838,10 +1861,15 @@ router.post('/:projectId/runner-tasks/:taskId/claim', requireProjectAccess, asyn
       [taskId, projectId, claimedBy, userId]
     );
     if (!claimed.rows || claimed.rows.length === 0) {
+      const curStatus = String(row.status ?? '').toLowerCase();
+      const curDecision = String(row.decision_status ?? row.decisionStatus ?? 'pending_claim').toLowerCase();
+      const ended =
+        ['canceled', 'cancelled', 'failed', 'timed_out', 'completed'].includes(curStatus) ||
+        ['approved', 'dismissed', 'ready_for_review'].includes(curDecision);
       return res.status(409).json({
         success: false,
-        error: '任务已被认领或已结束',
-        code: 'TASK_ALREADY_CLAIMED'
+        error: ended ? '该任务已结束或已取消，无法认领' : '该任务已被其他终端认领',
+        code: ended ? 'TASK_ALREADY_ENDED' : 'TASK_ALREADY_CLAIMED'
       });
     }
     const updatedRow = claimed.rows[0];
@@ -1966,7 +1994,7 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
     }
 
     const nextDecision = action === 'dismiss' ? 'dismissed' : 'approved';
-    const nextStatus = action === 'dismiss' ? 'cancelled' : 'completed';
+    const nextStatus = action === 'dismiss' ? 'canceled' : 'completed';
     const updated = await query(
       `UPDATE agent_runner_tasks
        SET status = $3,

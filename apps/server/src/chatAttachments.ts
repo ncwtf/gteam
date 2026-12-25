@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'crypto';
 import { createReadStream, mkdirSync } from 'fs';
-import { copyFile, mkdir, readFile, rename, rm, unlink, writeFile } from 'fs/promises';
+import { copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'fs/promises';
 import path from 'path';
+import { dataDir } from './files';
 
 export const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_CHAT_AUDIO_BYTES = 25 * 1024 * 1024;
@@ -321,9 +322,14 @@ export function detectChatImageType(buffer: Buffer): DetectedChatImage | null {
   return detected as DetectedChatImage;
 }
 
+export function legacyChatAttachmentsDir(): string {
+  return path.resolve(process.cwd(), 'data', 'chat-attachments');
+}
+
 export function chatAttachmentsDir(): string {
   const configured = process.env.CHAT_ATTACHMENTS_DIR?.trim();
-  return configured || path.resolve(process.cwd(), 'data', 'chat-attachments');
+  if (configured) return path.resolve(configured);
+  return path.resolve(dataDir(), 'chat-attachments');
 }
 
 export function chatAttachmentTmpDir(): string {
@@ -342,8 +348,7 @@ export function buildChatAttachmentStorageKey(detected: DetectedChatMedia): stri
   return `${randomUUID()}${detected.ext}`;
 }
 
-/** 把 storage_key 解析为绝对路径，并强制留在附件目录内，防止目录穿越。 */
-export function resolveChatAttachmentPath(storageKey: string): string {
+function resolveChatAttachmentPathInDir(baseDir: string, storageKey: string): string {
   const key = String(storageKey || '');
   if (
     !key ||
@@ -354,13 +359,38 @@ export function resolveChatAttachmentPath(storageKey: string): string {
   ) {
     throw new Error('非法的附件存储键');
   }
-  const dir = path.resolve(chatAttachmentsDir());
+  const dir = path.resolve(baseDir);
   const resolved = path.resolve(dir, key);
   const relative = path.relative(dir, resolved);
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
     throw new Error('附件路径超出存储目录');
   }
   return resolved;
+}
+
+/** 把 storage_key 解析为绝对路径，并强制留在附件目录内，防止目录穿越。 */
+export function resolveChatAttachmentPath(storageKey: string): string {
+  return resolveChatAttachmentPathInDir(chatAttachmentsDir(), storageKey);
+}
+
+/** 读取时优先查 GTEAM_DATA_DIR，不存在时兼容回退到历史 cwd/data/chat-attachments。 */
+export async function resolveExistingChatAttachmentPath(
+  storageKey: string
+): Promise<{ filePath: string; size: number }> {
+  const primary = resolveChatAttachmentPath(storageKey);
+  try {
+    const info = await stat(primary);
+    return { filePath: primary, size: info.size };
+  } catch (err: any) {
+    if (err && err.code && err.code !== 'ENOENT') throw err;
+  }
+  const legacyDir = legacyChatAttachmentsDir();
+  if (path.resolve(chatAttachmentsDir()) !== legacyDir) {
+    const fallback = resolveChatAttachmentPathInDir(legacyDir, storageKey);
+    const info = await stat(fallback);
+    return { filePath: fallback, size: info.size };
+  }
+  throw Object.assign(new Error('附件文件不存在'), { code: 'ENOENT' });
 }
 
 export async function saveChatAttachmentFile(storageKey: string, buffer: Buffer): Promise<string> {
@@ -371,8 +401,8 @@ export async function saveChatAttachmentFile(storageKey: string, buffer: Buffer)
 }
 
 export async function readChatAttachmentFile(storageKey: string): Promise<Buffer> {
-  const target = resolveChatAttachmentPath(storageKey);
-  return readFile(target);
+  const { filePath } = await resolveExistingChatAttachmentPath(storageKey);
+  return readFile(filePath);
 }
 
 export async function removeChatAttachmentFile(storageKey: string): Promise<void> {

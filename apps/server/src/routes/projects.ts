@@ -9,6 +9,18 @@ import { buildPatch, field, isUuid, sendPermission } from '../http';
 
 const router = Router();
 
+const ACCENT_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function parseAccentColor(raw: unknown): { provided: boolean; value: string | null; invalid: boolean } {
+  if (raw === undefined) return { provided: false, value: null, invalid: false };
+  if (raw === null) return { provided: true, value: null, invalid: false };
+  if (typeof raw !== 'string') return { provided: true, value: null, invalid: true };
+  const trimmed = raw.trim();
+  if (!trimmed) return { provided: true, value: null, invalid: false };
+  if (!ACCENT_COLOR_RE.test(trimmed)) return { provided: true, value: null, invalid: true };
+  return { provided: true, value: trimmed.toUpperCase(), invalid: false };
+}
+
 router.use(authenticateToken);
 
 function emitProject(teamId: string, projectId: string, type: WSEventType, payload: unknown, userId?: string) {
@@ -84,6 +96,10 @@ router.post('/', async (req, res) => {
     const name = field(req.body, 'name');
     const description = field(req.body, 'description');
     const gitRepoUrl = field(req.body, 'gitRepoUrl', 'git_repo_url');
+    const accentColor = parseAccentColor(field(req.body, 'accentColor', 'accent_color'));
+    if (accentColor.invalid) {
+      return res.status(400).json({ success: false, error: '项目主题色格式无效，请使用 #RRGGBB 十六进制颜色' });
+    }
 
     if (!teamId || !name || !String(name).trim()) {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
@@ -102,8 +118,14 @@ router.post('/', async (req, res) => {
     }
 
     const result = await query(
-      'INSERT INTO projects (team_id, name, description, git_repo_url) VALUES ($1, $2, $3, $4) RETURNING *',
-      [teamId, String(name).trim(), description ? String(description) : null, gitRepoUrl ? String(gitRepoUrl) : null]
+      'INSERT INTO projects (team_id, name, description, git_repo_url, accent_color) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [
+        teamId,
+        String(name).trim(),
+        description ? String(description) : null,
+        gitRepoUrl ? String(gitRepoUrl) : null,
+        accentColor.provided ? accentColor.value : null
+      ]
     );
 
     const project = mapProject(result.rows[0]);
@@ -137,6 +159,10 @@ router.put('/:id', async (req, res) => {
     const name = field(req.body, 'name');
     const description = field(req.body, 'description');
     const gitRepoUrl = field(req.body, 'gitRepoUrl', 'git_repo_url');
+    const accentColor = parseAccentColor(field(req.body, 'accentColor', 'accent_color'));
+    if (accentColor.invalid) {
+      return res.status(400).json({ success: false, error: '项目主题色格式无效，请使用 #RRGGBB 十六进制颜色' });
+    }
     if (name !== undefined && !String(name).trim()) {
       return res.status(400).json({ success: false, error: '项目组名称不能为空' });
     }
@@ -145,6 +171,7 @@ router.put('/:id', async (req, res) => {
     if (name !== undefined) patch.name = String(name).trim();
     if (description !== undefined) patch.description = description ? String(description) : null;
     if (gitRepoUrl !== undefined) patch.git_repo_url = gitRepoUrl ? String(gitRepoUrl) : null;
+    if (accentColor.provided) patch.accent_color = accentColor.value;
 
     const built = buildPatch('projects', projectId, patch);
     if (!built) {

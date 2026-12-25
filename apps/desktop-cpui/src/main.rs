@@ -119,8 +119,55 @@ enum DocsManageTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTab {
     Chat,
-    Decisions,
     BotTasks,
+}
+
+const PROJECT_ACCENT_PRESETS: [(&str, &str); 8] = [
+    ("#2563EB", "晴空蓝"),
+    ("#0891B2", "湖泊青"),
+    ("#059669", "翡翠绿"),
+    ("#D97706", "琥珀橙"),
+    ("#DC2626", "朱砂红"),
+    ("#7C3AED", "暮光紫"),
+    ("#DB2777", "莓果粉"),
+    ("#4F46E5", "靛青蓝"),
+];
+
+fn parse_hex_color(raw: &str) -> Option<cpui::Color> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().map(cpui::Color::hex)
+}
+
+fn deterministic_project_accent_hex(project_id: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in project_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    PROJECT_ACCENT_PRESETS[(hash as usize) % PROJECT_ACCENT_PRESETS.len()].0
+}
+
+fn project_accent_color(project: &Project) -> cpui::Color {
+    if let Some(color) = project.accent_color.as_deref().and_then(parse_hex_color) {
+        return color;
+    }
+    parse_hex_color(deterministic_project_accent_hex(&project.id))
+        .unwrap_or_else(|| cpui::Color::hex(0x2563eb))
+}
+
+fn project_accent_color_for_task(task: &PersonalBotTask, projects: &[Project]) -> cpui::Color {
+    if let Some(color) = task.project_accent_color.as_deref().and_then(parse_hex_color) {
+        return color;
+    }
+    if let Some(proj) = projects.iter().find(|p| p.id == task.project_id) {
+        return project_accent_color(proj);
+    }
+    parse_hex_color(deterministic_project_accent_hex(&task.project_id))
+        .unwrap_or_else(|| cpui::Color::hex(0x2563eb))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,15 +298,19 @@ enum BotTaskFilter {
     InProgress,
     ReadyForReview,
     Done,
+    GroupDecisions,
+    GroupArtifacts,
 }
 
 impl BotTaskFilter {
-    const ALL: [BotTaskFilter; 5] = [
+    const ALL: [BotTaskFilter; 7] = [
         BotTaskFilter::All,
         BotTaskFilter::PendingClaim,
         BotTaskFilter::InProgress,
         BotTaskFilter::ReadyForReview,
         BotTaskFilter::Done,
+        BotTaskFilter::GroupDecisions,
+        BotTaskFilter::GroupArtifacts,
     ];
 
     fn label(self) -> &'static str {
@@ -269,6 +320,16 @@ impl BotTaskFilter {
             BotTaskFilter::InProgress => "处理中",
             BotTaskFilter::ReadyForReview => "待我拍板",
             BotTaskFilter::Done => "已处理",
+            BotTaskFilter::GroupDecisions => "群内决策",
+            BotTaskFilter::GroupArtifacts => "群内产出",
+        }
+    }
+
+    fn decision_filter(self) -> Option<DecisionFilter> {
+        match self {
+            BotTaskFilter::GroupDecisions => Some(DecisionFilter::Decisions),
+            BotTaskFilter::GroupArtifacts => Some(DecisionFilter::Artifacts),
+            _ => None,
         }
     }
 
@@ -282,6 +343,7 @@ impl BotTaskFilter {
             BotTaskFilter::Done => {
                 matches!(stage, BotTaskStage::Approved | BotTaskStage::Dismissed)
             }
+            BotTaskFilter::GroupDecisions | BotTaskFilter::GroupArtifacts => false,
         }
     }
 }
@@ -1117,6 +1179,7 @@ struct GTeamApp {
     project_modal_name: String,
     project_modal_desc: String,
     project_modal_git_url: String,
+    project_modal_accent_color: String,
     project_modal_team_id: String,
     project_modal_error: Option<String>,
     project_modal_busy: bool,
@@ -1402,6 +1465,7 @@ impl GTeamApp {
             project_modal_name: String::new(),
             project_modal_desc: String::new(),
             project_modal_git_url: String::new(),
+            project_modal_accent_color: String::new(),
             project_modal_team_id: String::new(),
             project_modal_error: None,
             project_modal_busy: false,
@@ -3528,7 +3592,12 @@ impl GTeamApp {
             } => {
                 self.bot_task_busy.remove(&task_id);
                 if conflict {
-                    self.set_bot_tasks_feedback(true, "该任务已被其他终端认领");
+                    let msg = if error.trim().is_empty() {
+                        "该任务已被其他终端认领".to_string()
+                    } else {
+                        error
+                    };
+                    self.set_bot_tasks_feedback(true, msg);
                     self.refresh_bot_tasks(false);
                 } else {
                     self.set_bot_tasks_feedback(true, error);
@@ -3632,6 +3701,7 @@ impl GTeamApp {
             self.save_outgoing_project_draft(&outgoing);
         }
         self.selected_project = Some(project_id.clone());
+        self.active_tab = WorkspaceTab::Chat;
         self.settings.last_project_id = Some(project_id.clone());
         self.save_settings();
         // Clear any zombie task belonging to another project or stale state.
@@ -3709,10 +3779,7 @@ impl GTeamApp {
         self.active_unread_mention_ids.clear();
         self.mark_project_read_on_enter(&project_id);
         self.request_visible_avatars();
-        let filter = match self.active_tab {
-            WorkspaceTab::Decisions => self.decision_filter.query(),
-            _ => "all",
-        };
+        let filter = "all";
         self.chat_fetch_gen = self.chat_fetch_gen.wrapping_add(1);
         self.send_cmd(ClientCommand::FetchMessages {
             project_id: project_id.clone(),
@@ -4308,12 +4375,12 @@ impl GTeamApp {
                         self.refresh_messages("all");
                     }
                 }
-                WorkspaceTab::Decisions => {
-                    let query = self.decision_filter.query();
-                    self.refresh_messages(query);
-                }
                 WorkspaceTab::BotTasks => {
                     self.refresh_bot_tasks(false);
+                    if let Some(df) = self.bot_tasks_filter.decision_filter() {
+                        self.decision_filter = df;
+                        self.refresh_messages(df.query());
+                    }
                 }
             }
         } else if tab == WorkspaceTab::BotTasks {
@@ -4559,6 +4626,7 @@ impl GTeamApp {
         self.project_modal_name.clear();
         self.project_modal_desc.clear();
         self.project_modal_git_url.clear();
+        self.project_modal_accent_color.clear();
         self.project_modal_team_id.clear();
         self.project_modal_error = None;
         self.project_modal_busy = false;
@@ -4633,6 +4701,7 @@ impl GTeamApp {
         self.project_modal_name.clear();
         self.project_modal_desc.clear();
         self.project_modal_git_url.clear();
+        self.project_modal_accent_color.clear();
         self.project_modal_team_id = self.default_create_project_team_id();
         self.project_modal_error = None;
         self.project_modal_busy = false;
@@ -4643,6 +4712,7 @@ impl GTeamApp {
         self.project_modal_name = project.name.clone();
         self.project_modal_desc = project.description.clone().unwrap_or_default();
         self.project_modal_git_url = project.git_repo_url.clone().unwrap_or_default();
+        self.project_modal_accent_color = project.accent_color.clone().unwrap_or_default();
         self.project_modal_team_id = project.team_id.clone();
         self.project_modal_error = None;
         self.project_modal_busy = false;
@@ -5816,6 +5886,15 @@ impl GTeamApp {
         let mut main_sidebar_drag = self.main_sidebar_drag;
         let window_width = ui.window_size().0;
         let mut persist_main_sidebar = false;
+        let active_project = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|p| p.id == id))
+            .cloned();
+        let active_accent = active_project
+            .as_ref()
+            .map(project_accent_color)
+            .unwrap_or(theme.accent);
 
         ui.column().w_fill().h_fill().children(|ui| {
             ui.row()
@@ -5825,11 +5904,33 @@ impl GTeamApp {
                 .py(8)
                 .gap(10)
                 .bg(theme.surface)
-                .border(1, theme.border)
+                .border(1, active_accent.alpha(0.35))
                 .children(|ui| {
+                    if let Some(proj) = active_project.as_ref() {
+                        ui.row()
+                            .items_center()
+                            .gap(6)
+                            .px(10)
+                            .py(4)
+                            .rounded_full()
+                            .bg(active_accent.alpha(0.14))
+                            .border(1, active_accent.alpha(0.45))
+                            .children(|ui| {
+                                ui.row()
+                                    .w(8.0)
+                                    .h(8.0)
+                                    .rounded_full()
+                                    .bg(active_accent)
+                                    .children(|_| {});
+                                ui.text(proj.name.clone())
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(active_accent)
+                                    .truncate();
+                            });
+                    }
                     ui.segmented(&mut tab).children(|group| {
                         group.item(WorkspaceTab::Chat, "群聊");
-                        group.item(WorkspaceTab::Decisions, "群内决策");
                         group
                             .item(WorkspaceTab::BotTasks, "待我拍板 / 产出")
                             .badge(open_bot_tasks);
@@ -5889,7 +5990,6 @@ impl GTeamApp {
                     .gap(8)
                     .children(|ui| match self.active_tab {
                         WorkspaceTab::Chat => self.chat_ui(ui),
-                        WorkspaceTab::Decisions => self.decisions_ui(ui),
                         WorkspaceTab::BotTasks => self.bot_tasks_ui(ui),
                     });
             });
@@ -7505,6 +7605,7 @@ impl GTeamApp {
                         }
                         for project in &active_projects {
                             let is_selected = selected.as_deref() == Some(project.id.as_str());
+                            let proj_color = project_accent_color(project);
                             let mention_mark = unread_mentions
                                 .get(&project.id)
                                 .is_some_and(|ids| !ids.is_empty());
@@ -7514,21 +7615,54 @@ impl GTeamApp {
                                 .w_fill()
                                 .items_center()
                                 .justify_start()
-                                .gap(6)
+                                .gap(7)
                                 .px(8)
-                                .py(5)
+                                .py(6)
                                 .rounded_md()
-                                .when(is_selected, |style| style.bg(theme.accent.alpha(0.16)))
-                                .hover(|style| style.bg(theme.muted))
+                                .when(is_selected, |style| {
+                                    style
+                                        .bg(proj_color.alpha(0.20))
+                                        .border(1, proj_color.alpha(0.55))
+                                })
+                                .hover(|style| {
+                                    if is_selected {
+                                        style.bg(proj_color.alpha(0.26))
+                                    } else {
+                                        style.bg(theme.muted)
+                                    }
+                                })
                                 .children_with_response(|ui| {
+                                    if is_selected {
+                                        ui.row()
+                                            .w(4.0)
+                                            .h(18.0)
+                                            .rounded_full()
+                                            .bg(proj_color)
+                                            .children(|_| {});
+                                    } else {
+                                        ui.row()
+                                            .w(8.0)
+                                            .h(8.0)
+                                            .rounded_full()
+                                            .bg(proj_color.alpha(0.85))
+                                            .children(|_| {});
+                                    }
                                     ui.icon(IconName::Folders)
                                         .size(14.0)
                                         .text_color(if is_selected {
-                                            theme.accent
+                                            proj_color
                                         } else {
                                             theme.muted_foreground
                                         });
-                                    ui.text(project.name.clone()).text_sm().truncate();
+                                    if is_selected {
+                                        ui.text(project.name.clone())
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(proj_color)
+                                            .truncate();
+                                    } else {
+                                        ui.text(project.name.clone()).text_sm().truncate();
+                                    }
                                     ui.spacer();
                                     if mention_mark {
                                         ui.badge("[有人@我]").danger();
@@ -7546,6 +7680,13 @@ impl GTeamApp {
                                 }
                                 if ui
                                     .menu_item("重命名 / 编辑项目")
+                                    .icon(IconName::Edit)
+                                    .clicked()
+                                {
+                                    edit_project_target = Some((*project).clone());
+                                }
+                                if ui
+                                    .menu_item("设置主题色")
                                     .icon(IconName::Edit)
                                     .clicked()
                                 {
@@ -7801,6 +7942,7 @@ impl GTeamApp {
         let mut name = std::mem::take(&mut self.project_modal_name);
         let mut desc = std::mem::take(&mut self.project_modal_desc);
         let mut git_url = std::mem::take(&mut self.project_modal_git_url);
+        let mut accent_color = std::mem::take(&mut self.project_modal_accent_color);
         let error_msg = self.project_modal_error.clone();
         let busy = self.project_modal_busy;
         let has_admin_team = teams.iter().any(|t| t.is_admin) || self.is_admin;
@@ -7868,6 +8010,46 @@ impl GTeamApp {
                 ui.text_input(&mut git_url)
                     .placeholder("https://github.com/org/repo.git");
 
+                ui.text("项目主题色（可选，#RRGGBB）").text_sm().muted();
+                ui.flow().w_fill().gap(6).children(|ui| {
+                    for (hex, label) in PROJECT_ACCENT_PRESETS {
+                        let swatch = parse_hex_color(hex).unwrap_or(cpui::Color::hex(0x2563eb));
+                        let selected_swatch = accent_color.trim().eq_ignore_ascii_case(hex);
+                        let (_, resp) = ui
+                            .row()
+                            .items_center()
+                            .gap(4)
+                            .px(8)
+                            .py(4)
+                            .rounded_full()
+                            .bg(if selected_swatch {
+                                swatch.alpha(0.22)
+                            } else {
+                                swatch.alpha(0.08)
+                            })
+                            .border(
+                                if selected_swatch { 2 } else { 1 },
+                                if selected_swatch {
+                                    swatch
+                                } else {
+                                    swatch.alpha(0.35)
+                                },
+                            )
+                            .children_with_response(|ui| {
+                                ui.row().w(10.0).h(10.0).rounded_full().bg(swatch).children(|_| {});
+                                ui.text(label).text_sm();
+                            });
+                        if resp.clicked() {
+                            accent_color = hex.to_string();
+                        }
+                    }
+                    if ui.button("默认色").ghost().small().clicked() {
+                        accent_color.clear();
+                    }
+                });
+                ui.text_input(&mut accent_color)
+                    .placeholder("留空使用默认色，或输入 #2563EB");
+
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
                     if ui.button("取消").ghost().small().disabled(busy).clicked() {
                         cancel = true;
@@ -7909,7 +8091,11 @@ impl GTeamApp {
             self.project_modal_name = name.clone();
             self.project_modal_desc = desc.clone();
             self.project_modal_git_url = git_url.clone();
-            match client::validate_project_name(&name) {
+            self.project_modal_accent_color = accent_color.clone();
+            match client::validate_project_name(&name)
+                .and_then(|clean_name| {
+                    client::validate_accent_color(&accent_color).map(|_| clean_name)
+                }) {
                 Err(err) => {
                     self.project_modal_error = Some(err);
                 }
@@ -7930,6 +8116,7 @@ impl GTeamApp {
                                 name: clean_name,
                                 description: Some(desc),
                                 git_repo_url: Some(git_url),
+                                accent_color: Some(accent_color),
                             });
                         }
                     }
@@ -7941,6 +8128,7 @@ impl GTeamApp {
                             name: Some(clean_name),
                             description: Some(desc),
                             git_repo_url: Some(git_url),
+                            accent_color: Some(accent_color),
                         });
                     }
                 },
@@ -7950,6 +8138,7 @@ impl GTeamApp {
             self.project_modal_name = name;
             self.project_modal_desc = desc;
             self.project_modal_git_url = git_url;
+            self.project_modal_accent_color = accent_color;
         }
     }
 
@@ -8421,7 +8610,12 @@ impl GTeamApp {
         let mut open_result_doc: Option<(String, String)> = None;
         let mut topic_filter_request: Option<(String, String)> = None;
 
-        ui.column().w_fill().h_fill().gap(8).children(|ui| {
+        let showing_group_stream = filter.decision_filter().is_some();
+        ui.column()
+            .w_fill()
+            .when(!showing_group_stream, |s| s.h_fill())
+            .gap(8)
+            .children(|ui| {
             ui.row()
                 .w_fill()
                 .items_center()
@@ -8485,11 +8679,12 @@ impl GTeamApp {
                     });
             }
 
-            ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
-                if tasks.is_empty() {
-                    ui.text("暂无符合条件的任务。可点击「刷新」同步最新队列。")
-                        .muted();
-                }
+            if !showing_group_stream {
+                ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
+                    if tasks.is_empty() {
+                        ui.text("暂无符合条件的任务。可点击「刷新」同步最新队列。")
+                            .muted();
+                    }
                 for task in &tasks {
                     let task_id = bot_task_key(task);
                     let project_id = task.project_id.trim().to_string();
@@ -8562,7 +8757,22 @@ impl GTeamApp {
                                 .gap(6)
                                 .children(|ui| {
                                     if let Some(project_name) = project_name.as_deref() {
-                                        ui.badge(project_name).primary();
+                                        let pill_color = project_accent_color_for_task(task, &projects);
+                                        ui.row()
+                                            .items_center()
+                                            .gap(5)
+                                            .px(8)
+                                            .py(2)
+                                            .rounded_full()
+                                            .bg(pill_color.alpha(0.15))
+                                            .border(1, pill_color.alpha(0.45))
+                                            .children(|ui| {
+                                                ui.row().w(6.0).h(6.0).rounded_full().bg(pill_color).children(|_| {});
+                                                ui.text(project_name)
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(pill_color);
+                                            });
                                     }
                                     ui.text(&seat_name).font_semibold();
                                     if let Some(handle) = seat_handle.as_deref()
@@ -8770,12 +8980,25 @@ impl GTeamApp {
                             }
                         });
                 }
-            });
+                });
+            }
         });
 
         self.bot_task_result_inputs = task_inputs;
-        if filter != self.bot_tasks_filter {
+        let filter_changed = filter != self.bot_tasks_filter;
+        if filter_changed {
             self.bot_tasks_filter = filter;
+        }
+        if let Some(df) = filter.decision_filter() {
+            if filter_changed || refresh_clicked {
+                self.decision_filter = df;
+                self.refresh_messages(df.query());
+            }
+            self.decisions_messages_body_ui(ui);
+            if dismiss_feedback {
+                self.bot_tasks_feedback = None;
+            }
+            return;
         }
         if refresh_clicked {
             self.refresh_bot_tasks(true);
@@ -9041,7 +9264,21 @@ impl GTeamApp {
                 .items_center()
                 .justify_between()
                 .children(|ui| {
-                    ui.heading(format!("群聊 · {project_name}"));
+                    let chat_accent = self
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .map(project_accent_color)
+                        .unwrap_or(theme.accent);
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.row()
+                            .w(4.0)
+                            .h(18.0)
+                            .rounded_full()
+                            .bg(chat_accent)
+                            .children(|_| {});
+                        ui.heading(format!("群聊 · {project_name}"));
+                    });
                     ui.row().items_center().gap(6).children(|ui| {
                         if !active_unread_mention_ids.is_empty()
                             && ui
@@ -9956,7 +10193,7 @@ impl GTeamApp {
         }
     }
 
-    fn decisions_ui(&mut self, ui: &mut Ui<'_>) {
+    fn decisions_messages_body_ui(&mut self, ui: &mut Ui<'_>) {
         let Some(project_id) = self.selected_project.clone() else {
             ui.empty("尚未选择项目组")
                 .description("请在左侧选择一个项目组。");
@@ -9999,24 +10236,8 @@ impl GTeamApp {
         let mut open_bot_task_id: Option<String> = None;
         let mut topic_filter_click: Option<String> = None;
 
+        let _ = (&mut filter, &mut refresh);
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
-            ui.row()
-                .w_fill()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.heading("待我拍板 / 产出");
-                    ui.row().items_center().gap(8).children(|ui| {
-                        ui.segmented(&mut filter).children(|group| {
-                            group.item(DecisionFilter::Decisions, "待我拍板");
-                            group.item(DecisionFilter::Artifacts, "产出");
-                        });
-                        if ui.button("刷新").small().outline().clicked() {
-                            refresh = true;
-                        }
-                    });
-                });
-
             ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
                 if messages.is_empty() {
                     ui.text("暂无符合条件的消息。").muted();
@@ -15520,6 +15741,13 @@ fn apply_topic_completion(input: &str, topic_name: &str) -> (String, usize) {
     (out, cursor)
 }
 
+fn is_terminal_dead_task_status(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "canceled" | "cancelled" | "failed" | "timed_out"
+    )
+}
+
 fn parse_bot_task_stage(raw: &str) -> Option<BotTaskStage> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "pending_claim" | "pending" | "unclaimed" => Some(BotTaskStage::PendingClaim),
@@ -15528,12 +15756,17 @@ fn parse_bot_task_stage(raw: &str) -> Option<BotTaskStage> {
         }
         "ready_for_review" | "completed" | "ready" => Some(BotTaskStage::ReadyForReview),
         "approved" | "accepted" => Some(BotTaskStage::Approved),
-        "dismissed" | "ignored" | "rejected" => Some(BotTaskStage::Dismissed),
+        "dismissed" | "ignored" | "rejected" | "canceled" | "cancelled" | "failed" | "timed_out" => {
+            Some(BotTaskStage::Dismissed)
+        }
         _ => None,
     }
 }
 
 fn bot_task_stage(task: &PersonalBotTask) -> BotTaskStage {
+    if is_terminal_dead_task_status(&task.status) {
+        return BotTaskStage::Dismissed;
+    }
     if let Some(stage) = parse_bot_task_stage(&task.decision_status) {
         return stage;
     }
@@ -15576,6 +15809,7 @@ fn merge_personal_bot_task(
         task_id: take_string(&incoming.task_id, &existing.task_id),
         project_id: take_string(&incoming.project_id, &existing.project_id),
         project_name: take_opt(&incoming.project_name, &existing.project_name),
+        project_accent_color: take_opt(&incoming.project_accent_color, &existing.project_accent_color),
         team_id: take_string(&incoming.team_id, &existing.team_id),
         seat_id: take_string(&incoming.seat_id, &existing.seat_id),
         seat_display_name: take_opt(&incoming.seat_display_name, &existing.seat_display_name),
@@ -20350,5 +20584,71 @@ mod tests {
         assert_eq!(app.settings.saved_servers.len(), 2);
         assert_eq!(app.settings.saved_servers[0].url, "https://staging.example.com");
         assert_eq!(app.settings.saved_servers[1].url, "https://s5.qikangkang.com:18443");
+    }
+
+    #[test]
+    fn dead_bot_tasks_never_appear_pending_claim() {
+        for dead in ["canceled", "cancelled", "failed", "timed_out"] {
+            let mut task = PersonalBotTask::default();
+            task.status = dead.to_string();
+            task.decision_status = "pending_claim".to_string();
+            assert_eq!(bot_task_stage(&task), BotTaskStage::Dismissed);
+            assert!(!BotTaskFilter::PendingClaim.matches(&task));
+            assert!(BotTaskFilter::Done.matches(&task));
+        }
+    }
+
+    #[test]
+    fn select_project_auto_switches_to_chat_tab() {
+        let mut app = GTeamApp::new();
+        app.projects = vec![
+            Project {
+                id: "p1".into(),
+                name: "项目A".into(),
+                accent_color: Some("#059669".into()),
+                ..Default::default()
+            },
+            Project {
+                id: "p2".into(),
+                name: "项目B".into(),
+                accent_color: Some("#DC2626".into()),
+                ..Default::default()
+            },
+        ];
+        app.active_tab = WorkspaceTab::BotTasks;
+        app.select_project("p2".into());
+        assert_eq!(app.selected_project.as_deref(), Some("p2"));
+        assert_eq!(app.active_tab, WorkspaceTab::Chat);
+    }
+
+    #[test]
+    fn project_accent_color_parses_hex_and_falls_back_deterministically() {
+        assert!(parse_hex_color("#2563EB").is_some());
+        assert!(parse_hex_color("invalid").is_none());
+        let p1 = Project {
+            id: "proj-a".into(),
+            accent_color: Some("#059669".into()),
+            ..Default::default()
+        };
+        let p2 = Project {
+            id: "proj-b".into(),
+            accent_color: None,
+            ..Default::default()
+        };
+        assert_eq!(project_accent_color(&p1), cpui::Color::hex(0x059669));
+        assert_eq!(project_accent_color(&p2), project_accent_color(&p2));
+    }
+
+    #[test]
+    fn bot_task_filter_includes_merged_group_decision_and_artifact_views() {
+        assert_eq!(
+            BotTaskFilter::GroupDecisions.decision_filter(),
+            Some(DecisionFilter::Decisions)
+        );
+        assert_eq!(
+            BotTaskFilter::GroupArtifacts.decision_filter(),
+            Some(DecisionFilter::Artifacts)
+        );
+        assert_eq!(BotTaskFilter::All.decision_filter(), None);
     }
 }

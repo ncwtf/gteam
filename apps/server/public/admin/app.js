@@ -8,7 +8,9 @@
     token: sessionStorage.getItem(TOKEN_KEY) || '',
     userEmail: sessionStorage.getItem(USER_EMAIL_KEY) || '',
     activeTab: 'status',
-    resetTarget: null
+    resetTarget: null,
+    editingProject: null,
+    adminTeams: []
   };
 
   const els = {
@@ -28,8 +30,28 @@
       status: document.getElementById('tab-status'),
       settings: document.getElementById('tab-settings'),
       users: document.getElementById('tab-users'),
-      invites: document.getElementById('tab-invites')
+      invites: document.getElementById('tab-invites'),
+      projects: document.getElementById('tab-projects')
     },
+    projectsTotalBadge: document.getElementById('projects-total-badge'),
+    projectsTbody: document.getElementById('projects-tbody'),
+    openCreateProjectBtn: document.getElementById('open-create-project-btn'),
+    reloadProjectsBtn: document.getElementById('reload-projects-btn'),
+    projectModalBackdrop: document.getElementById('project-modal-backdrop'),
+    projectModalTitle: document.getElementById('project-modal-title'),
+    projectModalClose: document.getElementById('project-modal-close'),
+    projectModalCancel: document.getElementById('project-modal-cancel'),
+    projectModalError: document.getElementById('project-modal-error'),
+    projectModalForm: document.getElementById('project-modal-form'),
+    projectTeamField: document.getElementById('project-team-field'),
+    projectTeamSelect: document.getElementById('project-team-select'),
+    projectNameInput: document.getElementById('project-name-input'),
+    projectDescInput: document.getElementById('project-desc-input'),
+    projectColorPicker: document.getElementById('project-color-picker'),
+    projectColorInput: document.getElementById('project-color-input'),
+    projectColorClear: document.getElementById('project-color-clear'),
+    projectColorSwatches: document.getElementById('project-color-swatches'),
+    projectModalSubmit: document.getElementById('project-modal-submit'),
     statusCards: document.getElementById('status-cards'),
     statusMeta: document.getElementById('status-meta'),
     reloadStatusBtn: document.getElementById('reload-status-btn'),
@@ -562,6 +584,189 @@
     });
   }
 
+  const PROJECT_COLOR_PRESETS = [
+    '#2563EB', '#0891B2', '#059669', '#D97706',
+    '#DC2626', '#7C3AED', '#DB2777', '#4F46E5'
+  ];
+
+  function renderProjectColorSwatches(selectedHex) {
+    if (!els.projectColorSwatches) return;
+    els.projectColorSwatches.innerHTML = '';
+    const norm = (selectedHex || '').trim().toUpperCase();
+    PROJECT_COLOR_PRESETS.forEach((hex) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'color-swatch' + (norm === hex ? ' active' : '');
+      btn.style.backgroundColor = hex;
+      btn.title = hex;
+      btn.addEventListener('click', () => {
+        els.projectColorInput.value = hex;
+        els.projectColorPicker.value = hex;
+        renderProjectColorSwatches(hex);
+      });
+      els.projectColorSwatches.appendChild(btn);
+    });
+  }
+
+  function openProjectModal(project) {
+    state.editingProject = project || null;
+    els.projectModalError.classList.add('hidden');
+    els.projectModalError.textContent = '';
+    els.projectModalTitle.textContent = project ? '编辑项目组' : '新建项目组';
+    els.projectTeamField.classList.toggle('hidden', Boolean(project));
+    if (!project) {
+      els.projectTeamSelect.innerHTML = '';
+      (state.adminTeams || []).forEach((t) => {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = t.name;
+        els.projectTeamSelect.appendChild(opt);
+      });
+    }
+    els.projectNameInput.value = project ? (project.name || '') : '';
+    els.projectDescInput.value = project ? (project.description || '') : '';
+    const color = project && project.accentColor ? String(project.accentColor).toUpperCase() : '';
+    els.projectColorInput.value = color;
+    els.projectColorPicker.value = /^#[0-9A-F]{6}$/.test(color) ? color : '#2563EB';
+    renderProjectColorSwatches(color);
+    els.projectModalBackdrop.classList.remove('hidden');
+  }
+
+  function closeProjectModal() {
+    state.editingProject = null;
+    els.projectModalBackdrop.classList.add('hidden');
+  }
+
+  function renderProjects(data) {
+    const projects = (data && data.projects) || [];
+    state.adminTeams = (data && data.teams) || [];
+    els.projectsTotalBadge.textContent = String(projects.length);
+    els.projectsTbody.innerHTML = '';
+    if (projects.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'hint';
+      td.textContent = '暂无项目组';
+      tr.appendChild(td);
+      els.projectsTbody.appendChild(tr);
+      return;
+    }
+    projects.forEach((p) => {
+      const tr = document.createElement('tr');
+
+      const tdName = document.createElement('td');
+      const dot = document.createElement('span');
+      dot.className = 'project-color-dot';
+      dot.style.backgroundColor = p.accentColor || '#2563EB';
+      dot.style.marginRight = '8px';
+      tdName.appendChild(dot);
+      tdName.appendChild(document.createTextNode(p.name || '未命名项目'));
+      tr.appendChild(tdName);
+
+      const tdColor = document.createElement('td');
+      const pill = document.createElement('span');
+      pill.className = 'project-color-pill';
+      const pillDot = document.createElement('span');
+      pillDot.className = 'project-color-dot';
+      pillDot.style.backgroundColor = p.accentColor || '#94A3B8';
+      pill.appendChild(pillDot);
+      pill.appendChild(document.createTextNode(p.accentColor || '默认'));
+      tdColor.appendChild(pill);
+      tr.appendChild(tdColor);
+
+      const tdTeam = document.createElement('td');
+      tdTeam.textContent = p.teamName || '-';
+      tr.appendChild(tdTeam);
+
+      const tdDesc = document.createElement('td');
+      tdDesc.textContent = p.description || '-';
+      tr.appendChild(tdDesc);
+
+      const tdStatus = document.createElement('td');
+      tdStatus.textContent = p.archivedAt ? '已归档' : '活跃';
+      tr.appendChild(tdStatus);
+
+      const tdAct = document.createElement('td');
+      tdAct.className = 'col-action';
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-secondary btn-sm';
+      editBtn.textContent = '编辑 / 主题色';
+      editBtn.addEventListener('click', () => openProjectModal(p));
+      tdAct.appendChild(editBtn);
+      tr.appendChild(tdAct);
+
+      els.projectsTbody.appendChild(tr);
+    });
+  }
+
+  async function loadProjects() {
+    const data = await apiRequest('/api/admin/projects');
+    renderProjects(data);
+  }
+
+  if (els.openCreateProjectBtn) {
+    els.openCreateProjectBtn.addEventListener('click', () => openProjectModal(null));
+  }
+  if (els.reloadProjectsBtn) {
+    els.reloadProjectsBtn.addEventListener('click', () => void loadProjects());
+  }
+  if (els.projectModalClose) els.projectModalClose.addEventListener('click', closeProjectModal);
+  if (els.projectModalCancel) els.projectModalCancel.addEventListener('click', closeProjectModal);
+  if (els.projectColorPicker) {
+    els.projectColorPicker.addEventListener('input', () => {
+      const hex = els.projectColorPicker.value.toUpperCase();
+      els.projectColorInput.value = hex;
+      renderProjectColorSwatches(hex);
+    });
+  }
+  if (els.projectColorInput) {
+    els.projectColorInput.addEventListener('input', () => {
+      const v = els.projectColorInput.value.trim().toUpperCase();
+      if (/^#[0-9A-F]{6}$/.test(v)) els.projectColorPicker.value = v;
+      renderProjectColorSwatches(v);
+    });
+  }
+  if (els.projectColorClear) {
+    els.projectColorClear.addEventListener('click', () => {
+      els.projectColorInput.value = '';
+      renderProjectColorSwatches('');
+    });
+  }
+  if (els.projectModalForm) {
+    els.projectModalForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      els.projectModalError.classList.add('hidden');
+      const name = els.projectNameInput.value.trim();
+      const description = els.projectDescInput.value.trim();
+      const accentColor = els.projectColorInput.value.trim() || null;
+      els.projectModalSubmit.disabled = true;
+      try {
+        if (state.editingProject) {
+          await apiRequest('/api/admin/projects/' + encodeURIComponent(state.editingProject.id), {
+            method: 'PUT',
+            body: { name, description, accentColor }
+          });
+          showGlobalAlert('项目组已更新', 'success');
+        } else {
+          await apiRequest('/api/admin/projects', {
+            method: 'POST',
+            body: { teamId: els.projectTeamSelect.value, name, description, accentColor }
+          });
+          showGlobalAlert('项目组已创建', 'success');
+        }
+        closeProjectModal();
+        await loadProjects();
+      } catch (err) {
+        els.projectModalError.textContent = (err && err.message) || '保存失败';
+        els.projectModalError.classList.remove('hidden');
+      } finally {
+        els.projectModalSubmit.disabled = false;
+      }
+    });
+  }
+
   async function loadInvites() {
     const data = await apiRequest('/api/admin/invites');
     renderInvites(data);
@@ -578,6 +783,8 @@
         await loadUsers();
       } else if (state.activeTab === 'invites') {
         await loadInvites();
+      } else if (state.activeTab === 'projects') {
+        await loadProjects();
       }
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) return;

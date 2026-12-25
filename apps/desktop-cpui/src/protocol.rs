@@ -94,6 +94,8 @@ pub struct Project {
     pub description: Option<String>,
     #[serde(default)]
     pub git_repo_url: Option<String>,
+    #[serde(default, alias = "accent_color")]
+    pub accent_color: Option<String>,
     #[serde(default)]
     pub linked_project_ids: Vec<String>,
     #[serde(default)]
@@ -510,6 +512,8 @@ pub struct AgentRulesResponse {
     pub project_id: Option<String>,
     #[serde(default, alias = "project_name")]
     pub project_name: Option<String>,
+    #[serde(default, alias = "project_accent_color")]
+    pub project_accent_color: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub version: String,
     #[serde(default)]
@@ -761,6 +765,8 @@ pub struct PersonalBotTask {
     pub project_id: String,
     #[serde(default, alias = "project_name")]
     pub project_name: Option<String>,
+    #[serde(default, alias = "project_accent_color")]
+    pub project_accent_color: Option<String>,
     #[serde(default, alias = "team_id", deserialize_with = "null_to_default")]
     pub team_id: String,
     #[serde(default, alias = "seat_id", deserialize_with = "null_to_default")]

@@ -122,6 +122,7 @@ export function mapProject(row: any) {
     name: row.name,
     description: row.description ?? null,
     gitRepoUrl: row.gitRepoUrl ?? row.git_repo_url ?? null,
+    accentColor: row.accentColor ?? row.accent_color ?? null,
     linkedProjectIds: row.linkedProjectIds ?? row.linked_project_ids ?? [],
     createdAt: toIso(row.createdAt ?? row.created_at),
     updatedAt: toIso(row.updatedAt ?? row.updated_at),

@@ -86,6 +86,7 @@ export interface Project {
   name: string;
   description?: string;
   gitRepoUrl?: string;
+  accentColor?: string | null;
   linkedProjectIds?: string[];
   createdAt: Date;
   updatedAt: Date;

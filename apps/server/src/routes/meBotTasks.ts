@@ -48,12 +48,14 @@ router.get('/bot-tasks', async (req: any, res: any) => {
     }
     if (statusRaw) {
       if (statusRaw === 'open' || statusRaw === 'active') {
-        where += ` AND COALESCE(t.decision_status, 'pending_claim') IN ('pending_claim', 'in_progress', 'ready_for_review') AND t.status != 'cancelled'`;
+        where += ` AND COALESCE(t.decision_status, 'pending_claim') IN ('pending_claim', 'in_progress', 'ready_for_review') AND t.status NOT IN ('canceled', 'cancelled', 'failed', 'timed_out')`;
+      } else if (statusRaw === 'pending_claim') {
+        where += ` AND COALESCE(t.decision_status, 'pending_claim') = 'pending_claim' AND t.status NOT IN ('canceled', 'cancelled', 'failed', 'timed_out')`;
       } else if (
-        ['pending_claim', 'in_progress', 'ready_for_review', 'approved', 'dismissed'].includes(statusRaw)
+        ['in_progress', 'ready_for_review', 'approved', 'dismissed'].includes(statusRaw)
       ) {
         params.push(statusRaw);
-        where += ` AND COALESCE(t.decision_status, 'pending_claim') = $${params.length}`;
+        where += ` AND COALESCE(t.decision_status, 'pending_claim') = ${params.length}`;
       } else {
         params.push(statusRaw);
         where += ` AND t.status = $${params.length}`;
@@ -64,6 +66,7 @@ router.get('/bot-tasks', async (req: any, res: any) => {
     const result = await query(
       `SELECT t.*,
               p.name AS project_name,
+              p.accent_color AS project_accent_color,
               s.display_name AS seat_display_name,
               s.handle AS seat_handle,
               m.content AS trigger_content,
@@ -81,11 +84,19 @@ router.get('/bot-tasks', async (req: any, res: any) => {
 
     const items = (result.rows || []).map((row: any) => {
       const seatName = row.seat_display_name ?? row.seatDisplayName ?? null;
+      const rawStatus = String(row.status ?? 'queued');
+      const rawDecision = String(row.decision_status ?? row.decisionStatus ?? 'pending_claim');
+      const normalizedDecision =
+        ['canceled', 'cancelled', 'failed', 'timed_out'].includes(rawStatus.toLowerCase()) &&
+        (rawDecision === 'pending_claim' || rawDecision === 'in_progress')
+          ? 'dismissed'
+          : rawDecision;
       return {
         id: String(row.id),
         taskId: String(row.id),
         projectId: String(row.project_id ?? row.projectId ?? ''),
         projectName: row.project_name ?? row.projectName ?? null,
+        projectAccentColor: row.project_accent_color ?? row.projectAccentColor ?? null,
         teamId: String(row.team_id ?? row.teamId ?? ''),
         seatId: String(row.seat_id ?? row.seatId ?? ''),
         seatDisplayName: seatName,
@@ -95,8 +106,8 @@ router.get('/bot-tasks', async (req: any, res: any) => {
         triggerContent: row.trigger_content ?? row.triggerContent ?? null,
         triggerSenderName: row.trigger_sender_name ?? row.triggerSenderName ?? null,
         triggerTopics: parseJsonArray(row.trigger_topics_json ?? row.triggerTopics),
-        status: String(row.status ?? 'queued'),
-        decisionStatus: String(row.decision_status ?? row.decisionStatus ?? 'pending_claim'),
+        status: rawStatus,
+        decisionStatus: normalizedDecision,
         summary: row.summary ?? null,
         resultMarkdown: row.result_markdown ?? row.resultMarkdown ?? null,
         resultDocId: row.result_doc_id ?? row.resultDocId ?? null,
