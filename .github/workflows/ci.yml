@@ -443,32 +443,6 @@ jobs:
       - name: Build CPUI (release)
         run: cargo build --release --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
 
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
-          mkdir -p "gteam-dist/$name"
-          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "gteam-dist/$name/gteam"
-          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "gteam-dist/$name/gteam-mcp"
-          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "gteam-dist/$name/gteam-cred"
-          chmod +x "gteam-dist/$name/gteam-mcp" "gteam-dist/$name/gteam-cred"
-          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "gteam-dist/$name/"
-          tar -C gteam-dist -czf "gteam-dist/$name.tar.gz" "$name"
-          # 校验：tar.gz 里必须有 gteam、gteam-mcp、gteam-cred，且 sidecar 不是占位文件
-          listing="$(tar -tzvf "gteam-dist/$name.tar.gz")"
-          echo "$listing"
-          for f in gteam gteam-mcp gteam-cred; do
-            echo "$listing" | awk '{print $NF}' | grep -qx "$name/$f" || { echo "tar.gz 里缺少 $f" >&2; exit 1; }
-          done
-          for f in gteam-mcp gteam-cred; do
-            size="$(tar -xzOf "gteam-dist/$name.tar.gz" "$name/$f" | wc -c)"
-            test "$size" -gt 200000 || { echo "$f 体积异常：$size" >&2; exit 1; }
-          done
-          rm -rf "gteam-dist/$name"
-          ls -l gteam-dist
-
       # Windows 硬性要求：压缩包里必须带 Linux 版 gteam-mcp（WSL 里的 Agent 用）。
       # 构建方式与旧桌面端 beforeBuildCommand 相同：scripts/ensure-wsl-linux-sidecar.mjs（内部用 TAURI_ENV_TARGET_TRIPLE=x86_64-unknown-linux-gnu 调 bundle-mcp-sidecar.mjs）。
       - name: Setup pnpm
@@ -503,6 +477,33 @@ jobs:
           cred="tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred"
           test -s "$cred" || { echo "缺少 $cred" >&2; exit 1; }
           ls -l "$mcp" "$cred"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
+          mkdir -p "gteam-dist/$name"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "gteam-dist/$name/gteam"
+          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "gteam-dist/$name/gteam-mcp"
+          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "gteam-dist/$name/gteam-cred"
+          chmod +x "gteam-dist/$name/gteam-mcp" "gteam-dist/$name/gteam-cred"
+          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "gteam-dist/$name/"
+          tar -C gteam-dist -czf "gteam-dist/$name.tar.gz" "$name"
+          # 校验：tar.gz 里必须有 gteam、gteam-mcp、gteam-cred，且 sidecar 不是占位文件
+          listing="$(tar -tzvf "gteam-dist/$name.tar.gz")"
+          echo "$listing"
+          for f in gteam gteam-mcp gteam-cred; do
+            echo "$listing" | awk '{print $NF}' | grep -qx "$name/$f" || { echo "tar.gz 里缺少 $f" >&2; exit 1; }
+          done
+          for f in gteam-mcp gteam-cred; do
+            size="$(tar -xzOf "gteam-dist/$name.tar.gz" "$name/$f" | wc -c)"
+            test "$size" -gt 200000 || { echo "$f 体积异常：$size" >&2; exit 1; }
+          done
+          rm -rf "gteam-dist/$name"
+          ls -l gteam-dist
+
 
       # 用 pwsh 而不是 bash：bundle-mcp-sidecar 靠 PATH 里的 tar 解 zip，Git Bash 的 GNU tar 解不了 D:\ 路径，要用 Windows 自带的 bsdtar。
       - name: Build Linux gteam-mcp sidecar (Windows)
