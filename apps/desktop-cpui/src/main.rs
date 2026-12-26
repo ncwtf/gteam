@@ -4,6 +4,7 @@
 mod chat_markdown;
 mod cli_adapter;
 mod client;
+mod project_doc_upload;
 mod live_markdown;
 mod native_io;
 mod notify;
@@ -1328,6 +1329,14 @@ struct GTeamApp {
     docs_content_text: String,
     docs_content_bytes: Vec<u8>,
     docs_status: Option<String>,
+    /// True while a manual project-docs upload batch is running.
+    docs_uploading: bool,
+    /// Failures collected during the current upload batch.
+    docs_upload_failures: Vec<String>,
+    /// Document to select once the list reloads after an upload.
+    docs_select_after_upload: Option<String>,
+    /// Upload result kept across the reload that follows an upload.
+    docs_status_after_upload: Option<String>,
     docs_preview_kind: PreviewKind,
     docs_bitmap: Option<cpui::Bitmap>,
     docs_preview_engine: PreviewEngine,
@@ -1640,6 +1649,10 @@ impl GTeamApp {
             docs_content_text: String::new(),
             docs_content_bytes: Vec::new(),
             docs_status: None,
+            docs_uploading: false,
+            docs_upload_failures: Vec::new(),
+            docs_select_after_upload: None,
+            docs_status_after_upload: None,
             docs_preview_kind: PreviewKind::Markdown,
             docs_bitmap: None,
             docs_preview_engine: PreviewEngine::new(),
@@ -3381,6 +3394,29 @@ impl GTeamApp {
                     if !still_exists {
                         self.reset_docs_selection();
                     }
+                    let upload_status = self.docs_status_after_upload.take();
+                    if let Some(uploaded_id) = self.docs_select_after_upload.take()
+                        && let Some(doc) = self
+                            .doc_documents
+                            .iter()
+                            .find(|doc| doc.id == uploaded_id)
+                            .cloned()
+                    {
+                        let folder_ids: HashSet<String> = self
+                            .doc_folders
+                            .iter()
+                            .map(|folder| folder.id.clone())
+                            .collect();
+                        let parent = doc_parent_folder_id(&doc, &folder_ids).map(str::to_string);
+                        self.select_document(doc);
+                        if let Some(parent) = parent {
+                            self.expanded_folders.insert(parent.clone());
+                            self.docs_selected_folder = Some(parent);
+                        }
+                    }
+                    if let Some(status) = upload_status {
+                        self.docs_status = Some(status);
+                    }
                     if let Some(pending_id) = self.pending_open_bot_doc_id.take() {
                         if let Some(doc) = self
                             .doc_documents
@@ -4010,6 +4046,84 @@ impl GTeamApp {
                 });
                 if has_task_update {
                     self.refresh_bot_tasks(false);
+                }
+            }
+            ClientEvent::ProjectDocUploadProgress {
+                project_id,
+                file_name,
+                index,
+                total,
+                loaded,
+                total_bytes,
+            } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    self.docs_uploading = true;
+                    let mut text = format!("正在上传 {file_name} ({index}/{total})…");
+                    if total_bytes > 0 {
+                        let percent = (loaded.min(total_bytes) * 100) / total_bytes;
+                        text.push_str(&format!("{percent}%"));
+                    }
+                    self.docs_status = Some(text);
+                }
+            }
+            ClientEvent::ProjectDocUploaded {
+                project_id,
+                document,
+            } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    self.docs_select_after_upload = Some(document.id.clone());
+                }
+            }
+            ClientEvent::ProjectDocUploadFailed {
+                project_id,
+                file_name,
+                error,
+            } => {
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    let error = sanitize_user_feedback(&error);
+                    let detail = if error.starts_with(&file_name) {
+                        error
+                    } else {
+                        format!("{file_name}：{error}")
+                    };
+                    self.docs_upload_failures.push(detail);
+                }
+            }
+            ClientEvent::ProjectDocUploadFinished {
+                project_id,
+                uploaded,
+                failed,
+                last_document_id,
+                notes,
+            } => {
+                self.docs_uploading = false;
+                if self.selected_project.as_deref() == Some(project_id.as_str()) {
+                    let mut parts = Vec::new();
+                    if uploaded > 0 {
+                        parts.push(format!("已上传 {uploaded} 个文件"));
+                    } else if failed == 0 {
+                        parts.push("没有上传任何文件".to_string());
+                    }
+                    if failed > 0 {
+                        parts.push(format!("{failed} 个文件上传失败"));
+                    }
+                    let mut failures = std::mem::take(&mut self.docs_upload_failures);
+                    failures.extend(notes.into_iter().map(|note| sanitize_user_feedback(&note)));
+                    if !failures.is_empty() {
+                        parts.push(failures.join("；"));
+                    }
+                    self.docs_status = Some(parts.join("，"));
+                    if let Some(id) = last_document_id {
+                        self.docs_select_after_upload = Some(id);
+                    }
+                    // Refresh so newly uploaded files (and folders created for dropped
+                    // directories) show up in the tree.
+                    self.docs_status_after_upload = self.docs_status.clone();
+                    self.docs_load_error = None;
+                    self.send_cmd(ClientCommand::FetchProjectDocs { project_id });
+                } else {
+                    self.docs_upload_failures.clear();
+                    self.docs_select_after_upload = None;
                 }
             }
         }
@@ -12105,6 +12219,61 @@ impl GTeamApp {
     // Independent 「项目文档」 window
     // -----------------------------------------------------------------------
 
+    /// Folder that manual uploads go into: the selected folder, otherwise the folder that
+    /// holds the open document, otherwise the project root (`None`).
+    fn docs_upload_target_folder(&self) -> Option<String> {
+        if let Some(folder) = self
+            .docs_selected_folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(folder.to_string());
+        }
+        let current = self.docs_current.as_ref()?;
+        let folder_ids: HashSet<String> =
+            self.doc_folders.iter().map(|folder| folder.id.clone()).collect();
+        doc_parent_folder_id(current, &folder_ids).map(str::to_string)
+    }
+
+    fn start_project_doc_upload(
+        &mut self,
+        project_id: String,
+        folder_id: Option<String>,
+        paths: Vec<PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.docs_uploading {
+            self.docs_status = Some("上一批文件仍在上传，请稍候再试".into());
+            return;
+        }
+        if self.client.is_none() {
+            self.docs_status = Some("尚未连接服务器，无法上传文件".into());
+            return;
+        }
+        let target_label = folder_id
+            .as_ref()
+            .and_then(|id| self.doc_folders.iter().find(|folder| &folder.id == id))
+            .map(|folder| folder.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "项目根目录".to_string());
+        self.docs_uploading = true;
+        self.docs_upload_failures.clear();
+        self.docs_select_after_upload = None;
+        self.docs_status_after_upload = None;
+        self.docs_status = Some(format!(
+            "正在上传 {} 项到「{target_label}」…",
+            paths.len()
+        ));
+        self.send_cmd(ClientCommand::UploadProjectDocFiles {
+            project_id,
+            folder_id,
+            paths,
+        });
+    }
+
     fn find_doc_by_id(&self, doc_id: &str) -> Option<ProjectDocument> {
         self.doc_documents
             .iter()
@@ -13076,6 +13245,15 @@ impl GTeamApp {
         let mut refresh_doc = false;
         let mut office_action: Option<OfficeViewAction> = None;
         let mut create_request: Option<(DocsCreateMode, Option<String>)> = None;
+        let mut upload_request: Option<(Option<String>, Vec<PathBuf>)> = None;
+        let mut pick_upload_target: Option<Option<String>> = None;
+        let upload_target_folder = self.docs_upload_target_folder();
+        let upload_busy = self.docs_uploading;
+        let files_hovering = ui.files_hovering();
+        let dropped_paths: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if !dropped_paths.is_empty() {
+            upload_request = Some((upload_target_folder.clone(), dropped_paths));
+        }
         let mut rename_target: Option<DocsManageTarget> = None;
         let mut delete_target: Option<DocsManageTarget> = None;
         let mut doc_edited = false;
@@ -13119,6 +13297,16 @@ impl GTeamApp {
                         .clicked()
                     {
                         fetch_docs = true;
+                    }
+                    if ui
+                        .button(if upload_busy { "上传中…" } else { "上传文件" })
+                        .outline()
+                        .small()
+                        .icon(IconName::Upload)
+                        .disabled(upload_busy)
+                        .clicked()
+                    {
+                        pick_upload_target = Some(upload_target_folder.clone());
                     }
                     if current.is_some()
                         && ui
@@ -13254,6 +13442,15 @@ impl GTeamApp {
                                                         DocsCreateMode::Folder,
                                                         Some(folder.id.clone()),
                                                     ));
+                                                }
+                                                if ui
+                                                    .menu_item("上传文件到此目录")
+                                                    .icon(IconName::Upload)
+                                                    .disabled(upload_busy)
+                                                    .clicked()
+                                                {
+                                                    pick_upload_target =
+                                                        Some(Some(folder.id.clone()));
                                                 }
                                                 if ui.menu_item("展开 / 折叠").clicked() {
                                                     toggle_folder = Some(folder.id.clone());
@@ -14621,6 +14818,42 @@ impl GTeamApp {
         }
         if retry_load || refresh_doc {
             self.refresh_current_document();
+        }
+        if let Some(target) = pick_upload_target {
+            let picked = rfd::FileDialog::new()
+                .set_title("选择要上传到项目文档的文件")
+                .pick_files();
+            if let Some(paths) = picked
+                && !paths.is_empty()
+            {
+                upload_request = Some((target, paths));
+            }
+        }
+        if let Some((target, paths)) = upload_request {
+            self.start_project_doc_upload(project_id.clone(), target, paths);
+        }
+        if files_hovering {
+            let target_label = upload_target_folder
+                .as_ref()
+                .and_then(|id| self.doc_folders.iter().find(|folder| &folder.id == id))
+                .map(|folder| folder.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "项目根目录".to_string());
+            ui.overlay(Place::Center)
+                .p(18)
+                .bg_surface()
+                .bordered()
+                .rounded_lg()
+                .shadow_lg()
+                .children(|ui| {
+                    ui.row().items_center().gap(8).children(|ui| {
+                        ui.icon(IconName::Upload)
+                            .size(18.0)
+                            .text_color(theme.accent);
+                        ui.text(format!("松开鼠标即可上传到「{target_label}」"))
+                            .font_semibold();
+                    });
+                });
         }
         if fetch_docs {
             self.docs_status = Some("正在刷新项目文档…".into());
@@ -22671,5 +22904,125 @@ mod hover_action_bar_tests {
         let partial = rect(520.0, -20.0, 300.0, 80.0);
         let (_, y) = hover_action_bar_position(partial, viewport, true, 220.0, 30.0);
         assert!(y >= viewport.y);
+    }
+}
+
+#[cfg(test)]
+mod project_doc_upload_ui_tests {
+    use super::*;
+
+    fn folder(id: &str, parent: Option<&str>) -> ProjectFolder {
+        ProjectFolder {
+            id: id.into(),
+            project_id: "p1".into(),
+            name: format!("目录{id}"),
+            parent_type: Some(if parent.is_some() { "folder" } else { "project" }.into()),
+            parent_id: parent.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn document(id: &str, parent: Option<&str>) -> ProjectDocument {
+        ProjectDocument {
+            id: id.into(),
+            project_id: "p1".into(),
+            title: format!("{id}.txt"),
+            kind: Some("file".into()),
+            parent_type: Some(if parent.is_some() { "folder" } else { "project" }.into()),
+            parent_id: parent.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upload_target_prefers_selected_folder_then_open_document_folder() {
+        let mut app = GTeamApp::new();
+        app.doc_folders = vec![folder("f1", None), folder("f2", Some("f1"))];
+        assert_eq!(app.docs_upload_target_folder(), None);
+        app.docs_current = Some(document("d1", Some("f2")));
+        assert_eq!(app.docs_upload_target_folder().as_deref(), Some("f2"));
+        app.docs_selected_folder = Some("f1".into());
+        assert_eq!(app.docs_upload_target_folder().as_deref(), Some("f1"));
+        app.docs_selected_folder = None;
+        app.docs_current = Some(document("d2", None));
+        assert_eq!(app.docs_upload_target_folder(), None);
+    }
+
+    #[test]
+    fn upload_events_update_and_clear_uploading_state() {
+        let mut app = GTeamApp::new();
+        app.selected_project = Some("p1".into());
+        app.docs_uploading = true;
+        app.handle_event(ClientEvent::ProjectDocUploadProgress {
+            project_id: "p1".into(),
+            file_name: "a.txt".into(),
+            index: 1,
+            total: 3,
+            loaded: 0,
+            total_bytes: 0,
+        });
+        assert!(app.docs_uploading);
+        assert_eq!(app.docs_status.as_deref(), Some("正在上传 a.txt (1/3)…"));
+
+        app.handle_event(ClientEvent::ProjectDocUploaded {
+            project_id: "p1".into(),
+            document: document("d9", None),
+        });
+        app.handle_event(ClientEvent::ProjectDocUploadFailed {
+            project_id: "p1".into(),
+            file_name: "b.txt".into(),
+            error: "同一位置已有同名文档".into(),
+        });
+        app.handle_event(ClientEvent::ProjectDocUploadFinished {
+            project_id: "p1".into(),
+            uploaded: 1,
+            failed: 1,
+            last_document_id: Some("d9".into()),
+            notes: vec![],
+        });
+        assert!(!app.docs_uploading);
+        let status = app.docs_status.clone().unwrap();
+        assert!(status.contains("已上传 1 个文件"), "{status}");
+        assert!(status.contains("b.txt：同一位置已有同名文档"), "{status}");
+        assert_eq!(app.docs_select_after_upload.as_deref(), Some("d9"));
+
+        // Reload keeps the upload summary and selects the uploaded document.
+        app.handle_event(ClientEvent::ProjectDocsLoaded {
+            project_id: "p1".into(),
+            folders: vec![],
+            documents: vec![document("d9", None)],
+        });
+        assert_eq!(app.docs_status.as_deref(), Some(status.as_str()));
+        assert_eq!(app.docs_selected_id.as_deref(), Some("d9"));
+        assert!(app.docs_select_after_upload.is_none());
+    }
+
+    #[test]
+    fn failed_batch_clears_uploading_state_and_reports_reason() {
+        let mut app = GTeamApp::new();
+        app.selected_project = Some("p1".into());
+        app.docs_uploading = true;
+        app.handle_event(ClientEvent::ProjectDocUploadFinished {
+            project_id: "p1".into(),
+            uploaded: 0,
+            failed: 0,
+            last_document_id: None,
+            notes: vec!["文件夹「空目录」中没有可上传的文件".into()],
+        });
+        assert!(!app.docs_uploading);
+        let status = app.docs_status.clone().unwrap();
+        assert!(status.contains("没有上传任何文件"), "{status}");
+        assert!(status.contains("空目录"), "{status}");
+
+        // A batch for another project still clears the busy flag.
+        app.docs_uploading = true;
+        app.handle_event(ClientEvent::ProjectDocUploadFinished {
+            project_id: "other".into(),
+            uploaded: 1,
+            failed: 0,
+            last_document_id: None,
+            notes: vec![],
+        });
+        assert!(!app.docs_uploading);
     }
 }

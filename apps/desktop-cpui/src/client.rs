@@ -369,6 +369,13 @@ pub enum ClientCommand {
         file_name: String,
         version: String,
     },
+    /// Uploads local files (and files inside dropped folders) into the project docs.
+    UploadProjectDocFiles {
+        project_id: String,
+        /// Target folder; `None` uploads into the project root.
+        folder_id: Option<String>,
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -766,6 +773,36 @@ pub enum ClientEvent {
     WsStatus(WsStatus),
     Error(String),
     Info(String),
+    /// One project-docs upload is starting or advancing (chunked uploads report bytes).
+    ProjectDocUploadProgress {
+        project_id: String,
+        file_name: String,
+        /// 1-based position in the batch.
+        index: usize,
+        total: usize,
+        loaded: u64,
+        total_bytes: u64,
+    },
+    /// One project-docs file finished uploading.
+    ProjectDocUploaded {
+        project_id: String,
+        document: ProjectDocument,
+    },
+    /// One project-docs file failed to upload.
+    ProjectDocUploadFailed {
+        project_id: String,
+        file_name: String,
+        error: String,
+    },
+    /// A project-docs upload batch ended (always emitted, so the UI never stays busy).
+    ProjectDocUploadFinished {
+        project_id: String,
+        uploaded: usize,
+        failed: usize,
+        last_document_id: Option<String>,
+        /// Notes about skipped entries (e.g. empty folders).
+        notes: Vec<String>,
+    },
 }
 
 pub struct ClientHandle {
@@ -823,13 +860,13 @@ pub fn spawn(waker: cpui::Waker) -> ClientHandle {
 }
 
 #[derive(Clone)]
-struct EventSink {
-    tx: Sender<ClientEvent>,
-    waker: cpui::Waker,
+pub(crate) struct EventSink {
+    pub(crate) tx: Sender<ClientEvent>,
+    pub(crate) waker: cpui::Waker,
 }
 
 impl EventSink {
-    fn emit(&self, event: ClientEvent) {
+    pub(crate) fn emit(&self, event: ClientEvent) {
         let _ = self.tx.send(event);
         self.waker.wake();
     }
@@ -841,17 +878,17 @@ const AUTH_EXPIRED_MESSAGE: &str = "登录已过期，请重新登录";
 const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Clone)]
-struct AuthState {
-    server_url: String,
-    token: String,
+pub(crate) struct AuthState {
+    pub(crate) server_url: String,
+    pub(crate) token: String,
     #[allow(dead_code)]
-    user: User,
+    pub(crate) user: User,
 }
 
 /// Shared in-memory auth state plus the event sink, so HTTP/WS workers can clear the token and
 /// emit `ClientEvent::AuthExpired` exactly once per expiry.
 #[derive(Clone)]
-struct AuthContext {
+pub(crate) struct AuthContext {
     state: Arc<Mutex<Option<AuthState>>>,
     expired_notified: Arc<AtomicBool>,
     sink: EventSink,
@@ -866,7 +903,7 @@ impl AuthContext {
         }
     }
 
-    fn current(&self) -> Option<AuthState> {
+    pub(crate) fn current(&self) -> Option<AuthState> {
         self.state.lock().ok().and_then(|guard| guard.clone())
     }
 
@@ -1243,7 +1280,7 @@ impl RunnerModeState {
     }
 }
 
-fn percent_encode_segment(segment: &str) -> String {
+pub(crate) fn percent_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1331,7 +1368,7 @@ pub fn to_ws_url(server_url: &str) -> String {
     }
 }
 
-fn api_url(base: &str, path: &str) -> String {
+pub(crate) fn api_url(base: &str, path: &str) -> String {
     format!("{}{}", normalize_server_url(base), path)
 }
 
@@ -1680,7 +1717,7 @@ fn current_timestamp_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str) -> Result<T, String> {
+pub(crate) fn decode_envelope<T: DeserializeOwned>(status: reqwest::StatusCode, text: &str) -> Result<T, String> {
     if let Ok(envelope) = serde_json::from_str::<ApiEnvelope<Value>>(text) {
         if envelope.success {
             let data = envelope.data.ok_or_else(|| "服务器未返回数据".to_string())?;
@@ -1708,7 +1745,7 @@ fn check_unauthorized(status: reqwest::StatusCode, auth: &AuthContext) -> Result
     Ok(())
 }
 
-async fn api_request<T: DeserializeOwned>(
+pub(crate) async fn api_request<T: DeserializeOwned>(
     client: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
@@ -1945,7 +1982,7 @@ async fn save_text_document(
     .await
 }
 
-async fn post_document_upload(
+pub(crate) async fn post_document_upload(
     http: &reqwest::Client,
     state: &AuthState,
     auth: &AuthContext,
@@ -1976,6 +2013,20 @@ async fn post_document_upload(
         .map_err(|error| format!("读取上传响应失败：{error}"))?;
     decode_envelope::<ProjectDocument>(status, &text)
         .map_err(|error| format!("上传文档失败：{error}"))
+}
+
+pub(crate) async fn upload_response_text(
+    response: reqwest::Response,
+    auth: &AuthContext,
+    action: &str,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let status = response.status();
+    check_unauthorized(status, auth).map_err(|error| format!("{action}：{error}"))?;
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("{action}：读取响应失败：{error}"))?;
+    Ok((status, text))
 }
 
 async fn delete_document(
@@ -2827,12 +2878,12 @@ async fn catch_up_active_project(
 }
 
 #[derive(Clone)]
-struct ClientShared {
-    http: reqwest::Client,
-    media_http: reqwest::Client,
-    auth: AuthContext,
-    sink: EventSink,
-    attachment_semaphore: Arc<tokio::sync::Semaphore>,
+pub(crate) struct ClientShared {
+    pub(crate) http: reqwest::Client,
+    pub(crate) media_http: reqwest::Client,
+    pub(crate) auth: AuthContext,
+    pub(crate) sink: EventSink,
+    pub(crate) attachment_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 fn parse_retry_after_seconds(body: &Value, header: Option<&str>) -> Option<u64> {
@@ -4403,6 +4454,16 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 }
                 Err(error) => sink.emit(ClientEvent::Error(format!("重命名文档失败：{error}"))),
             }
+        }
+        ClientCommand::UploadProjectDocFiles {
+            project_id,
+            folder_id,
+            paths,
+        } => {
+            crate::project_doc_upload::handle_upload_project_doc_files(
+                &shared, project_id, folder_id, paths,
+            )
+            .await;
         }
         ClientCommand::DeleteDocument {
             project_id,
