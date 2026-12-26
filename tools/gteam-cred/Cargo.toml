@@ -1,6 +1,6 @@
 [package]
 name = "gteam-cred"
-version = "0.6.7"
+version = "0.6.8"
 edition = "2021"
 license = "Apache-2.0"
 description = "GTeam credential helper: reads the OS credential store entry written by the GTeam client"

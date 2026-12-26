@@ -20,11 +20,11 @@ RequestExecutionLevel user
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "0.6.7.0"
+VIProductVersion "0.6.8.0"
 VIAddVersionKey "ProductName" "GTeam"
 VIAddVersionKey "FileDescription" "GTeam Desktop Client Installer"
-VIAddVersionKey "FileVersion" "0.6.7"
-VIAddVersionKey "ProductVersion" "0.6.7"
+VIAddVersionKey "FileVersion" "0.6.8"
+VIAddVersionKey "ProductVersion" "0.6.8"
 VIAddVersionKey "LegalCopyright" "Copyright (C) GTeam"
 VIAddVersionKey "OriginalFilename" "gteam-setup.exe"
 
@@ -161,12 +161,12 @@ old_uninstall_done:
     ; Add/Remove Programs registration.
     WriteRegStr HKCU "${LEGACY_APP_REG_KEY}" "" "$INSTDIR"
     WriteRegStr HKCU "${APP_REG_KEY}" "InstallDir" "$INSTDIR"
-    WriteRegStr HKCU "${APP_REG_KEY}" "Version" "0.6.7"
+    WriteRegStr HKCU "${APP_REG_KEY}" "Version" "0.6.8"
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
     WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "GTeam"
-    WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion" "0.6.7"
+    WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion" "0.6.8"
     WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "Publisher" "GTeam"
     WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\gteam.exe"
     WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"

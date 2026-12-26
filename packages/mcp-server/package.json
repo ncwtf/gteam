@@ -1,6 +1,6 @@
 {
   "name": "@gteam/mcp-server",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "description": "GTeam MCP server for AI IDE integration",
   "license": "Apache-2.0",
   "type": "module",
