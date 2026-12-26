@@ -469,6 +469,7 @@ fn render_mcp_config_panel(
     mode: &mut McpPathMode,
     enable_channel: &mut bool,
     server_url: &str,
+    team_name: &str,
 ) -> McpPanelActions {
     let mut actions = McpPanelActions::default();
     ui.flow().w_fill().gap(4).children(|ui| {
@@ -504,9 +505,12 @@ fn render_mcp_config_panel(
         ui.checkbox(enable_channel, "启用 Channel / Events 实时推送");
     }
     let channel_enabled = *client == McpClient::ClaudeCode && *enable_channel;
-    let snippet =
-        onboarding::mcp_config_snippet_with_options(*client, server_url, channel_enabled);
-    ui.text("配置中仅使用 ${GTEAM_TOKEN} 占位符，不会写入真实令牌；请通过环境变量或系统凭据管理器提供 GTEAM_TOKEN。")
+    let snippet_options = onboarding::McpConfigOptions::new(server_url)
+        .with_channel(channel_enabled)
+        .with_mode(*mode)
+        .with_team_name(team_name);
+    let snippet = onboarding::mcp_config_snippet_for_options(*client, &snippet_options);
+    ui.text("配置只写入 GTEAM_TEAMS（服务器地址与团队名）和 GTEAM_CRED_HELPER，不写入任何令牌；令牌由 GTeam 客户端保存在系统凭据库，gteam-mcp 通过 gteam-cred 自动读取。")
         .text_sm()
         .muted()
         .selectable();
@@ -7599,6 +7603,7 @@ impl GTeamApp {
         }
         ui.open_dialog("settings");
         let server_url = session_store::canonical_server_url(&self.server_url);
+        let mcp_team_name = self.mcp_team_name();
         let settings_feedback = self.settings_feedback.clone();
         let mut tab = self.settings_tab;
         let mut actions = SettingsActions::default();
@@ -7826,6 +7831,7 @@ impl GTeamApp {
                         &mut mcp_path_mode,
                         &mut mcp_enable_channel,
                         &server_url,
+                        &mcp_team_name,
                     );
                     if panel.copy {
                         actions.mcp_copy = true;
@@ -8169,10 +8175,12 @@ impl GTeamApp {
             let mode = self.settings_mcp_path_mode;
             let channel = self.settings_mcp_enable_channel && client == McpClient::ClaudeCode;
             if actions.mcp_copy {
-                let snippet = onboarding::mcp_config_snippet_with_options(
+                let snippet = onboarding::mcp_config_snippet_for_options(
                     client,
-                    &server_url,
-                    channel,
+                    &onboarding::McpConfigOptions::new(server_url.clone())
+                        .with_channel(channel)
+                        .with_mode(mode)
+                        .with_team_name(self.mcp_team_name()),
                 );
                 if let Err(error) = copy_text_to_clipboard(&snippet) {
                     self.settings_feedback =
@@ -8184,7 +8192,8 @@ impl GTeamApp {
             if actions.mcp_write {
                 let options = onboarding::McpConfigOptions::new(server_url.clone())
                     .with_channel(channel)
-                    .with_mode(mode);
+                    .with_mode(mode)
+                    .with_team_name(self.mcp_team_name());
                 let target_path = onboarding::agent_config_path(client, mode);
                 match onboarding::write_mcp_config_to_path(&target_path, client, &options) {
                     Ok(path) => {
@@ -8429,6 +8438,7 @@ impl GTeamApp {
         let step_index = step.step_index();
         let step_label = step.label();
         let server_url = session_store::canonical_server_url(&self.server_url);
+        let mcp_team_name = self.mcp_team_name();
         let work_roles = self.work_roles.clone();
         let member_role = self.member_role.clone().unwrap_or_default();
         let role_prompt = self.role_prompt.clone();
@@ -8547,7 +8557,7 @@ impl GTeamApp {
                     }
                     TutorialStep::McpAndRules => {
                         ui.text("3. 接入 MCP 与项目 AI 规则").font_semibold();
-                        ui.text("复制或一键写入下方零明文令牌配置到你的 AI 工具，令牌仅通过 ${GTEAM_TOKEN} 环境变量提供。")
+                        ui.text("复制或一键写入下方配置到你的 AI 工具。配置不含令牌，令牌由 GTeam 保存在系统凭据库，并通过 gteam-cred 自动读取。")
                             .text_sm()
                             .muted();
                         let panel = render_mcp_config_panel(
@@ -8556,6 +8566,7 @@ impl GTeamApp {
                             &mut mcp_path_mode,
                             &mut mcp_enable_channel,
                             &server_url,
+                            &mcp_team_name,
                         );
                         if panel.copy {
                             actions.mcp_copy = true;
@@ -8685,10 +8696,12 @@ impl GTeamApp {
             let mode = self.tutorial_mcp_path_mode;
             let channel = self.tutorial_mcp_enable_channel && client == McpClient::ClaudeCode;
             if actions.mcp_copy {
-                let snippet = onboarding::mcp_config_snippet_with_options(
+                let snippet = onboarding::mcp_config_snippet_for_options(
                     client,
-                    &server_url,
-                    channel,
+                    &onboarding::McpConfigOptions::new(server_url.clone())
+                        .with_channel(channel)
+                        .with_mode(mode)
+                        .with_team_name(self.mcp_team_name()),
                 );
                 if let Err(error) = copy_text_to_clipboard(&snippet) {
                     self.tutorial_feedback =
@@ -8700,7 +8713,8 @@ impl GTeamApp {
             if actions.mcp_write {
                 let options = onboarding::McpConfigOptions::new(server_url.clone())
                     .with_channel(channel)
-                    .with_mode(mode);
+                    .with_mode(mode)
+                    .with_team_name(self.mcp_team_name());
                 let target_path = onboarding::agent_config_path(client, mode);
                 match onboarding::write_mcp_config_to_path(&target_path, client, &options) {
                     Ok(path) => {
@@ -8751,6 +8765,16 @@ impl GTeamApp {
             role: role.clone(),
         });
         self.send_cmd(ClientCommand::FetchRolePrompt { project_id, role });
+    }
+
+    /// Team name written into generated MCP configs (empty when unknown).
+    fn mcp_team_name(&self) -> String {
+        let name = self.profile_team_info().team_name.trim().to_string();
+        if name == "未加入团队" {
+            String::new()
+        } else {
+            name
+        }
     }
 
     fn current_team_id(&self) -> Option<String> {

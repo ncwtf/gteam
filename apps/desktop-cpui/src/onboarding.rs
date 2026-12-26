@@ -2,8 +2,9 @@
 //!
 //! Persistence lives in [`session_store::AppSettings`] (`tutorial_completed`,
 //! `tutorial_dismissed`, `migrated_from_v038`). No secrets are ever written to settings or
-//! embedded into the generated MCP snippets: snippets always reference the `${GTEAM_TOKEN}`
-//! environment variable placeholder.
+//! embedded into the generated MCP snippets: snippets use the legacy-compatible
+//! `GTEAM_TEAMS` (serverUrl + teamName only) + `GTEAM_CRED_HELPER` format, and the MCP
+//! server reads the token from the OS credential store through `gteam-cred`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,6 +157,8 @@ pub struct McpConfigOptions {
     /// Claude Code only: enable the real-time channel/events push (`GTEAM_MCP_CHANNEL=1`).
     pub enable_channel: bool,
     pub mode: McpPathMode,
+    /// Team name written into `GTEAM_TEAMS[].teamName` and `GTEAM_DEFAULT_TEAM` (optional).
+    pub team_name: String,
 }
 
 impl Default for McpConfigOptions {
@@ -164,6 +167,7 @@ impl Default for McpConfigOptions {
             server_url: String::new(),
             enable_channel: false,
             mode: McpPathMode::Native,
+            team_name: String::new(),
         }
     }
 }
@@ -185,6 +189,69 @@ impl McpConfigOptions {
         self.mode = mode;
         self
     }
+
+    pub fn with_team_name(mut self, team_name: impl Into<String>) -> Self {
+        self.team_name = team_name.into();
+        self
+    }
+}
+
+/// Environment variables of one generated `gteam` MCP entry (never contains a token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEnvSpec {
+    pub server_url: String,
+    pub team_name: String,
+    /// Absolute path of `gteam-cred` / `gteam-cred.exe` (WSL: `/mnt/<drive>/...`).
+    pub cred_helper: String,
+    pub enable_channel: bool,
+}
+
+impl McpEnvSpec {
+    /// Spec for `server_url` using the credential helper detected next to the running client.
+    pub fn detect(server_url: &str, team_name: &str, mode: McpPathMode, enable_channel: bool) -> Self {
+        Self {
+            server_url: normalized_server_url(server_url),
+            team_name: team_name.trim().to_string(),
+            cred_helper: detect_gteam_cred_helper(mode),
+            enable_channel,
+        }
+    }
+
+    fn from_options(opts: &McpConfigOptions) -> Self {
+        Self::detect(
+            &opts.server_url,
+            &opts.team_name,
+            opts.mode,
+            opts.enable_channel,
+        )
+    }
+
+    /// `GTEAM_TEAMS` value: `[{"serverUrl":"...","teamName":"..."}]` (no token field).
+    pub fn teams_json(&self) -> String {
+        teams_json_for(&self.server_url, &self.team_name)
+    }
+
+    /// Ordered env pairs for this spec.
+    fn pairs(&self, _client: McpClient) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![("GTEAM_TEAMS", self.teams_json())];
+        if !self.team_name.is_empty() {
+            pairs.push(("GTEAM_DEFAULT_TEAM", self.team_name.clone()));
+        }
+        if !self.cred_helper.trim().is_empty() {
+            pairs.push(("GTEAM_CRED_HELPER", self.cred_helper.clone()));
+        }
+        if self.enable_channel {
+            pairs.push(("GTEAM_MCP_CHANNEL", "1".to_string()));
+        }
+        pairs
+    }
+}
+
+/// Builds the `GTEAM_TEAMS` JSON string for a single team. Never includes a token.
+pub fn teams_json_for(server_url: &str, team_name: &str) -> String {
+    let url = normalized_server_url(server_url);
+    serde_json::to_string(&json!([{ "serverUrl": url, "teamName": team_name.trim() }]))
+        .unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Whether the first-login tutorial should open automatically after login.
@@ -223,7 +290,8 @@ fn escape_shell_double_quoted(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Snippet generation (zero plaintext tokens; always `${GTEAM_TOKEN}`)
+// ---------------------------------------------------------------------------
+// Snippet generation (zero plaintext tokens; GTEAM_TEAMS + GTEAM_CRED_HELPER)
 // ---------------------------------------------------------------------------
 
 /// Zero-plaintext-token MCP snippet for Claude Code (`claude mcp add gteam ...`).
@@ -234,30 +302,46 @@ pub fn mcp_snippet_claude_code(server_url: &str) -> String {
 
 /// Claude Code CLI snippet with an optional real-time channel/events push toggle.
 pub fn mcp_snippet_claude_code_with_channel(server_url: &str, enable_channel: bool) -> String {
-    let url = normalized_server_url(server_url);
-    let channel_line = if enable_channel {
+    let spec = McpEnvSpec::detect(server_url, "", McpPathMode::Native, enable_channel);
+    claude_cli_snippet(&spec, "gteam-mcp")
+}
+
+fn claude_cli_snippet(spec: &McpEnvSpec, command: &str) -> String {
+    let channel_line = if spec.enable_channel {
         " \\\n  --env GTEAM_MCP_CHANNEL=1"
     } else {
         ""
     };
-    let note = if enable_channel {
+    let note = if spec.enable_channel {
         "\n# 已启用实时通道/事件推送（channel/events push）"
     } else {
         ""
     };
+    let mut env_lines = String::new();
+    for (key, value) in spec.pairs(McpClient::ClaudeCode) {
+        if key == "GTEAM_MCP_CHANNEL" {
+            continue;
+        }
+        env_lines.push_str(&format!(
+            " \\\n  --env {key}=\"{}\"",
+            escape_shell_double_quoted(&value)
+        ));
+    }
     format!(
-        "claude mcp add gteam \\\n  --env GTEAM_SERVER_URL=\"{}\" \\\n  --env GTEAM_TOKEN='${{GTEAM_TOKEN}}'{} \\\n  -- gteam-mcp{}",
-        escape_shell_double_quoted(&url),
-        channel_line,
-        note
+        "claude mcp add gteam{env_lines}{channel_line} \\\n  -- {}{note}",
+        if command.contains(' ') {
+            format!("\"{}\"", escape_shell_double_quoted(command))
+        } else {
+            command.to_string()
+        }
     )
 }
 
 /// Zero-plaintext-token MCP JSON snippet for Claude Code's `~/.claude.json` entry.
 #[allow(dead_code)]
 pub fn mcp_snippet_claude_code_json(server_url: &str, enable_channel: bool) -> String {
-    let url = normalized_server_url(server_url);
-    let entry = mcp_json_entry_value(McpClient::ClaudeCode, "gteam-mcp", &url, enable_channel);
+    let spec = McpEnvSpec::detect(server_url, "", McpPathMode::Native, enable_channel);
+    let entry = mcp_json_entry_value(McpClient::ClaudeCode, "gteam-mcp", &spec);
     let mut root = serde_json::Map::new();
     let mut servers = serde_json::Map::new();
     servers.insert("gteam".to_string(), entry);
@@ -281,52 +365,52 @@ pub fn mcp_snippet_codex(server_url: &str) -> String {
 }
 
 fn mcp_toml_snippet(server_url: &str, enable_channel: bool) -> String {
-    let url = normalized_server_url(server_url);
-    let channel_line = if enable_channel {
-        "\nGTEAM_MCP_CHANNEL = \"1\""
-    } else {
-        ""
-    };
-    format!(
-        "[mcp_servers.gteam]\ncommand = \"gteam-mcp\"\nargs = []\n\n[mcp_servers.gteam.env]\nGTEAM_SERVER_URL = \"{}\"\nGTEAM_TOKEN = \"${{GTEAM_TOKEN}}\"{}",
-        escape_toml_string(&url),
-        channel_line
-    )
+    let spec = McpEnvSpec::detect(server_url, "", McpPathMode::Native, enable_channel);
+    toml_entry_text("gteam", "gteam-mcp", &spec, McpClient::CodexCli)
 }
 
-fn mcp_json_entry_value(
-    client: McpClient,
-    command: &str,
-    url: &str,
-    enable_channel: bool,
-) -> Value {
+fn toml_entry_text(server_name: &str, command: &str, spec: &McpEnvSpec, client: McpClient) -> String {
+    let mut out = format!(
+        "[mcp_servers.{server_name}]\ncommand = \"{}\"\nargs = []\n\n[mcp_servers.{server_name}.env]",
+        escape_toml_string(command)
+    );
+    for (key, value) in spec.pairs(client) {
+        out.push_str(&format!("\n{key} = \"{}\"", escape_toml_string(&value)));
+    }
+    out
+}
+
+fn env_object(client: McpClient, spec: &McpEnvSpec) -> Value {
+    let mut env = serde_json::Map::new();
+    for (key, value) in spec.pairs(client) {
+        env.insert(key.to_string(), json!(value));
+    }
+    Value::Object(env)
+}
+
+fn mcp_json_entry_value(client: McpClient, command: &str, spec: &McpEnvSpec) -> Value {
     if client == McpClient::OpenCode {
-        let mut environment = serde_json::Map::new();
-        environment.insert("GTEAM_SERVER_URL".to_string(), json!(url));
-        environment.insert("GTEAM_TOKEN".to_string(), json!("${GTEAM_TOKEN}"));
         return json!({
             "type": "local",
             "command": [command],
-            "environment": Value::Object(environment),
+            "environment": env_object(client, spec),
             "enabled": true
         });
-    }
-    let mut env = serde_json::Map::new();
-    env.insert("GTEAM_SERVER_URL".to_string(), json!(url));
-    env.insert("GTEAM_TOKEN".to_string(), json!("${GTEAM_TOKEN}"));
-    if enable_channel && client == McpClient::ClaudeCode {
-        env.insert("GTEAM_MCP_CHANNEL".to_string(), json!("1"));
     }
     json!({
         "command": command,
         "args": [],
-        "env": Value::Object(env)
+        "env": env_object(client, spec)
     })
 }
 
 fn mcp_json_snippet(client: McpClient, server_url: &str, enable_channel: bool) -> String {
-    let url = normalized_server_url(server_url);
-    let entry = mcp_json_entry_value(client, "gteam-mcp", &url, enable_channel);
+    let spec = McpEnvSpec::detect(server_url, "", McpPathMode::Native, enable_channel);
+    json_snippet_for(client, "gteam-mcp", &spec)
+}
+
+fn json_snippet_for(client: McpClient, command: &str, spec: &McpEnvSpec) -> String {
+    let entry = mcp_json_entry_value(client, command, spec);
     let mut servers = serde_json::Map::new();
     servers.insert("gteam".to_string(), entry);
     let mut root = serde_json::Map::new();
@@ -355,12 +439,20 @@ pub fn mcp_config_snippet_with_options(
     server_url: &str,
     enable_channel: bool,
 ) -> String {
+    let opts = McpConfigOptions::new(server_url).with_channel(enable_channel);
+    mcp_config_snippet_for_options(client, &opts)
+}
+
+/// Snippet honouring the path mode (native / WSL) and team name in `opts`, with the detected
+/// bundled `gteam-mcp` command and `gteam-cred` helper path.
+pub fn mcp_config_snippet_for_options(client: McpClient, opts: &McpConfigOptions) -> String {
+    let mut spec = McpEnvSpec::from_options(opts);
+    spec.enable_channel = opts.enable_channel && client == McpClient::ClaudeCode;
+    let command = detect_gteam_mcp_binary(opts.mode);
     match client {
-        McpClient::ClaudeCode => {
-            mcp_snippet_claude_code_with_channel(server_url, enable_channel)
-        }
-        McpClient::CodexCli => mcp_toml_snippet(server_url, false),
-        _ => mcp_json_snippet(client, server_url, enable_channel),
+        McpClient::ClaudeCode => claude_cli_snippet(&spec, &command),
+        McpClient::CodexCli => toml_entry_text("gteam", &command, &spec, client),
+        _ => json_snippet_for(client, &command, &spec),
     }
 }
 
@@ -443,6 +535,52 @@ pub fn detect_gteam_mcp_binary_in(dir: &Path, mode: McpPathMode) -> String {
     "gteam-mcp".to_string()
 }
 
+/// Strips the Windows verbatim prefix that canonicalize / current_exe may add.
+fn strip_verbatim_prefix(path: &str) -> String {
+    path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+}
+
+/// Detects the gteam-cred credential helper installed next to the desktop binary.
+///
+/// - Native: gteam-cred.exe (Windows) / gteam-cred (macOS, Linux) beside gteam.
+/// - WslLinux: the Windows gteam-cred.exe beside gteam.exe, converted to /mnt/<drive>/...,
+///   because the Linux gteam-mcp inside WSL must read the Windows credential store.
+///
+/// When the helper is not present (e.g. running from a dev build) the expected install path next
+/// to the client is returned, so a later install / upgrade makes the config work.
+pub fn detect_gteam_cred_helper(mode: McpPathMode) -> String {
+    match std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        Some(dir) => detect_gteam_cred_helper_in(&dir, mode),
+        None => match mode {
+            McpPathMode::WslLinux => "gteam-cred.exe".to_string(),
+            McpPathMode::Native if cfg!(windows) => "gteam-cred.exe".to_string(),
+            McpPathMode::Native => "gteam-cred".to_string(),
+        },
+    }
+}
+
+/// Same as detect_gteam_cred_helper but rooted at an explicit directory (testable).
+pub fn detect_gteam_cred_helper_in(dir: &Path, mode: McpPathMode) -> String {
+    let candidates: &[&str] = match mode {
+        McpPathMode::WslLinux => &["gteam-cred.exe", "gteam-cred"],
+        McpPathMode::Native if cfg!(windows) => &["gteam-cred.exe", "gteam-cred"],
+        McpPathMode::Native => &["gteam-cred", "gteam-cred.exe"],
+    };
+    let chosen = candidates
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| dir.join(candidates[0]));
+    let text = strip_verbatim_prefix(&chosen.to_string_lossy());
+    match mode {
+        McpPathMode::Native => text,
+        McpPathMode::WslLinux => windows_path_to_wsl(&text),
+    }
+}
+
 fn home_dir(mode: McpPathMode) -> PathBuf {
     match mode {
         McpPathMode::WslLinux => {
@@ -512,6 +650,95 @@ pub fn agent_config_path(client: McpClient, mode: McpPathMode) -> PathBuf {
 // Incremental merge & atomic write
 // ---------------------------------------------------------------------------
 
+fn canonical_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').trim().to_string()
+}
+
+/// Merges the current team into an existing GTEAM_TEAMS JSON array, keeping every other team
+/// (multi-team configs written by the legacy client are preserved). Token fields are always
+/// dropped so no token is ever written to a config file. Returns None when nothing changes.
+fn merge_teams_json(existing: &str, server_url: &str, team_name: &str) -> String {
+    let url = normalized_server_url(server_url);
+    let name = team_name.trim();
+    let mut teams: Vec<Value> = match serde_json::from_str::<Value>(existing.trim()) {
+        Ok(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    let mut found = false;
+    let mut out: Vec<Value> = Vec::new();
+    for team in teams.drain(..) {
+        let Value::Object(mut obj) = team else { continue };
+        obj.remove("token");
+        let same = obj
+            .get("serverUrl")
+            .and_then(Value::as_str)
+            .map(|u| canonical_url_key(u) == canonical_url_key(&url))
+            .unwrap_or(false);
+        if same {
+            if found {
+                continue;
+            }
+            found = true;
+            obj.insert("serverUrl".to_string(), json!(url));
+            let existing_name = obj
+                .get("teamName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() || existing_name.is_empty() {
+                obj.insert("teamName".to_string(), json!(name));
+            }
+        }
+        out.push(Value::Object(obj));
+    }
+    if !found {
+        out.push(json!({ "serverUrl": url, "teamName": name }));
+    }
+    serde_json::to_string(&Value::Array(out)).unwrap_or_else(|_| teams_json_for(&url, name))
+}
+
+/// Reads GTEAM_TEAMS from the gteam sections of a Codex TOML config.
+fn existing_toml_teams(text: &str) -> Option<String> {
+    let mut in_gteam = false;
+    for line in text.lines() {
+        if let Some(parts) = toml_section_parts(line) {
+            in_gteam = is_target_toml_section(&parts, "gteam");
+            continue;
+        }
+        if !in_gteam {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("GTEAM_TEAMS") {
+            let rest = rest.trim_start();
+            if let Some(value) = rest.strip_prefix('=') {
+                let value = value.trim();
+                if let Some(inner) = value.strip_prefix('"') {
+                    if let Ok(parsed) = serde_json::from_str::<String>(&format!(
+                        "\"{}\"",
+                        inner.rsplit_once('"').map(|(a, _)| a).unwrap_or(inner)
+                    )) {
+                        return Some(parsed);
+                    }
+                } else if let Some(inner) = value.strip_prefix('\'') {
+                    return Some(inner.rsplit_once('\'').map(|(a, _)| a).unwrap_or(inner).to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Existing gteam entry env (env or environment) of a JSON config.
+fn existing_json_gteam_env<'a>(root: &'a Value, root_key: &str) -> Option<&'a serde_json::Map<String, Value>> {
+    let entry = root.get(root_key)?.get("gteam")?;
+    entry
+        .get("env")
+        .or_else(|| entry.get("environment"))
+        .and_then(Value::as_object)
+}
+
 /// Incrementally merges one MCP server entry into a JSON config, preserving all existing root
 /// keys and all other servers under `root_key`.
 pub fn merge_mcp_json_config(
@@ -575,12 +802,26 @@ fn is_target_toml_section(parts: &[String], server_name: &str) -> bool {
 
 /// Incrementally merges/replaces a `[mcp_servers.<server_name>]` section in a TOML config,
 /// preserving every other TOML section and top-level key.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn merge_mcp_toml_config(
     existing: Option<&str>,
     server_name: &str,
     command: &str,
     server_url: &str,
     enable_channel: bool,
+) -> Result<String, String> {
+    let mut spec = McpEnvSpec::detect(server_url, "", McpPathMode::Native, enable_channel);
+    spec.enable_channel = enable_channel;
+    merge_mcp_toml_config_with_spec(existing, server_name, command, &spec)
+}
+
+/// Like merge_mcp_toml_config but with an explicit env spec (team name, cred helper, mode).
+/// Existing teams already listed in the old GTEAM_TEAMS are preserved (their tokens stripped).
+pub fn merge_mcp_toml_config_with_spec(
+    existing: Option<&str>,
+    server_name: &str,
+    command: &str,
+    spec: &McpEnvSpec,
 ) -> Result<String, String> {
     let server_name = server_name.trim();
     if server_name.is_empty()
@@ -590,7 +831,9 @@ pub fn merge_mcp_toml_config(
     {
         return Err("MCP 服务名无效".to_string());
     }
-    let url = normalized_server_url(server_url);
+    let mut spec = spec.clone();
+    spec.server_url = normalized_server_url(&spec.server_url);
+    let previous_teams = existing.and_then(existing_toml_teams);
     let mut kept: Vec<&str> = Vec::new();
     let mut skipping = false;
     let prefix_dot = format!("mcp_servers.{server_name}.");
@@ -633,14 +876,17 @@ pub fn merge_mcp_toml_config(
         out.push('\n');
         out.push('\n');
     }
-    out.push_str(&format!(
-        "[mcp_servers.{server_name}]\ncommand = \"{}\"\nargs = []\n\n[mcp_servers.{server_name}.env]\nGTEAM_SERVER_URL = \"{}\"\nGTEAM_TOKEN = \"${{GTEAM_TOKEN}}\"",
-        escape_toml_string(command),
-        escape_toml_string(&url)
-    ));
-    if enable_channel {
-        out.push_str("\nGTEAM_MCP_CHANNEL = \"1\"");
+    let mut entry = toml_entry_text(server_name, command, &spec, McpClient::CodexCli);
+    if let Some(previous) = previous_teams {
+        let merged = merge_teams_json(&previous, &spec.server_url, &spec.team_name);
+        let fresh = spec.teams_json();
+        entry = entry.replacen(
+            &format!("GTEAM_TEAMS = \"{}\"", escape_toml_string(&fresh)),
+            &format!("GTEAM_TEAMS = \"{}\"", escape_toml_string(&merged)),
+            1,
+        );
     }
+    out.push_str(&entry);
     out.push('\n');
     Ok(out)
 }
@@ -702,10 +948,29 @@ pub fn write_mcp_config_to_path(
     let url = normalized_server_url(&opts.server_url);
     let command = detect_gteam_mcp_binary(opts.mode);
     let channel = opts.enable_channel && client == McpClient::ClaudeCode;
+    let mut spec = McpEnvSpec::from_options(opts);
+    spec.server_url = url.clone();
+    spec.enable_channel = channel;
     let content = if client.is_toml_config() {
-        merge_mcp_toml_config(existing.as_deref(), "gteam", &command, &url, channel)?
+        merge_mcp_toml_config_with_spec(existing.as_deref(), "gteam", &command, &spec)?
     } else {
-        let entry = mcp_json_entry_value(client, &command, &url, channel);
+        let mut entry = mcp_json_entry_value(client, &command, &spec);
+        // Preserve other teams already configured in GTEAM_TEAMS (never keep their tokens).
+        if let Some(previous) = existing
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+            .as_ref()
+            .and_then(|root| existing_json_gteam_env(root, client.json_root_key()))
+            .and_then(|env| env.get("GTEAM_TEAMS"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let merged = merge_teams_json(&previous, &url, &spec.team_name);
+            let env_key = if client == McpClient::OpenCode { "environment" } else { "env" };
+            if let Some(env) = entry.get_mut(env_key).and_then(Value::as_object_mut) {
+                env.insert("GTEAM_TEAMS".to_string(), json!(merged));
+            }
+        }
         merge_mcp_json_config(
             existing.as_deref(),
             client.json_root_key(),
@@ -792,9 +1057,8 @@ pub fn sync_stale_mcp_paths_in_home(
     let mut report = McpPathSyncReport::default();
     let native_ok = native_binary != "gteam-mcp" && !native_binary.trim().is_empty();
     let wsl_ok = wsl_binary != "gteam-mcp" && !wsl_binary.trim().is_empty();
-    if !native_ok && !wsl_ok {
-        return report;
-    }
+    let native_cred = detect_gteam_cred_helper(McpPathMode::Native);
+    let wsl_cred = detect_gteam_cred_helper(McpPathMode::WslLinux);
     for client in McpClient::ALL {
         for path in sync_config_candidates(client, home) {
             if !path.is_file() {
@@ -818,11 +1082,29 @@ pub fn sync_stale_mcp_paths_in_home(
                     None
                 }
             };
-            let rewritten = if client.is_toml_config() {
+            let rewritten = if !native_ok && !wsl_ok {
+                None
+            } else if client.is_toml_config() {
                 rewrite_toml_gteam_command(&text, &choose)
             } else {
                 rewrite_json_gteam_command(&text, &choose)
             };
+            // Repair legacy cpui entries (GTEAM_SERVER_URL + placeholder GTEAM_TOKEN) into
+            // GTEAM_TEAMS + GTEAM_CRED_HELPER; existing GTEAM_TEAMS configs are left alone.
+            let base = rewritten.clone().unwrap_or_else(|| text.clone());
+            let cred_for_command = |command: &str| -> String {
+                if looks_like_wsl_command(command) {
+                    wsl_cred.clone()
+                } else {
+                    native_cred.clone()
+                }
+            };
+            let repaired = if client.is_toml_config() {
+                repair_toml_gteam_env(&base, &cred_for_command)
+            } else {
+                repair_json_gteam_env(&base, &cred_for_command)
+            };
+            let rewritten = repaired.or(rewritten);
             if let Some(new_text) = rewritten
                 && new_text != text
             {
@@ -1152,6 +1434,335 @@ pub fn rewrite_toml_gteam_command(
     changed.then_some(out)
 }
 
+
+// ---------------------------------------------------------------------------
+// Repair legacy cpui-generated entries (GTEAM_SERVER_URL + GTEAM_TOKEN placeholder)
+// ---------------------------------------------------------------------------
+
+/// Placeholder tokens such as the literal placeholder written by v0.6.6 / v0.6.7 cpui.
+fn is_placeholder_token(value: &str) -> bool {
+    let token = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if token.is_empty() {
+        return true;
+    }
+    let inner = token
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .or_else(|| token.strip_prefix('$'))
+        .or_else(|| token.strip_prefix('%').and_then(|rest| rest.strip_suffix('%')));
+    matches!(inner, Some(name) if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Decides the repaired env for a legacy entry. Returns None when the entry is not a broken
+/// cpui-generated entry (already has GTEAM_TEAMS, or has no GTEAM_SERVER_URL).
+fn repaired_env_pairs(
+    env: &[(String, String)],
+    cred_helper: &str,
+) -> Option<Vec<(String, String)>> {
+    let get = |key: &str| {
+        env.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    if get("GTEAM_TEAMS").is_some_and(|teams| !teams.is_empty()) {
+        return None;
+    }
+    // A real inline token means the user configured it deliberately: leave it untouched.
+    if get("GTEAM_TOKEN").is_some_and(|token| !is_placeholder_token(&token)) {
+        return None;
+    }
+    let url = get("GTEAM_SERVER_URL").filter(|url| !url.is_empty())?;
+    let url = normalized_server_url(&url);
+    let mut out: Vec<(String, String)> = vec![("GTEAM_TEAMS".to_string(), teams_json_for(&url, ""))];
+    if let Some(default_team) = get("GTEAM_DEFAULT_TEAM").filter(|v| !v.is_empty()) {
+        out.push(("GTEAM_DEFAULT_TEAM".to_string(), default_team));
+    }
+    let helper = get("GTEAM_CRED_HELPER").filter(|v| !v.is_empty());
+    match helper {
+        Some(existing) => out.push(("GTEAM_CRED_HELPER".to_string(), existing)),
+        None if !cred_helper.trim().is_empty() => {
+            out.push(("GTEAM_CRED_HELPER".to_string(), cred_helper.to_string()))
+        }
+        None => {}
+    }
+    for (key, value) in env {
+        if matches!(
+            key.as_str(),
+            "GTEAM_TEAMS" | "GTEAM_SERVER_URL" | "GTEAM_DEFAULT_TEAM" | "GTEAM_CRED_HELPER"
+        ) {
+            continue;
+        }
+        if key == "GTEAM_TOKEN" && is_placeholder_token(value) {
+            continue;
+        }
+        out.push((key.clone(), value.clone()));
+    }
+    Some(out)
+}
+
+/// Direct string children (key, value, key span, value span) of the object opened at open.
+fn object_string_children(
+    tokens: &[JsonToken],
+    open: usize,
+    close: usize,
+) -> Vec<(String, String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut cursor = open + 1;
+    while cursor < close {
+        if let JsonTokenKind::Str(key) = &tokens[cursor].kind
+            && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon)
+            && let Some(JsonToken {
+                kind: JsonTokenKind::Str(value),
+                ..
+            }) = tokens.get(cursor + 2)
+        {
+            out.push((key.clone(), value.clone(), cursor, cursor + 2));
+            cursor += 3;
+            continue;
+        }
+        if tokens[cursor].kind == JsonTokenKind::Open {
+            match matching_close(tokens, cursor) {
+                Some(end) => cursor = end + 1,
+                None => break,
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    out
+}
+
+fn apply_replacements(text: &str, mut replacements: Vec<(usize, usize, String)>) -> Option<String> {
+    if replacements.is_empty() {
+        return None;
+    }
+    replacements.sort_by_key(|r| r.0);
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end, replacement) in replacements {
+        if start < last {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
+/// Rewrites legacy cpui-generated gteam JSON entries (GTEAM_SERVER_URL + placeholder
+/// GTEAM_TOKEN, no GTEAM_TEAMS) into the GTEAM_TEAMS + GTEAM_CRED_HELPER format.
+/// Entries that already define GTEAM_TEAMS (including multi-team configs) are never touched.
+/// cred_for_command(command) returns the credential helper path for that entry.
+pub fn repair_json_gteam_env(
+    text: &str,
+    cred_for_command: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let tokens = json_tokens(text)?;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for index in 0..tokens.len() {
+        let JsonTokenKind::Str(key) = &tokens[index].kind else {
+            continue;
+        };
+        if key != "mcpServers" && key != "mcp" {
+            continue;
+        }
+        if tokens.get(index + 1).map(|t| &t.kind) != Some(&JsonTokenKind::Colon) {
+            continue;
+        }
+        let Some(servers_open) = tokens.get(index + 2) else {
+            continue;
+        };
+        if servers_open.kind != JsonTokenKind::Open || text.as_bytes()[servers_open.start] != b'{' {
+            continue;
+        }
+        let servers_close = matching_close(&tokens, index + 2)?;
+        let mut cursor = index + 3;
+        while cursor < servers_close {
+            let is_gteam = matches!(&tokens[cursor].kind, JsonTokenKind::Str(name) if name == "gteam")
+                && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon)
+                && tokens.get(cursor + 2).is_some_and(|t| {
+                    t.kind == JsonTokenKind::Open && text.as_bytes()[t.start] == b'{'
+                });
+            if is_gteam {
+                let entry_open = cursor + 2;
+                let entry_close = matching_close(&tokens, entry_open)?;
+                if let Some(rep) =
+                    gteam_env_repair(&tokens, text, entry_open, entry_close, cred_for_command)
+                {
+                    replacements.push(rep);
+                }
+                cursor = entry_close + 1;
+                continue;
+            }
+            if tokens[cursor].kind == JsonTokenKind::Open {
+                cursor = matching_close(&tokens, cursor)? + 1;
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+    apply_replacements(text, replacements)
+}
+
+fn entry_command(tokens: &[JsonToken], text: &str, entry_open: usize, entry_close: usize) -> String {
+    let mut cursor = entry_open + 1;
+    while cursor < entry_close {
+        let is_command = matches!(&tokens[cursor].kind, JsonTokenKind::Str(k) if k == "command")
+            && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon);
+        if is_command {
+            let value_index = cursor + 2;
+            match tokens.get(value_index).map(|t| &t.kind) {
+                Some(JsonTokenKind::Str(existing)) => return existing.clone(),
+                Some(JsonTokenKind::Open) if text.as_bytes()[tokens[value_index].start] == b'[' => {
+                    if let Some(JsonTokenKind::Str(existing)) =
+                        tokens.get(value_index + 1).map(|t| &t.kind)
+                    {
+                        return existing.clone();
+                    }
+                    return String::new();
+                }
+                _ => return String::new(),
+            }
+        }
+        if tokens[cursor].kind == JsonTokenKind::Open {
+            match matching_close(tokens, cursor) {
+                Some(end) => cursor = end + 1,
+                None => break,
+            }
+        } else {
+            cursor += 1;
+        }
+    }
+    String::new()
+}
+
+fn gteam_env_repair(
+    tokens: &[JsonToken],
+    text: &str,
+    entry_open: usize,
+    entry_close: usize,
+    cred_for_command: &dyn Fn(&str) -> String,
+) -> Option<(usize, usize, String)> {
+    let mut cursor = entry_open + 1;
+    while cursor < entry_close {
+        let is_env = matches!(&tokens[cursor].kind, JsonTokenKind::Str(k) if k == "env" || k == "environment")
+            && tokens.get(cursor + 1).map(|t| &t.kind) == Some(&JsonTokenKind::Colon)
+            && tokens.get(cursor + 2).is_some_and(|t| {
+                t.kind == JsonTokenKind::Open && text.as_bytes()[t.start] == b'{'
+            });
+        if is_env {
+            let env_open = cursor + 2;
+            let env_close = matching_close(tokens, env_open)?;
+            let children = object_string_children(tokens, env_open, env_close);
+            let pairs: Vec<(String, String)> = children
+                .iter()
+                .map(|(k, v, _, _)| (k.clone(), v.clone()))
+                .collect();
+            let command = entry_command(tokens, text, entry_open, entry_close);
+            let repaired = repaired_env_pairs(&pairs, &cred_for_command(&command))?;
+            let body = repaired
+                .iter()
+                .map(|(k, v)| format!("{}: {}", json_string_literal(k), json_string_literal(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let replacement = if repaired.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{ {body} }}")
+            };
+            return Some((tokens[env_open].start, tokens[env_close].end, replacement));
+        }
+        if tokens[cursor].kind == JsonTokenKind::Open {
+            cursor = matching_close(tokens, cursor)? + 1;
+        } else {
+            cursor += 1;
+        }
+    }
+    None
+}
+
+fn toml_unquote(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(inner) = value.strip_prefix('"') {
+        let end = inner.rfind('"')?;
+        return serde_json::from_str::<String>(&format!("\"{}\"", &inner[..end]))
+            .ok()
+            .or_else(|| Some(inner[..end].to_string()));
+    }
+    if let Some(inner) = value.strip_prefix('\'') {
+        let end = inner.rfind('\'')?;
+        return Some(inner[..end].to_string());
+    }
+    None
+}
+
+/// TOML counterpart of repair_json_gteam_env for [mcp_servers.gteam.env].
+pub fn repair_toml_gteam_env(
+    text: &str,
+    cred_for_command: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut command = String::new();
+    let mut section: Vec<String> = Vec::new();
+    let mut env_lines: Vec<(String, String)> = Vec::new();
+    let mut env_range: Option<(usize, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if let Some(parts) = toml_section_parts(body) {
+            if let Some((start, end)) = env_range
+                && end == usize::MAX
+            {
+                env_range = Some((start, i));
+            }
+            section = parts;
+            if section == ["mcp_servers", "gteam", "env"] {
+                env_range = Some((i + 1, usize::MAX));
+            }
+            continue;
+        }
+        if section == ["mcp_servers", "gteam"] {
+            let trimmed = body.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("command")
+                && let Some(value) = rest.trim_start().strip_prefix('=')
+                && let Some(parsed) = toml_unquote(value)
+            {
+                command = parsed;
+            }
+        }
+        if section == ["mcp_servers", "gteam", "env"] {
+            let trimmed = body.trim_start();
+            if let Some(eq) = trimmed.find('=') {
+                let key = trimmed[..eq].trim().trim_matches('"').to_string();
+                if let Some(value) = toml_unquote(&trimmed[eq + 1..]) {
+                    env_lines.push((key, value));
+                }
+            }
+        }
+    }
+    let (start, end) = env_range?;
+    let end = if end == usize::MAX { lines.len() } else { end };
+    let repaired = repaired_env_pairs(&env_lines, &cred_for_command(&command))?;
+    let mut out = String::new();
+    for line in &lines[..start] {
+        out.push_str(line);
+    }
+    for (key, value) in &repaired {
+        out.push_str(&format!("{key} = {}\n", json_string_literal(value)));
+    }
+    for line in &lines[start..end] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(line);
+        }
+    }
+    for line in &lines[end..] {
+        out.push_str(line);
+    }
+    (out != text).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,8 +1785,20 @@ mod tests {
         let fake_token = ["secret", "-", "token", "-", "value"].join("");
         let forbidden = ["gteam", "-", "cpui"].join("");
         assert!(
-            text.contains("${GTEAM_TOKEN}"),
-            "{context}: missing env placeholder: {text}"
+            text.contains("GTEAM_TEAMS"),
+            "{context}: missing GTEAM_TEAMS: {text}"
+        );
+        assert!(
+            text.contains("GTEAM_CRED_HELPER"),
+            "{context}: missing GTEAM_CRED_HELPER: {text}"
+        );
+        assert!(
+            !text.contains("GTEAM_TOKEN"),
+            "{context}: mentions GTEAM_TOKEN: {text}"
+        );
+        assert!(
+            !text.contains("GTEAM_SERVER_URL"),
+            "{context}: uses legacy GTEAM_SERVER_URL: {text}"
         );
         assert!(
             !text.contains(&fake_token),
@@ -1280,15 +1903,16 @@ mod tests {
     fn mcp_snippets_have_client_specific_shapes() {
         let claude = mcp_snippet_claude_code("https://team.example.com");
         assert!(claude.contains("claude mcp add gteam"));
-        assert!(claude.contains("GTEAM_TOKEN"));
+        assert!(claude.contains("GTEAM_TEAMS"));
+        assert!(claude.contains("GTEAM_CRED_HELPER"));
         assert!(claude.contains("gteam-mcp"));
         assert!(!claude.contains("GTEAM_MCP_CHANNEL"));
 
         let claude_json = mcp_snippet_claude_code_json("https://team.example.com", false);
         let parsed: Value = serde_json::from_str(&claude_json).unwrap();
         assert_eq!(
-            parsed["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"],
-            json!("${GTEAM_TOKEN}")
+            parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"],
+            json!(r#"[{"serverUrl":"https://team.example.com","teamName":""}]"#)
         );
         assert!(
             parsed["mcpServers"]["gteam"]["env"]
@@ -1301,20 +1925,21 @@ mod tests {
         assert!(cursor.contains("\"gteam\""));
         let cursor_parsed: Value = serde_json::from_str(&cursor).unwrap();
         assert_eq!(
-            cursor_parsed["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"],
-            json!("${GTEAM_TOKEN}")
+            cursor_parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"],
+            json!(r#"[{"serverUrl":"https://team.example.com","teamName":""}]"#)
         );
-        assert_eq!(
-            cursor_parsed["mcpServers"]["gteam"]["env"]["GTEAM_SERVER_URL"],
-            json!("https://team.example.com")
+        assert!(
+            cursor_parsed["mcpServers"]["gteam"]["env"]["GTEAM_CRED_HELPER"]
+                .as_str()
+                .is_some_and(|p| p.contains("gteam-cred"))
         );
 
         let opencode = mcp_config_snippet(McpClient::OpenCode, "https://team.example.com");
         let opencode_parsed: Value = serde_json::from_str(&opencode).unwrap();
         assert!(opencode_parsed.get("mcp").is_some());
         assert_eq!(
-            opencode_parsed["mcp"]["gteam"]["environment"]["GTEAM_TOKEN"],
-            json!("${GTEAM_TOKEN}")
+            opencode_parsed["mcp"]["gteam"]["environment"]["GTEAM_TEAMS"],
+            json!(r#"[{"serverUrl":"https://team.example.com","teamName":""}]"#)
         );
         assert_eq!(opencode_parsed["mcp"]["gteam"]["command"], json!(["gteam-mcp"]));
 
@@ -1327,16 +1952,16 @@ mod tests {
             let snippet = mcp_config_snippet(client, "https://team.example.com");
             let parsed: Value = serde_json::from_str(&snippet).unwrap();
             assert_eq!(
-                parsed["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"],
-                json!("${GTEAM_TOKEN}"),
+                parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"],
+                json!(r#"[{"serverUrl":"https://team.example.com","teamName":""}]"#),
                 "{client:?}"
             );
         }
 
         let codex = mcp_snippet_codex("https://team.example.com");
         assert!(codex.contains("[mcp_servers.gteam]"));
-        assert!(codex.contains("GTEAM_SERVER_URL = \"https://team.example.com\""));
-        assert!(codex.contains("GTEAM_TOKEN = \"${GTEAM_TOKEN}\""));
+        assert!(codex.contains(r#"GTEAM_TEAMS = "[{\"serverUrl\":\"https://team.example.com\",\"teamName\":\"\"}]""#), "{codex}");
+        assert!(codex.contains("GTEAM_CRED_HELPER = "), "{codex}");
     }
 
     #[test]
@@ -1471,8 +2096,8 @@ mod tests {
             "command": "gteam-mcp",
             "args": [],
             "env": {
-                "GTEAM_SERVER_URL": "https://team.example.com",
-                "GTEAM_TOKEN": "${GTEAM_TOKEN}"
+                "GTEAM_TEAMS": "[{\"serverUrl\":\"https://team.example.com\",\"teamName\":\"\"}]",
+                "GTEAM_CRED_HELPER": "/opt/gteam/gteam-cred"
             }
         });
         let merged = merge_mcp_json_config(
@@ -1486,8 +2111,8 @@ mod tests {
         assert_eq!(parsed["theme"], json!("dark"));
         assert_eq!(parsed["mcpServers"]["other"]["command"], json!("other-mcp"));
         assert_eq!(
-            parsed["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"],
-            json!("${GTEAM_TOKEN}")
+            parsed["mcpServers"]["gteam"]["env"]["GTEAM_CRED_HELPER"],
+            json!("/opt/gteam/gteam-cred")
         );
         assert_zero_plaintext_token(&merged, "merged json");
 
@@ -1549,10 +2174,11 @@ model = "o4-mini"
             "{merged}"
         );
         assert!(
-            merged.contains("GTEAM_SERVER_URL = \"https://team.example.com\""),
+            merged.contains(r#"GTEAM_TEAMS = "[{\"serverUrl\":\"https://team.example.com\",\"teamName\":\"\"}]""#),
             "{merged}"
         );
-        assert!(merged.contains("GTEAM_TOKEN = \"${GTEAM_TOKEN}\""), "{merged}");
+        assert!(merged.contains("GTEAM_CRED_HELPER = "), "{merged}");
+        assert!(!merged.contains("GTEAM_TOKEN"), "{merged}");
         assert!(merged.contains("GTEAM_MCP_CHANNEL = \"1\""), "{merged}");
         assert_zero_plaintext_token(&merged, "merged toml");
 
@@ -1589,8 +2215,8 @@ model = "o4-mini"
         assert_eq!(parsed["theme"], json!("dark"));
         assert_eq!(parsed["mcpServers"]["other"]["command"], json!("other-mcp"));
         assert_eq!(
-            parsed["mcpServers"]["gteam"]["env"]["GTEAM_TOKEN"],
-            json!("${GTEAM_TOKEN}")
+            parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"],
+            json!(r#"[{"serverUrl":"https://team.example.com","teamName":""}]"#)
         );
 
         // Rewriting updates in place without clobbering sibling entries.
@@ -1765,7 +2391,170 @@ mod mcp_sync_tests {
         assert!(oc.contains("// comment"));
         let cl = std::fs::read_to_string(&claude).unwrap();
         assert!(cl.contains(&format!("\"command\":\"{NEW}\"")), "{cl}");
-        assert!(cl.contains("\"GTEAM_SERVER_URL\":\"https://a\""));
+        assert!(cl.contains("GTEAM_TEAMS"), "{cl}");
+        assert!(cl.contains("https://a"), "{cl}");
+        assert!(!cl.contains("GTEAM_SERVER_URL"), "{cl}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+
+#[cfg(test)]
+mod mcp_teams_format_tests {
+    use super::*;
+
+    const TEAMS: &str = r#"[{"serverUrl":"https://s5.example.com:18443","teamName":"企康团队"}]"#;
+
+    fn parsed_teams(value: &Value) -> Value {
+        serde_json::from_str(value.as_str().expect("GTEAM_TEAMS string")).unwrap()
+    }
+
+    fn placeholder() -> String {
+        ["$", "{GTEAM_TOKEN}"].concat()
+    }
+
+    #[test]
+    fn generated_configs_use_teams_and_cred_helper_without_tokens() {
+        let opts = McpConfigOptions::new("https://s5.example.com:18443/")
+            .with_team_name("企康团队")
+            .with_mode(McpPathMode::Native);
+        for client in McpClient::ALL {
+            let snippet = mcp_config_snippet_for_options(client, &opts);
+            assert!(snippet.contains("GTEAM_TEAMS"), "{client:?}: {snippet}");
+            assert!(snippet.contains("GTEAM_CRED_HELPER"), "{client:?}: {snippet}");
+            assert!(snippet.contains("GTEAM_DEFAULT_TEAM"), "{client:?}: {snippet}");
+            assert!(snippet.contains("企康团队"), "{client:?}: {snippet}");
+            assert!(!snippet.contains("GTEAM_TOKEN"), "{client:?}: {snippet}");
+            assert!(!snippet.contains("GTEAM_SERVER_URL"), "{client:?}: {snippet}");
+        }
+        let cursor = mcp_config_snippet_for_options(McpClient::Cursor, &opts);
+        let parsed: Value = serde_json::from_str(&cursor).unwrap();
+        assert_eq!(
+            parsed_teams(&parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"]),
+            serde_json::from_str::<Value>(TEAMS).unwrap()
+        );
+        assert_eq!(
+            parsed["mcpServers"]["gteam"]["env"]["GTEAM_DEFAULT_TEAM"],
+            json!("企康团队")
+        );
+    }
+
+    #[test]
+    fn cred_helper_detection_prefers_installed_helper_and_converts_for_wsl() {
+        let dir = std::env::temp_dir().join(format!("gteam-cred-detect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let native_name = if cfg!(windows) { "gteam-cred.exe" } else { "gteam-cred" };
+        std::fs::write(dir.join(native_name), b"x").unwrap();
+        let native = detect_gteam_cred_helper_in(&dir, McpPathMode::Native);
+        assert!(native.ends_with(native_name), "{native}");
+        assert!(!native.starts_with(r"\\?\"), "{native}");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(detect_gteam_cred_helper_in(&empty, McpPathMode::Native).ends_with(native_name));
+        std::fs::write(dir.join("gteam-cred.exe"), b"x").unwrap();
+        let wsl = detect_gteam_cred_helper_in(&dir, McpPathMode::WslLinux);
+        assert!(wsl.ends_with("gteam-cred.exe"), "{wsl}");
+        assert!(!wsl.contains('\\'), "{wsl}");
+        assert_eq!(
+            windows_path_to_wsl(r"\\?\C:\Users\hunter\AppData\Local\gteam\gteam-cred.exe"),
+            "/mnt/c/Users/hunter/AppData/Local/gteam/gteam-cred.exe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_click_write_preserves_other_teams_and_strips_tokens() {
+        let dir = std::env::temp_dir().join(format!("gteam-teams-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"gteam":{"command":"gteam-mcp","env":{"GTEAM_TEAMS":"[{\"serverUrl\":\"https://other.example.com\",\"teamName\":\"其他\",\"token\":\"legacy-secret\"}]"}}}}"#,
+        )
+        .unwrap();
+        let opts = McpConfigOptions::new("https://s5.example.com:18443").with_team_name("企康团队");
+        write_mcp_config_to_path(&path, McpClient::Cursor, &opts).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("legacy-secret"), "{text}");
+        assert!(!text.contains("token"), "{text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let teams = parsed_teams(&parsed["mcpServers"]["gteam"]["env"]["GTEAM_TEAMS"]);
+        assert_eq!(teams.as_array().unwrap().len(), 2, "{text}");
+        assert_eq!(teams[0]["serverUrl"], json!("https://other.example.com"));
+        assert_eq!(teams[1]["teamName"], json!("企康团队"));
+
+        let toml_path = dir.join("config.toml");
+        std::fs::write(
+            &toml_path,
+            "[mcp_servers.gteam]\ncommand = \"gteam-mcp\"\n\n[mcp_servers.gteam.env]\nGTEAM_TEAMS = '[{\"serverUrl\":\"https://other.example.com\",\"teamName\":\"其他\"}]'\n",
+        )
+        .unwrap();
+        write_mcp_config_to_path(&toml_path, McpClient::CodexCli, &opts).unwrap();
+        let text = std::fs::read_to_string(&toml_path).unwrap();
+        assert!(text.contains("https://other.example.com"), "{text}");
+        assert!(text.contains("https://s5.example.com:18443"), "{text}");
+        assert!(text.contains("GTEAM_CRED_HELPER"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_repairs_legacy_cpui_entries_but_keeps_existing_teams_and_real_tokens() {
+        let cred = |_: &str| "/opt/gteam/gteam-cred".to_string();
+        let legacy = r#"{
+  "mcpServers": {
+    "gteam": { "command": "/opt/gteam/gteam-mcp", "args": [], "env": { "GTEAM_SERVER_URL": "https://s5.example.com:18443/", "GTEAM_TOKEN": "PLACEHOLDER", "GTEAM_MCP_CHANNEL": "1" } },
+    "other": { "command": "x" }
+  }
+}
+"#
+        .replace("PLACEHOLDER", &placeholder());
+        let fixed = repair_json_gteam_env(&legacy, &cred).expect("repaired");
+        let parsed: Value = serde_json::from_str(&fixed).unwrap();
+        let env = &parsed["mcpServers"]["gteam"]["env"];
+        assert_eq!(
+            parsed_teams(&env["GTEAM_TEAMS"]),
+            json!([{ "serverUrl": "https://s5.example.com:18443", "teamName": "" }])
+        );
+        assert_eq!(env["GTEAM_CRED_HELPER"], json!("/opt/gteam/gteam-cred"));
+        assert_eq!(env["GTEAM_MCP_CHANNEL"], json!("1"));
+        assert!(env.get("GTEAM_TOKEN").is_none(), "{fixed}");
+        assert!(env.get("GTEAM_SERVER_URL").is_none(), "{fixed}");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], json!("x"));
+        assert!(repair_json_gteam_env(&fixed, &cred).is_none());
+
+        let multi = r#"{"mcpServers":{"gteam":{"command":"gteam-mcp","env":{"GTEAM_TEAMS":"[{\"serverUrl\":\"https://a\"},{\"serverUrl\":\"https://b\"}]","GTEAM_SERVER_URL":"https://c"}}}}"#;
+        assert!(repair_json_gteam_env(multi, &cred).is_none());
+
+        let real = r#"{"mcpServers":{"gteam":{"command":"gteam-mcp","env":{"GTEAM_SERVER_URL":"https://a","GTEAM_TOKEN":"real-token"}}}}"#;
+        assert!(repair_json_gteam_env(real, &cred).is_none());
+
+        let oc = "{\n  // comment\n  \"mcp\": { \"gteam\": { \"type\": \"local\", \"command\": [\"/mnt/c/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu\"], \"environment\": { \"GTEAM_SERVER_URL\": \"https://a\", \"GTEAM_TOKEN\": \"PLACEHOLDER\" } } }\n}\n"
+            .replace("PLACEHOLDER", &placeholder());
+        let fixed = repair_json_gteam_env(&oc, &|cmd: &str| format!("cred-for:{cmd}"))
+            .expect("opencode repaired");
+        assert!(fixed.contains("// comment"), "{fixed}");
+        assert!(
+            fixed.contains("cred-for:/mnt/c/gteam/binaries/gteam-mcp-x86_64-unknown-linux-gnu"),
+            "{fixed}"
+        );
+
+        let toml = "model = \"x\"\n\n[mcp_servers.gteam]\ncommand = \"C:/gteam/gteam-mcp.exe\" # keep\nargs = []\n\n[mcp_servers.gteam.env]\nGTEAM_SERVER_URL = \"https://a/\"\nGTEAM_TOKEN = \"PLACEHOLDER\"\n\n[mcp_servers.other]\ncommand = \"zzz\"\n"
+            .replace("PLACEHOLDER", &placeholder());
+        let fixed = repair_toml_gteam_env(&toml, &cred).expect("toml repaired");
+        assert!(
+            fixed.contains("command = \"C:/gteam/gteam-mcp.exe\" # keep"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains(r#"GTEAM_TEAMS = "[{\"serverUrl\":\"https://a\",\"teamName\":\"\"}]""#),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("GTEAM_CRED_HELPER = \"/opt/gteam/gteam-cred\""),
+            "{fixed}"
+        );
+        assert!(!fixed.contains("GTEAM_TOKEN"), "{fixed}");
+        assert!(fixed.contains("[mcp_servers.other]"), "{fixed}");
+        assert!(repair_toml_gteam_env(&fixed, &cred).is_none());
     }
 }

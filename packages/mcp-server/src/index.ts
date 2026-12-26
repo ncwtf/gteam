@@ -28,6 +28,7 @@ import {
 } from './specTools.js';
 import { assertRegisteredRepo, registerProjectRepo } from './repoGuard.js';
 import { CredentialLoader, type LoadedConfig } from './credentialLoader.js';
+import { hasTeamsEnv, legacyTeamsFromEnv } from './legacyEnv.js';
 import {
   createFolder,
   createFolderTool,
@@ -1529,11 +1530,11 @@ function safeOrigin(url: string): string | null {
 // 主函数
 export async function main() {
   // 从环境变量读取配置
-  const teamsConfig = process.env.GTEAM_TEAMS;
-  
-  if (!teamsConfig) {
-    console.error('错误: 需要设置 GTEAM_TEAMS 环境变量');
+  // 兼容旧格式：没有 GTEAM_TEAMS 时，允许用 GTEAM_SERVER_URL（+ 可选 GTEAM_TOKEN）启动
+  if (!hasTeamsEnv(process.env) && !legacyTeamsFromEnv(process.env)) {
+    console.error('错误: 需要设置 GTEAM_TEAMS 环境变量（或旧格式的 GTEAM_SERVER_URL）');
     console.error('格式: [{"serverUrl":"https://team1.com","teamName":"Team1"},...]');
+    console.error('令牌保存在系统凭据库，由 gteam-cred 读取，不要写进 mcp.json');
     process.exit(1);
   }
 

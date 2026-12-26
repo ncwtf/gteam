@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { canonicalServerUrl, mergeTeamsWithCredentials, readKeyringToken, resolveCredHelper } from './credentials.js';
+import { legacyTeamsFromEnv } from './legacyEnv.js';
 
 /**
  * 令牌 / 团队配置热加载。
@@ -244,7 +245,8 @@ export class CredentialLoader {
     this.cwd = options.cwd || process.cwd();
     this.explicitKeyring = options.readKeyring;
     const raw = this.env.GTEAM_TEAMS;
-    this.sourceTeams = raw ? (JSON.parse(raw) as SourceTeam[]) : [];
+    const legacy = legacyTeamsFromEnv(this.env);
+    this.sourceTeams = legacy ?? (raw ? (JSON.parse(raw) as SourceTeam[]) : []);
     this.sourceDefaultTeam = this.env.GTEAM_DEFAULT_TEAM || undefined;
     this.configFiles = options.configFiles
       ?? discoverConfigFiles(raw, this.env, options.home || os.homedir(), this.cwd);

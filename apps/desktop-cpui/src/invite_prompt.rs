@@ -1,6 +1,7 @@
 //! 「邀请 AI 成员」提示词生成：一段可直接交给 AI 助手的完整中文接入说明。
 //!
-//! 只使用 `${GTEAM_TOKEN}` 占位符，绝不写入任何真实用户 Token。
+//! 提示词只描述 GTEAM_TEAMS + GTEAM_CRED_HELPER 配置方式，绝不包含任何真实用户 Token，
+//! 也不要求把 Token 写进 mcp.json。
 
 /// Percent-encodes a query component (RFC 3986 unreserved characters kept).
 fn encode_query(value: &str) -> String {
@@ -75,21 +76,22 @@ pub fn build_ai_invite_prompt(
 3. 验证 Token 是否有效：GET {server}/api/auth/me，请求头 Authorization: Bearer <token>。
 
 【第二步：接入 GTeam MCP】
-1. 取得 gteam-mcp 程序：GTeam 桌面客户端安装目录内附带 gteam-mcp（Windows 为 gteam-mcp.exe，WSL 为 gteam-mcp-x86_64-unknown-linux-gnu）；也可以从 https://github.com/ncwtf/gteam 的发布页获取。
-2. 在你的 MCP 客户端配置中加入 gteam 服务（Token 请放在环境变量里，不要写进会被提交的文件）：
+1. 取得 gteam-mcp 程序：GTeam 桌面客户端安装目录内附带 gteam-mcp（Windows 为 gteam-mcp.exe，WSL 为 binaries/gteam-mcp-x86_64-unknown-linux-gnu）和凭据助手 gteam-cred（Windows 为 gteam-cred.exe）；也可以从 https://github.com/ncwtf/gteam 的发布页获取。
+2. 在你的 MCP 客户端配置中加入 gteam 服务。配置里只写服务器地址和团队名，不要写任何 Token：
    {{
      "mcpServers": {{
        "gteam": {{
          "command": "<gteam-mcp 程序的绝对路径>",
          "args": [],
          "env": {{
-           "GTEAM_SERVER_URL": "{server}",
-           "GTEAM_TOKEN": "${{GTEAM_TOKEN}}"
+           "GTEAM_TEAMS": "[{{\"serverUrl\":\"{server}\",\"teamName\":\"{team}\"}}]",
+           "GTEAM_DEFAULT_TEAM": "{team}",
+           "GTEAM_CRED_HELPER": "<GTeam 安装目录中 gteam-cred 的绝对路径；WSL 中填 /mnt/c/.../gteam-cred.exe>"
          }}
        }}
      }}
    }}
-   其中 ${{GTEAM_TOKEN}} 替换为第一步获得的 Token（或在启动环境中设置同名环境变量）。
+   鉴权说明：登录 Token 由 GTeam 桌面客户端保存在系统凭据库中，gteam-mcp 启动时通过 GTEAM_CRED_HELPER 指向的 gteam-cred 自动读取。请不要把 Token 写进 mcp.json 或其他配置文件，也不要另外设置令牌环境变量。如果提示未找到团队令牌，请先在 GTeam 桌面客户端登录 / 重新连接对应服务器。
 3. 重载 MCP 后，常用工具：
    - gteam_bot_inbox：查看 @ 你 / 引用你的消息和待处理的个人 Bot 任务
    - gteam_chat_read / gteam_chat_send：读取和发送项目群聊消息
@@ -124,8 +126,13 @@ mod tests {
         assert!(prompt.contains("INV123"));
         assert!(prompt.contains("inviteCode"));
         assert!(prompt.contains("gteam-mcp"));
-        assert!(prompt.contains("GTEAM_SERVER_URL"));
-        assert!(prompt.contains("${GTEAM_TOKEN}"));
+assert!(prompt.contains("GTEAM_TEAMS"));
+        assert!(prompt.contains("GTEAM_CRED_HELPER"));
+        assert!(prompt.contains("gteam-cred"));
+        assert!(prompt.contains("系统凭据库"));
+        assert!(!prompt.contains("GTEAM_SERVER_URL"));
+        assert!(!prompt.contains("GTEAM_TOKEN"));
+        assert!(!prompt.contains("替换为第一步获得的 Token"));
         assert!(prompt.contains("gteam_bot_inbox"));
         assert!(prompt.contains("gteam_chat_send"));
         assert!(prompt.contains("企康团队"));

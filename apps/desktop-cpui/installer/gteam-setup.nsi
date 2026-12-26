@@ -142,6 +142,10 @@ old_uninstall_done:
         File /oname=gteam-mcp.exe "binaries\gteam-mcp-x86_64-pc-windows-msvc.exe"
     !endif
 
+    ; Credential helper: gteam-mcp reads the OS credential store token through gteam-cred.exe.
+    SetOutPath "$INSTDIR"
+    File "gteam-cred.exe"
+
     ; Optional Linux WSL MCP sidecar shipped alongside the Windows release assets.
     !if /FileExists "binaries\gteam-mcp-x86_64-unknown-linux-gnu"
         SetOutPath "$INSTDIR\binaries"
@@ -187,6 +191,7 @@ Section "Uninstall"
     ; system keyring credentials from 0.3.8 are intentionally preserved.
     Delete "$INSTDIR\gteam.exe"
     Delete "$INSTDIR\gteam-mcp.exe"
+    Delete "$INSTDIR\gteam-cred.exe"
     Delete "$INSTDIR\LICENSE"
     Delete "$INSTDIR\README.md"
     Delete "$INSTDIR\binaries\gteam-mcp-x86_64-unknown-linux-gnu"

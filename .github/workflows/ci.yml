@@ -382,7 +382,8 @@ jobs:
 
   # 新版 GTeam 原生客户端（apps/desktop-cpui）三端打包（Linux x86_64 / Windows x86_64 / macOS x86_64 + aarch64）。只在手动触发和推 v* tag 时跑。
   # 产物文件名统一 GTeam-<版本>-<系统>-<架构>.(tar.gz|zip)，Windows 另出 NSIS 安装包 GTeam-<版本>-x64-setup.exe，随 Publish Release 作为附件上传。
-  #   - Windows 压缩包和安装包必带 Windows 版 gteam-mcp.exe 与 Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）。
+  #   - Windows 压缩包和安装包必带 Windows 版 gteam-mcp.exe、Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）与凭据助手 gteam-cred.exe。
+  #   - macOS 的 GTeam.app/Contents/MacOS 与 Linux tar.gz 同时带 gteam-mcp 与 gteam-cred。
   #   - macOS 打成 GTeam.app（CFBundleIdentifier com.gteam.desktop），对整个 .app 做 ad-hoc 签名并 codesign --verify --deep --strict 通过后才打 zip。
   build-cpui:
     name: Build CPUI (${{ matrix.name }})
@@ -450,25 +451,58 @@ jobs:
           name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
           mkdir -p "gteam-dist/$name"
           cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "gteam-dist/$name/gteam"
+          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "gteam-dist/$name/gteam-mcp"
+          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "gteam-dist/$name/gteam-cred"
+          chmod +x "gteam-dist/$name/gteam-mcp" "gteam-dist/$name/gteam-cred"
           cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "gteam-dist/$name/"
           tar -C gteam-dist -czf "gteam-dist/$name.tar.gz" "$name"
+          # 校验：tar.gz 里必须有 gteam、gteam-mcp、gteam-cred，且 sidecar 不是占位文件
+          listing="$(tar -tzvf "gteam-dist/$name.tar.gz")"
+          echo "$listing"
+          for f in gteam gteam-mcp gteam-cred; do
+            echo "$listing" | awk '{print $NF}' | grep -qx "$name/$f" || { echo "tar.gz 里缺少 $f" >&2; exit 1; }
+          done
+          for f in gteam-mcp gteam-cred; do
+            size="$(tar -xzOf "gteam-dist/$name.tar.gz" "$name/$f" | wc -c)"
+            test "$size" -gt 200000 || { echo "$f 体积异常：$size" >&2; exit 1; }
+          done
           rm -rf "gteam-dist/$name"
           ls -l gteam-dist
 
       # Windows 硬性要求：压缩包里必须带 Linux 版 gteam-mcp（WSL 里的 Agent 用）。
       # 构建方式与旧桌面端 beforeBuildCommand 相同：scripts/ensure-wsl-linux-sidecar.mjs（内部用 TAURI_ENV_TARGET_TRIPLE=x86_64-unknown-linux-gnu 调 bundle-mcp-sidecar.mjs）。
-      - name: Setup pnpm (Windows)
-        if: runner.os == 'Windows'
+      - name: Setup pnpm
         uses: pnpm/action-setup@v2
         with:
           version: 8.15.0
 
-      - name: Setup Node.js (Windows)
-        if: runner.os == 'Windows'
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'pnpm'
+
+      # macOS / Linux：构建本平台的 gteam-mcp（Node SEA sidecar）与 gteam-cred（凭据助手）。
+      # gteam-cred 用独立的 tools/gteam-cred crate（只依赖 keyring，源码与旧桌面端 apps/desktop/src-tauri/src/bin/gteam-cred.rs 同一份），
+      # 避免通过 Tauri crate 构建时在 Linux 上额外依赖 webkit2gtk 等开发包；secret-service 走纯 Rust 的 zbus，不需要 libdbus/libsecret 开发包。
+      - name: Build gteam-mcp and gteam-cred (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @gteam/shared build
+          pnpm --filter @gteam/mcp-server build
+          node scripts/bundle-mcp-sidecar.mjs
+          mcp="apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}"
+          test -f "$mcp" || { echo "缺少 $mcp" >&2; exit 1; }
+          test "$(wc -c < "$mcp")" -gt 1000000 || { echo "gteam-mcp 体积异常（占位文件？）" >&2; exit 1; }
+          cargo build --release --locked --manifest-path tools/gteam-cred/Cargo.toml --target ${{ matrix.target }}
+          cred="tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred"
+          test -s "$cred" || { echo "缺少 $cred" >&2; exit 1; }
+          ls -l "$mcp" "$cred"
 
       # 用 pwsh 而不是 bash：bundle-mcp-sidecar 靠 PATH 里的 tar 解 zip，Git Bash 的 GNU tar 解不了 D:\ 路径，要用 Windows 自带的 bsdtar。
       - name: Build Linux gteam-mcp sidecar (Windows)
@@ -497,6 +531,14 @@ jobs:
           $size = (Get-Item $mcp).Length
           Write-Host ('gteam-mcp-x86_64-unknown-linux-gnu: ' + $size + ' bytes')
           if ($size -le 1000000) { throw 'Linux gteam-mcp 体积异常（占位文件？）' }
+          # 凭据助手 gteam-cred.exe：gteam-mcp 通过它读取系统凭据库里的团队令牌。
+          cargo build --release --locked --manifest-path tools/gteam-cred/Cargo.toml --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw 'gteam-cred.exe 构建失败' }
+          $cred = "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe"
+          if (-not (Test-Path $cred)) { throw ('缺少 ' + $cred) }
+          $credSize = (Get-Item $cred).Length
+          Write-Host ('gteam-cred.exe: ' + $credSize + ' bytes')
+          if ($credSize -le 100000) { throw 'gteam-cred.exe 体积异常' }
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -512,6 +554,7 @@ jobs:
           Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $stage
           Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" (Join-Path $stage 'gteam-mcp.exe')
           Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" $stage
+          Copy-Item "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe" (Join-Path $stage 'gteam-cred.exe')
           $zip = "gteam-dist/$name.zip"
           Compress-Archive -Path $stage -DestinationPath $zip -Force
           Remove-Item -Recurse -Force $stage
@@ -524,6 +567,13 @@ jobs:
           if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam.exe' })) { throw 'zip 里缺少 gteam.exe' }
           if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam-mcp.exe' })) { throw 'zip 里缺少 Windows 版 gteam-mcp.exe' }
           if (-not ($entries | Where-Object { $_ -like '*gteam-mcp-x86_64-unknown-linux-gnu' })) { throw 'zip 里缺少 Linux 版 gteam-mcp' }
+          $credEntry = $null
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          $credEntry = $archive.Entries | Where-Object { (Split-Path $_.FullName -Leaf) -eq 'gteam-cred.exe' } | Select-Object -First 1
+          $credLen = if ($credEntry) { $credEntry.Length } else { 0 }
+          $archive.Dispose()
+          if (-not $credEntry) { throw 'zip 里缺少 gteam-cred.exe' }
+          if ($credLen -le 100000) { throw ('zip 里的 gteam-cred.exe 体积异常：' + $credLen) }
 
       # NSIS 安装包：apps/desktop-cpui/installer/gteam-setup.nsi 以脚本所在目录为基准找
       #   gteam.exe / LICENSE / README.md / binaries\gteam-mcp-x86_64-pc-windows-msvc.exe / binaries\gteam-mcp-x86_64-unknown-linux-gnu
@@ -539,6 +589,8 @@ jobs:
           Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $dir -Force
           Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" "$dir/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" -Force
           Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" "$dir/binaries/gteam-mcp-x86_64-unknown-linux-gnu" -Force
+          Copy-Item "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe" "$dir/gteam-cred.exe" -Force
+          if ((Get-Item "$dir/gteam-cred.exe").Length -le 100000) { throw '安装包暂存目录里的 gteam-cred.exe 体积异常' }
 
           # 安装包里的版本信息跟随本次发布版本（脚本里写死的是 0.6.0-beta.2）。
           $v = $env:CPUI_VERSION
@@ -576,6 +628,7 @@ jobs:
           if ($log -notmatch 'gteam-mcp-x86_64-pc-windows-msvc\.exe"->"gteam-mcp\.exe"') { throw 'NSIS 安装包里没有 Windows 版 gteam-mcp' }
           if ($log -notmatch 'File: "gteam-mcp-x86_64-unknown-linux-gnu"') { throw 'NSIS 安装包里没有 Linux WSL 版 gteam-mcp' }
           if ($log -notmatch 'File: "gteam\.exe"') { throw 'NSIS 安装包里没有 gteam.exe' }
+          if ($log -notmatch 'File: "gteam-cred\.exe"') { throw 'NSIS 安装包里没有 gteam-cred.exe' }
           $built = "$dir/gteam-setup.exe"
           if (-not (Test-Path $built)) { throw ('没有生成 ' + $built) }
           $out = "gteam-dist/GTeam-${v}-x64-setup.exe"
@@ -593,7 +646,9 @@ jobs:
           rm -rf "$app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "$app/Contents/MacOS/gteam"
-          chmod +x "$app/Contents/MacOS/gteam"
+          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "$app/Contents/MacOS/gteam-mcp"
+          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "$app/Contents/MacOS/gteam-cred"
+          chmod +x "$app/Contents/MacOS/gteam" "$app/Contents/MacOS/gteam-mcp" "$app/Contents/MacOS/gteam-cred"
           cp apps/desktop/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cp apps/desktop-cpui/LICENSE "$app/Contents/Resources/LICENSE"
           # CFBundleVersion 需要是纯数字点分格式，预发布后缀只放进 CFBundleShortVersionString
@@ -622,6 +677,11 @@ jobs:
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           test -d "$app/Contents/_CodeSignature"
+          # sidecar 也必须已签名且非空
+          for f in gteam-mcp gteam-cred; do
+            test -s "$app/Contents/MacOS/$f" || { echo "GTeam.app 里缺少 $f" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/$f"
+          done
 
           mkdir -p gteam-dist
           ditto -c -k --keepParent "$app" "gteam-dist/$name.zip"
@@ -629,6 +689,10 @@ jobs:
           rm -rf verify-unzip && mkdir verify-unzip
           ditto -x -k "gteam-dist/$name.zip" verify-unzip
           codesign --verify --deep --strict --verbose=2 "verify-unzip/$app"
+          for f in gteam gteam-mcp gteam-cred; do
+            test -s "verify-unzip/$app/Contents/MacOS/$f" || { echo "zip 解开后缺少 $f" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "verify-unzip/$app/Contents/MacOS/$f"
+          done
           rm -rf verify-unzip
           ls -l gteam-dist
 

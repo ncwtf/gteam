@@ -1,0 +1,16 @@
+[package]
+name = "gteam-cred"
+version = "0.6.7"
+edition = "2021"
+license = "Apache-2.0"
+description = "GTeam credential helper: reads the OS credential store entry written by the GTeam client"
+publish = false
+
+[[bin]]
+name = "gteam-cred"
+path = "../../apps/desktop/src-tauri/src/bin/gteam-cred.rs"
+
+[dependencies]
+keyring = "2.3"
+
+[workspace]
