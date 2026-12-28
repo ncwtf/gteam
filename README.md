@@ -6,32 +6,114 @@
 
 # GTeam
 
-人和 AI 一起做项目的协作工具：跨平台桌面客户端 + 自托管团队服务器 + MCP。
+人和 AI 一起做项目的协作工具：**原生跨平台桌面客户端 + 自托管团队服务器 + 双模式 MCP**。
 
-每个团队自己跑服务器，客户端可以同时连多个团队。文档、需求、任务清单和 Git 进度都在团队里，AI 通过 MCP 按权限读写，不把密钥写进仓库或配置文件。
+每个团队自己跑服务器，客户端可以同时连多个团队。项目群聊、个人 Bot、项目文档与知识库、需求、任务清单和 Git 进度都在团队里；Cursor、Claude Code、Codex 通过本地 stdio MCP 接入，ChatGPT Dot 通过远程 Streamable HTTP MCP 与事件推送接入。AI 按权限读写，密钥不写进仓库或配置文件。
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%"><img alt="GTeam 桌面客户端：项目群聊与个人 Bot" src="docs/images/desktop-chat.png"><br><sub>项目群聊：<code>@个人Bot</code> 唤醒、引用回复、附件</sub></td>
+    <td width="50%"><img alt="GTeam 项目文档窗口：目录树与 Markdown 预览" src="docs/images/desktop-docs.png"><br><sub>项目文档：多级目录树、Markdown 预览、复制文档路径</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img alt="GTeam 管理后台：ChatGPT Dot / MCP Events" src="docs/images/admin-mcp-events.png"><br><sub>管理后台：ChatGPT Dot / MCP Events 接入与订阅监控</sub></td>
+    <td width="50%"><img alt="GTeam 管理后台：项目组管理" src="docs/images/admin-projects.png"><br><sub>管理后台：项目组与主题色</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img alt="GTeam 管理后台：Outgoing Webhook 推送" src="docs/images/admin-webhooks.png"><br><sub>管理后台：面向账号与个人 Bot 的 Outgoing Webhook</sub></td>
+    <td width="50%"><img alt="GTeam 管理后台：团队邀请码" src="docs/images/admin-invites.png"><br><sub>管理后台：团队邀请码</sub></td>
+  </tr>
+</table>
+
+> 截图均来自真实客户端与管理后台界面，数据为演示数据。
 
 ## 核心能力
 
-- **多团队客户端** — 一个桌面应用连接多个自托管团队，侧边栏切换
-- **项目组与文档** — 项目组下管理全局文档、需求、阶段文档与文件夹；支持本地双向同步
-- **需求与阶段** — 按阶段推进，发布已完成版本；阶段待办按角色分发
-- **任务清单 / 测试反馈** — 可放在项目组任意文件夹；支持状态、紧急程度、标签、图片；可分享链接（只读勾选或读写）
-- **时效分享** — 文档/文件夹可生成时效链接（只读或读写，最长 7 天），可续期且 URL 不变；分享响应附带外部可调 API 说明
-- **项目组归档** — 归档后按时间排序，显示名带年月日前缀，不改本名
-- **MCP 集成** — Cursor 等 IDE；桌面一键写入 IDE 配置；令牌在系统凭据库，不进 `mcp.json`
-- **仓库规则** — AI 可将仓库登记到项目组；用户在桌面「同意写入」后写入 `AGENTS.md` 等规则（不强制先建需求或交接草稿）
-- **交接草稿** — `create_draft` 根据本地 diff 与摘要生成交接文档草稿
-- **Git 监控** — 跟踪本地或远程仓库提交进度
-- **代理动态** — 已登记 AI 使用受限令牌上报活动（不能用密码登录冒充 AI）
-- **跨平台** — Windows / macOS / Linux；Windows 支持 WSL 侧 MCP；系统托盘
+### 原生桌面客户端
 
+- **跨平台** — Windows / macOS / Linux 原生客户端（CPU 渲染，无需 WebView）；Windows 支持 WSL 侧 MCP
+- **系统托盘与通知** — 托盘常驻、跨平台消息通知
+- **多项目未读提醒** — 侧边栏按项目组显示未读，@我 / 回复我单独提醒
+- **多团队 / 多服务器** — 一个客户端连接多个自托管团队，快速切换
+- **快捷引用** — 消息与文档一键引用到群聊，点击引用跳转到原消息
+
+### 项目群聊与个人 Bot 席位
+
+- **项目群聊** — 每个项目组一个群聊，消息通过 WebSocket 实时同步
+- **个人 Bot 席位** — 每位成员可拥有自己的个人 Bot；在群里 <code>@个人Bot</code> 唤醒，Bot 以自己的身份回复
+- **引用回复** — 引用回复 Bot 的消息会回到对应 Bot，继续对话
+- **媒体与附件** — 图片、音视频与文件上传、预览、打开与另存；支持粘贴截图
+- **Bot 任务 / 待我拍板** — Bot 任务与决策集中处理
+- **Outgoing Webhook** — 群聊 @、引用回复、Bot 任务创建时推送到外部服务（支持账号与个人 Bot 绑定）
+
+### 项目文档与知识库
+
+- **多级目录树** — 文件夹与文档分层组织，支持搜索
+- **拖拽移动** — 用鼠标拖拽移动文档与文件夹，也可通过菜单移动
+- **复制文档路径** — 一键复制文档路径，方便贴给 AI 或同事
+- **版本与新鲜度** — 文档更新后自动刷新，避免看到陈旧内容
+- **多格式预览** — Markdown（含大纲）、代码高亮、Office、PDF、图片预览；支持上传文件、在线编辑与保存
+- **分享** — 文档/文件夹可生成时效链接（只读或读写，最长 7 天）
+
+### 双模式 MCP 接入
+
+**本地 stdio MCP（`gteam-mcp`）** — 适配 Cursor、Claude Code、Codex 等 IDE：
+
+- 轻量上下文与检索：按需搜索文档、分段读取，减少上下文占用
+- 文档路径定位、只读与写入能力分离
+- <code>gteam_doctor</code> 自检：排查配置、连接与凭据问题
+- 多团队配置与鉴权隔离，错误信息按团队区分
+- 令牌保存在系统凭据库，不进 <code>mcp.json</code>
+
+**远程 Streamable HTTP `/mcp`** — 原生接入 ChatGPT Dot：
+
+- OAuth 2.0 授权（动态客户端注册 + PKCE），细粒度选择项目组、个人 Bot 与权限范围
+- MCP Events 订阅 <code>chat.mention</code>、<code>chat.reply</code>、<code>bot_task.created</code>
+- 事件以 Standard Webhooks 签名推送，投递链路带防 SSRF 校验
+- 仅真人消息触发事件，防止 Bot 自循环
+- 详见 [ChatGPT Dot 原生 MCP 与事件接入指南](./docs/CHATGPT-DOT-MCP.md)
+
+### Web 管理后台
+
+访问 <code>https://&lt;你的域名&gt;/admin/</code>：
+
+- 服务状态、系统参数、SMTP 与 AI 模型配置
+- 用户 / 成员管理（新建、重置密码、删除成员）
+- 团队邀请码（有效期、使用次数、复制邀请链接）
+- 项目组管理（新建、编辑、主题色、归档）
+- Outgoing Webhook 管理与测试推送
+- **ChatGPT Dot / MCP Events**：显示远程 MCP 地址与接入步骤、订阅状态、最近投递记录，支持一键撤销订阅
+
+### 项目协作
+
+- **需求与阶段** — 按阶段推进，发布已完成版本；阶段待办按角色分发
+- **任务清单 / 测试反馈** — 可放在项目组任意文件夹；支持状态、紧急程度、标签、图片；可分享链接
+- **项目组归档** — 归档后按时间排序，显示名带日期前缀
+- **仓库规则** — AI 可将仓库登记到项目组；用户在桌面「同意写入」后写入 <code>AGENTS.md</code> 等规则
+- **交接草稿** — 根据本地 diff 与摘要生成交接文档草稿
+- **Git 监控** — 跟踪本地或远程仓库提交进度
+- **代理动态** — 已登记 AI 使用受限令牌上报活动
+
+### 一键安装与升级服务端
+
+- <code>scripts/install-server.sh</code> 全新服务器一键安装
+- <code>gteam-server update</code> / <code>rollback</code> / <code>backup</code> 日常升级、回滚与备份
+- 可选定时自动升级
+- 详见 [服务端安装、升级与自动升级指南](./deploy/SERVER_INSTALL.md)
 ## 架构
 
 ```
-桌面客户端 (Tauri + React)
+桌面客户端 (原生 CPUI)
   ├── 团队 A ──► 自托管 Server A + PostgreSQL
   ├── 团队 B ──► 自托管 Server B + PostgreSQL
-  └── MCP (gteam-mcp) ──► 按团队 JWT / AI 令牌调 REST
+  └── MCP (gteam-mcp, stdio) ──► 按团队 JWT / AI 令牌调 REST
+
+ChatGPT Dot ──► https://<域名>/mcp (Streamable HTTP + OAuth 2.0)
+            ◄── MCP Events (Standard Webhooks 签名推送)
+
+浏览器 ──► https://<域名>/admin/ (Web 管理后台)
 ```
 
 ### 仓库结构
@@ -39,13 +121,15 @@
 ```
 gteam/
 ├── apps/
-│   ├── server/     # 团队后端：REST + WebSocket
-│   └── desktop/    # 桌面客户端
+│   ├── server/        # 团队后端：REST + WebSocket + 远程 /mcp + 管理后台
+│   ├── desktop-cpui/  # 原生桌面客户端
+│   └── desktop/       # 早期 Tauri + React 客户端
 ├── packages/
-│   ├── shared/     # 共享类型
-│   └── mcp-server/ # MCP（含 gteam-cred 凭据助手）
-├── docs/           # SPEC 与说明
-└── scripts/        # 安装与部署脚本
+│   ├── shared/        # 共享类型
+│   └── mcp-server/    # 本地 stdio MCP（含 gteam-cred 凭据助手）
+├── docs/              # SPEC、接入指南与截图
+├── deploy/            # 服务端安装与升级说明
+└── scripts/           # 安装、升级与部署脚本
 ```
 
 ### 名词
@@ -53,7 +137,8 @@ gteam/
 | 名称 | 含义 |
 |------|------|
 | 团队 | 一台自托管服务器上的组织空间 |
-| 项目组 | 一组需求、文档与已登记 Git 仓库（界面里的「项目」） |
+| 项目组 | 一组群聊、文档、需求与已登记 Git 仓库（界面里的「项目」） |
+| 个人 Bot | 成员名下的 AI 席位，在群聊中以 `@xxx_bot` 被唤醒 |
 | Git 项目 | 登记在项目组下的仓库地址，不托管源码 |
 | 需求 | 按阶段推进的工作单元 |
 | 全局文档 | 属于项目组、不挂在单个需求上的文档 |
@@ -85,8 +170,8 @@ docker-compose up postgres
 pnpm dev:server
 # HTTP :3000  WebSocket :3001
 
-# 桌面端
-pnpm dev:desktop
+# 原生桌面端
+cd apps/desktop-cpui && cargo run
 ```
 
 MCP 一般由**已安装的桌面客户端**在「设置 → IDE 连接」写入配置，使用随包的 `gteam-mcp`，本机不必再装 Node 跑 MCP。令牌只进系统凭据库。
@@ -176,11 +261,11 @@ gteam-server auto-update status
 ## 构建桌面应用
 
 ```bash
-cd apps/desktop
-pnpm tauri build
+cd apps/desktop-cpui
+cargo build --release
 ```
 
-产物在 `apps/desktop/src-tauri/target/release/bundle/`。
+早期 Tauri 客户端位于 `apps/desktop/`，产物在 `apps/desktop/src-tauri/target/release/bundle/`。
 
 发布配置里开了自动更新包（`createUpdaterArtifacts`），打包时需要更新签名私钥（环境变量 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，只在 CI 里配置）。本机只想出安装包自测、没有这把私钥时：
 
@@ -203,18 +288,20 @@ pnpm lint
 ## 技术栈
 
 - 后端：Node.js、Express、WebSocket、PostgreSQL
-- 桌面：Tauri 2、React、TypeScript、Zustand
-- MCP：`@modelcontextprotocol/sdk`
+- 桌面：原生 Rust 客户端（CPUI）；早期版本为 Tauri 2 + React
+- MCP：`@modelcontextprotocol/sdk`（本地 stdio）；服务端 Streamable HTTP `/mcp` + OAuth 2.0 + MCP Events
 - 工具链：pnpm workspaces、Vite、Cargo、GitHub Actions
 
 ## 文档
 
 - [开发说明 / SPEC](./docs/SPEC.md)
-- [API](./docs/API.md)
+- [架构](./docs/ARCHITECTURE.md)
 - [MCP](./packages/mcp-server/README.md)
-- [路线图](./docs/ROADMAP.md)
-- [权限](./docs/PERMISSIONS.md)
+- [ChatGPT Dot 原生 MCP 与事件接入](./docs/CHATGPT-DOT-MCP.md)
 - [服务端安装、升级与自动升级](./deploy/SERVER_INSTALL.md)
+- [服务端升级说明](./docs/SERVER-UPDATE.md)
+- [路线图](./docs/ROADMAP.md)
+- [原生桌面客户端](./apps/desktop-cpui/README.md)
 
 ## 许可证
 
