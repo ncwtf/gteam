@@ -480,6 +480,69 @@ pub fn filter_tasks_by_project_scope<'a>(
     }
 }
 
+
+/// Cooldown before a focus/open refresh of the project-docs window may run again.
+pub const DOCS_FOCUS_REFRESH_COOLDOWN_MS: u64 = 2_500;
+/// Fallback poll interval while the project-docs window stays open.
+pub const DOCS_FALLBACK_POLL_MS: u64 = 30_000;
+
+/// True when enough time has passed since the last docs refresh to revalidate on focus/open.
+pub fn should_refresh_docs_on_focus(now_ms: u64, last_refresh_ms: u64, cooldown_ms: u64) -> bool {
+    last_refresh_ms == 0 || now_ms.saturating_sub(last_refresh_ms) >= cooldown_ms
+}
+
+/// True when the fallback poll should refresh an open docs window.
+pub fn should_poll_docs(now_ms: u64, last_refresh_ms: u64, interval_ms: u64) -> bool {
+    last_refresh_ms != 0 && now_ms.saturating_sub(last_refresh_ms) >= interval_ms
+}
+
+/// How a remote document update should affect the currently displayed document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDocApply {
+    /// Not the open document, or the remote body is identical.
+    Ignore,
+    /// Open document has no unsaved edits: replace the displayed body.
+    ApplyInPlace,
+    /// Open document has unsaved edits: keep local text and show the conflict banner.
+    ShowConflictBanner,
+    /// Body is missing or truncated (or a binary file): fetch the latest content.
+    Refetch,
+}
+
+/// Decides how to handle a remote update for the open document.
+pub fn decide_remote_document_update(
+    is_open: bool,
+    dirty: bool,
+    is_file: bool,
+    content_truncated: bool,
+    remote_content: &str,
+    local_content: &str,
+) -> RemoteDocApply {
+    if !is_open {
+        return RemoteDocApply::Ignore;
+    }
+    if is_file || content_truncated {
+        return if dirty {
+            RemoteDocApply::ShowConflictBanner
+        } else {
+            RemoteDocApply::Refetch
+        };
+    }
+    if remote_content == local_content {
+        return RemoteDocApply::Ignore;
+    }
+    if dirty {
+        RemoteDocApply::ShowConflictBanner
+    } else {
+        RemoteDocApply::ApplyInPlace
+    }
+}
+
+/// A background content response must not clobber unsaved local edits.
+pub fn background_content_should_apply(dirty: bool, force_reload: bool) -> bool {
+    force_reload || !dirty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +713,46 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn remote_update_applies_when_clean_and_banners_when_dirty() {
+        assert_eq!(
+            decide_remote_document_update(true, false, false, false, "new", "old"),
+            RemoteDocApply::ApplyInPlace
+        );
+        assert_eq!(
+            decide_remote_document_update(true, true, false, false, "new", "old"),
+            RemoteDocApply::ShowConflictBanner
+        );
+        assert_eq!(
+            decide_remote_document_update(true, false, false, false, "same", "same"),
+            RemoteDocApply::Ignore
+        );
+        assert_eq!(
+            decide_remote_document_update(false, false, false, false, "new", "old"),
+            RemoteDocApply::Ignore
+        );
+        assert_eq!(
+            decide_remote_document_update(true, false, false, true, "", "old"),
+            RemoteDocApply::Refetch
+        );
+        assert_eq!(
+            decide_remote_document_update(true, true, false, true, "", "old"),
+            RemoteDocApply::ShowConflictBanner
+        );
+        assert!(background_content_should_apply(false, false));
+        assert!(!background_content_should_apply(true, false));
+        assert!(background_content_should_apply(true, true));
+    }
+
+    #[test]
+    fn focus_refresh_throttle_and_fallback_poll() {
+        assert!(should_refresh_docs_on_focus(10_000, 0, DOCS_FOCUS_REFRESH_COOLDOWN_MS));
+        assert!(!should_refresh_docs_on_focus(11_000, 10_000, DOCS_FOCUS_REFRESH_COOLDOWN_MS));
+        assert!(should_refresh_docs_on_focus(12_500, 10_000, DOCS_FOCUS_REFRESH_COOLDOWN_MS));
+        assert!(!should_poll_docs(20_000, 0, DOCS_FALLBACK_POLL_MS));
+        assert!(!should_poll_docs(30_000, 10_000, DOCS_FALLBACK_POLL_MS));
+        assert!(should_poll_docs(40_000, 10_000, DOCS_FALLBACK_POLL_MS));
     }
 }

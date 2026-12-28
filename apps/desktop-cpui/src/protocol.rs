@@ -25,6 +25,9 @@ pub const WS_PROJECT_DELETED: &str = "project:deleted";
 pub const WS_FOLDER_CREATED: &str = "folder:created";
 pub const WS_FOLDER_UPDATED: &str = "folder:updated";
 pub const WS_FOLDER_DELETED: &str = "folder:deleted";
+pub const WS_DOCUMENT_CREATED: &str = "document:created";
+pub const WS_DOCUMENT_UPDATED: &str = "document:updated";
+pub const WS_DOCUMENT_DELETED: &str = "document:deleted";
 pub const WS_USER_UPDATED: &str = "user:updated";
 /// Dot-separated alias some servers may emit.
 pub const WS_USER_UPDATED_DOT: &str = "user.updated";

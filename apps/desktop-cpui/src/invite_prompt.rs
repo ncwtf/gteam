@@ -151,3 +151,77 @@ assert!(prompt.contains("GTEAM_TEAMS"));
         assert!(link.ends_with("invite=A%20B"));
     }
 }
+
+/// Builds a copyable Outgoing Webhook setup prompt for a personal Bot.
+///
+/// The prompt auto-fills the connected server URL and covers chat.mention,
+/// chat.reply, and bot_task.created. It never embeds passwords, tokens, or
+/// signing secrets.
+pub fn build_outgoing_webhook_prompt(server_url: &str) -> String {
+    let server = normalize_prompt_server_url(server_url);
+    format!(
+        r#"请帮我为当前账号的个人 Bot 配置 GTeam Outgoing Webhook，使本地 Agent 能收到群里的 @、引用回复和个人 Bot 任务。
+
+【服务器】
+- GTeam 服务器地址：{server}
+
+【需要订阅的事件】
+- chat.mention：有人在群聊中 @ 了这个个人 Bot
+- chat.reply：有人引用回复了这个个人 Bot 发出的消息
+- bot_task.created：为这个个人 Bot 创建了任务
+
+【配置步骤】
+1. 使用个人 Bot 所属账号登录（不要把密码或 Token 发到群聊或写入公开文件）：
+   POST {server}/api/auth/login
+   Content-Type: application/json
+   {{"email":"<账号邮箱>","password":"<账号密码>"}}
+   成功后从响应 data.token 取得登录 Token，后续请求头使用 Authorization: Bearer <token>。
+   如果本机已有登录态，也可以沿用已有认证，不必重新登录。
+2. 查询当前账号的个人 Bot 及其已有 Webhook：
+   GET {server}/api/me/bot-webhooks
+   响应 data.personalBot 是个人 Bot（handle / displayName），data.webhooks 是已有规则。
+3. 准备一个该 Agent 能访问的接收地址（本机或内网可访问的 HTTP 地址）。如果还没有接收服务，先在本地启动一个只接收 POST 的服务，再把地址填到下一步。
+4. 如果还没有规则，创建：
+   POST {server}/api/me/bot-webhooks
+   Content-Type: application/json
+   {{
+     "name": "<规则名称>",
+     "url": "<接收地址>",
+     "events": ["chat.mention", "chat.reply", "bot_task.created"],
+     "enabled": true,
+     "secret": "<可选的签名密钥，由你本地生成并自行保存>"
+   }}
+   如果已有规则，更新：
+   PUT {server}/api/me/bot-webhooks/<webhookId>
+   同样提交 url、events（必须包含上述三个事件）和 enabled。
+5. 验证签名：若配置了签名密钥，服务端会在请求头 X-GTeam-Signature 中给出 t=<unix>,v1=<hex>，算法为 HMAC-SHA256，签名内容是 <unix>.<原始请求体>。同时会带 X-GTeam-Event 和 X-GTeam-Delivery-Id。
+   可用 POST {server}/api/me/bot-webhooks/<webhookId>/test 发送测试投递。
+6. 配置完成后，只回报规则是否启用、接收地址和已订阅事件。
+
+【安全要求】
+- 不要把密码、登录 Token、签名密钥写进群聊、公开文档、日志或代码仓库。
+- 本提示词本身不包含任何密码、Token 或签名密钥。
+"#
+    )
+}
+
+#[cfg(test)]
+mod webhook_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_webhook_prompt_fills_server_and_events_without_secrets() {
+        let prompt = build_outgoing_webhook_prompt("https://s5.qikangkang.com:18443/");
+        assert!(prompt.contains("https://s5.qikangkang.com:18443"));
+        assert!(prompt.contains("chat.mention"));
+        assert!(prompt.contains("chat.reply"));
+        assert!(prompt.contains("bot_task.created"));
+        assert!(prompt.contains("/api/auth/login"));
+        assert!(prompt.contains("/api/me/bot-webhooks"));
+        assert!(prompt.contains("不要把密码、登录 Token、签名密钥"));
+        let lowered = prompt.to_ascii_lowercase();
+        assert!(!lowered.contains("bearer ey"));
+        assert!(!prompt.contains("password123"));
+        assert!(!prompt.contains("GTEAM_TOKEN="));
+    }
+}

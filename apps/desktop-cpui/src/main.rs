@@ -1378,6 +1378,16 @@ struct GTeamApp {
     docs_delete_target: Option<DocsManageTarget>,
     docs_move_target: Option<docs_ux::DocMoveItem>,
     docs_drag_state: Option<DocsTreeDragState>,
+    /// Remote update arrived while the open document has unsaved edits.
+    docs_remote_conflict: bool,
+    /// Next content response should replace the editor even if dirty (「加载最新版」).
+    docs_force_reload: bool,
+    /// Background revalidation is in flight; keep showing the cached body.
+    docs_background_refresh: bool,
+    docs_window_was_focused: bool,
+    docs_window_seen_open: bool,
+    last_docs_freshness_ms: u64,
+    docs_ws_was_authenticated: bool,
     docs_window_applied_maximized: bool,
     last_docs_window_size: (f32, f32),
     last_docs_window_size_save_ms: u64,
@@ -1700,6 +1710,13 @@ impl GTeamApp {
             docs_delete_target: None,
             docs_move_target: None,
             docs_drag_state: None,
+            docs_remote_conflict: false,
+            docs_force_reload: false,
+            docs_background_refresh: false,
+            docs_window_was_focused: false,
+            docs_window_seen_open: false,
+            last_docs_freshness_ms: 0,
+            docs_ws_was_authenticated: false,
             docs_window_applied_maximized: false,
             last_docs_window_size: (0.0, 0.0),
             last_docs_window_size_save_ms: 0,
@@ -2867,6 +2884,13 @@ impl GTeamApp {
                     }
                     self.doc_folders
                         .retain(|folder| !deleted.contains(&folder.id));
+                    self.doc_documents.retain(|document| {
+                        !(document.parent_type.as_deref() == Some("folder")
+                            && document
+                                .parent_id
+                                .as_deref()
+                                .is_some_and(|parent| deleted.contains(parent)))
+                    });
                     for id in &deleted {
                         self.expanded_folders.remove(id);
                     }
@@ -2877,6 +2901,37 @@ impl GTeamApp {
                     {
                         self.docs_selected_folder = None;
                     }
+                    let selected_gone = self.docs_selected_id.as_ref().is_some_and(|id| {
+                        !self.doc_documents.iter().any(|doc| &doc.id == id)
+                    });
+                    if selected_gone {
+                        self.reset_docs_selection();
+                    }
+                }
+            }
+            ClientEvent::RemoteDocumentUpserted {
+                project_id,
+                document,
+                content_truncated,
+            } => {
+                self.apply_remote_document_upsert(project_id, document, content_truncated);
+            }
+            ClientEvent::RemoteDocumentDeleted {
+                project_id,
+                document_id,
+            } => {
+                let active = project_id.trim().is_empty()
+                    || self.selected_project.as_deref() == Some(project_id.as_str());
+                if active {
+                    self.doc_documents.retain(|doc| doc.id != document_id);
+                    self.docs_text_cache.remove(&document_id);
+                    self.docs_office_cache.remove(&document_id);
+                    if self.docs_selected_id.as_deref() == Some(document_id.as_str()) {
+                        self.reset_docs_selection();
+                        self.docs_status = Some("当前文档已被删除".into());
+                    }
+                    self.extra_doc_windows
+                        .retain(|_, state| state.doc_id != document_id);
                 }
             }
             ClientEvent::ProjectMutationFailed { action, error } => {
@@ -3533,7 +3588,16 @@ impl GTeamApp {
                 document_id,
                 error,
             } => {
-                if self.docs_selected_id.as_deref() == Some(document_id.as_str())
+                if self.docs_background_refresh
+                    && self.docs_selected_id.as_deref() == Some(document_id.as_str())
+                    && !self.docs_content_text.is_empty()
+                {
+                    self.docs_background_refresh = false;
+                    self.docs_loading_content = false;
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "核对最新内容失败，仍显示当前内容：{error}"
+                    )));
+                } else if self.docs_selected_id.as_deref() == Some(document_id.as_str())
                     || self.docs_selected_id.is_none()
                 {
                     self.docs_loading_content = false;
@@ -3873,9 +3937,15 @@ impl GTeamApp {
             }
             ClientEvent::WsStatus(status) => {
                 let reset_task = matches!(status, WsStatus::Connecting | WsStatus::Disconnected);
+                let now_auth = status == WsStatus::Authenticated;
+                let reconnected = now_auth && !self.docs_ws_was_authenticated;
+                self.docs_ws_was_authenticated = now_auth;
                 self.ws_status = status;
                 if reset_task && self.active_runner_task.is_some() {
                     self.clear_active_task(None);
+                }
+                if reconnected && self.docs_loaded_project.is_some() {
+                    self.refresh_docs_freshness(true);
                 }
             }
             ClientEvent::ProjectDocsFailed { project_id, error } => {
@@ -4402,6 +4472,9 @@ impl GTeamApp {
         self.docs_delete_target = None;
         self.docs_move_target = None;
         self.docs_drag_state = None;
+        self.docs_remote_conflict = false;
+        self.docs_force_reload = false;
+        self.docs_background_refresh = false;
         self.reset_docs_selection();
     }
 
@@ -4499,10 +4572,12 @@ impl GTeamApp {
         self.docs_pdf_page = 0;
         self.image_preview.reset_fit();
         self.docs_preview_kind = document_preview_kind(&document);
+        self.docs_remote_conflict = false;
+        self.docs_force_reload = false;
         let is_file = document.kind.as_deref() == Some("file");
         if !is_file {
             if let Some(text) = self.docs_text_cache.get(&document.id).cloned() {
-                // Already loaded on demand: render from cache (including intentionally empty docs).
+                // Show the cached body immediately, then revalidate from the server.
                 self.docs_preview_kind = if is_markdown_document(&document) {
                     PreviewKind::Markdown
                 } else {
@@ -4510,14 +4585,18 @@ impl GTeamApp {
                 };
                 self.docs_content_text = text.clone();
                 self.docs_content_bytes = text.into_bytes();
-                self.docs_status = Some(format!("已打开文档：{}", doc_title(&document)));
+                self.docs_background_refresh = true;
+                self.docs_status = Some(format!("已打开文档：{} · 正在核对最新内容", doc_title(&document)));
+                self.send_cmd(ClientCommand::FetchDocumentContent { document });
             } else {
+                self.docs_background_refresh = false;
                 self.docs_loading_content = true;
                 self.docs_content_text.clear();
                 self.docs_status = Some(format!("正在加载文档：{}", document.title));
                 self.send_cmd(ClientCommand::FetchDocumentContent { document });
             }
         } else {
+            self.docs_background_refresh = false;
             self.docs_loading_content = true;
             self.docs_content_text.clear();
             self.docs_status = Some(format!("正在加载文档：{}", document.title));
@@ -4546,8 +4625,47 @@ impl GTeamApp {
             .is_some_and(|id| id == &document.id)
             || self.docs_selected_id.is_none();
         if !matches_selection {
+            if document.kind.as_deref() != Some("file") {
+                let text = text_content.clone().unwrap_or_else(|| document.content.clone());
+                if !text.is_empty() || document.kind.as_deref() != Some("file") {
+                    self.docs_text_cache.insert(document.id.clone(), text);
+                }
+            }
             return;
         }
+        let incoming_text = text_content
+            .clone()
+            .unwrap_or_else(|| document.content.clone());
+        let force = self.docs_force_reload;
+        if !docs_ux::background_content_should_apply(self.docs_dirty, force) {
+            self.docs_background_refresh = false;
+            self.docs_loading_content = false;
+            if incoming_text != self.docs_content_text {
+                self.docs_remote_conflict = true;
+                self.docs_status = Some("文档在云端已更新，当前有未保存修改".into());
+            }
+            return;
+        }
+        if self.docs_background_refresh
+            && !force
+            && !self.docs_dirty
+            && incoming_text == self.docs_content_text
+            && document.kind.as_deref() != Some("file")
+        {
+            self.docs_background_refresh = false;
+            self.docs_loading_content = false;
+            if let Some(current) = self.docs_current.as_mut() {
+                current.title = document.title.clone();
+                current.parent_type = document.parent_type.clone();
+                current.parent_id = document.parent_id.clone();
+                current.updated_at = document.updated_at.clone();
+            }
+            self.docs_status = Some(format!("已是最新：{}", doc_title(&document)));
+            return;
+        }
+        self.docs_force_reload = false;
+        self.docs_background_refresh = false;
+        self.docs_remote_conflict = false;
         self.docs_loading_content = false;
         self.docs_content_error = None;
         self.docs_selected_id = Some(document.id.clone());
@@ -4775,11 +4893,125 @@ impl GTeamApp {
             });
     }
 
+    fn refresh_docs_freshness(&mut self, include_open_document: bool) {
+        let Some(project_id) = self.selected_project.clone() else {
+            return;
+        };
+        self.last_docs_freshness_ms = current_epoch_ms();
+        self.send_cmd(ClientCommand::FetchProjectDocs { project_id });
+        if include_open_document
+            && let Some(doc) = self.docs_current.clone()
+        {
+            self.docs_background_refresh = true;
+            self.send_cmd(ClientCommand::FetchDocumentContent { document: doc });
+        }
+    }
+
+    fn apply_remote_document_upsert(
+        &mut self,
+        project_id: String,
+        document: ProjectDocument,
+        content_truncated: bool,
+    ) {
+        let project_id = if project_id.trim().is_empty() {
+            document.project_id.clone()
+        } else {
+            project_id
+        };
+        if !project_id.trim().is_empty()
+            && self.selected_project.as_deref() != Some(project_id.as_str())
+        {
+            return;
+        }
+        if let Some(existing) = self
+            .doc_documents
+            .iter_mut()
+            .find(|existing| existing.id == document.id)
+        {
+            let previous_content = existing.content.clone();
+            *existing = document.clone();
+            if (existing.content.is_empty() || content_truncated) && !previous_content.is_empty() {
+                existing.content = previous_content;
+            }
+        } else {
+            self.doc_documents.push(document.clone());
+        }
+
+        let is_open = self.docs_selected_id.as_deref() == Some(document.id.as_str());
+        let is_file = document.kind.as_deref() == Some("file");
+        if !is_open {
+            if content_truncated || is_file {
+                self.docs_text_cache.remove(&document.id);
+                self.docs_office_cache.remove(&document.id);
+            } else if !document.content.is_empty() || self.docs_text_cache.contains_key(&document.id) {
+                // Keep cache coherent for the next open, but selection always revalidates.
+                self.docs_text_cache
+                    .insert(document.id.clone(), document.content.clone());
+            }
+        }
+
+        let decision = docs_ux::decide_remote_document_update(
+            is_open,
+            self.docs_dirty,
+            is_file,
+            content_truncated,
+            &document.content,
+            &self.docs_content_text,
+        );
+        match decision {
+            docs_ux::RemoteDocApply::Ignore => {}
+            docs_ux::RemoteDocApply::ApplyInPlace => {
+                self.docs_content_text = document.content.clone();
+                self.docs_content_bytes = document.content.as_bytes().to_vec();
+                self.docs_text_cache
+                    .insert(document.id.clone(), document.content.clone());
+                self.docs_markdown_parsed_text = None;
+                self.docs_live_editing_block = None;
+                self.docs_live_editing_range = None;
+                if let Some(current) = self.docs_current.as_mut() {
+                    current.title = document.title.clone();
+                    current.parent_type = document.parent_type.clone();
+                    current.parent_id = document.parent_id.clone();
+                    current.updated_at = document.updated_at.clone();
+                    current.content = document.content.clone();
+                }
+                self.docs_remote_conflict = false;
+                self.docs_status = Some(format!("文档已更新：{}", doc_title(&document)));
+            }
+            docs_ux::RemoteDocApply::ShowConflictBanner => {
+                self.docs_remote_conflict = true;
+                self.docs_status = Some("文档在云端已更新，当前有未保存修改".into());
+            }
+            docs_ux::RemoteDocApply::Refetch => {
+                self.docs_office_cache.remove(&document.id);
+                self.docs_background_refresh = true;
+                self.send_cmd(ClientCommand::FetchDocumentContent {
+                    document: document.clone(),
+                });
+            }
+        }
+
+        for state in self.extra_doc_windows.values_mut() {
+            if state.doc_id == document.id {
+                state.loading = true;
+            }
+        }
+        if self
+            .extra_doc_windows
+            .values()
+            .any(|state| state.doc_id == document.id)
+        {
+            self.send_cmd(ClientCommand::FetchDocumentContent { document });
+        }
+    }
+
     fn refresh_current_document(&mut self) {
         let Some(doc) = self.docs_current.clone() else {
             self.ensure_docs_loaded();
             return;
         };
+        self.docs_force_reload = true;
+        self.docs_remote_conflict = false;
         self.docs_office_cache.remove(&doc.id);
         self.docs_content_error = None;
         self.docs_loading_content = true;
@@ -7172,9 +7404,27 @@ impl GTeamApp {
                             }
                         });
                         let mut invite_ai_tab = self.invite_ai_tab;
-                        ui.segmented(&mut invite_ai_tab).children(|group| {
-                            group.item(false, "邀请成员");
-                            group.item(true, "邀请 AI 成员");
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.segmented(&mut invite_ai_tab).children(|group| {
+                                group.item(false, "邀请成员");
+                                group.item(true, "邀请 AI 成员");
+                            });
+                            ui.spacer();
+                            if ui
+                                .button("复制 Webhook 配置提示词")
+                                .outline()
+                                .small()
+                                .icon(IconName::Copy)
+                                .tooltip("复制给 AI 的 Outgoing Webhook 配置说明，自动带入当前服务器地址，不含密码、Token 或签名密钥")
+                                .clicked()
+                            {
+                                copy_invite = Some((
+                                    "已复制 Webhook 配置提示词".to_string(),
+                                    crate::invite_prompt::build_outgoing_webhook_prompt(
+                                        &self.server_url,
+                                    ),
+                                ));
+                            }
                         });
                         self.invite_ai_tab = invite_ai_tab;
                         if invite_ai_tab {
@@ -13377,6 +13627,33 @@ impl GTeamApp {
             .unwrap_or_else(|| "当前项目".to_string());
 
         let save_shortcut = ui.shortcut_pressed(Shortcut::command('s'));
+        let focused = ui.window_focused();
+        let opened_now = !self.docs_window_seen_open;
+        self.docs_window_seen_open = true;
+        let regained_focus = focused && !self.docs_window_was_focused;
+        self.docs_window_was_focused = focused;
+        let now_ms = current_epoch_ms();
+        if (opened_now || regained_focus)
+            && docs_ux::should_refresh_docs_on_focus(
+                now_ms,
+                self.last_docs_freshness_ms,
+                docs_ux::DOCS_FOCUS_REFRESH_COOLDOWN_MS,
+            )
+        {
+            if self.docs_loaded_project.as_deref() == Some(project_id.as_str()) {
+                self.refresh_docs_freshness(true);
+            }
+        } else if self.docs_loaded_project.as_deref() == Some(project_id.as_str())
+            && (self.last_docs_freshness_ms == 0
+                || docs_ux::should_poll_docs(
+                    now_ms,
+                    self.last_docs_freshness_ms,
+                    docs_ux::DOCS_FALLBACK_POLL_MS,
+                ))
+        {
+            self.refresh_docs_freshness(true);
+        }
+        ui.request_repaint_after(std::time::Duration::from_secs(5));
 
         let folders = self.doc_folders.clone();
         let documents = self.doc_documents.clone();
@@ -13394,6 +13671,7 @@ impl GTeamApp {
             .map(sanitize_user_feedback);
         let preview_kind = self.docs_preview_kind;
         let docs_status = self.docs_status.as_deref().map(sanitize_user_feedback);
+        let docs_remote_conflict = self.docs_remote_conflict;
         let docs_editing = self.docs_editing;
         let doc_code_edit_mode = self.doc_code_edit_mode;
         let current_file_name = current
@@ -13524,6 +13802,8 @@ impl GTeamApp {
         let mut toggle_folder: Option<String> = None;
         let mut copy_text: Option<String> = None;
         let mut copy_doc_path: Option<String> = None;
+        let mut load_latest_remote = false;
+        let mut dismiss_remote_conflict = false;
         let mut open_move_dialog: Option<docs_ux::DocMoveItem> = None;
         let mut execute_move: Option<(docs_ux::DocMoveItem, Option<String>)> = None;
         let mut copy_all = false;
@@ -13627,6 +13907,28 @@ impl GTeamApp {
                 ui.row().w_fill().px(12).py(4).children(|ui| {
                     ui.text(status).text_sm().muted();
                 });
+            }
+            if docs_remote_conflict {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .gap(8)
+                    .px(12)
+                    .py(6)
+                    .bg(theme.warning.alpha(0.16))
+                    .border(1, theme.warning.alpha(0.55))
+                    .children(|ui| {
+                        ui.text("文档在云端已更新，当前有未保存修改")
+                            .text_sm()
+                            .font_medium();
+                        ui.spacer();
+                        if ui.button("加载最新版").primary().small().clicked() {
+                            load_latest_remote = true;
+                        }
+                        if ui.button("忽略").ghost().small().clicked() {
+                            dismiss_remote_conflict = true;
+                        }
+                    });
             }
             ui.row().w_fill().h_fill().children(|ui| {
                 ui.column()
@@ -15163,6 +15465,13 @@ impl GTeamApp {
                 }
                 docs_ux::MoveValidation::NoOp => {}
             }
+        }
+        if dismiss_remote_conflict {
+            self.docs_remote_conflict = false;
+        }
+        if load_latest_remote {
+            self.docs_dirty = false;
+            self.refresh_current_document();
         }
         if let Some(path) = copy_doc_path {
             match copy_text_to_clipboard(&path) {
@@ -21029,6 +21338,8 @@ impl App for GTeamApp {
             return true;
         }
         if window == Window::named("project-docs") {
+            self.docs_window_seen_open = false;
+            self.docs_window_was_focused = false;
             let (width, height) = self.last_docs_window_size;
             if width >= 1.0 && height >= 1.0 && !self.settings.docs_window_maximized {
                 let (clamped_w, clamped_h) = session_store::clamp_docs_window_size(width, height);

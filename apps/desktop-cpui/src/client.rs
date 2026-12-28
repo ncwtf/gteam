@@ -29,7 +29,7 @@ use crate::protocol::{
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
     WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
-    WS_CHAT_REACTION_UPDATED, WS_FOLDER_CREATED, WS_FOLDER_DELETED, WS_FOLDER_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED, WS_USER_LEFT, WS_USER_UPDATED, WS_USER_UPDATED_DOT,
+    WS_CHAT_REACTION_UPDATED, WS_DOCUMENT_CREATED, WS_DOCUMENT_DELETED, WS_DOCUMENT_UPDATED, WS_FOLDER_CREATED, WS_FOLDER_DELETED, WS_FOLDER_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED, WS_USER_LEFT, WS_USER_UPDATED, WS_USER_UPDATED_DOT,
     WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
     auth_message, extract_chat_topics, parse_chat_topics_value, parse_personal_bot_tasks_value,
     runner_hello_message_with_mode, runner_task_status_message,
@@ -783,6 +783,17 @@ pub enum ClientEvent {
     UserLeft { user_id: String },
     /// Realtime folder events from other members.
     RemoteFolderUpserted { project_id: String, folder: ProjectFolder },
+    /// Realtime document:created / document:updated from other members or agents.
+    RemoteDocumentUpserted {
+        project_id: String,
+        document: ProjectDocument,
+        content_truncated: bool,
+    },
+    /// Realtime document:deleted.
+    RemoteDocumentDeleted {
+        project_id: String,
+        document_id: String,
+    },
     RemoteFolderDeleted { project_id: String, folder_id: String },
     WsStatus(WsStatus),
     Error(String),
@@ -6130,6 +6141,59 @@ fn decode_ws_event(event: &WsServerEvent) -> Option<ClientEvent> {
                 return Some(ClientEvent::UserLeft { user_id });
             }
         }
+        WS_DOCUMENT_CREATED | WS_DOCUMENT_UPDATED => {
+            let body = event
+                .payload
+                .get("document")
+                .filter(|document| document.is_object())
+                .cloned()
+                .unwrap_or_else(|| event.payload.clone());
+            let content_truncated = event
+                .payload
+                .get("contentTruncated")
+                .or_else(|| event.payload.get("content_truncated"))
+                .or_else(|| body.get("contentTruncated"))
+                .or_else(|| body.get("content_truncated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Ok(mut document) = serde_json::from_value::<ProjectDocument>(body)
+                && !document.id.trim().is_empty()
+            {
+                if document.project_id.trim().is_empty() {
+                    if let Some(project_id) = event.project_id.clone() {
+                        document.project_id = project_id;
+                    }
+                }
+                let project_id = if document.project_id.trim().is_empty() {
+                    event.project_id.clone().unwrap_or_default()
+                } else {
+                    document.project_id.clone()
+                };
+                return Some(ClientEvent::RemoteDocumentUpserted {
+                    project_id,
+                    document,
+                    content_truncated,
+                });
+            }
+        }
+        WS_DOCUMENT_DELETED => {
+            let document_id = event
+                .payload
+                .get("documentId")
+                .or_else(|| event.payload.get("document_id"))
+                .or_else(|| event.payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if !document_id.is_empty() {
+                let project_id = event.project_id.clone().unwrap_or_default();
+                return Some(ClientEvent::RemoteDocumentDeleted {
+                    project_id,
+                    document_id,
+                });
+            }
+        }
         WS_FOLDER_CREATED | WS_FOLDER_UPDATED => {
             let body = event
                 .payload
@@ -7012,6 +7076,72 @@ mod tests {
                 assert_eq!(name.as_deref(), Some("已归档项目"));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ws_document_events_decode() {
+        let updated: WsServerEvent = serde_json::from_value(json!({
+            "type": "document:updated",
+            "projectId": "p1",
+            "payload": {
+                "id": "d1",
+                "projectId": "p1",
+                "title": "体验反馈",
+                "content": "最新正文",
+                "kind": "text"
+            }
+        }))
+        .expect("event");
+        match decode_ws_event(&updated) {
+            Some(ClientEvent::RemoteDocumentUpserted {
+                project_id,
+                document,
+                content_truncated,
+            }) => {
+                assert_eq!(project_id, "p1");
+                assert_eq!(document.id, "d1");
+                assert_eq!(document.content, "最新正文");
+                assert!(!content_truncated);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let truncated: WsServerEvent = serde_json::from_value(json!({
+            "type": "document:updated",
+            "projectId": "p1",
+            "payload": {
+                "id": "d2",
+                "projectId": "p1",
+                "title": "长文档",
+                "content": "",
+                "contentTruncated": true,
+                "kind": "text"
+            }
+        }))
+        .expect("event");
+        match decode_ws_event(&truncated) {
+            Some(ClientEvent::RemoteDocumentUpserted {
+                content_truncated, ..
+            }) => assert!(content_truncated),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let deleted: WsServerEvent = serde_json::from_value(json!({
+            "type": "document:deleted",
+            "projectId": "p1",
+            "payload": { "documentId": "d1", "id": "d1" }
+        }))
+        .expect("event");
+        match decode_ws_event(&deleted) {
+            Some(ClientEvent::RemoteDocumentDeleted {
+                project_id,
+                document_id,
+            }) => {
+                assert_eq!(project_id, "p1");
+                assert_eq!(document_id, "d1");
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 
