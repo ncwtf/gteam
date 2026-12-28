@@ -25,6 +25,8 @@ import { listProjectTopics, mergeTopics, normalizeTopicName, syncMessageTopics, 
 import {
   ensureProjectPersonalBots,
   loadReactionsForMessages,
+  normalizeBotDisplayIdentityMode,
+  parseBotDisplayIdentityMode,
   personalBotHandleForName,
   upsertBotMessageReaction
 } from '../personalBots';
@@ -130,6 +132,16 @@ export function formatAttachmentMeta(row: any, projectId: string) {
 export function mapAgentSeat(row: any, online?: boolean) {
   const projectId = String(row.project_id ?? row.projectId ?? '');
   const ownerUserId = String(row.owner_user_id ?? row.ownerUserId ?? '');
+  const ownerAvatarUrl =
+    row.owner_avatar_url ??
+    row.ownerAvatarUrl ??
+    (ownerUserId && (row.owner_avatar_storage_key || row.ownerAvatarStorageKey)
+      ? avatarUrlForUser(
+          ownerUserId,
+          row.owner_avatar_storage_key ?? row.ownerAvatarStorageKey,
+          row.owner_avatar_updated_at ?? row.ownerAvatarUpdatedAt
+        )
+      : null);
   return {
     id: String(row.id ?? ''),
     projectId,
@@ -138,6 +150,9 @@ export function mapAgentSeat(row: any, online?: boolean) {
     displayName: String(row.display_name ?? row.displayName ?? ''),
     handle: String(row.handle ?? personalBotHandleForName(row.display_name ?? row.displayName ?? row.owner_name ?? '', ownerUserId)),
     isPersonalBot: row.is_personal_bot === undefined ? true : Boolean(row.is_personal_bot ?? row.isPersonalBot),
+    displayIdentityMode: normalizeBotDisplayIdentityMode(
+      row.display_identity_mode ?? row.displayIdentityMode
+    ),
     roleLabel: String(row.role_label ?? row.roleLabel ?? ''),
     runnerMode: String(row.runner_mode ?? row.runnerMode ?? 'builtin_readonly'),
     adapterName: row.adapter_name ?? row.adapterName ?? null,
@@ -146,6 +161,7 @@ export function mapAgentSeat(row: any, online?: boolean) {
     online: online !== undefined ? online : runnerIsOnline(ownerUserId, projectId),
     ownerName: row.owner_name ?? row.ownerName ?? null,
     ownerEmail: row.owner_email ?? row.ownerEmail ?? null,
+    ownerAvatarUrl,
     createdAt: toIso(row.created_at ?? row.createdAt),
     updatedAt: toIso(row.updated_at ?? row.updatedAt)
   };
@@ -289,13 +305,30 @@ export async function buildRunnerTaskAssignedPayload(
   };
 }
 
+function shouldUseBoundAccountIdentity(row: any, seatById: Map<string, any>): boolean {
+  const senderType = String(row?.sender_type ?? row?.senderType ?? 'user');
+  if (senderType !== 'agent') return false;
+  const senderUserId = row?.sender_user_id ?? row?.senderUserId ?? null;
+  if (!senderUserId) return false;
+  const seatId = row?.sender_agent_seat_id ?? row?.senderAgentSeatId ?? null;
+  const seat = seatId ? seatById.get(String(seatId)) : null;
+  const mode = normalizeBotDisplayIdentityMode(
+    row?.display_identity_mode ??
+      row?.displayIdentityMode ??
+      seat?.display_identity_mode ??
+      seat?.displayIdentityMode
+  );
+  return mode === 'account';
+}
+
 function formatChatMessage(
   row: any,
   projectId: string,
   parentById: Map<string, any>,
   attachmentById: Map<string, any>,
   userById: Map<string, any> = new Map(),
-  reactionsByMessageId: Map<string, any[]> = new Map()
+  reactionsByMessageId: Map<string, any[]> = new Map(),
+  seatById: Map<string, any> = new Map()
 ) {
   const attachmentIds = parseJsonArray(row.attachments_json ?? row.attachments)
     .map((item: any) => (typeof item === 'string' ? item : item?.id))
@@ -308,11 +341,22 @@ function formatChatMessage(
   const replyToId = row.reply_to_message_id ?? row.replyToMessageId ?? null;
   const parent = replyToId ? parentById.get(String(replyToId)) : null;
   const parentSeatId = parent ? (parent.sender_agent_seat_id ?? parent.senderAgentSeatId ?? null) : null;
+  const parentSenderType = parent ? String(parent.sender_type ?? parent.senderType ?? 'user') : 'user';
+  const parentSenderUserId = parent ? (parent.sender_user_id ?? parent.senderUserId ?? null) : null;
+  const parentUseAccount = parent ? shouldUseBoundAccountIdentity(parent, seatById) : false;
+  const parentUser =
+    parent && (parentSenderType === 'user' || parentUseAccount) && parentSenderUserId
+      ? userById.get(String(parentSenderUserId))
+      : null;
+  const parentSenderName =
+    parentUser && typeof parentUser.name === 'string' && parentUser.name.trim()
+      ? parentUser.name
+      : String(parent?.sender_name ?? parent?.senderName ?? '');
   const replyTo = parent
     ? {
         id: String(parent.id),
-        senderName: String(parent.sender_name ?? parent.senderName ?? ''),
-        senderType: String(parent.sender_type ?? parent.senderType ?? 'user'),
+        senderName: parentSenderName,
+        senderType: parentSenderType,
         ...(parentSeatId ? { senderAgentSeatId: String(parentSeatId) } : {}),
         excerpt: excerptOf(parent.content),
         hasAttachments: parseJsonArray(parent.attachments_json ?? parent.attachments).length > 0
@@ -321,8 +365,11 @@ function formatChatMessage(
 
   const senderUserId = row.sender_user_id ?? row.senderUserId ?? null;
   const senderType = String(row.sender_type ?? row.senderType ?? 'user');
+  const useBoundAccountIdentity = shouldUseBoundAccountIdentity(row, seatById);
   const senderUser =
-    senderType === 'user' && senderUserId ? userById.get(String(senderUserId)) : null;
+    (senderType === 'user' || useBoundAccountIdentity) && senderUserId
+      ? userById.get(String(senderUserId))
+      : null;
   const senderName =
     senderUser && typeof senderUser.name === 'string' && senderUser.name.trim()
       ? senderUser.name
@@ -367,7 +414,7 @@ async function presentMessages(rows: any[], projectId: string) {
   const parentById = new Map<string, any>();
   if (parentIds.length > 0) {
     const parents = await query(
-      `SELECT id, sender_name, sender_type, sender_agent_seat_id, content, attachments_json
+      `SELECT id, sender_user_id, sender_name, sender_type, sender_agent_seat_id, content, attachments_json
        FROM chat_messages
        WHERE id = ANY($1::uuid[]) AND project_id = $2`,
       [parentIds, projectId]
@@ -401,10 +448,39 @@ async function presentMessages(rows: any[], projectId: string) {
     }
   }
 
+  const allRelatedRows = [...rows, ...Array.from(parentById.values())];
+  const agentSeatIds = Array.from(
+    new Set(
+      allRelatedRows
+        .filter((row) => String(row.sender_type ?? row.senderType ?? 'user') === 'agent')
+        .map((row) => row.sender_agent_seat_id ?? row.senderAgentSeatId)
+        .filter((id: any) => typeof id === 'string' && isUuid(id))
+    )
+  ) as string[];
+  const seatById = new Map<string, any>();
+  if (agentSeatIds.length > 0) {
+    try {
+      const seatsRes = await query(
+        `SELECT id, owner_user_id, is_personal_bot, COALESCE(display_identity_mode, 'bot') AS display_identity_mode, display_name, handle
+         FROM project_agent_seats
+         WHERE project_id = $1 AND id = ANY($2::uuid[])`,
+        [projectId, agentSeatIds]
+      );
+      for (const seat of seatsRes.rows || []) {
+        seatById.set(String(seat.id), seat);
+      }
+    } catch {
+      // 兼容老库或未模拟该查询的测试桩
+    }
+  }
+
   const senderUserIds = Array.from(
     new Set(
-      rows
-        .filter((row) => String(row.sender_type ?? row.senderType ?? 'user') === 'user')
+      allRelatedRows
+        .filter((row) => {
+          const st = String(row.sender_type ?? row.senderType ?? 'user');
+          return st === 'user' || shouldUseBoundAccountIdentity(row, seatById);
+        })
         .map((row) => row.sender_user_id ?? row.senderUserId)
         .filter((id: any) => typeof id === 'string' && isUuid(id))
     )
@@ -429,7 +505,7 @@ async function presentMessages(rows: any[], projectId: string) {
   const messageIds = rows.map((r) => String(r.id)).filter((id) => isUuid(id));
   const reactionsByMessageId = await loadReactionsForMessages(projectId, messageIds);
   return rows.map((row) =>
-    formatChatMessage(row, projectId, parentById, attachmentById, userById, reactionsByMessageId)
+    formatChatMessage(row, projectId, parentById, attachmentById, userById, reactionsByMessageId, seatById)
   );
 }
 
@@ -442,17 +518,33 @@ function mentionKind(mention: any): string | null {
 
 function isNonAgentMention(mention: any): boolean {
   const kind = mentionKind(mention);
-  return kind !== null && kind !== 'agent';
+  return kind !== null && kind !== 'agent' && kind !== 'agent_seat';
 }
 
-function mentionTokens(mentions: any[], content: string): string[] {
-  const tokens: string[] = [];
-  const push = (value: unknown) => {
+function explicitNonAgentMentionLabels(mentions: any[]): Set<string> {
+  const labels = new Set<string>();
+  for (const mention of mentions) {
+    if (!isNonAgentMention(mention) || !mention || typeof mention !== 'object') continue;
+    for (const key of ['name', 'displayName', 'display_name', 'label', 'mention']) {
+      const raw = (mention as any)[key];
+      if (raw !== undefined && raw !== null) {
+        const norm = normalizeMentionLabel(String(raw));
+        if (norm) labels.add(norm);
+      }
+    }
+  }
+  return labels;
+}
+
+function mentionTokens(mentions: any[], content: string): { agentTokens: string[]; textTokens: string[] } {
+  const agentTokens: string[] = [];
+  const textTokens: string[] = [];
+  const push = (target: string[], value: unknown) => {
     if (value === undefined || value === null) return;
     const text = String(value).trim();
     if (!text) return;
-    tokens.push(text);
-    if (text.startsWith('@')) tokens.push(text.slice(1));
+    target.push(text);
+    if (text.startsWith('@')) target.push(text.slice(1));
   };
   for (const mention of mentions) {
     if (isNonAgentMention(mention)) continue;
@@ -471,14 +563,14 @@ function mentionTokens(mentions: any[], content: string): string[] {
         'label',
         'mention'
       ]) {
-        if ((mention as any)[key] !== undefined) push((mention as any)[key]);
+        if ((mention as any)[key] !== undefined) push(agentTokens, (mention as any)[key]);
       }
     } else {
-      push(mention);
+      push(agentTokens, mention);
     }
   }
-  for (const label of mentionLabelsFromText(content)) push(label);
-  return tokens;
+  for (const label of mentionLabelsFromText(content)) push(textTokens, label);
+  return { agentTokens, textTokens };
 }
 
 function normalizeMentionLabel(value: string): string {
@@ -486,10 +578,12 @@ function normalizeMentionLabel(value: string): string {
 }
 
 function resolveTargetSeats(seats: any[], mentions: any[], content: string): any[] {
-  const tokens = mentionTokens(mentions, content);
-  if (tokens.length === 0) return [];
+  const { agentTokens, textTokens } = mentionTokens(mentions, content);
+  if (agentTokens.length === 0 && textTokens.length === 0) return [];
+  const nonAgentLabels = explicitNonAgentMentionLabels(mentions);
   const allowed = new Set<string>();
-  for (const token of tokens) {
+
+  const matchToken = (token: string, allowAccountOwnerName: boolean) => {
     const raw = token.trim();
     const normalized = normalizeMentionLabel(raw);
     for (const seat of seats) {
@@ -503,16 +597,33 @@ function resolveTargetSeats(seats: any[], mentions: any[], content: string): any
         isPersonalBot && rawDisplayName.trim()
           ? normalizeMentionLabel(personalBotHandleForName(rawDisplayName))
           : '';
+      const usesAccountIdentity =
+        isPersonalBot &&
+        normalizeBotDisplayIdentityMode(seat.display_identity_mode ?? seat.displayIdentityMode) === 'account';
+      const ownerName = usesAccountIdentity
+        ? normalizeMentionLabel(String(seat.owner_name ?? seat.ownerName ?? ''))
+        : '';
       if (
         (isUuid(raw) && (raw.toLowerCase() === seatId || raw.toLowerCase() === ownerId)) ||
         (displayName && normalized === displayName) ||
         (handle && normalized === handle) ||
-        (derivedPersonalHandle && normalized === derivedPersonalHandle)
+        (derivedPersonalHandle && normalized === derivedPersonalHandle) ||
+        (allowAccountOwnerName && ownerName && normalized === ownerName)
       ) {
         allowed.add(String(seat.id));
       }
     }
+  };
+
+  for (const token of agentTokens) {
+    matchToken(token, true);
   }
+  for (const token of textTokens) {
+    const normalized = normalizeMentionLabel(token);
+    const claimedByHumanMention = nonAgentLabels.has(normalized);
+    matchToken(token, !claimedByHumanMention);
+  }
+
   const seen = new Set<string>();
   const result: any[] = [];
   for (const seat of seats) {
@@ -750,6 +861,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     let senderType = 'user';
     let senderName = '';
     const senderUserById = new Map<string, any>();
+    const senderSeatById = new Map<string, any>();
     let senderAgentSeatId: string | null = null;
     let seatRow: any = null;
     let taskRow: any = null;
@@ -847,6 +959,25 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
         seatRow.display_name ?? seatRow.displayName ?? seatRow.handle ?? ''
       );
       senderAgentSeatId = String(seatRow.id);
+      senderSeatById.set(String(seatRow.id), seatRow);
+      if (
+        normalizeBotDisplayIdentityMode(
+          seatRow.display_identity_mode ?? seatRow.displayIdentityMode
+        ) === 'account'
+      ) {
+        try {
+          const boundUserRes = await query(
+            'SELECT id, name, email, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1',
+            [userId]
+          );
+          const boundUser = boundUserRes.rows?.[0];
+          if (boundUser?.id) {
+            senderUserById.set(String(boundUser.id), boundUser);
+          }
+        } catch {
+          // 兼容未模拟 users 查询的旧测试桩
+        }
+      }
       const effectiveTask = taskRow || contextTaskRow;
       rootThreadId = String(
         (effectiveTask?.root_thread_id ?? effectiveTask?.rootThreadId) ||
@@ -938,7 +1069,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       newRow.topics_json = messageTopics;
     }
 
-    const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById, senderUserById);
+    const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById, senderUserById, new Map(), senderSeatById);
 
     safeBroadcast({
       type: WSEventType.ChatMessageCreated,
@@ -981,6 +1112,38 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
         [projectId]
       );
       activeSeats = seatsResult.rows || [];
+      const accountModeOwnerIds = Array.from(
+        new Set(
+          activeSeats
+            .filter(
+              (s: any) =>
+                normalizeBotDisplayIdentityMode(s.display_identity_mode ?? s.displayIdentityMode) === 'account' &&
+                !(s.owner_name ?? s.ownerName) &&
+                isUuid(String(s.owner_user_id ?? s.ownerUserId ?? ''))
+            )
+            .map((s: any) => String(s.owner_user_id ?? s.ownerUserId))
+        )
+      );
+      if (accountModeOwnerIds.length > 0) {
+        try {
+          const ownersRes = await query(
+            'SELECT id, name FROM users WHERE id = ANY($1::uuid[])',
+            [accountModeOwnerIds]
+          );
+          const ownerNameById = new Map<string, string>();
+          for (const u of ownersRes.rows || []) {
+            if (u?.id && u?.name) ownerNameById.set(String(u.id), String(u.name));
+          }
+          for (const s of activeSeats) {
+            const oid = String(s.owner_user_id ?? s.ownerUserId ?? '');
+            if (!s.owner_name && ownerNameById.has(oid)) {
+              s.owner_name = ownerNameById.get(oid);
+            }
+          }
+        } catch {
+          // 兼容未模拟 users 查询的测试桩
+        }
+      }
       mentionedSeats = resolveTargetSeats(activeSeats, mentions, content);
       if (parentAgentSeatId) {
         repliedBotSeat =
@@ -1014,6 +1177,9 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
               personalBotHandleForName(String(repliedBotSeat.display_name || 'bot'))
           )
         : null,
+      mentionedBotOwnerUserIds: mentionedSeats
+        .map((s: any) => String(s.owner_user_id ?? s.ownerUserId ?? ''))
+        .filter(Boolean),
       createdAt: messageCreatedAtIso
     }).catch((err) => {
       console.error('触发 Outgoing Webhook 异常:', err);
@@ -1406,7 +1572,9 @@ router.get('/:projectId/agent-seats', requireProjectAccess, async (req: any, res
     const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
     await ensureProjectPersonalBots(projectId, access.teamId);
     const result = await query(
-      `SELECT s.*, u.name AS owner_name, u.email AS owner_email
+      `SELECT s.*, u.name AS owner_name, u.email AS owner_email,
+              u.avatar_storage_key AS owner_avatar_storage_key,
+              u.avatar_updated_at AS owner_avatar_updated_at
        FROM project_agent_seats s
        LEFT JOIN users u ON u.id = s.owner_user_id
        WHERE s.project_id = $1
@@ -1468,10 +1636,27 @@ router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, 
       }
     }
 
+    const identityModeRaw = field(
+      body,
+      'displayIdentityMode',
+      'display_identity_mode',
+      'useBoundAccountIdentity',
+      'use_bound_account_identity'
+    );
+    const hasIdentityMode = identityModeRaw !== undefined;
+    let displayIdentityMode: 'bot' | 'account' = 'bot';
+    if (hasIdentityMode) {
+      const parsedMode = parseBotDisplayIdentityMode(identityModeRaw);
+      if (!parsedMode) {
+        return res.status(400).json({ success: false, error: 'displayIdentityMode 无效，仅支持 bot 或 account' });
+      }
+      displayIdentityMode = parsedMode;
+    }
+
     const result = await query(
       `INSERT INTO project_agent_seats (
-         project_id, team_id, owner_user_id, display_name, role_label, runner_mode, enabled, adapter_name
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         project_id, team_id, owner_user_id, display_name, role_label, runner_mode, enabled, adapter_name, display_identity_mode
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $10)
        ON CONFLICT (project_id, owner_user_id)
        DO UPDATE SET
          display_name = EXCLUDED.display_name,
@@ -1479,13 +1664,36 @@ router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, 
          runner_mode = EXCLUDED.runner_mode,
          enabled = EXCLUDED.enabled,
          adapter_name = CASE WHEN $9::boolean THEN EXCLUDED.adapter_name ELSE project_agent_seats.adapter_name END,
+         display_identity_mode = CASE WHEN $11::boolean THEN EXCLUDED.display_identity_mode ELSE project_agent_seats.display_identity_mode END,
          updated_at = CURRENT_TIMESTAMP
        RETURNING *`,
-      [projectId, access.teamId, userId, displayName, roleLabel, runnerMode, enabled, adapterName, hasAdapterName]
+      [
+        projectId,
+        access.teamId,
+        userId,
+        displayName,
+        roleLabel,
+        runnerMode,
+        enabled,
+        adapterName,
+        hasAdapterName,
+        displayIdentityMode,
+        hasIdentityMode
+      ]
     );
     const row = result.rows?.[0];
     if (!row) {
       return res.status(500).json({ success: false, error: '保存 Agent 席位失败' });
+    }
+    if (hasIdentityMode && row.is_personal_bot !== false) {
+      try {
+        await query(
+          'UPDATE users SET bot_display_identity_mode = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [displayIdentityMode, userId]
+        );
+      } catch {
+        // 兼容未模拟该查询的测试桩
+      }
     }
     await broadcastUserUpdated(userId, 'personal_bot');
     res.json({ success: true, data: mapAgentSeat(row) });
@@ -2138,7 +2346,7 @@ router.post('/:projectId/runner-tasks/:taskId/complete', requireProjectAccess, a
       return res.status(404).json({ success: false, error: '任务不存在' });
     }
 
-    const seatRes = await query('SELECT display_name, handle FROM project_agent_seats WHERE id = $1', [updatedRow.seat_id]);
+    const seatRes = await query('SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode FROM project_agent_seats WHERE id = $1', [updatedRow.seat_id]);
     const seatLabel = String(seatRes.rows?.[0]?.display_name || seatRes.rows?.[0]?.handle || 'Bot');
     const updatedReactions = await upsertBotMessageReaction({
       projectId,
@@ -2194,7 +2402,15 @@ router.post('/:projectId/runner-tasks/:taskId/complete', requireProjectAccess, a
       );
       const msgRow = inserted.rows?.[0];
       if (msgRow) {
-        publishedMessage = formatChatMessage(msgRow, projectId, new Map(), new Map(), new Map());
+        const pubSeatMap = new Map<string, any>();
+        const pubUserMap = new Map<string, any>();
+        const pubSeat = seatRes.rows?.[0];
+        if (pubSeat && updatedRow.seat_id) pubSeatMap.set(String(updatedRow.seat_id), pubSeat);
+        if (normalizeBotDisplayIdentityMode(pubSeat?.display_identity_mode) === 'account') {
+          const uRes = await query('SELECT id, name, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1', [userId]).catch(() => ({ rows: [] }));
+          if (uRes.rows?.[0]?.id) pubUserMap.set(String(uRes.rows[0].id), uRes.rows[0]);
+        }
+        publishedMessage = formatChatMessage(msgRow, projectId, new Map(), new Map(), pubUserMap, new Map(), pubSeatMap);
         safeBroadcast({
           type: WSEventType.ChatMessageCreated,
           teamId: access.teamId,
@@ -2270,7 +2486,7 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
       }
       const seatRes = updatedRow.seat_id
         ? await query(
-            'SELECT id, display_name, handle FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+            'SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode FROM project_agent_seats WHERE id = $1 AND project_id = $2',
             [updatedRow.seat_id, projectId]
           ).catch(() => ({ rows: [] }))
         : { rows: [] };
@@ -2326,7 +2542,14 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
             // 兼容旧单测 mock
           }
         }
-        publishedMessage = formatChatMessage(msgRow, projectId, parentMap, new Map(), new Map());
+        const decSeatMap = new Map<string, any>();
+        const decUserMap = new Map<string, any>();
+        if (seatRow?.id) decSeatMap.set(String(seatRow.id), seatRow);
+        if (normalizeBotDisplayIdentityMode(seatRow?.display_identity_mode) === 'account') {
+          const uRes = await query('SELECT id, name, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1', [userId]).catch(() => ({ rows: [] }));
+          if (uRes.rows?.[0]?.id) decUserMap.set(String(uRes.rows[0].id), uRes.rows[0]);
+        }
+        publishedMessage = formatChatMessage(msgRow, projectId, parentMap, new Map(), decUserMap, new Map(), decSeatMap);
         safeBroadcast({
           type: WSEventType.ChatMessageCreated,
           teamId: access.teamId,

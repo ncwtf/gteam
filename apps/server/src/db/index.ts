@@ -115,6 +115,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261228_011_document_edits',
     description: 'Track document revisions and deduplicate incremental text edits'
+  },
+  {
+    version: '20261228_012_bot_account_identity_mode',
+    description: 'Add personal bot display_identity_mode on users and project_agent_seats'
   }
 ];
 
@@ -836,6 +840,8 @@ export const initDatabase = async () => {
     await client.query(`
       ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS is_personal_bot BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS handle VARCHAR(120);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_display_identity_mode VARCHAR(16) NOT NULL DEFAULT 'bot';
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS display_identity_mode VARCHAR(16) NOT NULL DEFAULT 'bot';
       ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS topics_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
       ALTER TABLE agent_runner_tasks ADD COLUMN IF NOT EXISTS summary TEXT;

@@ -1,4 +1,5 @@
-import { WSEventType } from '@gteam/shared';
+import { WSEventType, type BotDisplayIdentityMode } from '@gteam/shared';
+import { normalizeBotDisplayIdentityMode } from './personalBots';
 import { query } from './db';
 import { avatarUrlForUser } from './avatars';
 import { broadcastEvent } from './websocket';
@@ -10,6 +11,7 @@ export interface UserUpdatedPersonalBot {
   projectId: string;
   handle: string | null;
   displayName: string;
+  displayIdentityMode: BotDisplayIdentityMode;
 }
 
 /**
@@ -42,7 +44,7 @@ export async function broadcastUserUpdated(
     let seats: any[] = [];
     try {
       const seatsRes = await query(
-        `SELECT id, project_id, team_id, handle, display_name
+        `SELECT id, project_id, team_id, handle, display_name, COALESCE(display_identity_mode, 'bot') AS display_identity_mode
          FROM project_agent_seats
          WHERE owner_user_id = $1 AND COALESCE(is_personal_bot, TRUE) = TRUE
          ORDER BY updated_at DESC NULLS LAST, id ASC`,
@@ -62,10 +64,16 @@ export async function broadcastUserUpdated(
           id: String(s.id),
           projectId: String(s.project_id),
           handle: s.handle ?? null,
-          displayName: String(s.display_name ?? s.handle ?? '')
+          displayName: String(s.display_name ?? s.handle ?? ''),
+          displayIdentityMode: normalizeBotDisplayIdentityMode(s.display_identity_mode)
         }));
       const personalBot = teamSeats[0]
-        ? { id: teamSeats[0].id, handle: teamSeats[0].handle, displayName: teamSeats[0].displayName }
+        ? {
+            id: teamSeats[0].id,
+            handle: teamSeats[0].handle,
+            displayName: teamSeats[0].displayName,
+            displayIdentityMode: teamSeats[0].displayIdentityMode
+          }
         : null;
       broadcastEvent({
         type: WSEventType.UserUpdated,

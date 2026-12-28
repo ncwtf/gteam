@@ -417,6 +417,7 @@ enum BotWebhookUiAction {
     Save,
     Delete,
     Test,
+    SetIdentityMode(String),
 }
 
 #[derive(Default)]
@@ -642,15 +643,20 @@ struct MentionCandidate {
     kind: MentionCandidateKind,
     id: String,
     label: String,
-    /// Personal-bot handle used as the inserted `@handle` token when non-empty.
+    /// Personal-bot handle used as the inserted `@handle` token when in default bot mode.
     handle: String,
+    /// True when a personal Bot is configured to display as its bound account identity.
+    uses_account_identity: bool,
     online: bool,
     avatar_url: Option<String>,
 }
 
 impl MentionCandidate {
     fn insert_label(&self) -> &str {
-        if self.kind == MentionCandidateKind::PersonalBot && !self.handle.trim().is_empty() {
+        if self.kind == MentionCandidateKind::PersonalBot
+            && !self.uses_account_identity
+            && !self.handle.trim().is_empty()
+        {
             self.handle.trim()
         } else {
             self.label.trim()
@@ -1981,6 +1987,16 @@ impl GTeamApp {
                     .as_deref()
                     .map(str::trim)
                     .filter(|url| !url.is_empty())
+            {
+                urls.push(url.to_string());
+            }
+        }
+        for seat in &self.seats {
+            if let Some(url) = seat
+                .owner_avatar_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
             {
                 urls.push(url.to_string());
             }
@@ -4151,6 +4167,43 @@ impl GTeamApp {
                 });
                 self.bot_webhook_test_result = Some((webhook_id, result));
             }
+            ClientEvent::PersonalBotIdentityUpdated(summary) => {
+                self.bot_webhook_busy = false;
+                let mode = if summary.uses_bound_account_identity() {
+                    "account".to_string()
+                } else {
+                    "bot".to_string()
+                };
+                self.bot_webhook_personal_bot = summary.clone();
+                for seat in &mut self.seats {
+                    if seat.is_personal_bot && seat.owner_user_id.trim() == self.user_id.trim() {
+                        seat.display_identity_mode = mode.clone();
+                        if !summary.owner_name.trim().is_empty() {
+                            seat.owner_name = Some(summary.owner_name.clone());
+                        }
+                        if summary.owner_avatar_url.is_some() {
+                            seat.owner_avatar_url = summary.owner_avatar_url.clone();
+                        }
+                    }
+                }
+                if let Some(project_id) = self.selected_project.clone() {
+                    self.chat_fetch_gen = self.chat_fetch_gen.wrapping_add(1);
+                    self.send_cmd(ClientCommand::FetchMessages {
+                        project_id,
+                        filter: "all".to_string(),
+                        generation: self.chat_fetch_gen,
+                    });
+                }
+                self.request_visible_avatars();
+                self.bot_webhook_feedback = Some((
+                    false,
+                    if mode == "account" {
+                        "已切换为「使用绑定账号身份」：Bot 消息和群聊 @ 列表将显示你的账号昵称与头像（附带 AI 标识）".to_string()
+                    } else {
+                        "已切换为默认 Bot 身份（昵称_bot）".to_string()
+                    },
+                ));
+            }
             ClientEvent::BotWebhookActionFailed { error } => {
                 self.bot_webhook_busy = false;
                 self.bot_webhook_feedback = Some((true, error));
@@ -5582,7 +5635,15 @@ impl GTeamApp {
                     if !bot.handle.trim().is_empty() {
                         seat.handle = bot.handle.trim().to_string();
                     }
+                    if let Some(mode) = bot.display_identity_mode.as_deref() {
+                        seat.display_identity_mode = mode.trim().to_string();
+                    }
                 }
+            }
+            if user_id == self.user_id.trim()
+                && let Some(mode) = bot.display_identity_mode.as_deref()
+            {
+                self.bot_webhook_personal_bot.display_identity_mode = mode.trim().to_string();
             }
         }
         if let Some(owner_name) = &new_name {
@@ -5590,6 +5651,70 @@ impl GTeamApp {
                 if seat.owner_user_id.trim() == user_id {
                     seat.owner_name = Some(owner_name.clone());
                 }
+            }
+        }
+        if let Some(avatar) = &new_avatar {
+            for seat in &mut self.seats {
+                if seat.owner_user_id.trim() == user_id {
+                    seat.owner_avatar_url = avatar.clone();
+                }
+            }
+        }
+        // Keep visible/cached agent messages from this user's personal Bot in sync when identity mode or profile changes.
+        if let Some(seat) = self
+            .seats
+            .iter()
+            .find(|s| s.is_personal_bot && s.owner_user_id.trim() == user_id)
+            .cloned()
+        {
+            let use_account = seat.uses_bound_account_identity();
+            let account_name = seat
+                .owner_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| new_name.clone())
+                .unwrap_or_default();
+            let bot_name = if !seat.display_name.trim().is_empty() {
+                seat.display_name.trim().to_string()
+            } else {
+                seat.handle.trim().to_string()
+            };
+            let target_avatar = if use_account {
+                seat.owner_avatar_url.clone()
+            } else {
+                None
+            };
+            let apply_bot = |messages: &mut [ChatMessage]| {
+                for message in messages.iter_mut() {
+                    if !message.is_agent() {
+                        continue;
+                    }
+                    let same_seat = message
+                        .sender_agent_seat_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|sid| sid == seat.id)
+                        || message
+                            .sender_user_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|uid| uid == user_id);
+                    if same_seat {
+                        if use_account && !account_name.is_empty() {
+                            message.sender_name = account_name.clone();
+                        } else if !use_account && !bot_name.is_empty() {
+                            message.sender_name = bot_name.clone();
+                        }
+                        message.sender_avatar_url = target_avatar.clone();
+                    }
+                }
+            };
+            apply_bot(&mut self.chat_messages);
+            apply_bot(&mut self.decision_messages);
+            for cache in self.chat_cache.values_mut() {
+                apply_bot(cache);
             }
         }
 
@@ -7782,6 +7907,17 @@ impl GTeamApp {
         self.send_cmd(ClientCommand::DeleteBotWebhook { webhook_id });
     }
 
+    fn update_personal_bot_identity(&mut self, display_identity_mode: String) {
+        if self.bot_webhook_busy || !self.ensure_client() {
+            return;
+        }
+        self.bot_webhook_busy = true;
+        self.bot_webhook_feedback = Some((false, "正在保存显示身份设置…".to_string()));
+        self.send_cmd(ClientCommand::UpdatePersonalBotIdentity {
+            display_identity_mode,
+        });
+    }
+
     fn test_bot_webhook(&mut self) {
         let Some(webhook_id) = self.bot_webhook_selected.clone() else {
             self.bot_webhook_feedback = Some((true, "请先保存规则后再测试推送".to_string()));
@@ -7837,6 +7973,54 @@ impl GTeamApp {
             ui.text("绑定的个人 Bot").text_sm().muted();
             ui.badge(bot_label).primary();
         });
+
+        let use_account_identity = bot.uses_bound_account_identity();
+        let owner_preview = if !bot.owner_name.trim().is_empty() {
+            bot.owner_name.trim().to_string()
+        } else if !self.user_name.trim().is_empty() {
+            self.user_name.trim().to_string()
+        } else {
+            "当前账号".to_string()
+        };
+        let bot_preview = if !bot.handle.trim().is_empty() {
+            bot.handle.trim().to_string()
+        } else {
+            "昵称_bot".to_string()
+        };
+        ui.column()
+            .w_fill()
+            .gap(6)
+            .p(10)
+            .bg_surface()
+            .bordered()
+            .rounded_md()
+            .children(|ui| {
+                ui.text("显示身份模式").font_semibold();
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    let bot_mode_label = format!("默认 Bot 身份（{}）", bot_preview);
+                    let bot_mode_clicked = if !use_account_identity {
+                        ui.button(bot_mode_label).primary().small().disabled(busy).clicked()
+                    } else {
+                        ui.button(bot_mode_label).outline().small().disabled(busy).clicked()
+                    };
+                    if bot_mode_clicked && use_account_identity {
+                        action = Some(BotWebhookUiAction::SetIdentityMode("bot".to_string()));
+                    }
+
+                    let account_mode_label = format!("使用绑定账号身份（{}）", owner_preview);
+                    let account_mode_clicked = if use_account_identity {
+                        ui.button(account_mode_label).primary().small().disabled(busy).clicked()
+                    } else {
+                        ui.button(account_mode_label).outline().small().disabled(busy).clicked()
+                    };
+                    if account_mode_clicked && !use_account_identity {
+                        action = Some(BotWebhookUiAction::SetIdentityMode("account".to_string()));
+                    }
+                });
+                ui.text("开启「使用绑定账号身份」后，个人 Bot 发言与群聊 @ 列表将展示你的账号昵称和头像，并附带 AI 标识以区分真人；内部 Bot ID、MCP Events、任务及引用回复逻辑保持不变。")
+                    .text_sm()
+                    .muted();
+            });
 
         if let Some((is_error, message)) = &self.bot_webhook_feedback {
             if *is_error {
@@ -8708,6 +8892,9 @@ impl GTeamApp {
             Some(BotWebhookUiAction::Save) => self.save_bot_webhook(),
             Some(BotWebhookUiAction::Delete) => self.delete_bot_webhook(),
             Some(BotWebhookUiAction::Test) => self.test_bot_webhook(),
+            Some(BotWebhookUiAction::SetIdentityMode(mode)) => {
+                self.update_personal_bot_identity(mode);
+            }
             Some(BotWebhookUiAction::Refresh) | None => {}
         }
         if actions.close {
@@ -12055,7 +12242,11 @@ impl GTeamApp {
                                     }
                                     ui.text(&candidate.label).text_sm();
                                     if candidate.kind == MentionCandidateKind::PersonalBot {
-                                        ui.badge("个人 Bot").primary();
+                                        if candidate.uses_account_identity {
+                                            ui.badge("AI").primary();
+                                        } else {
+                                            ui.badge("个人 Bot").primary();
+                                        }
                                     }
                                     if candidate.kind == MentionCandidateKind::PersonalBot
                                         && !candidate.handle.trim().is_empty()
@@ -17627,7 +17818,7 @@ fn chat_message_bubble(
                                         ui.badge("@我").danger();
                                     }
                                     if is_agent {
-                                        ui.badge("Agent").primary();
+                                        ui.badge("AI").primary();
                                     }
                                     if message.message_kind == "decision_needed" {
                                         ui.badge("待拍板").warning();
@@ -17649,11 +17840,14 @@ fn chat_message_bubble(
                                 .items_center()
                                 .gap(6)
                                 .children(|ui| {
+                                    if is_agent {
+                                        ui.text(&sender_name).text_sm().font_medium();
+                                    }
                                     if highlight_mention {
                                         ui.badge("@我").danger();
                                     }
                                     if is_agent {
-                                        ui.badge("Agent").primary();
+                                        ui.badge("AI").primary();
                                     }
                                     if message.message_kind == "decision_needed" {
                                         ui.badge("待拍板").warning();
@@ -17805,7 +17999,7 @@ fn message_card(
                     ui.avatar(sender_name.clone()).size(24.0);
                     ui.text(&sender_name).font_semibold();
                     if is_agent {
-                        ui.badge("Agent").primary();
+                        ui.badge("AI").primary();
                     }
                     if message.message_kind == "decision_needed" {
                         ui.badge("待拍板").warning();
@@ -18145,6 +18339,11 @@ fn resolve_message_avatar_url(
     {
         return Some(url.to_string());
     }
+    // Agent messages in default bot mode intentionally carry sender_avatar_url = None;
+    // do not fall back to the bound human user's avatar unless the backend returned it.
+    if message_is_agent(message) {
+        return None;
+    }
     if is_self_message(message, self_user_id) {
         return me
             .avatar_url
@@ -18376,24 +18575,55 @@ fn filtered_mention_candidates(
         let display = seat.display_name.trim();
         let handle = seat.handle.trim();
         if seat.is_personal_bot {
-            if display.is_empty() && handle.is_empty() {
+            let owner_member = members
+                .iter()
+                .find(|m| !seat.owner_user_id.trim().is_empty() && m.user_id.trim() == seat.owner_user_id.trim());
+            let use_account_identity = seat.uses_bound_account_identity();
+            let owner_name = seat
+                .owner_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| owner_member.map(|m| m.name.trim()).filter(|s| !s.is_empty()))
+                .unwrap_or("");
+            if display.is_empty() && handle.is_empty() && (!use_account_identity || owner_name.is_empty()) {
                 continue;
             }
-            if !needle.is_empty() && !matches(display) && !matches(handle) {
+            if !needle.is_empty()
+                && !matches(display)
+                && !matches(handle)
+                && !(use_account_identity && matches(owner_name))
+            {
                 continue;
             }
-            let label = if !display.is_empty() {
-                display.to_string()
+            let (label, avatar_url) = if use_account_identity && !owner_name.is_empty() {
+                let avatar = seat
+                    .owner_avatar_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        owner_member
+                            .and_then(|m| m.avatar_url.as_deref())
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_string)
+                    });
+                (owner_name.to_string(), avatar)
+            } else if !display.is_empty() {
+                (display.to_string(), None)
             } else {
-                handle.to_string()
+                (handle.to_string(), None)
             };
             personal_bots.push(MentionCandidate {
                 kind: MentionCandidateKind::PersonalBot,
                 id: seat.id.clone(),
                 label,
                 handle: handle.to_string(),
+                uses_account_identity: use_account_identity && !owner_name.is_empty(),
                 online: seat.online,
-                avatar_url: None,
+                avatar_url,
             });
         } else {
             if display.is_empty() || !matches(display) {
@@ -18404,6 +18634,7 @@ fn filtered_mention_candidates(
                 id: seat.id.clone(),
                 label: display.to_string(),
                 handle: handle.to_string(),
+                uses_account_identity: false,
                 online: seat.online,
                 avatar_url: None,
             });
@@ -18436,6 +18667,7 @@ fn filtered_mention_candidates(
             id: member.user_id.clone(),
             label: label.to_string(),
             handle: String::new(),
+            uses_account_identity: false,
             online: false,
             avatar_url: member.avatar_url.clone(),
         });
@@ -22728,6 +22960,7 @@ mod tests {
             id: "u1".into(),
             label: "小明".into(),
             handle: String::new(),
+            uses_account_identity: false,
             online: false,
             avatar_url: None,
         };

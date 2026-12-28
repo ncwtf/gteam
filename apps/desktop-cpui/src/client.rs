@@ -24,7 +24,7 @@ use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
     BotTaskDecisionResult, ChatMention, ChatMessage, ChatMessageReaction, ChatReactionUpdatedPayload,
     ChatTopic, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
-    BotWebhook, BotWebhookDeleted, BotWebhookTestResult, BotWebhooksData, PersonalBotTask,
+    BotWebhook, BotWebhookDeleted, BotWebhookTestResult, PersonalBotSummary, BotWebhooksData, PersonalBotTask,
     Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
@@ -377,6 +377,8 @@ pub enum ClientCommand {
     DeleteBotWebhook { webhook_id: String },
     /// Sends a signed test delivery (POST /api/me/bot-webhooks/:id/test).
     TestBotWebhook { webhook_id: String },
+    /// Updates the signed-in user's personal Bot display identity mode (PUT /api/me/personal-bot/identity).
+    UpdatePersonalBotIdentity { display_identity_mode: String },
     /// Downloads a release asset to a temp directory, streaming progress events.
     DownloadUpdate {
         url: String,
@@ -769,6 +771,8 @@ pub enum ClientEvent {
         webhook_id: String,
         result: BotWebhookTestResult,
     },
+    /// Personal Bot display identity mode updated.
+    PersonalBotIdentityUpdated(PersonalBotSummary),
     /// Saving, deleting or testing a personal Bot Webhook rule failed.
     BotWebhookActionFailed { error: String },
     /// Streaming progress of an in-app update download.
@@ -5361,6 +5365,33 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 Ok(result) => sink.emit(ClientEvent::BotWebhookTested { webhook_id, result }),
                 Err(error) => sink.emit(ClientEvent::BotWebhookActionFailed {
                     error: format!("测试推送失败：{error}"),
+                }),
+            }
+        }
+        ClientCommand::UpdatePersonalBotIdentity {
+            display_identity_mode,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: "尚未登录".into(),
+                });
+                return;
+            };
+            let url = api_url(&state.server_url, "/api/me/personal-bot/identity");
+            let body = json!({ "displayIdentityMode": display_identity_mode });
+            match api_request::<PersonalBotSummary>(
+                &shared.http,
+                reqwest::Method::PUT,
+                &url,
+                Some(&state.token),
+                Some(&body),
+                Some(&auth),
+            )
+            .await
+            {
+                Ok(summary) => sink.emit(ClientEvent::PersonalBotIdentityUpdated(summary)),
+                Err(error) => sink.emit(ClientEvent::BotWebhookActionFailed {
+                    error: format!("更新个人 Bot 显示身份失败：{error}"),
                 }),
             }
         }

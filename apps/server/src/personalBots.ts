@@ -1,4 +1,21 @@
-import type { ChatMessageReaction } from '@gteam/shared';
+import type { BotDisplayIdentityMode, ChatMessageReaction } from '@gteam/shared';
+
+export function normalizeBotDisplayIdentityMode(value: unknown): BotDisplayIdentityMode {
+  return String(value ?? '').trim().toLowerCase() === 'account' ? 'account' : 'bot';
+}
+
+export function parseBotDisplayIdentityMode(value: unknown): BotDisplayIdentityMode | null {
+  if (typeof value === 'boolean') {
+    return value ? 'account' : 'bot';
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'bot' || normalized === 'account') {
+      return normalized;
+    }
+  }
+  return null;
+}
 import { query } from './db';
 
 export function personalBotHandleForName(name: unknown, fallbackId?: string): string {
@@ -16,7 +33,7 @@ export async function ensureProjectPersonalBots(projectId: string, teamId: strin
   if (!projectId || !teamId) return;
   try {
     const membersRes = await query(
-      `SELECT u.id, u.name, u.email, tm.role
+      `SELECT u.id, u.name, u.email, COALESCE(u.bot_display_identity_mode, 'bot') AS bot_display_identity_mode, tm.role
        FROM team_members tm
        JOIN users u ON u.id = tm.user_id
        WHERE tm.team_id = $1 AND COALESCE(u.kind, 'human') = 'human'`,
@@ -28,10 +45,11 @@ export async function ensureProjectPersonalBots(projectId: string, teamId: strin
       if (!uid) continue;
       const handle = personalBotHandleForName(m.name || m.email, uid);
       const roleLabel = String(m.role || '个人助手').slice(0, 80);
+      const displayIdentityMode = normalizeBotDisplayIdentityMode(m.bot_display_identity_mode);
       await query(
         `INSERT INTO project_agent_seats (
-           project_id, team_id, owner_user_id, display_name, handle, role_label, runner_mode, enabled, is_personal_bot
-         ) VALUES ($1, $2, $3, $4, $5, $6, 'builtin_readonly', TRUE, TRUE)
+           project_id, team_id, owner_user_id, display_name, handle, role_label, runner_mode, enabled, is_personal_bot, display_identity_mode
+         ) VALUES ($1, $2, $3, $4, $5, $6, 'builtin_readonly', TRUE, TRUE, $7)
          ON CONFLICT (project_id, owner_user_id) DO UPDATE
          SET handle = CASE
                WHEN project_agent_seats.handle IS NULL OR TRIM(project_agent_seats.handle) = ''
@@ -41,7 +59,7 @@ export async function ensureProjectPersonalBots(projectId: string, teamId: strin
              is_personal_bot = TRUE,
              updated_at = CURRENT_TIMESTAMP
          WHERE project_agent_seats.handle IS NULL OR TRIM(project_agent_seats.handle) = ''`,
-        [projectId, teamId, uid, handle, handle, roleLabel]
+        [projectId, teamId, uid, handle, handle, roleLabel, displayIdentityMode]
       );
     }
   } catch {

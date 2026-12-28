@@ -454,6 +454,7 @@ jest.mock('../db', () => ({
 
 jest.mock('../personalBots', () => ({
   ensureProjectPersonalBots: jest.fn(async () => {}),
+  normalizeBotDisplayIdentityMode: (v: unknown) => (String(v ?? '').trim().toLowerCase() === 'account' ? 'account' : 'bot'),
   personalBotHandleForName: (name: string) => `${name}_bot`
 }));
 
