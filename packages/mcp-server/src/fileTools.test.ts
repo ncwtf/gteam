@@ -88,6 +88,9 @@ test('工具名和必填参数按约定暴露', () => {
   assert.equal(uploadFileTool.name, 'upload_file');
   assert.deepEqual(uploadFileTool.required, ['projectId', 'filePath']);
   assert.equal(guessUploadMimeType('说明.md'), 'text/markdown');
+  assert.equal(guessUploadMimeType('升级.SQL'), 'text/plain');
+  assert.equal(guessUploadMimeType('数据.xml'), 'application/xml');
+  assert.equal(guessUploadMimeType('配置.json'), 'application/json');
   assert.equal(guessUploadMimeType('说明.md', 'text/plain'), 'text/plain');
 });
 
@@ -200,6 +203,7 @@ test('大于 100MB 且不超过 1GB 走分片会话：创建会话、按 5MB 上
       assert.deepEqual(call.body, {
         projectId: 'project-1',
         fileName: 'large.bin',
+        replaceDocumentId: 'old-file',
         size,
         parentType: 'folder',
         parentId: 'folder-1'
@@ -234,6 +238,7 @@ test('大于 100MB 且不超过 1GB 走分片会话：创建会话、按 5MB 上
 
   const result = await uploadFile(api as any, {
     projectId: 'project-1',
+    replaceDocumentId: 'old-file',
     parentType: 'folder',
     parentId: 'folder-1'
   }, { file: sizedFile(size) });
@@ -331,11 +336,12 @@ test('upload_file 对 .md 自动带 text/markdown', async () => {
     assert.equal(call.url, '/api/documents/upload');
     const body = call.body as FormData;
     assert.equal(body.get('mimeType'), 'text/markdown');
+    assert.equal(body.get('replaceDocumentId'), 'old-md');
     return { data: { success: true, data: { id: 'doc-1', mimeType: 'text/markdown' } } };
   });
   await uploadFile(
     api as any,
-    { projectId: 'project-1', fileName: '说明.md' },
+    { projectId: 'project-1', fileName: '说明.md', replaceDocumentId: 'old-md' },
     { file: memoryFile(Buffer.from('# hi\n'), '说明.md') }
   );
   assert.equal(calls.length, 1);

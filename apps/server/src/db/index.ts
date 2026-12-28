@@ -111,6 +111,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261228_010_mcp_remote_and_events',
     description: 'Add Remote MCP OAuth 2.0 tables, MCP Events subscriptions/deliveries, and reply deduplication table'
+  },
+  {
+    version: '20261228_011_document_edits',
+    description: 'Track document revisions and deduplicate incremental text edits'
   }
 ];
 
@@ -1222,6 +1226,26 @@ export const initDatabase = async () => {
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
     await client.query(`
+      ALTER TABLE documents ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1;
+      CREATE OR REPLACE FUNCTION bump_document_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW.revision := OLD.revision + 1;
+        RETURN NEW;
+      END;
+      $$;
+      DROP TRIGGER IF EXISTS documents_revision ON documents;
+      CREATE TRIGGER documents_revision BEFORE UPDATE ON documents
+        FOR EACH ROW EXECUTE FUNCTION bump_document_revision();
+
+      CREATE TABLE IF NOT EXISTS document_edits (
+        document_id UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        request_key VARCHAR(128) NOT NULL,
+        fingerprint TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (document_id, user_id, request_key)
+      );
+
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version VARCHAR(64) PRIMARY KEY,
         description TEXT NOT NULL DEFAULT '',
