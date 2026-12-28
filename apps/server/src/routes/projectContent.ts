@@ -10,7 +10,7 @@ import { parseStageInputs, planStageChange } from '../stages';
 import { syncStageTodoLabels } from '../stageTodos';
 import { abandonStaleDrafts } from '../drafts';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
-import { syncFoldersForStageChange } from '../folders';
+import { computeDocumentPath, computeFolderPaths, syncFoldersForStageChange } from '../folders';
 import { buildContentSummary, buildSearchSnippet } from '../docSummary';
 import { buildRoleInitialPrompt, normalizeRolePromptRole } from '../rolePrompt';
 import { mapSyncDocumentNode, mapSyncFolderNode } from '../syncTree';
@@ -260,6 +260,35 @@ router.put('/:projectId/requirements/:requirementId', async (req, res) => {
   }
 });
 
+// 图书馆清单只是查找线索，不创建阶段待办，也不登记领取。
+async function roleChecklistHints(projectId: string, teamId: string, role: string) {
+  const folders = await query(
+    'SELECT id, name, parent_type, parent_id, stage FROM folders WHERE project_id = $1',
+    [projectId]
+  );
+  const paths = computeFolderPaths(folders.rows);
+  const roleFolders = [...paths].filter(([, path]) => path.split('/').includes(role)).map(([id]) => id);
+  const docs = await query(
+    `SELECT d.id, d.title, d.parent_id, d.parent_type, d.parent_stage
+     FROM documents d
+     WHERE d.project_id = $1 AND d.author_id IS NULL AND d.partition IN ('shared', 'collaborative')
+       AND (strpos(lower(d.title), lower($2)) > 0 OR (d.parent_type = 'folder' AND d.parent_id = ANY($3::uuid[])))
+       AND (d.title ~* '待办|清单|整改|任务|todo|checklist' OR d.content LIKE '%- [ ]%')
+       AND COALESCE((
+         SELECT ip.status FROM item_progress ip
+         JOIN team_members tm ON tm.user_id = ip.author_id AND tm.team_id = $4
+         WHERE ip.item_type = 'document' AND ip.item_id = d.id AND trim(tm.role) = $2
+           AND ip.status <> 'reference' AND ip.line IS NULL
+         ORDER BY ip.created_at DESC, ip.id DESC LIMIT 1
+       ), '') NOT IN ('done', 'blocked')
+     ORDER BY d.updated_at DESC, d.id LIMIT 10`,
+    [projectId, role, roleFolders, teamId]
+  );
+  return docs.rows.map(doc => ({
+    documentId: doc.id, title: doc.title, path: computeDocumentPath(doc, paths).path
+  }));
+}
+
 router.get('/:projectId/todos', async (req, res) => {
   try {
     const access = await loadProjectAccess(userIdOf(req), req.params.projectId);
@@ -284,6 +313,10 @@ router.get('/:projectId/todos', async (req, res) => {
        ORDER BY t.created_at ASC, t.id ASC`,
       [access.access.projectId, role]
     );
+    if (!result.rows.length && req.query.includeRoleHints === '1' && !['其他', '管理员'].includes(role)) {
+      const docs = await roleChecklistHints(access.access.projectId, access.access.teamId, role);
+      if (docs.length) return res.json({ success: true, data: [], meta: { role, roleDocuments: docs } });
+    }
     res.json({ success: true, data: result.rows.map(mapStageTodo) });
   } catch (error) {
     console.error('列出阶段待办错误:', error);

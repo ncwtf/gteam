@@ -50,6 +50,15 @@ async function loadItemForUser(req: any, res: any, action: 'read' | 'write') {
   }
   const item = await resolveItem({ query }, itemId, itemType);
   if (!item) {
+    const folder = await query('SELECT project_id FROM folders WHERE id = $1', [itemId]);
+    if (folder.rows.length && (await loadProjectAccess(userIdOf(req), folder.rows[0].project_id)).ok) {
+      res.status(400).json({
+        success: false,
+        code: 'folder_not_progress_item',
+        error: 'itemId 是文件夹 ID，不能直接回填。请用 gteam_docs_search 查找文件夹内的文档，将文档 ID 填入 itemId（itemType=document），或使用需求 ID（itemType=requirement）。'
+      });
+      return null;
+    }
     res.status(404).json({ success: false, error: '条目不存在（不是文档也不是需求）' });
     return null;
   }

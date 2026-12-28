@@ -437,6 +437,38 @@ test('Item D: 统一收工规则 + gteam_doctor(别名 doctor) 诊断多团队�
   }
 });
 
+test('空待办保留原数组并附角色提示，兼容精简入口、跨团队和旧服务端', async () => {
+  const docs = [{ documentId: 'd1', title: '后端清单', path: '后端/后端清单' }];
+  const mock = await startHttpMock(req => {
+    if (req.url === '/api/projects') return { body: { data: [{ id: 'p1', name: '项目一' }] } };
+    if (req.url === '/api/projects/p1/todos?includeRoleHints=1') {
+      return { body: { data: [], meta: { role: '后端', roleDocuments: docs } } };
+    }
+    return { body: { data: [] } };
+  });
+  try {
+    const server = new GteamMCPServer({
+      teams: [{ serverUrl: mock.url, token: 'tok', teamName: '团队一' }], defaultTeam: mock.url
+    });
+    const result = await callMcpTool(server, 'list_my_todos', { projectId: 'p1' });
+    assert.deepEqual(JSON.parse(result.content[0].text), []);
+    assert.deepEqual(JSON.parse(result.content[1].text).roleDocuments, docs);
+    const compact = await callMcpTool(server, 'gteam_tasks', { action: 'todos', projectId: 'p1' });
+    assert.deepEqual(compact.content, result.content);
+    const multi = await callMcpTool(server, 'list_my_todos', { allTeams: true });
+    const data = JSON.parse(multi.content[0].text);
+    assert.deepEqual(data.todos, []);
+    assert.equal(data.roleHints[0].projectId, 'p1');
+    assert.equal(data.roleHints[0].teamName, '团队一');
+    const old = await callMcpTool(server, 'list_my_todos', { projectId: 'old' });
+    assert.equal(old.content.length, 1);
+    assert.deepEqual(JSON.parse(old.content[0].text), []);
+    assert.ok(mock.seen.every(req => req.method === 'GET'));
+  } finally {
+    await mock.close();
+  }
+});
+
 // ===== Item E: Multi-team expired-token structured errors =====
 
 test('Item E: 多团队查询时单个团队 401 返回结构化 teamErrors，不中断其他健康团队；单团队 401 明确指出团队名', async () => {
@@ -444,7 +476,7 @@ test('Item E: 多团队查询时单个团队 401 返回结构化 teamErrors，�
     if (req.url === '/api/projects') {
       return { body: { success: true, data: [{ id: 'p-ok', name: '现代企业制度(江苏)' }] } };
     }
-    if (req.url === '/api/projects/p-ok/todos') {
+    if (req.url === '/api/projects/p-ok/todos?includeRoleHints=1') {
       return { body: { success: true, data: [{ id: 't1', title: '后端整改' }] } };
     }
     if (req.url === '/api/auth/me') {

@@ -211,6 +211,59 @@ describeDb('回填（真实 PostgreSQL）', () => {
     expect((await progressLogDoc()).content).not.toContain('换了条目');
   });
 
+  test('角色清单按项目、分区、角色和整篇回填过滤，不因只读或单行完成而消失', async () => {
+    const path = `/api/projects/${ids.project}/todos`;
+    const roleFolder = await api('POST', `/api/projects/${ids.project}/folders`, ownerToken, { name: '后端' });
+    const child = await api('POST', `/api/projects/${ids.project}/folders`, ownerToken, {
+      name: '本周', parentType: 'folder', parentId: roleFolder.body.data.id
+    });
+    const nested = await createDoc('执行清单', '- [ ] 第一项\n- [ ] 第二项', {
+      parentType: 'folder', parentId: child.body.data.id
+    });
+    const direct = await createDoc('后端整改任务', '不能返回的正文', { partition: 'shared' });
+    await createDoc('后端私有清单', '个人', { partition: 'personal' });
+    await createDoc('前端整改清单', '其他角色');
+    await createDoc('后端任务', '其他项目', { projectId: ids.other });
+    await createDoc('后端接口说明', '参考文档');
+    const hints = () => api('GET', path + '?includeRoleHints=1', memberToken);
+    expect((await api('GET', path, memberToken)).body).toEqual({ success: true, data: [] });
+    expect((await api('GET', path + '?includeRoleHints=1', outsiderToken)).status).toBe(403);
+    const report = async (itemId: string, status: string, extra = {}, token = memberToken) => {
+      const r = await api('POST', '/api/progress', token, { itemId, status, clientKey: randomUUID(), note: '测试', ...extra });
+      expect(r.status).toBe(200);
+    };
+    await report(direct, 'done', {}, ownerToken);
+    await report(direct, 'reference');
+    await report(nested, 'done', { line: 0, lineText: '第一项' });
+    const result = await hints();
+    expect(result.body.data).toEqual([]);
+    expect(result.body.meta.role).toBe('后端');
+    expect(result.body.meta.roleDocuments).toHaveLength(2);
+    expect(result.body.meta.roleDocuments).toEqual(expect.arrayContaining([
+      { documentId: nested, title: '执行清单', path: '后端/本周/执行清单' },
+      { documentId: direct, title: '后端整改任务', path: '后端整改任务' }
+    ]));
+    await report(nested, 'done');
+    await report(direct, 'blocked');
+    expect((await hints()).body).toEqual({ success: true, data: [] });
+    await report(direct, 'in_progress');
+    expect((await hints()).body.meta.roleDocuments.map((doc: any) => doc.documentId)).toEqual([direct]);
+  });
+
+  test('文件夹 ID 只向有权限的成员提示如何改用文档 ID', async () => {
+    const folder = await api('POST', `/api/projects/${ids.project}/folders`, ownerToken, { name: '问题反馈' });
+    const body = { itemId: folder.body.data.id, itemType: 'document', status: 'claimed', clientKey: randomUUID() };
+    const r = await api('POST', '/api/progress', memberToken, body);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('folder_not_progress_item');
+    expect(r.body.error).toMatch(/文件夹 ID.*gteam_docs_search.*文档 ID/);
+    const hidden = await api('POST', '/api/progress', outsiderToken, body);
+    const missing = await api('POST', '/api/progress', memberToken, { ...body, itemId: randomUUID() });
+    expect(hidden.status).toBe(404);
+    expect(hidden.body).toEqual(missing.body);
+    expect((await query('SELECT id FROM item_progress WHERE item_id = $1', [body.itemId])).rows).toHaveLength(0);
+  });
+
   test('非项目成员不能往别人项目回填', async () => {
     const doc = await createDoc(`权限-${suffix}`, '- [ ] z\n');
     const r = await api('POST', '/api/progress', outsiderToken, { itemId: doc, status: 'done', note: '外人', clientKey: `out-${suffix}-key1` });
