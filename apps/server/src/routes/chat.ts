@@ -440,9 +440,51 @@ function mentionKind(mention: any): string | null {
   return String(raw).toLowerCase();
 }
 
+/**
+ * Agent/Bot 类结构化提及的 kind。桌面端 CPUI 发送的 Bot 提及 kind 为 `agent_seat`，
+ * 群聊「锁定对话 Bot」会在正文不含 `@名称` 时仅通过结构化 mentions 路由到该席位。
+ */
+const AGENT_MENTION_KINDS = new Set(['agent', 'agent_seat', 'agentseat', 'bot', 'seat']);
+
 function isNonAgentMention(mention: any): boolean {
   const kind = mentionKind(mention);
-  return kind !== null && kind !== 'agent';
+  return kind !== null && !AGENT_MENTION_KINDS.has(kind);
+}
+
+/** 消息是否带有任何显式提及（结构化 mentions 或正文中的 @标签）。 */
+function hasAnyExplicitMention(mentions: any[], content: string): boolean {
+  if (Array.isArray(mentions) && mentions.length > 0) return true;
+  return mentionLabelsFromText(content).length > 0;
+}
+
+/**
+ * 单人 + 单 Bot 项目：团队中恰好 1 名人类成员，且项目中恰好 1 个启用的 Bot 席位。
+ * 满足时返回该唯一席位，否则返回 null。查询失败时保守返回 null（不自动触发）。
+ */
+async function findSoloDirectBotSeat(projectId: string, teamId: string): Promise<any | null> {
+  try {
+    const humans = await query(
+      `SELECT u.id
+       FROM team_members tm
+       JOIN users u ON u.id = tm.user_id
+       WHERE tm.team_id = $1 AND COALESCE(u.kind, 'human') = 'human'`,
+      [teamId]
+    );
+    if (!humans.rows || humans.rows.length !== 1) return null;
+    await ensureProjectPersonalBots(projectId, teamId);
+    const seats = await query(
+      `SELECT * FROM project_agent_seats
+       WHERE project_id = $1 AND enabled = TRUE
+       ORDER BY created_at ASC`,
+      [projectId]
+    );
+    const enabled = (seats.rows || []).filter(
+      (s: any) => s.enabled === undefined || s.enabled === null || Boolean(s.enabled)
+    );
+    return enabled.length === 1 ? enabled[0] : null;
+  } catch {
+    return null;
+  }
 }
 
 function mentionTokens(mentions: any[], content: string): string[] {
@@ -963,11 +1005,19 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
 
     // 任务派发与引用路由：显式 @Agent、handoff，或引用回复了 Bot 发出的消息时，查找项目 Bot 席位。
     const hasAgentMention = mentions.some((mention) => !isNonAgentMention(mention));
+    // 单人 + 单 Bot 默认直聊：仅人类发送的普通消息、无任何显式 @、无引用回复时才考虑。
+    const soloDirectCandidate =
+      senderType === 'user' &&
+      !senderAgentSeatId &&
+      messageKind === 'chat' &&
+      !parentRow &&
+      !hasAnyExplicitMention(mentions, content);
     const needsSeatLookup =
       messageKind === 'handoff' ||
       hasAgentMention ||
       content.includes('@') ||
-      Boolean(parentAgentSeatId);
+      Boolean(parentAgentSeatId) ||
+      soloDirectCandidate;
 
     let activeSeats: any[] = [];
     let mentionedSeats: any[] = [];
@@ -988,6 +1038,17 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       }
     }
 
+    // 单人 + 单 Bot 默认直聊：把唯一启用席位当作被 @ 的目标，复用同一套任务 / 事件 / 回执链路。
+    let soloDirectSeat: any = null;
+    if (soloDirectCandidate && mentionedSeats.length === 0 && !repliedBotSeat) {
+      const solo = await findSoloDirectBotSeat(projectId, access.teamId);
+      if (solo) {
+        soloDirectSeat =
+          activeSeats.find((s: any) => String(s.id) === String(solo.id)) || solo;
+        mentionedSeats = [...mentionedSeats, soloDirectSeat];
+      }
+    }
+
     const messageCreatedAtIso = newRow.created_at
       ? new Date(newRow.created_at).toISOString()
       : new Date().toISOString();
@@ -1001,7 +1062,23 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       senderName,
       senderType,
       content,
-      mentions,
+      mentions: soloDirectSeat
+        ? [
+            ...mentions,
+            {
+              kind: 'agent',
+              id: String(soloDirectSeat.id),
+              seatId: String(soloDirectSeat.id),
+              ownerUserId: String(soloDirectSeat.owner_user_id ?? soloDirectSeat.ownerUserId ?? ''),
+              label: String(
+                soloDirectSeat.handle ||
+                  soloDirectSeat.display_name ||
+                  soloDirectSeat.displayName ||
+                  ''
+              )
+            }
+          ]
+        : mentions,
       replyToMessageId: parentRow ? String(parentRow.id) : null,
       parentMessage: parentRow || null,
       parentBotSeatId: repliedBotSeat ? String(repliedBotSeat.id) : parentAgentSeatId,
