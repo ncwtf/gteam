@@ -613,6 +613,8 @@ export class GteamMCPServer {
     const rest = { ...args };
     delete rest.action;
     switch (action) {
+      case 'todos':
+        return await this.listMyTodos(rest as any);
       case 'list':
         return await this.getSharedTaskList(rest as any);
       case 'set':
@@ -620,7 +622,7 @@ export class GteamMCPServer {
       case 'report_progress':
         return await this.reportProgressTool(rest as any);
       default:
-        throw new Error('gteam_tasks 的 action 必须是 list / set / report_progress');
+        throw new Error('gteam_tasks 的 action 必须是 todos / list / set / report_progress');
     }
   }
 
@@ -722,14 +724,14 @@ export class GteamMCPServer {
       },
       {
         name: 'list_my_todos',
-        description: '列出当前用户角色在该项目组中未完成的阶段待办',
+        description: '列出本角色未完成的阶段待办，空时补充相关图书馆清单提示',
         inputSchema: {
           type: 'object',
           properties: {
-            projectId: { type: 'string', description: '项目组 ID' },
+            projectId: { type: 'string', description: '项目组 ID（单项目查询必填）' },
+            allTeams: { type: 'boolean', description: '跨团队查询角色待办' },
             ...teamParam
-          },
-          required: ['projectId']
+          }
         }
       },
       {
@@ -1233,17 +1235,30 @@ export class GteamMCPServer {
   }
 
   private async listMyTodos(args: { projectId?: string; team?: string; allTeams?: boolean }) {
+    const fetchTodos = async (projectId: string, team?: string) => {
+      const { api } = this.getApiClient(team);
+      const { data } = await api.get(`/api/projects/${projectId}/todos?includeRoleHints=1`);
+      const items = Array.isArray(data.data) ? data.data : [];
+      const docs = data.meta?.roleDocuments;
+      const hint = !items.length && Array.isArray(docs) && docs.length ? {
+        projectId,
+        role: data.meta.role,
+        message: '暂无阶段待办。以下清单可能仍需本角色跟进，请先阅读确认分工（最多 10 篇）。',
+        roleDocuments: docs
+      } : undefined;
+      return { items, hint };
+    };
     if (args.allTeams === true || (!args.projectId && !args.team && this.config.teams.length > 1)) {
       const multi = await this.queryProjectsAcrossTeams();
       const todos: unknown[] = [];
+      const roleHints: unknown[] = [];
       const teamErrors = [...multi.teamErrors];
       const allTeamNames = this.config.teams.map((t) => t.teamName || t.serverUrl);
       await Promise.all(
         (multi.projects as Array<any>).map(async (proj) => {
           try {
-            const { api } = this.getApiClient(proj.serverUrl);
-            const res = await api.get(`/api/projects/${proj.id}/todos`);
-            const items = Array.isArray(res.data?.data) ? res.data.data : [];
+            const { items, hint } = await fetchTodos(proj.id, proj.serverUrl);
+            if (hint) roleHints.push({ ...hint, projectName: proj.name, teamName: proj.teamName });
             for (const item of items) {
               todos.push({ ...item, projectId: proj.id, projectName: proj.name, teamName: proj.teamName });
             }
@@ -1257,13 +1272,16 @@ export class GteamMCPServer {
       );
       return this.textResult({
         todos,
+        ...(roleHints.length ? { roleHints } : {}),
         ...(teamErrors.length > 0 ? { teamErrors } : {})
       });
     }
     if (!args.projectId) throw new Error('缺少项目组 ID（跨团队查询请传 allTeams=true）');
-    const { api } = this.getApiClient(args.team);
-    const response = await api.get(`/api/projects/${args.projectId}/todos`);
-    return this.textResult(response.data.data);
+    const { items, hint } = await fetchTodos(args.projectId, args.team);
+    // 保留第一段 JSON 数组，兼容已有工具调用方和旧服务端。
+    const result = this.textResult(items);
+    if (hint) result.content.push(...this.textResult(hint).content);
+    return result;
   }
 
   private async getMyRole(args: { teamId?: string; team?: string }) {

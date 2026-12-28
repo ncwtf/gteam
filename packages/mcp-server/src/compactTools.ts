@@ -190,16 +190,17 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_tasks',
     description:
-      '自动调用：查看任务清单、勾选任务项、上报领取/进行中/完成/受阻进度时调用。action=list 读取分享任务清单，action=set 更新任务项，action=report_progress 回填进度。任务状态变化后请及时在聊天中同步。',
+      'action=todos 查询本角色阶段待办，空时提示相关图书馆清单。action=list 读取分享任务清单，action=set 更新任务项，action=report_progress 回填进度。任务状态变化后请及时在聊天中同步。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'set', 'report_progress'],
-          description: 'list=读取分享任务清单，set=设置任务项，report_progress=回填进度'
+          enum: ['todos', 'list', 'set', 'report_progress'],
+          description: 'todos=查询角色待办，list=读取分享任务清单，set=设置任务项，report_progress=回填进度'
         },
-        projectId: { type: 'string', description: '项目组 ID（可选，用于上下文）' },
+        projectId: { type: 'string', description: '项目组 ID（查询单项目 todos 时必填）' },
+        allTeams: { type: 'boolean', description: '跨团队查询角色待办（todos）' },
         token: { type: 'string', description: '分享令牌或完整分享 URL（list/set）' },
         url: { type: 'string', description: '完整分享 URL（list/set）' },
         line: { type: 'number', description: '任务行号（set）' },
@@ -208,7 +209,7 @@ export const compactTools: Tool[] = [
           type: 'string',
           description: 'set 时为待办行状态；report_progress 时为 claimed/in_progress/done/blocked/reference'
         },
-        itemId: { type: 'string', description: '回填条目 ID（report_progress）' },
+        itemId: { type: 'string', description: '回填用文档或需求 ID，不能用文件夹 ID（report_progress）' },
         itemType: { type: 'string', description: '回填条目类型（report_progress）' },
         note: { type: 'string', description: '进度说明（report_progress）' },
         lineText: { type: 'string', description: '任务行文字（report_progress）' },
