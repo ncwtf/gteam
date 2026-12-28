@@ -1135,6 +1135,13 @@ struct GTeamApp {
     /// Messages cache for the 待我拍板 / 产出 view, filtered by `decision_filter`.
     decision_messages: Vec<ChatMessage>,
     seats: Vec<AgentSeat>,
+    /// Per-project locked conversation Bot (`project_id` -> `seat_id`). While locked, messages
+    /// sent from the composer carry that Bot seat as a structured mention, so the user does not
+    /// have to click 回复 or type @ on every message.
+    locked_bot_by_project: HashMap<String, String>,
+    /// Project whose Bot seats are currently loaded into `seats` (None while loading/cleared),
+    /// so a lock is never dropped just because seats have not arrived yet.
+    seats_loaded_project: Option<String>,
     tasks: Vec<RunnerTask>,
     active_runner_task: Option<ActiveAiTask>,
     ai_task_drawer_open: bool,
@@ -1565,6 +1572,8 @@ impl GTeamApp {
             topic_fetch_query: None,
             topic_filter_open: false,
             active_topic_filter: None,
+            locked_bot_by_project: HashMap::new(),
+            seats_loaded_project: None,
             pending_mentions: Vec::new(),
             reply_to_message: None,
             typing_actors_by_project: HashMap::new(),
@@ -3014,6 +3023,7 @@ impl GTeamApp {
                         self.chat_messages.clear();
                         self.decision_messages.clear();
                         self.seats.clear();
+                        self.seats_loaded_project = None;
                         self.reset_docs_project_state();
                     }
                 }
@@ -3165,6 +3175,8 @@ impl GTeamApp {
             ClientEvent::SeatsLoaded { project_id, seats } => {
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
                     self.seats = seats;
+                    self.seats_loaded_project = Some(project_id.clone());
+                    self.clear_stale_bot_lock(&project_id);
                 }
             }
             ClientEvent::SeatUpdated(seat) => {
@@ -4365,6 +4377,7 @@ impl GTeamApp {
             .unwrap_or_default();
         self.decision_messages.clear();
         self.seats.clear();
+                        self.seats_loaded_project = None;
         self.attachment_bitmaps.clear();
         self.cached_attachment_paths.clear();
         self.attachment_requests.clear();
@@ -5364,6 +5377,7 @@ impl GTeamApp {
         self.unread_mentions.clear();
         self.decision_messages.clear();
         self.seats.clear();
+                        self.seats_loaded_project = None;
         self.tasks.clear();
         self.active_runner_task = None;
         self.ai_task_drawer_open = false;
@@ -6079,6 +6093,7 @@ impl GTeamApp {
                 self.chat_messages.clear();
                 self.decision_messages.clear();
                 self.seats.clear();
+                        self.seats_loaded_project = None;
                 self.reset_docs_project_state();
             }
         }
@@ -6487,6 +6502,28 @@ impl GTeamApp {
         self.pump_attachment_uploads();
     }
 
+    fn clear_stale_bot_lock(&mut self, project_id: &str) {
+        if self.seats_loaded_project.as_deref() != Some(project_id) {
+            return;
+        }
+        clear_stale_bot_lock_in(&mut self.locked_bot_by_project, project_id, &self.seats);
+    }
+
+    fn lock_bot_for_project(&mut self, project_id: &str, seat_id: &str) {
+        if self
+            .seats
+            .iter()
+            .any(|seat| seat.id == seat_id && seat.enabled)
+        {
+            self.locked_bot_by_project
+                .insert(project_id.to_string(), seat_id.to_string());
+        }
+    }
+
+    fn unlock_bot_for_project(&mut self, project_id: &str) {
+        self.locked_bot_by_project.remove(project_id);
+    }
+
     fn send_chat_message(&mut self) {
         self.stop_local_typing();
         if self.sending_message {
@@ -6522,7 +6559,17 @@ impl GTeamApp {
         if content.is_empty() && attachment_ids.is_empty() {
             return;
         }
-        let mentions = active_mentions(&self.pending_mentions, &content);
+        let mut mentions = active_mentions(&self.pending_mentions, &content);
+        self.clear_stale_bot_lock(&project_id);
+        if let Some(locked) = locked_bot_seat(&self.locked_bot_by_project, &project_id, &self.seats) {
+            mentions = inject_locked_bot_mention(
+                mentions,
+                locked,
+                &content,
+                self.reply_to_message.as_ref(),
+                &self.seats,
+            );
+        }
         let reply_to_message_id = self
             .reply_to_message
             .as_ref()
@@ -11339,6 +11386,9 @@ impl GTeamApp {
         let mut pick_attachment_file = false;
         let mut read_clipboard = false;
         let mut toggle_mention = false;
+        let mut lock_bot_request: Option<String> = None;
+        let mut unlock_bot_request = false;
+        let mut floating_lock_seat: Option<String> = None;
         let mut mention_clicked: Option<MentionCandidate> = None;
         let mut dismiss_send_error = false;
         let mut load_older_requested = false;
@@ -11879,6 +11929,29 @@ impl GTeamApp {
                                         {
                                             floating_copy = Some(hovered_message.content.clone());
                                         }
+                                        if hovered_message.sender_type.eq_ignore_ascii_case("agent")
+                                            && let Some(seat_id) =
+                                                hovered_message.sender_agent_seat_id.as_deref()
+                                            && seats.iter().any(|seat| seat.id == seat_id && seat.enabled)
+                                        {
+                                            let already_locked = self
+                                                .locked_bot_by_project
+                                                .get(&project_id)
+                                                .is_some_and(|locked| locked == seat_id);
+                                            if ui
+                                                .button(if already_locked { "解除锁定" } else { "锁定对话" })
+                                                .ghost()
+                                                .small()
+                                                .tooltip("锁定后直接发送消息即可，无需每次点击回复或 @")
+                                                .clicked()
+                                            {
+                                                if already_locked {
+                                                    unlock_bot_request = true;
+                                                } else {
+                                                    floating_lock_seat = Some(seat_id.to_string());
+                                                }
+                                            }
+                                        }
                                     });
                             });
                         self.hover_action_bar_rect = Some(bar_response.rect());
@@ -12188,6 +12261,64 @@ impl GTeamApp {
                             {
                                 toggle_mention = true;
                             }
+                            let lock_choices = enabled_bot_seats(&seats);
+                            let locked_seat =
+                                locked_bot_seat(&self.locked_bot_by_project, &project_id, &seats);
+                            if let Some(locked) = locked_seat {
+                                let pill = ui
+                                    .button(format!("直聊：{} ▾", bot_seat_label(locked)))
+                                    .primary()
+                                    .small()
+                                    .tooltip("已锁定对话 Bot：直接发送即可，无需每次回复或 @；点击可切换或解除")
+                                    .response();
+                                ui.dropdown_menu(&pill).children(|ui| {
+                                    ui.menu_label("切换锁定的对话 Bot");
+                                    for seat in &lock_choices {
+                                        let mark = if seat.id == locked.id { "✓ " } else { "" };
+                                        if ui
+                                            .menu_item(format!("{mark}{}", bot_seat_label(seat)))
+                                            .clicked()
+                                        {
+                                            lock_bot_request = Some(seat.id.clone());
+                                        }
+                                    }
+                                    ui.menu_separator();
+                                    if ui.menu_item("解除锁定").clicked() {
+                                        unlock_bot_request = true;
+                                    }
+                                });
+                                if ui
+                                    .button("×")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("解除锁定对话 Bot")
+                                    .clicked()
+                                {
+                                    unlock_bot_request = true;
+                                }
+                            } else {
+                                if let Some(solo) = solo_direct_bot_seat(&team_members, &seats) {
+                                    ui.text(format!("默认直聊：{}", bot_seat_label(solo)))
+                                        .text_sm()
+                                        .muted();
+                                }
+                                if !lock_choices.is_empty() {
+                                    let lock_button = ui
+                                        .button("锁定对话 Bot ▾")
+                                        .outline()
+                                        .small()
+                                        .tooltip("锁定后直接发送消息即可，无需每次点击回复或 @")
+                                        .response();
+                                    ui.dropdown_menu(&lock_button).children(|ui| {
+                                        ui.menu_label("选择要锁定的对话 Bot");
+                                        for seat in &lock_choices {
+                                            if ui.menu_item(bot_seat_label(seat)).clicked() {
+                                                lock_bot_request = Some(seat.id.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                             ui.spacer();
                             ui.text("Enter 发送 · Shift+Enter 换行")
                                 .text_sm()
@@ -12425,6 +12556,15 @@ impl GTeamApp {
         if let Some(message) = quote_target {
             self.reply_to_message = Some(message);
             self.focus_chat_input_at_end();
+        }
+        if let Some(seat_id) = floating_lock_seat.take() {
+            lock_bot_request = Some(seat_id);
+        }
+        if let Some(seat_id) = lock_bot_request.take() {
+            self.lock_bot_for_project(&project_id, &seat_id);
+        }
+        if unlock_bot_request {
+            self.unlock_bot_for_project(&project_id);
         }
         if clear_reply {
             self.reply_to_message = None;
@@ -18158,6 +18298,151 @@ fn apply_reaction_update(
 
 /// Filters pending mentions to those whose `@label` is still present in `content`, deduplicated by
 /// `(kind, id)`.
+
+/// Enabled Bot seats of the current project, in server order.
+fn enabled_bot_seats(seats: &[AgentSeat]) -> Vec<&AgentSeat> {
+    seats
+        .iter()
+        .filter(|seat| seat.enabled && !seat.id.trim().is_empty())
+        .collect()
+}
+
+fn bot_seat_label(seat: &AgentSeat) -> String {
+    let display = seat.display_name.trim();
+    if !display.is_empty() {
+        return display.to_string();
+    }
+    let handle = seat.handle.trim();
+    if !handle.is_empty() {
+        return handle.to_string();
+    }
+    "Bot".to_string()
+}
+
+fn is_bot_mention(mention: &ChatMention) -> bool {
+    matches!(
+        mention.kind.trim().to_ascii_lowercase().as_str(),
+        "agent_seat" | "agent" | "bot" | "seat" | ""
+    )
+}
+
+/// Returns the locked Bot seat for `project_id` if it still exists and is enabled.
+fn locked_bot_seat<'a>(
+    locks: &HashMap<String, String>,
+    project_id: &str,
+    seats: &'a [AgentSeat],
+) -> Option<&'a AgentSeat> {
+    let seat_id = locks.get(project_id)?;
+    seats
+        .iter()
+        .find(|seat| seat.id == *seat_id && seat.enabled)
+}
+
+/// Drops the lock for `project_id` when the locked seat was removed or disabled.
+/// Returns true when a lock was cleared.
+fn clear_stale_bot_lock_in(
+    locks: &mut HashMap<String, String>,
+    project_id: &str,
+    seats: &[AgentSeat],
+) -> bool {
+    let Some(seat_id) = locks.get(project_id).cloned() else {
+        return false;
+    };
+    let alive = seats.iter().any(|seat| seat.id == seat_id && seat.enabled);
+    if alive {
+        return false;
+    }
+    locks.remove(project_id);
+    true
+}
+
+fn seat_matches_label(seat: &AgentSeat, label: &str) -> bool {
+    let want = label.trim().trim_start_matches('@').replace(' ', "").to_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    [seat.display_name.as_str(), seat.handle.as_str(), seat.id.as_str()]
+        .iter()
+        .any(|candidate| candidate.replace(' ', "").to_lowercase() == want)
+}
+
+/// Adds the locked Bot seat to the outgoing structured mentions unless the user explicitly
+/// addressed another Bot (structured mention or typed `@Bot`) or replied to another Bot's
+/// message. The visible message text is never modified.
+fn inject_locked_bot_mention(
+    mut mentions: Vec<ChatMention>,
+    locked: &AgentSeat,
+    content: &str,
+    reply_to: Option<&ChatMessage>,
+    seats: &[AgentSeat],
+) -> Vec<ChatMention> {
+    let locked_id = locked.id.as_str();
+    if mentions
+        .iter()
+        .any(|mention| is_bot_mention(mention) && mention.id != locked_id)
+    {
+        return mentions;
+    }
+    let typed_other_bot = content
+        .split('@')
+        .skip(1)
+        .filter_map(|rest| rest.split_whitespace().next())
+        .any(|label| {
+            seats
+                .iter()
+                .any(|seat| seat.id != locked_id && seat_matches_label(seat, label))
+        });
+    if typed_other_bot {
+        return mentions;
+    }
+    if let Some(parent) = reply_to
+        && parent.sender_type.eq_ignore_ascii_case("agent")
+        && let Some(parent_seat) = parent.sender_agent_seat_id.as_deref()
+        && !parent_seat.trim().is_empty()
+        && parent_seat != locked_id
+    {
+        return mentions;
+    }
+    if !mentions
+        .iter()
+        .any(|mention| is_bot_mention(mention) && mention.id == locked_id)
+    {
+        mentions.push(ChatMention::agent_seat(locked_id, bot_seat_label(locked)));
+    }
+    mentions
+}
+
+fn is_human_team_member(member: &TeamMember) -> bool {
+    if member.is_agent {
+        return false;
+    }
+    !member
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("agent"))
+}
+
+/// Mirrors the server rule for 默认直聊: exactly one human team member and exactly one
+/// enabled Bot seat. Returns that seat when the project qualifies.
+fn solo_direct_bot_seat<'a>(
+    members: &[TeamMember],
+    seats: &'a [AgentSeat],
+) -> Option<&'a AgentSeat> {
+    if members.is_empty() {
+        return None;
+    }
+    let humans = members.iter().filter(|m| is_human_team_member(m)).count();
+    if humans != 1 {
+        return None;
+    }
+    let enabled = enabled_bot_seats(seats);
+    if enabled.len() == 1 {
+        Some(enabled[0])
+    } else {
+        None
+    }
+}
+
 fn active_mentions(pending: &[ChatMention], content: &str) -> Vec<ChatMention> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut active = Vec::new();
@@ -24496,6 +24781,164 @@ mod tests {
         assert_eq!(app.unread_counts.get("p2").copied(), Some(1));
         assert_eq!(notify::format_window_title(app.total_unread_count()), "(1) GTeam");
     }
+
+    fn lock_test_seat(id: &str, name: &str) -> AgentSeat {
+        AgentSeat {
+            id: id.into(),
+            display_name: name.into(),
+            handle: name.into(),
+            enabled: true,
+            ..AgentSeat::default()
+        }
+    }
+
+    #[test]
+    fn bot_lock_is_kept_per_project_and_cleared_when_seat_removed_or_disabled() {
+        let mut app = GTeamApp::with_settings(AppSettings::default());
+        app.selected_project = Some("p1".into());
+        app.seats = vec![lock_test_seat("s1", "C语言_bot"), lock_test_seat("s2", "Bob_bot")];
+
+        app.lock_bot_for_project("p1", "s1");
+        app.lock_bot_for_project("p2", "s2");
+        assert_eq!(
+            locked_bot_seat(&app.locked_bot_by_project, "p1", &app.seats).map(|s| s.id.as_str()),
+            Some("s1")
+        );
+        assert_eq!(app.locked_bot_by_project.get("p2").map(String::as_str), Some("s2"));
+
+        // Unknown or disabled seats cannot be locked.
+        app.lock_bot_for_project("p3", "missing");
+        assert!(!app.locked_bot_by_project.contains_key("p3"));
+
+        app.unlock_bot_for_project("p1");
+        assert!(!app.locked_bot_by_project.contains_key("p1"));
+        assert!(app.locked_bot_by_project.contains_key("p2"));
+
+        // Seat disabled -> lock cleared on seats reload.
+        app.lock_bot_for_project("p1", "s1");
+        let mut disabled = lock_test_seat("s1", "C语言_bot");
+        disabled.enabled = false;
+        app.handle_event(ClientEvent::SeatsLoaded {
+            project_id: "p1".into(),
+            seats: vec![disabled, lock_test_seat("s2", "Bob_bot")],
+        });
+        assert!(!app.locked_bot_by_project.contains_key("p1"));
+
+        // Seat removed -> lock cleared.
+        app.seats = vec![lock_test_seat("s1", "C语言_bot"), lock_test_seat("s2", "Bob_bot")];
+        app.lock_bot_for_project("p1", "s1");
+        app.handle_event(ClientEvent::SeatsLoaded {
+            project_id: "p1".into(),
+            seats: vec![lock_test_seat("s2", "Bob_bot")],
+        });
+        assert!(!app.locked_bot_by_project.contains_key("p1"));
+        // Other projects' locks are untouched.
+        assert_eq!(app.locked_bot_by_project.get("p2").map(String::as_str), Some("s2"));
+    }
+
+    #[test]
+    fn locked_bot_mention_is_injected_without_overriding_explicit_other_bot() {
+        let seats = vec![lock_test_seat("s1", "C语言_bot"), lock_test_seat("s2", "Bob_bot")];
+        let locked = &seats[0];
+
+        // Plain message: locked seat is added as a structured agent_seat mention.
+        let out = inject_locked_bot_mention(vec![], locked, "继续", None, &seats);
+        assert_eq!(out, vec![ChatMention::agent_seat("s1", "C语言_bot")]);
+
+        // Already mentioning the locked bot: no duplicate.
+        let out = inject_locked_bot_mention(
+            vec![ChatMention::agent_seat("s1", "C语言_bot")],
+            locked,
+            "@C语言_bot 继续",
+            None,
+            &seats,
+        );
+        assert_eq!(out.len(), 1);
+
+        // Explicitly mentioning another bot: do not add the locked bot.
+        let other = vec![ChatMention::agent_seat("s2", "Bob_bot")];
+        assert_eq!(
+            inject_locked_bot_mention(other.clone(), locked, "@Bob_bot 看下", None, &seats),
+            other
+        );
+        // Typed @OtherBot without structured mention is also respected.
+        assert!(inject_locked_bot_mention(vec![], locked, "@Bob_bot 看下", None, &seats).is_empty());
+
+        // Mentioning a human does not cancel the lock.
+        let human = vec![ChatMention::user("u2", "Bob")];
+        let out = inject_locked_bot_mention(human, locked, "@Bob 看下", None, &seats);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].id, "s1");
+
+        // Replying to another Bot's message: do not add the locked bot.
+        let other_bot_msg = ChatMessage {
+            id: "m1".into(),
+            sender_type: "agent".into(),
+            sender_agent_seat_id: Some("s2".into()),
+            ..ChatMessage::default()
+        };
+        assert!(inject_locked_bot_mention(vec![], locked, "好的", Some(&other_bot_msg), &seats).is_empty());
+
+        // Replying to the locked Bot's own message: still injected (deduplicated by server).
+        let same_bot_msg = ChatMessage {
+            id: "m2".into(),
+            sender_type: "agent".into(),
+            sender_agent_seat_id: Some("s1".into()),
+            ..ChatMessage::default()
+        };
+        assert_eq!(
+            inject_locked_bot_mention(vec![], locked, "好的", Some(&same_bot_msg), &seats).len(),
+            1
+        );
+
+        // Replying to a human message keeps the lock.
+        let human_msg = ChatMessage {
+            id: "m3".into(),
+            sender_type: "user".into(),
+            ..ChatMessage::default()
+        };
+        assert_eq!(
+            inject_locked_bot_mention(vec![], locked, "好的", Some(&human_msg), &seats).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn solo_direct_indicator_requires_one_human_and_one_enabled_bot() {
+        let human = TeamMember {
+            user_id: "u1".into(),
+            name: "C语言".into(),
+            ..TeamMember::default()
+        };
+        let other_human = TeamMember {
+            user_id: "u2".into(),
+            name: "Bob".into(),
+            ..TeamMember::default()
+        };
+        let agent_member = TeamMember {
+            user_id: "a1".into(),
+            name: "Legacy AI".into(),
+            is_agent: true,
+            ..TeamMember::default()
+        };
+        let one_bot = vec![lock_test_seat("s1", "C语言_bot")];
+
+        let solo = solo_direct_bot_seat(&[human.clone(), agent_member], &one_bot);
+        assert_eq!(solo.map(|s| s.id.as_str()), Some("s1"));
+
+        // Two humans: group chat, no default direct chat.
+        assert!(solo_direct_bot_seat(&[human.clone(), other_human], &one_bot).is_none());
+        // One human but two enabled bots: ambiguous.
+        let two_bots = vec![lock_test_seat("s1", "C语言_bot"), lock_test_seat("s2", "Bob_bot")];
+        assert!(solo_direct_bot_seat(&[human.clone()], &two_bots).is_none());
+        // Disabled second bot does not count.
+        let mut disabled = lock_test_seat("s2", "Bob_bot");
+        disabled.enabled = false;
+        assert!(solo_direct_bot_seat(&[human.clone()], &[lock_test_seat("s1", "C语言_bot"), disabled]).is_some());
+        // Members not loaded yet.
+        assert!(solo_direct_bot_seat(&[], &one_bot).is_none());
+    }
+
 }
 
 /// Index of `target_id` in the currently loaded chat messages.
