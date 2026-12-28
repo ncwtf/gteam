@@ -17,6 +17,7 @@ import {
   detectSecretLikeContent,
   gteamChatRead,
   gteamChatSend,
+  gteamSetReplyingStatus,
   gteamContext,
   gteamRulesSync,
   resolveMcpProfile,
@@ -84,7 +85,7 @@ test('profile: 默认 compact 只暴露 8 个 gteam_* 工具', () => {
 
   const tools = compactTools.map((tool) => tool.name);
   assert.deepEqual(tools, [...COMPACT_TOOL_NAMES]);
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 12);
   assert.ok(tools.every((name) => name.startsWith('gteam_')));
 
   const server = makeServer('http://127.0.0.1:1');
@@ -117,7 +118,7 @@ test('profile: full 同时包含 8 个 compact 工具和 legacy 工具', () => {
     'full'
   );
   assert.ok(built.some((tool) => tool.name === 'legacy_tool'));
-  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, 11);
+  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, COMPACT_TOOL_NAMES.length);
 });
 
 test('gteam_context: 无 projectId 列出 teams/projects；有 projectId 拉取上下文/角色/席位/规则摘要', async () => {
@@ -465,6 +466,47 @@ test('gteam_chat_send: 支持传递 asBot / botId / botHandle / taskId 以 Bot �
     assert.equal(mock.seen[0].body.botId, 'seat-1');
     assert.equal(mock.seen[0].body.botHandle, 'Bob_bot');
     assert.equal(mock.seen[0].body.taskId, 'task-1');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('gteam_set_replying_status: 调用 POST /api/projects/:projectId/chat/typing 并默认带 isAgent=true', async () => {
+  const mock = await startMock((req) => ({
+    success: true,
+    data: { projectId: 'p1', active: req.body?.active, actors: [] }
+  }));
+  try {
+    const startRes = await gteamSetReplyingStatus(mock.api, {
+      projectId: 'p1',
+      statusText: '正在思考回复...',
+      ttlSeconds: 60,
+      botId: 'seat-1',
+      replyToMessageId: 'msg-1'
+    });
+    assert.equal(startRes.active, true);
+    assert.equal(mock.seen[0].method, 'POST');
+    assert.equal(mock.seen[0].url, '/api/projects/p1/chat/typing');
+    assert.deepEqual(mock.seen[0].body, {
+      active: true,
+      isAgent: true,
+      statusText: '正在思考回复...',
+      ttlSeconds: 60,
+      botId: 'seat-1',
+      replyToMessageId: 'msg-1'
+    });
+
+    const stopRes = await gteamSetReplyingStatus(mock.api, {
+      projectId: 'p1',
+      active: false,
+      botId: 'seat-1'
+    });
+    assert.equal(stopRes.active, false);
+    assert.deepEqual(mock.seen[1].body, {
+      active: false,
+      isAgent: true,
+      botId: 'seat-1'
+    });
   } finally {
     await mock.close();
   }

@@ -45,6 +45,7 @@ use crate::onboarding::{McpClient, McpPathMode, TutorialStep};
 use crate::preview::{DocLinkTarget, DocumentFileKind, PreviewEngine, resolve_doc_link};
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, ChatAttachment, ChatMention, ChatMessage, ChatMessageReaction,
+    ChatTypingActor,
     BotWebhook, BotWebhookProjectOption, BotWebhookTestResult, ChatTopic,
     PersonalBotTask, PersonalBotSummary, Project, ProjectDocument, ProjectFolder, RunnerTask, TeamInvite,
     TeamMember, UpdateCheckInfo, User, WorkRole, extract_chat_topics, parse_gteam_invite_link,
@@ -1176,6 +1177,14 @@ struct GTeamApp {
     topic_filter_open: bool,
     active_topic_filter: Option<String>,
 
+    // Per-project replying/typing indicator state (human + AI/Agent).
+    typing_actors_by_project: HashMap<String, Vec<LocalTypingActor>>,
+    local_typing_project_id: Option<String>,
+    local_typing_last_text: String,
+    local_typing_last_edit_ms: Option<u64>,
+    local_typing_last_sent_ms: Option<u64>,
+    local_typing_active: bool,
+
     // Chat composer state: mentions, reply quote, media attachments.
     pending_mentions: Vec<ChatMention>,
     reply_to_message: Option<ChatMessage>,
@@ -1552,6 +1561,12 @@ impl GTeamApp {
             active_topic_filter: None,
             pending_mentions: Vec::new(),
             reply_to_message: None,
+            typing_actors_by_project: HashMap::new(),
+            local_typing_project_id: None,
+            local_typing_last_text: String::new(),
+            local_typing_last_edit_ms: None,
+            local_typing_last_sent_ms: None,
+            local_typing_active: false,
             pending_attachments: Vec::new(),
             pending_upload_queue: VecDeque::new(),
             pending_upload_jobs: VecDeque::new(),
@@ -3049,6 +3064,7 @@ impl GTeamApp {
                 let is_reply_to_me =
                     !own && notify::message_replies_to_user(&message, &self.me, known_messages);
                 let is_mention_or_reply = is_mention || is_reply_to_me;
+                self.clear_typing_for_message(&project_id, &message);
                 if active {
                     upsert_message(&mut self.chat_messages, message.clone());
                     if self.active_topic_filter.is_none() {
@@ -4178,6 +4194,9 @@ impl GTeamApp {
                     self.refresh_bot_tasks(false);
                 }
             }
+            ClientEvent::TypingUpdated { project_id, actors } => {
+                self.apply_typing_update(project_id, actors, current_epoch_ms());
+            }
             ClientEvent::ProjectDocUploadProgress {
                 project_id,
                 file_name,
@@ -4261,6 +4280,7 @@ impl GTeamApp {
     }
 
     fn select_project(&mut self, project_id: String) {
+        self.stop_local_typing();
         // Preserve the outgoing project's cache + composer draft before switching.
         if let Some(outgoing) = self.selected_project.clone() {
             self.save_outgoing_project_draft(&outgoing);
@@ -6343,6 +6363,7 @@ impl GTeamApp {
     }
 
     fn send_chat_message(&mut self) {
+        self.stop_local_typing();
         if self.sending_message {
             return;
         }
@@ -11789,6 +11810,52 @@ impl GTeamApp {
                 }
             }
 
+            if let Some(active_project_id) = self.selected_project.clone() {
+                let now_ms = current_epoch_ms();
+                let visible_typing =
+                    self.active_typing_actors_for_project(&active_project_id, now_ms);
+                if !visible_typing.is_empty() || self.local_typing_active {
+                    ui.request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                if !visible_typing.is_empty() {
+                    let tick_phase = ((now_ms / 500) % 4) as usize;
+                    let (ai_label, human_label) =
+                        format_typing_indicator_parts(&visible_typing, tick_phase);
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .gap(8)
+                        .px(4)
+                        .py(2)
+                        .children(|ui| {
+                            if let Some(ai_text) = ai_label {
+                                ui.row()
+                                    .items_center()
+                                    .gap(6)
+                                    .px(8)
+                                    .py(3)
+                                    .bg(theme.accent.alpha(0.12))
+                                    .border(1, theme.accent.alpha(0.32))
+                                    .rounded_md()
+                                    .children(|ui| {
+                                        ui.text("AI")
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.accent);
+                                        ui.text(ai_text)
+                                            .text_sm()
+                                            .text_color(theme.accent);
+                                    });
+                            }
+                            if let Some(human_text) = human_label {
+                                ui.text(human_text)
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground);
+                            }
+                        });
+                }
+            }
+
             if let Some(reply) = &reply_to {
                 let sender = if reply.sender_name.trim().is_empty() {
                     "未知成员"
@@ -11958,6 +12025,7 @@ impl GTeamApp {
                                 let end = self.message_input.len();
                                 ui.select_text(&textarea, end..end);
                             }
+                            self.sync_local_typing_heartbeat(current_epoch_ms());
                             let enter_pressed =
                                 !shift_held && ui.key_pressed_on(&textarea, Key::Enter);
                             if enter_pressed && self.message_input.ends_with('\n') {
@@ -17916,6 +17984,314 @@ fn active_mentions(pending: &[ChatMention], content: &str) -> Vec<ChatMention> {
 #[allow(dead_code)]
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+#[derive(Debug, Clone)]
+struct LocalTypingActor {
+    actor: ChatTypingActor,
+    local_expires_at_ms: u64,
+}
+
+const LOCAL_TYPING_HEARTBEAT_MS: u64 = 3_000;
+const LOCAL_TYPING_INACTIVITY_MS: u64 = 3_500;
+
+/// Parses a standard ISO-8601 UTC timestamp (e.g. `2026-12-28T12:34:56.789Z`) into Unix epoch ms.
+fn parse_iso_utc_ms(iso: &str) -> Option<u64> {
+    let s = iso.trim().strip_suffix('Z')?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (time_part, None),
+    };
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    let ms: u64 = match frac {
+        Some(f) => {
+            let digits: String = f.chars().take(3).collect();
+            let padded = format!("{digits:0<3}");
+            padded.parse().ok()?
+        }
+        None => 0,
+    };
+
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64) * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(total_secs * 1_000 + ms)
+}
+
+fn compute_local_typing_expiry_ms(actor: &ChatTypingActor, now_ms: u64) -> u64 {
+    let default_ttl = if actor.is_agent { 45_000 } else { 7_000 };
+    let ttl_ms = match (
+        parse_iso_utc_ms(&actor.updated_at),
+        parse_iso_utc_ms(&actor.expires_at),
+    ) {
+        (Some(updated), Some(expires)) if expires > updated => {
+            (expires - updated).clamp(1_500, 125_000)
+        }
+        _ => default_ttl,
+    };
+    now_ms.saturating_add(ttl_ms)
+}
+
+fn typing_dots(tick_phase: usize) -> &'static str {
+    match tick_phase % 4 {
+        0 => ".",
+        1 => "..",
+        2 => "...",
+        _ => "…",
+    }
+}
+
+/// Formats active typing actors into separate AI/Agent and human display strings.
+fn format_typing_indicator_parts(
+    actors: &[ChatTypingActor],
+    tick_phase: usize,
+) -> (Option<String>, Option<String>) {
+    let dots = typing_dots(tick_phase);
+    let ai_actors: Vec<&ChatTypingActor> = actors.iter().filter(|a| a.is_agent).collect();
+    let human_actors: Vec<&ChatTypingActor> = actors.iter().filter(|a| !a.is_agent).collect();
+
+    let ai_label = if ai_actors.is_empty() {
+        None
+    } else if ai_actors.len() == 1 {
+        let a = ai_actors[0];
+        let name = if a.display_name.trim().is_empty() {
+            "AI 助手"
+        } else {
+            a.display_name.trim()
+        };
+        if let Some(status) = a.status_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let suffix = if status.ends_with("...") || status.ends_with('…') {
+                ""
+            } else {
+                dots
+            };
+            Some(format!("{name}：{status}{suffix}"))
+        } else {
+            Some(format!("{name} 正在回复中{dots}"))
+        }
+    } else {
+        let names: Vec<&str> = ai_actors
+            .iter()
+            .take(2)
+            .map(|a| {
+                if a.display_name.trim().is_empty() {
+                    "AI 助手"
+                } else {
+                    a.display_name.trim()
+                }
+            })
+            .collect();
+        if ai_actors.len() == 2 {
+            Some(format!("{}、{} 正在回复中{dots}", names[0], names[1]))
+        } else {
+            Some(format!(
+                "{}、{} 等 {} 个 AI 正在回复中{dots}",
+                names[0],
+                names[1],
+                ai_actors.len()
+            ))
+        }
+    };
+
+    let human_label = if human_actors.is_empty() {
+        None
+    } else if human_actors.len() == 1 {
+        let name = human_actors[0].display_name.trim();
+        let name = if name.is_empty() { "成员" } else { name };
+        Some(format!("{name} 正在回复中{dots}"))
+    } else {
+        let names: Vec<&str> = human_actors
+            .iter()
+            .take(2)
+            .map(|a| {
+                let n = a.display_name.trim();
+                if n.is_empty() { "成员" } else { n }
+            })
+            .collect();
+        if human_actors.len() == 2 {
+            Some(format!("{}、{} 正在回复中{dots}", names[0], names[1]))
+        } else {
+            Some(format!(
+                "{}、{} 等 {} 人正在回复中{dots}",
+                names[0],
+                names[1],
+                human_actors.len()
+            ))
+        }
+    };
+
+    (ai_label, human_label)
+}
+
+impl GTeamApp {
+    fn apply_typing_update(
+        &mut self,
+        project_id: String,
+        actors: Vec<ChatTypingActor>,
+        now_ms: u64,
+    ) {
+        if actors.is_empty() {
+            self.typing_actors_by_project.remove(&project_id);
+            return;
+        }
+        let entries: Vec<LocalTypingActor> = actors
+            .into_iter()
+            .map(|actor| {
+                let local_expires_at_ms = compute_local_typing_expiry_ms(&actor, now_ms);
+                LocalTypingActor {
+                    actor,
+                    local_expires_at_ms,
+                }
+            })
+            .collect();
+        self.typing_actors_by_project.insert(project_id, entries);
+    }
+
+    fn clear_typing_for_message(&mut self, project_id: &str, msg: &ChatMessage) {
+        let Some(entries) = self.typing_actors_by_project.get_mut(project_id) else {
+            return;
+        };
+        let is_agent_msg = !msg.sender_type.eq_ignore_ascii_case("user")
+            && !msg.sender_type.trim().is_empty();
+        entries.retain(|entry| {
+            if is_agent_msg {
+                if let Some(seat_id) = msg.sender_agent_seat_id.as_deref()
+                    && entry.actor.is_agent
+                    && entry.actor.agent_seat_id.as_deref() == Some(seat_id)
+                {
+                    return false;
+                }
+                if entry.actor.is_agent
+                    && entry.actor.agent_seat_id.is_none()
+                    && msg.sender_user_id.as_deref() == Some(entry.actor.user_id.as_str())
+                {
+                    return false;
+                }
+                true
+            } else {
+                !( !entry.actor.is_agent
+                    && msg.sender_user_id.as_deref() == Some(entry.actor.user_id.as_str()) )
+            }
+        });
+        if entries.is_empty() {
+            self.typing_actors_by_project.remove(project_id);
+        }
+    }
+
+    fn active_typing_actors_for_project(
+        &mut self,
+        project_id: &str,
+        now_ms: u64,
+    ) -> Vec<ChatTypingActor> {
+        let self_id = if !self.me.id.is_empty() {
+            self.me.id.clone()
+        } else {
+            self.user_id.clone()
+        };
+
+        let Some(entries) = self.typing_actors_by_project.get_mut(project_id) else {
+            return Vec::new();
+        };
+        entries.retain(|entry| entry.local_expires_at_ms > now_ms);
+        let visible: Vec<ChatTypingActor> = entries
+            .iter()
+            .filter(|entry| entry.actor.is_agent || entry.actor.user_id != self_id)
+            .map(|entry| entry.actor.clone())
+            .collect();
+        if entries.is_empty() {
+            self.typing_actors_by_project.remove(project_id);
+        }
+        visible
+    }
+
+    fn stop_local_typing(&mut self) {
+        if self.local_typing_active
+            && let Some(project_id) = self.local_typing_project_id.take()
+        {
+            self.send_cmd(ClientCommand::SetTyping {
+                project_id,
+                active: false,
+                reply_to_message_id: None,
+            });
+        }
+        self.local_typing_active = false;
+        self.local_typing_project_id = None;
+        self.local_typing_last_edit_ms = None;
+        self.local_typing_last_sent_ms = None;
+        self.local_typing_last_text = self.message_input.clone();
+    }
+
+    fn sync_local_typing_heartbeat(&mut self, now_ms: u64) {
+        let Some(project_id) = self.selected_project.clone() else {
+            if self.local_typing_active {
+                self.stop_local_typing();
+            }
+            return;
+        };
+
+        if self.local_typing_active
+            && self.local_typing_project_id.as_deref() != Some(project_id.as_str())
+        {
+            self.stop_local_typing();
+        }
+
+        if self.message_input.trim().is_empty() {
+            if self.local_typing_active {
+                self.stop_local_typing();
+            } else {
+                self.local_typing_last_text = self.message_input.clone();
+            }
+            return;
+        }
+
+        if self.message_input != self.local_typing_last_text {
+            self.local_typing_last_text = self.message_input.clone();
+            self.local_typing_last_edit_ms = Some(now_ms);
+            let should_send = !self.local_typing_active
+                || self
+                    .local_typing_last_sent_ms
+                    .is_none_or(|last| now_ms.saturating_sub(last) >= LOCAL_TYPING_HEARTBEAT_MS);
+            if should_send {
+                let reply_to_message_id = self.reply_to_message.as_ref().map(|m| m.id.clone());
+                self.send_cmd(ClientCommand::SetTyping {
+                    project_id: project_id.clone(),
+                    active: true,
+                    reply_to_message_id,
+                });
+                self.local_typing_active = true;
+                self.local_typing_project_id = Some(project_id);
+                self.local_typing_last_sent_ms = Some(now_ms);
+            }
+            return;
+        }
+
+        if self.local_typing_active
+            && let Some(last_edit) = self.local_typing_last_edit_ms
+            && now_ms.saturating_sub(last_edit) >= LOCAL_TYPING_INACTIVITY_MS
+        {
+            self.stop_local_typing();
+        }
+    }
 }
 
 fn current_epoch_ms() -> u64 {
@@ -24105,5 +24481,69 @@ mod project_doc_upload_ui_tests {
             notes: vec![],
         });
         assert!(!app.docs_uploading);
+    }
+
+    #[test]
+    fn typing_indicator_formats_human_and_ai_separately() {
+        let human = ChatTypingActor {
+            actor_key: "user:u2".into(),
+            user_id: "u2".into(),
+            display_name: "张三".into(),
+            is_agent: false,
+            ..Default::default()
+        };
+        let ai_custom = ChatTypingActor {
+            actor_key: "agent:s1".into(),
+            user_id: "u1".into(),
+            display_name: "Dot_bot".into(),
+            is_agent: true,
+            agent_seat_id: Some("s1".into()),
+            status_text: Some("正在思考回复...".into()),
+            ..Default::default()
+        };
+        let (ai_label, human_label) = format_typing_indicator_parts(&[ai_custom, human], 2);
+        assert_eq!(ai_label.as_deref(), Some("Dot_bot：正在思考回复..."));
+        assert_eq!(human_label.as_deref(), Some("张三 正在回复中..."));
+    }
+
+    #[test]
+    fn typing_indicator_filters_self_human_but_keeps_own_ai_and_expires_locally() {
+        let mut app = GTeamApp::new();
+        app.user_id = "u1".into();
+        let now = 1_700_000_000_000u64;
+        app.apply_typing_update(
+            "p1".into(),
+            vec![
+                ChatTypingActor {
+                    actor_key: "user:u1".into(),
+                    user_id: "u1".into(),
+                    display_name: "我".into(),
+                    is_agent: false,
+                    updated_at: "2026-12-28T10:00:00.000Z".into(),
+                    expires_at: "2026-12-28T10:00:07.000Z".into(),
+                    ..Default::default()
+                },
+                ChatTypingActor {
+                    actor_key: "agent:s1".into(),
+                    user_id: "u1".into(),
+                    display_name: "我的_bot".into(),
+                    is_agent: true,
+                    agent_seat_id: Some("s1".into()),
+                    updated_at: "2026-12-28T10:00:00.000Z".into(),
+                    expires_at: "2026-12-28T10:00:45.000Z".into(),
+                    ..Default::default()
+                },
+            ],
+            now,
+        );
+
+        let visible = app.active_typing_actors_for_project("p1", now + 1_000);
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].is_agent);
+        assert_eq!(visible[0].display_name, "我的_bot");
+
+        // After 46s, AI actor expires locally
+        let expired = app.active_typing_actors_for_project("p1", now + 46_000);
+        assert!(expired.is_empty());
     }
 }

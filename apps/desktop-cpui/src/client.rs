@@ -23,16 +23,17 @@ use crate::native_io;
 use crate::protocol::{
     AgentRulesResponse, AgentSeat, AgentSeatPresencePayload, ApiEnvelope, AttachmentUploadResponse,
     BotTaskDecisionResult, ChatMention, ChatMessage, ChatMessageReaction, ChatReactionUpdatedPayload,
+    ChatTypingActor, ChatTypingUpdatePayload,
     ChatTopic, JoinInviteResponse, LoginRequest, LoginResponse, MemberRolePayload, MessagesData,
     BotWebhook, BotWebhookDeleted, BotWebhookTestResult, BotWebhooksData, PersonalBotTask,
     Project, ProjectDocument, ProjectFolder, RolePromptResponse, RunnerCancelPayload,
     RunnerTask, RunnerTaskAssignedPayload, SendMessageRequest, TeamInvite, TeamMember,
     ProjectDeletedPayload, UpdateCheckInfo, UpdateSeatRequest, User, WorkRole, WorkRolesPayload,
     WS_AGENT_SEAT_PRESENCE, WS_AUTH_ERROR, WS_AUTH_SUCCESS, WS_CHAT_MESSAGE_CREATED,
-    WS_CHAT_REACTION_UPDATED, WS_DOCUMENT_CREATED, WS_DOCUMENT_DELETED, WS_DOCUMENT_UPDATED, WS_FOLDER_CREATED, WS_FOLDER_DELETED, WS_FOLDER_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED, WS_USER_LEFT, WS_USER_UPDATED, WS_USER_UPDATED_DOT,
+    WS_CHAT_REACTION_UPDATED, WS_CHAT_TYPING_UPDATED, WS_DOCUMENT_CREATED, WS_DOCUMENT_DELETED, WS_DOCUMENT_UPDATED, WS_FOLDER_CREATED, WS_FOLDER_DELETED, WS_FOLDER_UPDATED, WS_PROJECT_CREATED, WS_PROJECT_DELETED, WS_PROJECT_UPDATED, WS_USER_LEFT, WS_USER_UPDATED, WS_USER_UPDATED_DOT,
     WS_RUNNER_CANCEL, WS_RUNNER_TASK_ASSIGNED, WS_RUNNER_TASK_UPDATED, WsServerEvent,
     auth_message, extract_chat_topics, parse_chat_topics_value, parse_personal_bot_tasks_value,
-    runner_hello_message_with_mode, runner_task_status_message,
+    chat_typing_start_message, chat_typing_stop_message, runner_hello_message_with_mode, runner_task_status_message,
 };
 use crate::preview;
 use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, RunnerProgress, redact_secrets};
@@ -389,6 +390,12 @@ pub enum ClientCommand {
         /// Target folder; `None` uploads into the project root.
         folder_id: Option<String>,
         paths: Vec<PathBuf>,
+    },
+    /// Sends a WebSocket typing/replying start or stop signal for the given project chat.
+    SetTyping {
+        project_id: String,
+        active: bool,
+        reply_to_message_id: Option<String>,
     },
 }
 
@@ -752,6 +759,10 @@ pub enum ClientEvent {
         project_id: String,
         message_id: String,
         reactions: Vec<ChatMessageReaction>,
+    },
+    TypingUpdated {
+        project_id: String,
+        actors: Vec<ChatTypingActor>,
     },
     /// Personal Bot Webhook rules of the signed-in user were loaded.
     BotWebhooksLoaded(BotWebhooksData),
@@ -1275,6 +1286,7 @@ fn merge_profile_user(base: &User, mut updated: User, preserve_avatar_on_none: b
 
 enum WsControl {
     Hello,
+    SendText(String),
     Close,
 }
 
@@ -2948,13 +2960,19 @@ async fn catch_up_active_project(
     )
     .await
     {
-        Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
-            project_id,
-            filter: "all".to_string(),
-            messages: data.messages,
-            has_more: data.has_more,
-            generation,
-        }),
+        Ok(data) => {
+            sink.emit(ClientEvent::TypingUpdated {
+                project_id: project_id.clone(),
+                actors: data.typing_actors,
+            });
+            sink.emit(ClientEvent::MessagesLoaded {
+                project_id,
+                filter: "all".to_string(),
+                messages: data.messages,
+                has_more: data.has_more,
+                generation,
+            });
+        }
         Err(error) => {
             if error != AUTH_EXPIRED_MESSAGE {
                 sink.emit(ClientEvent::Info(format!("重连后同步消息失败：{error}")));
@@ -3474,7 +3492,8 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
         | ClientCommand::CancelTask { .. }
         | ClientCommand::SetProjectRepoRoot { .. }
         | ClientCommand::Logout
-        | ClientCommand::SelectProject { .. } => {}
+        | ClientCommand::SelectProject { .. }
+        | ClientCommand::SetTyping { .. } => {}
         ClientCommand::RequestPasswordResetCode { server_url, email } => {
             request_password_reset_code_async(&shared.http, &server_url, &email, &sink).await;
         }
@@ -3742,13 +3761,19 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
             )
             .await
             {
-                Ok(data) => sink.emit(ClientEvent::MessagesLoaded {
-                    project_id,
-                    filter,
-                    messages: data.messages,
-                    has_more: data.has_more,
-                    generation,
-                }),
+                Ok(data) => {
+                    sink.emit(ClientEvent::TypingUpdated {
+                        project_id: project_id.clone(),
+                        actors: data.typing_actors,
+                    });
+                    sink.emit(ClientEvent::MessagesLoaded {
+                        project_id,
+                        filter,
+                        messages: data.messages,
+                        has_more: data.has_more,
+                        generation,
+                    });
+                }
                 Err(error) => sink.emit(ClientEvent::Error(format!("获取聊天消息失败：{error}"))),
             }
         }
@@ -5764,6 +5789,20 @@ async fn client_main(mut commands: UnboundedReceiver<ClientCommand>, sink: Event
                 sink.emit(ClientEvent::WsStatus(WsStatus::Disconnected));
                 sink.emit(ClientEvent::Info("已退出登录".into()));
             }
+            ClientCommand::SetTyping {
+                project_id,
+                active,
+                reply_to_message_id,
+            } => {
+                if let Some(control) = ws_control.as_ref() {
+                    let payload = if active {
+                        chat_typing_start_message(&project_id, reply_to_message_id.as_deref())
+                    } else {
+                        chat_typing_stop_message(&project_id)
+                    };
+                    let _ = control.send(WsControl::SendText(payload));
+                }
+            }
             ClientCommand::SelectProject { project_id } => {
                 if let Ok(mut active) = active_project.lock() {
                     *active = Some(project_id);
@@ -5843,7 +5882,7 @@ async fn ws_session(
                             Some(WsControl::Close) | None => {
                                 control_open = false;
                             }
-                            Some(WsControl::Hello) => {}
+                            Some(WsControl::Hello) | Some(WsControl::SendText(_)) => {}
                         }
                     }
                 }
@@ -6038,6 +6077,11 @@ async fn ws_session(
                                 }
                             }
                         }
+                        Some(WsControl::SendText(payload)) => {
+                            if authed && write.send(Message::text(payload)).await.is_err() {
+                                break 'session;
+                            }
+                        }
                         None => control_open = false,
                     }
                 }
@@ -6056,7 +6100,7 @@ async fn ws_session(
                     Some(WsControl::Close) | None => {
                         break;
                     }
-                    Some(WsControl::Hello) => {}
+                    Some(WsControl::Hello) | Some(WsControl::SendText(_)) => {}
                 }
             }
         }
@@ -6099,6 +6143,21 @@ fn decode_ws_event(event: &WsServerEvent) -> Option<ClientEvent> {
         WS_RUNNER_TASK_UPDATED => {
             if let Ok(task) = event.payload_as::<RunnerTask>() {
                 return Some(ClientEvent::TaskUpdated(task));
+            }
+        }
+        WS_CHAT_TYPING_UPDATED => {
+            if let Ok(payload) = event.payload_as::<ChatTypingUpdatePayload>() {
+                let project_id = if payload.project_id.trim().is_empty() {
+                    event.project_id.clone().unwrap_or_default()
+                } else {
+                    payload.project_id
+                };
+                if !project_id.trim().is_empty() {
+                    return Some(ClientEvent::TypingUpdated {
+                        project_id,
+                        actors: payload.actors,
+                    });
+                }
             }
         }
         WS_CHAT_REACTION_UPDATED => {

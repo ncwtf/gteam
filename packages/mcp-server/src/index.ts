@@ -84,6 +84,7 @@ import {
   buildToolsForProfile,
   gteamChatRead,
   gteamChatSend,
+  gteamSetReplyingStatus,
   gteamContext,
   gteamRulesSync,
   resolveMcpProfile,
@@ -550,6 +551,13 @@ export class GteamMCPServer {
             const a = (args ?? {}) as any;
             const { api } = this.getApiClient(a.team);
             return this.textResult(await gteamChatSend(api, a));
+          }
+
+          case 'gteam_set_replying_status':
+          case 'set_replying_status': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamSetReplyingStatus(api, a));
           }
 
           case 'gteam_docs_search': {

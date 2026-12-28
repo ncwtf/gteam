@@ -18,6 +18,9 @@ pub const WS_RUNNER_TASK_UPDATED: &str = "runner:task_updated";
 pub const WS_RUNNER_CANCEL: &str = "runner:cancel";
 pub const WS_CHAT_MESSAGE_CREATED: &str = "chat:message_created";
 pub const WS_CHAT_REACTION_UPDATED: &str = "chat:reaction_updated";
+pub const WS_CHAT_TYPING_UPDATED: &str = "chat:typing_updated";
+pub const WS_CHAT_TYPING_START: &str = "chat:typing_start";
+pub const WS_CHAT_TYPING_STOP: &str = "chat:typing_stop";
 pub const WS_AGENT_SEAT_PRESENCE: &str = "agent_seat:presence";
 pub const WS_PROJECT_CREATED: &str = "project:created";
 pub const WS_PROJECT_UPDATED: &str = "project:updated";
@@ -1154,6 +1157,42 @@ impl ChatMessage {
     }
 }
 
+/// An active human or AI/Agent actor currently replying in a project chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTypingActor {
+    #[serde(default)]
+    pub actor_key: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_agent: bool,
+    #[serde(default)]
+    pub agent_seat_id: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+}
+
+/// Payload of the server's `chat:typing_updated` WebSocket event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTypingUpdatePayload {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub actors: Vec<ChatTypingActor>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessagesData {
@@ -1161,6 +1200,8 @@ pub struct MessagesData {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub has_more: bool,
+    #[serde(default)]
+    pub typing_actors: Vec<ChatTypingActor>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -1426,6 +1467,29 @@ pub fn runner_hello_message(project_ids: &[String]) -> String {
 }
 
 /// Client-to-server WebSocket: report a runner task state transition.
+/// Client-to-server WebSocket: declare that the current user is actively typing/replying.
+pub fn chat_typing_start_message(project_id: &str, reply_to_message_id: Option<&str>) -> String {
+    let mut obj = serde_json::json!({
+        "type": WS_CHAT_TYPING_START,
+        "projectId": project_id,
+    });
+    if let Some(reply_id) = reply_to_message_id
+        && !reply_id.trim().is_empty()
+    {
+        obj["replyToMessageId"] = serde_json::Value::String(reply_id.to_string());
+    }
+    obj.to_string()
+}
+
+/// Client-to-server WebSocket: clear the current user's typing/replying indicator.
+pub fn chat_typing_stop_message(project_id: &str) -> String {
+    serde_json::json!({
+        "type": WS_CHAT_TYPING_STOP,
+        "projectId": project_id,
+    })
+    .to_string()
+}
+
 pub fn runner_task_status_message(task_id: &str, status: &str, error: Option<&str>) -> String {
     let mut value = serde_json::json!({
         "type": WS_RUNNER_TASK_STATUS,

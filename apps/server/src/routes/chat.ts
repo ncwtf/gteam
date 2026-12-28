@@ -21,6 +21,16 @@ import {
 } from '../websocket';
 import type { RunnerTaskStatusUpdate } from '../websocket';
 import { avatarUrlForUser } from '../avatars';
+import {
+  agentTypingActorKey,
+  clearTypingOnMessageSent,
+  clearTypingState,
+  getTypingActors,
+  humanTypingActorKey,
+  resolveTypingTtlMs,
+  sanitizeTypingStatusText,
+  setTypingState
+} from '../chatTyping';
 import { listProjectTopics, mergeTopics, normalizeTopicName, syncMessageTopics, topicKey } from '../chatTopics';
 import {
   ensureProjectPersonalBots,
@@ -615,10 +625,156 @@ router.get('/:projectId/chat/messages', requireProjectAccess, async (req: any, r
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     pageRows.reverse();
     const messages = await presentMessages(pageRows, projectId);
-    res.json({ success: true, data: { messages, hasMore } });
+    const typingActors = getTypingActors(projectId);
+    res.json({ success: true, data: { messages, hasMore, typingActors } });
   } catch (error) {
     console.error('获取聊天消息错误:', error);
     res.status(500).json({ success: false, error: '获取聊天消息失败' });
+  }
+});
+
+// GET /api/projects/:projectId/chat/typing
+router.get('/:projectId/chat/typing', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const actors = getTypingActors(projectId);
+    res.json({ success: true, data: { projectId, actors } });
+  } catch (error) {
+    console.error('获取回复中状态错误:', error);
+    res.status(500).json({ success: false, error: '获取回复中状态失败' });
+  }
+});
+
+// POST /api/projects/:projectId/chat/typing
+router.post('/:projectId/chat/typing', requireProjectAccess, async (req: any, res: any) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const userId = String(req.user.userId);
+    const access = req.projectAccess as { projectId: string; teamId: string; isAdmin: boolean };
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+
+    const activeRaw = body.active;
+    if (activeRaw !== undefined && typeof activeRaw !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'active 必须为布尔值' });
+    }
+    const active = activeRaw === undefined ? true : activeRaw;
+
+    const isAgentRaw = field(body, 'isAgent', 'is_agent');
+    const asBotRaw = field(body, 'asBot', 'as_bot');
+    const asAgentSeatRaw = field(body, 'asAgentSeatId', 'as_agent_seat_id', 'botId', 'bot_id');
+    const botHandleRaw = field(body, 'botHandle', 'bot_handle');
+    const botHandleParam =
+      typeof botHandleRaw === 'string' && botHandleRaw.trim() ? botHandleRaw.trim() : null;
+
+    let requestedSeatId: string | null = null;
+    if (asAgentSeatRaw !== undefined && asAgentSeatRaw !== null && asAgentSeatRaw !== '') {
+      if (typeof asAgentSeatRaw !== 'string' || !isUuid(asAgentSeatRaw)) {
+        return res.status(400).json({ success: false, error: 'asAgentSeatId 无效' });
+      }
+      requestedSeatId = asAgentSeatRaw;
+    }
+
+    const isAgent =
+      isAgentRaw === true ||
+      asBotRaw === true ||
+      asBotRaw === 'true' ||
+      asBotRaw === 1 ||
+      Boolean(requestedSeatId) ||
+      Boolean(botHandleParam);
+
+    const replyRaw = field(body, 'replyToMessageId', 'reply_to_message_id');
+    let replyToMessageId: string | null = null;
+    if (replyRaw !== undefined && replyRaw !== null && replyRaw !== '') {
+      if (typeof replyRaw !== 'string' || !isUuid(replyRaw)) {
+        return res.status(400).json({ success: false, error: 'replyToMessageId 无效' });
+      }
+      replyToMessageId = replyRaw;
+    }
+
+    // Resolve seat if agent mode requested
+    let resolvedSeat: any = null;
+    if (isAgent) {
+      if (requestedSeatId) {
+        const seatRes = await query(
+          'SELECT * FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+          [requestedSeatId, projectId]
+        );
+        resolvedSeat = seatRes.rows?.[0] || null;
+        if (!resolvedSeat) {
+          return res.status(404).json({ success: false, error: 'Agent 席位不存在' });
+        }
+        if (String(resolvedSeat.owner_user_id ?? resolvedSeat.ownerUserId ?? '') !== userId) {
+          return res.status(403).json({ success: false, error: '无权使用该 Agent 席位状态' });
+        }
+      } else {
+        const mySeatsRes = await query(
+          'SELECT * FROM project_agent_seats WHERE project_id = $1 AND owner_user_id = $2 ORDER BY created_at ASC',
+          [projectId, userId]
+        );
+        const mySeats = mySeatsRes.rows || [];
+        if (botHandleParam) {
+          const want = normalizeMentionLabel(botHandleParam);
+          resolvedSeat =
+            mySeats.find((s: any) => {
+              const h = normalizeMentionLabel(String(s.handle ?? ''));
+              const d = normalizeMentionLabel(String(s.display_name ?? s.displayName ?? ''));
+              return (h && h === want) || (d && d === want);
+            }) || null;
+          if (!resolvedSeat) {
+            return res.status(404).json({ success: false, error: 'Agent 席位不存在' });
+          }
+        } else {
+          resolvedSeat = mySeats[0] || null;
+        }
+      }
+    }
+
+    if (!active) {
+      const actorKey = isAgent
+        ? agentTypingActorKey(userId, resolvedSeat ? String(resolvedSeat.id) : null)
+        : humanTypingActorKey(userId);
+      const actors = clearTypingState({
+        projectId,
+        teamId: access.teamId,
+        actorKey
+      });
+      return res.json({ success: true, data: { projectId, active: false, actors } });
+    }
+
+    let displayName = '';
+    let avatarUrl: string | null = null;
+    const agentSeatId = resolvedSeat ? String(resolvedSeat.id) : null;
+
+    if (isAgent && resolvedSeat) {
+      displayName = String(resolvedSeat.display_name ?? resolvedSeat.displayName ?? resolvedSeat.handle ?? 'AI 助手');
+    } else {
+      const userRes = await query('SELECT id, name, avatar_url FROM users WHERE id = $1 LIMIT 1', [userId]);
+      const userRow = userRes.rows?.[0];
+      displayName = String(userRow?.name ?? (isAgent ? 'AI 助手' : '成员'));
+      avatarUrl = !isAgent && userRow?.avatar_url ? avatarUrlForUser(userId, userRow.avatar_url) : null;
+    }
+
+    const statusText = sanitizeTypingStatusText(field(body, 'statusText', 'status_text'));
+    const ttlSeconds = field(body, 'ttlSeconds', 'ttl_seconds');
+    const ttlMs = resolveTypingTtlMs(isAgent, ttlSeconds);
+
+    const { actor, actors } = setTypingState({
+      projectId,
+      teamId: access.teamId,
+      userId,
+      displayName,
+      avatarUrl,
+      isAgent,
+      agentSeatId,
+      statusText,
+      replyToMessageId,
+      ttlMs
+    });
+
+    res.json({ success: true, data: { projectId, active: true, actor, actors } });
+  } catch (error) {
+    console.error('更新回复中状态错误:', error);
+    res.status(500).json({ success: false, error: '更新回复中状态失败' });
   }
 });
 
@@ -939,6 +1095,14 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     }
 
     const formatted = formatChatMessage(newRow, projectId, parentById, attachmentById, senderUserById);
+
+    clearTypingOnMessageSent({
+      projectId,
+      teamId: access.teamId,
+      userId,
+      senderType,
+      agentSeatId: senderAgentSeatId
+    });
 
     safeBroadcast({
       type: WSEventType.ChatMessageCreated,
@@ -2194,6 +2358,13 @@ router.post('/:projectId/runner-tasks/:taskId/complete', requireProjectAccess, a
       );
       const msgRow = inserted.rows?.[0];
       if (msgRow) {
+        clearTypingOnMessageSent({
+          projectId,
+          teamId: access.teamId,
+          userId: msgRow.sender_user_id ? String(msgRow.sender_user_id) : userId,
+          senderType: 'agent',
+          agentSeatId: msgRow.sender_agent_seat_id ? String(msgRow.sender_agent_seat_id) : null
+        });
         publishedMessage = formatChatMessage(msgRow, projectId, new Map(), new Map(), new Map());
         safeBroadcast({
           type: WSEventType.ChatMessageCreated,
@@ -2326,6 +2497,13 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
             // 兼容旧单测 mock
           }
         }
+        clearTypingOnMessageSent({
+          projectId,
+          teamId: access.teamId,
+          userId: msgRow.sender_user_id ? String(msgRow.sender_user_id) : userId,
+          senderType: 'agent',
+          agentSeatId: msgRow.sender_agent_seat_id ? String(msgRow.sender_agent_seat_id) : null
+        });
         publishedMessage = formatChatMessage(msgRow, projectId, parentMap, new Map(), new Map());
         safeBroadcast({
           type: WSEventType.ChatMessageCreated,

@@ -5,6 +5,18 @@ import { WSEvent, WSEventType } from '@gteam/shared';
 import { getJwtSecret } from './config';
 import { isAgentScopedToken } from './routes/auth';
 import { isUuid, sanitizeAdapterName } from './http';
+import { avatarUrlForUser } from './avatars';
+import {
+  agentTypingActorKey,
+  clearTypingForSocket,
+  clearTypingState,
+  humanTypingActorKey,
+  resetTypingState,
+  resolveTypingTtlMs,
+  sanitizeTypingStatusText,
+  setTypingBroadcastHook,
+  setTypingState
+} from './chatTyping';
 
 const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -320,6 +332,114 @@ async function handleRunnerTaskStatus(entry: LiveSocket, message: any) {
   }
 }
 
+async function resolveWsTypingProjectAccess(
+  entry: LiveSocket,
+  projectId: string
+): Promise<{ teamId: string; userName: string; avatarUrl: string | null } | null> {
+  const userId = entry.userId;
+  if (!userId || !isUuid(projectId)) return null;
+  try {
+    const { query } = await import('./db');
+    const result = await query(
+      `SELECT p.team_id, u.name, u.avatar_url
+       FROM projects p
+       JOIN team_members tm ON tm.team_id = p.team_id
+       JOIN users u ON u.id = tm.user_id
+       WHERE p.id = $1 AND tm.user_id = $2
+       LIMIT 1`,
+      [projectId, userId]
+    );
+    const row = result.rows?.[0];
+    if (!row || !row.team_id) return null;
+    const teamId = String(row.team_id);
+    if (entry.teamIds && entry.teamIds.size > 0 && !entry.teamIds.has(teamId)) {
+      return null;
+    }
+    return {
+      teamId,
+      userName: String(row.name ?? '成员'),
+      avatarUrl: row.avatar_url ? avatarUrlForUser(userId, row.avatar_url) : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function handleChatTypingStart(entry: LiveSocket, message: any) {
+  const userId = entry.userId;
+  if (!userId) return;
+  const projectId = typeof message?.projectId === 'string' ? message.projectId.trim() : '';
+  const access = await resolveWsTypingProjectAccess(entry, projectId);
+  if (!access) return;
+
+  const isAgent = message?.isAgent === true;
+  const rawSeatId = typeof message?.agentSeatId === 'string' ? message.agentSeatId.trim() : '';
+  let agentSeatId: string | null = null;
+  let displayName = access.userName;
+  let avatarUrl: string | null = access.avatarUrl;
+
+  if (isAgent) {
+    avatarUrl = null;
+    if (rawSeatId && isUuid(rawSeatId)) {
+      try {
+        const { query } = await import('./db');
+        const seatRes = await query(
+          `SELECT id, display_name, handle
+           FROM project_agent_seats
+           WHERE id = $1 AND project_id = $2 AND owner_user_id = $3
+           LIMIT 1`,
+          [rawSeatId, projectId, userId]
+        );
+        const seat = seatRes.rows?.[0];
+        if (!seat) return;
+        agentSeatId = String(seat.id);
+        displayName = String(seat.display_name || seat.handle || displayName);
+      } catch {
+        return;
+      }
+    }
+  }
+
+  const rawReplyId =
+    typeof message?.replyToMessageId === 'string' ? message.replyToMessageId.trim() : '';
+  const replyToMessageId = rawReplyId && isUuid(rawReplyId) ? rawReplyId : null;
+  const statusText = sanitizeTypingStatusText(message?.statusText);
+  const ttlMs = resolveTypingTtlMs(isAgent, message?.ttlSeconds);
+
+  setTypingState({
+    projectId,
+    teamId: access.teamId,
+    userId,
+    displayName,
+    avatarUrl,
+    isAgent,
+    agentSeatId,
+    statusText,
+    replyToMessageId,
+    ttlMs,
+    socketId: entry.id
+  });
+}
+
+async function handleChatTypingStop(entry: LiveSocket, message: any) {
+  const userId = entry.userId;
+  if (!userId) return;
+  const projectId = typeof message?.projectId === 'string' ? message.projectId.trim() : '';
+  if (!isUuid(projectId)) return;
+
+  const isAgent = message?.isAgent === true;
+  const rawSeatId = typeof message?.agentSeatId === 'string' ? message.agentSeatId.trim() : '';
+  const agentSeatId = isAgent && rawSeatId && isUuid(rawSeatId) ? rawSeatId : null;
+  const actorKey = isAgent
+    ? agentTypingActorKey(userId, agentSeatId)
+    : humanTypingActorKey(userId);
+
+  clearTypingState({
+    projectId,
+    actorKey
+  });
+}
+
 function hashToken(rawToken: string): string {
   return createHash('sha256').update(rawToken).digest('hex');
 }
@@ -336,6 +456,7 @@ function resolvePositiveMs(explicit: number | undefined, envKey: string, fallbac
 }
 
 export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions) {
+  setTypingBroadcastHook((event) => broadcastEvent(event));
   const authTimeoutMs = resolvePositiveMs(options?.authTimeoutMs, 'WS_AUTH_TIMEOUT_MS', DEFAULT_AUTH_TIMEOUT_MS);
   const heartbeatIntervalMs = resolvePositiveMs(
     options?.heartbeatIntervalMs,
@@ -458,6 +579,14 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
           await handleRunnerTaskStatus(entry, message);
           return;
         }
+        if (message.type === 'chat:typing_start' || message.type === 'typing:start') {
+          await handleChatTypingStart(entry, message);
+          return;
+        }
+        if (message.type === 'chat:typing_stop' || message.type === 'typing:stop') {
+          await handleChatTypingStop(entry, message);
+          return;
+        }
       } catch (error) {
         console.error('WebSocket 消息处理错误:', error);
       }
@@ -469,6 +598,7 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
         entry.authTimer = undefined;
       }
       cleanupRunnerForSocket(entry);
+      clearTypingForSocket(entry.id);
       liveSockets.delete(id);
       if (entry.userId) console.log(`套接字 ${id} 断开，用户 ${entry.userId}`);
     });
@@ -607,6 +737,7 @@ export async function closeAllWebSockets(): Promise<void> {
   }
   liveSockets.clear();
   resetRunnerState();
+  resetTypingState();
   await Promise.all(
     servers.map(
       ({ wss }) =>
@@ -616,3 +747,5 @@ export async function closeAllWebSockets(): Promise<void> {
     )
   );
 }
+
+setTypingBroadcastHook((event) => broadcastEvent(event));

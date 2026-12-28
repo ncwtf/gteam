@@ -383,6 +383,7 @@ export enum WSEventType {
   // 项目聊天 / Agent 席位 / Runner 任务事件
   ChatMessageCreated = 'chat:message_created',
   ChatReactionUpdated = 'chat:reaction_updated',
+  ChatTypingUpdated = 'chat:typing_updated',
   AgentSeatPresence = 'agent_seat:presence',
   RunnerTaskUpdated = 'runner:task_updated',
   RunnerTaskAssigned = 'runner:task_assigned',
@@ -507,4 +508,24 @@ export interface PersonalBotTask {
   createdAt: string | null;
   updatedAt: string | null;
   completedAt: string | null;
+}
+
+// ============ 聊天回复中状态（人类与 AI/Agent） ============
+
+export interface ChatTypingActor {
+  actorKey: string;
+  userId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  isAgent: boolean;
+  agentSeatId?: string | null;
+  statusText?: string | null;
+  replyToMessageId?: string | null;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface ChatTypingUpdatePayload {
+  projectId: string;
+  actors: ChatTypingActor[];
 }

@@ -4,6 +4,14 @@ import { query } from '../db';
 import { isUuid } from '../http';
 import { loadProjectAccess } from '../access';
 import { broadcastEvent } from '../websocket';
+import {
+  agentTypingActorKey,
+  clearTypingOnMessageSent,
+  clearTypingState,
+  resolveTypingTtlMs,
+  sanitizeTypingStatusText,
+  setTypingState
+} from '../chatTyping';
 import { personalBotHandleForName } from '../personalBots';
 import type { McpPrincipal } from './oauth';
 import {
@@ -199,6 +207,46 @@ export const REMOTE_MCP_TOOLS: ReadonlyArray<RemoteMcpToolDefinition> = [
         eventId: { type: 'string', description: 'Optional MCP Event ID for reply deduplication.' }
       },
       required: ['projectId', 'botId', 'content'],
+      additionalProperties: false
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    }
+  },
+  {
+    name: 'gteam_set_replying_status',
+    description:
+      'Set, refresh, or clear AI/Agent replying status ("AI/Agent 回复中") in an authorized GTeam project chat so team members know an AI is composing a reply. Call with active=true before generating a reply (default TTL 45s, max 120s), and active=false if aborting. Sending a message via gteam_chat_reply clears this status automatically.',
+    requiredScope: 'mcp:chat:write',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Authorized GTeam project UUID.' },
+        botId: {
+          type: 'string',
+          description: 'Optional authorized personal Bot seat UUID. If omitted, auto-selects your authorized Bot seat in this project when available.'
+        },
+        active: {
+          type: 'boolean',
+          description: 'true to set/refresh replying status (default), false to clear immediately.'
+        },
+        statusText: {
+          type: 'string',
+          description: 'Optional short status text (max 80 chars), e.g. "正在思考回复..." or "正在整理方案...".'
+        },
+        ttlSeconds: {
+          type: 'number',
+          description: 'Optional TTL in seconds (5-120, default 45).'
+        },
+        replyToMessageId: {
+          type: 'string',
+          description: 'Optional chat message UUID being replied to.'
+        }
+      },
+      required: ['projectId'],
       additionalProperties: false
     },
     annotations: {
@@ -712,6 +760,14 @@ export async function callRemoteMcpTool(
         ).catch(() => {});
       }
 
+      clearTypingOnMessageSent({
+        projectId,
+        teamId,
+        userId: principal.userId,
+        senderType: 'agent',
+        agentSeatId: botId
+      });
+
       // Broadcast to live desktop/web clients; does NOT trigger MCP Events (senderType === 'agent' loop guard)
       try {
         broadcastEvent({
@@ -743,6 +799,89 @@ export async function callRemoteMcpTool(
         botId,
         senderName,
         replyToMessageId
+      });
+    }
+
+    case 'gteam_set_replying_status': {
+      const { projectId, teamId } = await assertAuthorizedProject(principal, args.projectId);
+      const active = args.active === undefined ? true : Boolean(args.active);
+      const requestedBotId = args.botId ? String(args.botId).trim() : '';
+      if (requestedBotId && !isUuid(requestedBotId)) {
+        throw new McpJsonRpcError(JSONRPC_INVALID_PARAMS, 'botId must be a valid UUID');
+      }
+      if (requestedBotId && !principalCanUseBot(principal, requestedBotId)) {
+        throw new McpJsonRpcError(JSONRPC_FORBIDDEN, 'Bot is not authorized by this OAuth token');
+      }
+
+      const replyToMessageId = args.replyToMessageId ? String(args.replyToMessageId).trim() : null;
+      if (replyToMessageId && !isUuid(replyToMessageId)) {
+        throw new McpJsonRpcError(JSONRPC_INVALID_PARAMS, 'replyToMessageId must be a valid UUID');
+      }
+
+      let bot: any = null;
+      if (requestedBotId) {
+        const botRes = await query(
+          `SELECT id, display_name, handle, owner_user_id, enabled
+           FROM project_agent_seats
+           WHERE id = $1 AND project_id = $2 AND owner_user_id = $3 AND enabled = TRUE`,
+          [requestedBotId, projectId, principal.userId]
+        );
+        bot = botRes.rows?.[0] || null;
+        if (!bot) {
+          throw new McpJsonRpcError(JSONRPC_FORBIDDEN, 'Authorized personal Bot seat not found or disabled');
+        }
+      } else {
+        const seatsRes = await query(
+          `SELECT id, display_name, handle, owner_user_id, enabled
+           FROM project_agent_seats
+           WHERE project_id = $1 AND owner_user_id = $2 AND enabled = TRUE
+           ORDER BY created_at ASC`,
+          [projectId, principal.userId]
+        );
+        const seats = (seatsRes.rows || []).filter((row: any) =>
+          principalCanUseBot(principal, String(row.id))
+        );
+        bot = seats[0] || null;
+      }
+
+      const resolvedBotId = bot ? String(bot.id) : null;
+      if (!active) {
+        const actorKey = agentTypingActorKey(principal.userId, resolvedBotId);
+        const actors = clearTypingState({ projectId, teamId, actorKey });
+        return makeTextResult({
+          projectId,
+          botId: resolvedBotId,
+          active: false,
+          actors
+        });
+      }
+
+      let displayName = bot ? String(bot.display_name || bot.handle || 'AI 助手') : '';
+      if (!displayName) {
+        const userRes = await query('SELECT name FROM users WHERE id = $1 LIMIT 1', [principal.userId]);
+        displayName = String(userRes.rows?.[0]?.name || 'AI 助手');
+      }
+
+      const statusText = sanitizeTypingStatusText(args.statusText);
+      const ttlMs = resolveTypingTtlMs(true, args.ttlSeconds);
+      const { actor, actors } = setTypingState({
+        projectId,
+        teamId,
+        userId: principal.userId,
+        displayName,
+        isAgent: true,
+        agentSeatId: resolvedBotId,
+        statusText,
+        replyToMessageId,
+        ttlMs
+      });
+
+      return makeTextResult({
+        projectId,
+        botId: resolvedBotId,
+        active: true,
+        actor,
+        actors
       });
     }
 

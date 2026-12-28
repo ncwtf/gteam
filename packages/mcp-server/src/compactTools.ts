@@ -18,6 +18,7 @@ export const COMPACT_TOOL_NAMES = [
   'gteam_context',
   'gteam_chat_read',
   'gteam_chat_send',
+  'gteam_set_replying_status',
   'gteam_docs_search',
   'gteam_docs_read',
   'gteam_docs_write',
@@ -94,6 +95,27 @@ export const compactTools: Tool[] = [
         botHandle: { type: 'string', description: '以指定个人 Bot Handle（如 hunter_bot）身份发送' },
         taskId: { type: 'string', description: '关联的 Bot 任务 ID（自动使用该任务的 Bot 身份发送）' },
         runnerTaskId: { type: 'string', description: '由 Runner 任务回写完成时传入活跃任务 ID' },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_set_replying_status',
+    description:
+      '自动调用：AI/Agent 准备在项目群聊中组织回复时调用，向群聊成员展示「AI/Agent 回复中」状态（默认有效 45 秒，最大 120 秒，可重复调用续期）。发送消息（gteam_chat_send）后服务端会自动立即清除；若放弃回复请传 active=false 主动清除。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        active: { type: 'boolean', description: 'true=设置/续期回复中状态（默认），false=立即清除' },
+        statusText: { type: 'string', description: '可选状态文案（最多 80 字），如「正在思考回复...」「正在整理代码方案...」' },
+        ttlSeconds: { type: 'number', description: '可选超时秒数（5-120，默认 45）' },
+        replyToMessageId: { type: 'string', description: '可选正在引用回复的消息 ID' },
+        asBot: { type: 'boolean', description: '以当前账号在该项目的个人 *_bot 身份展示（默认按 AI/Agent 处理）' },
+        asAgentSeatId: { type: 'string', description: '以指定 Agent 席位 ID 身份展示' },
+        botId: { type: 'string', description: 'asAgentSeatId 的别名：个人 Bot 席位 ID' },
+        botHandle: { type: 'string', description: '以指定个人 Bot Handle（如 hunter_bot）身份展示' },
         team: teamProperty
       },
       required: ['projectId']
@@ -359,6 +381,42 @@ export async function gteamChatSend(api: AxiosInstance, args: GteamChatSendArgs)
   if (args.runnerTaskId) body.runnerTaskId = args.runnerTaskId;
   const response = await api.post(
     `/api/projects/${encodeURIComponent(args.projectId)}/chat/messages`,
+    body
+  );
+  return response.data?.data ?? response.data;
+}
+
+export interface GteamSetReplyingStatusArgs extends CompactTeamArgs {
+  projectId: string;
+  active?: boolean;
+  statusText?: string;
+  ttlSeconds?: number;
+  replyToMessageId?: string;
+  asBot?: boolean;
+  asAgentSeatId?: string;
+  botId?: string;
+  botHandle?: string;
+}
+
+export async function gteamSetReplyingStatus(
+  api: AxiosInstance,
+  args: GteamSetReplyingStatusArgs
+) {
+  if (!args?.projectId) throw new Error('缺少项目 ID');
+  const body: Record<string, unknown> = {
+    active: args.active === undefined ? true : Boolean(args.active),
+    isAgent: true
+  };
+  if (args.statusText !== undefined) body.statusText = args.statusText;
+  if (args.ttlSeconds !== undefined) body.ttlSeconds = args.ttlSeconds;
+  if (args.replyToMessageId) body.replyToMessageId = args.replyToMessageId;
+  if (args.asBot !== undefined) body.asBot = args.asBot;
+  if (args.asAgentSeatId) body.asAgentSeatId = args.asAgentSeatId;
+  if (args.botId) body.botId = args.botId;
+  if (args.botHandle) body.botHandle = args.botHandle;
+
+  const response = await api.post(
+    `/api/projects/${encodeURIComponent(args.projectId)}/chat/typing`,
     body
   );
   return response.data?.data ?? response.data;
