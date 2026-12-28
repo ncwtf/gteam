@@ -7,15 +7,25 @@ export const BACKFILL_RULE = BACKFILL_RULE_SHORT;
 
 /** MCP initialize 返回的 instructions：IDE 会放进 AI 的系统提示 */
 export const SERVER_INSTRUCTIONS = [
-  'gteam 是团队协作空间。规则：领了任务、做完必须回填。',
-  '1. 开工前：用 get_project_context / read_doc / get_requirement / get_shared_task_list 读上下文；读到的条目结果末尾有「回填提示」，参数已预填好。',
-  '2. 开工时：对要做的条目调用 report_progress(status="claimed" 或 "in_progress")。',
-  '3. 收尾时（必须）：调用 report_progress(status="done", note="做了什么、改了哪些文件/提交") ；做不下去用 status="blocked" 并写原因；只是参考没做事用 status="reference"。',
-  'report_progress 会写进项目组共享的「AI 进度回填」协作文档（有行号时也在该条目下插一行子项），全队可见，不会覆盖别人的内容；草稿/私有文档不算回填。',
-  '读过却没回填的条目会在桌面端显示「待回填」，超时提醒负责人。'
+  'gteam 是团队协作空间。默认收工规则：领了任务、做完必须回填（report_progress 或 gteam_tasks action=report_progress）。',
+  '1. 开工与查阅（只读不计入领取）：用 gteam_context / gteam_docs_search / gteam_docs_read（或旧别名 get_project_context / search_docs / read_doc / list_folders）查阅上下文与文档。只读参考材料不会触发「待回填」，也无需回填。',
+  '2. 领取与开工：明确决定动手处理某条目时，调用 report_progress(status="claimed" 或 "in_progress")。',
+  '3. 默认收尾（必须）：调用 report_progress(status="done", note="做了什么、改了哪些文件/提交")；做不下去用 status="blocked" 并写原因。create_draft / publish 仅用于正式需求阶段版本交接，不作为日常收工必需步骤。',
+  '4. 连接或登录异常时先调用 gteam_doctor（别名 doctor）自检本机配置与各团队认证状态，绝不打印或写入任何 Token。'
 ].join('\n');
 
-/** 每个工具描述末尾都带上回填规则（report_progress 自己除外也无妨） */
+/** 仅会产生任务领取、状态回填或文档写入的工具保留简短回填提醒；只读工具不附加噪音。 */
+export const BACKFILL_REMINDER_TOOLS = new Set<string>([
+  'report_progress',
+  'gteam_tasks',
+  'set_shared_task_item'
+]);
+
+export function shouldAttachBackfillRule(toolName: string): boolean {
+  return BACKFILL_REMINDER_TOOLS.has(toolName);
+}
+
+/** 给写入/回填类工具描述末尾带上简短回填规则（幂等，不重复叠加）。 */
 export function withBackfillRule(description: string): string {
   if (description.includes(BACKFILL_RULE)) return description;
   return `${description.trim().replace(/[。.;；,，\s]+$/u, '')}。${BACKFILL_RULE}`;

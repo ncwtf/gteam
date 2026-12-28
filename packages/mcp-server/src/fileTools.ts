@@ -1,3 +1,4 @@
+import { enrichFoldersWithPath, normalizePathString, resolveFolderByPath, type FolderLike } from './folderPath.js';
 import { File } from 'node:buffer';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -18,6 +19,8 @@ export type ParentFields = {
   parentType?: string;
   parentId?: string;
   stage?: string;
+  folderPath?: string;
+  parentPath?: string;
 };
 
 export type CreateFolderArgs = ParentFields & {
@@ -128,6 +131,8 @@ export type ListFoldersArgs = {
   parentType?: string;
   parentId?: string;
   stage?: string;
+  path?: string;
+  folderPath?: string;
 };
 
 export type MoveFolderArgs = ParentFields & {
@@ -139,7 +144,7 @@ export type MoveFolderArgs = ParentFields & {
 export const listFoldersTool = {
   name: 'list_folders',
   description:
-    '列出项目组文件夹。不带父级条件时返回项目组内全部，方便自己组树；也可按 parentType/parentId/stage 过滤。调用 GET /api/projects/:projectId/folders',
+    '列出项目组文件夹（每个目录自带完整 path 字段，如 前端/2026-12-28）。支持按 parentType/parentId/stage 或 folderPath 过滤。',
   inputProperties: {
     projectId: { type: 'string', description: '项目组 ID' },
     parentType: {
@@ -148,7 +153,8 @@ export const listFoldersTool = {
       description: '按父级类型过滤；省略则返回全部'
     },
     parentId: { type: 'string', description: '父级 ID' },
-    stage: { type: 'string', description: '父级为阶段时的阶段名称' }
+    stage: { type: 'string', description: '父级为阶段时的阶段名称' },
+    folderPath: { type: 'string', description: '可选：按路径前缀过滤目录（如 前端/2026-12-28）' }
   },
   required: ['projectId']
 };
@@ -207,19 +213,34 @@ export async function listFolders(api: AxiosInstance, args: ListFoldersArgs) {
   if (hasText(args.parentType)) params.set('parentType', String(args.parentType));
   if (hasText(args.parentId)) params.set('parentId', String(args.parentId));
   if (hasText(args.stage)) params.set('stage', String(args.stage));
+  const pathFilter = hasText(args.folderPath) ? normalizePathString(args.folderPath) : hasText(args.path) ? normalizePathString(args.path) : '';
+  if (pathFilter) params.set('path', pathFilter);
   const query = params.toString();
   const response = await api.get(
     `/api/projects/${args.projectId}/folders${query ? `?${query}` : ''}`
   );
-  return response.data;
+  const body = response.data;
+  if (body && Array.isArray(body.data)) {
+    let enriched = enrichFoldersWithPath(body.data as FolderLike[]);
+    if (pathFilter) {
+      const wanted = pathFilter.toLowerCase();
+      enriched = enriched.filter((f) => f.path.toLowerCase() === wanted || f.path.toLowerCase().startsWith(`${wanted}/`));
+    }
+    return { ...body, data: enriched };
+  }
+  return body;
 }
 
 export async function moveFolder(api: AxiosInstance, args: MoveFolderArgs) {
-  if (!hasText(args.projectId) || !hasText(args.folderId) || !hasText(args.parentType)) {
+  if (!hasText(args.projectId) || !hasText(args.folderId)) {
+    throw new Error('缺少必要字段');
+  }
+  const parent = await resolveParentWithPath(api, args.projectId, args);
+  if (!parent.parentType) {
     throw new Error('缺少必要字段');
   }
   const body: Record<string, string> = {
-    ...parentPayload(args)
+    ...parent
   };
   if (hasText(args.name)) body.name = String(args.name);
   const response = await api.patch(
@@ -229,13 +250,25 @@ export async function moveFolder(api: AxiosInstance, args: MoveFolderArgs) {
   return response.data;
 }
 
+async function resolveParentWithPath(api: AxiosInstance, projectId: string, args: ParentFields): Promise<Record<string, string>> {
+  const pathArg = hasText(args.parentPath) ? args.parentPath : hasText(args.folderPath) ? args.folderPath : '';
+  if (pathArg && !hasText(args.parentId)) {
+    const normalized = normalizePathString(pathArg);
+    if (normalized === '全局') return { parentType: 'global' };
+    const folder = await resolveFolderByPath(api, projectId, normalized);
+    return { parentType: 'folder', parentId: folder.id };
+  }
+  return parentPayload(args);
+}
+
 export async function createFolder(api: AxiosInstance, args: CreateFolderArgs) {
   if (!hasText(args.projectId) || args.name == null) {
     throw new Error('缺少必要字段');
   }
+  const parent = await resolveParentWithPath(api, args.projectId, args);
   const response = await api.post(`/api/projects/${args.projectId}/folders`, {
     name: args.name,
-    ...parentPayload(args)
+    ...parent
   });
   return response.data;
 }
@@ -246,13 +279,15 @@ export async function uploadFile(
   options?: { file?: LocalUploadFile }
 ) {
   if (!hasText(args.projectId)) throw new Error('缺少必要字段');
-  const file = options?.file ?? (await openLocalUpload(args));
+  const resolvedParent = await resolveParentWithPath(api, args.projectId, args);
+  const nextArgs: UploadFileArgs = { ...args, ...resolvedParent };
+  const file = options?.file ?? (await openLocalUpload(nextArgs));
   try {
     const mode = uploadMode(file.size);
     if (mode === 'direct' || mode === 'empty') {
-      return await uploadDirect(api, args, file);
+      return await uploadDirect(api, nextArgs, file);
     }
-    return await uploadSession(api, args, file, mode);
+    return await uploadSession(api, nextArgs, file, mode);
   } finally {
     await file.close?.();
   }

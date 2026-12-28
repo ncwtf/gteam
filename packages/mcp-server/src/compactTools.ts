@@ -1,4 +1,5 @@
 import { gteamBotInboxTool, gteamPollBotEventsTool } from './botInboxTools.js';
+import { gteamDoctorTool } from './doctorTools.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AxiosInstance } from 'axios';
@@ -23,7 +24,8 @@ export const COMPACT_TOOL_NAMES = [
   'gteam_tasks',
   'gteam_rules_sync',
   'gteam_bot_inbox',
-  'gteam_poll_bot_events'
+  'gteam_poll_bot_events',
+  'gteam_doctor'
 ] as const;
 
 export function isCompactToolName(name: string): boolean {
@@ -100,7 +102,7 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_docs_search',
     description:
-      '自动调用：需要查找需求、方案、文档、历史决策或项目资料时先调用，检索版本文档与图书馆文档；传 scope=global 时列出全局文档。避免重复劳动或覆盖已有内容。',
+      '自动调用：需要查找需求、方案、文档、历史决策或项目资料时先调用（默认轻量化只返回 id、title、path、folderId、charCount、updatedAt 与命中片段，不返全文）；传 scope=global 时列出全局文档。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -111,6 +113,10 @@ export const compactTools: Tool[] = [
           enum: ['personal', 'shared', 'collaborative'],
           description: '仅搜索图书馆指定分区'
         },
+        folderPath: { type: 'string', description: '可选：按完整目录路径过滤（如 前端/2026-12-28）' },
+        includeContent: { type: 'boolean', description: '是否附带截断正文（默认 false）' },
+        limit: { type: 'number', description: '每类结果返回上限（默认 50，最大 200）' },
+        offset: { type: 'number', description: '分页偏移量（默认 0）' },
         scope: {
           type: 'string',
           enum: ['all', 'global'],
@@ -124,16 +130,25 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_docs_read',
     description:
-      '自动调用：阅读搜索结果或已知文档的全文、版本与阶段内容时调用；优先读版本文档，不存在时读图书馆文档。',
+      '自动调用：按需阅读单篇文档内容（支持 documentId 或 projectId + path，支持 offset/limit、startLine/endLine、section 分段读取；HTML 文档默认提取纯文本，raw=true 可看源码）。只读不计入任务领取。',
     inputSchema: {
       type: 'object',
       properties: {
-        documentId: { type: 'string', description: '文档 ID' },
+        documentId: { type: 'string', description: '文档 ID（与 projectId+path 二选一）' },
+        path: { type: 'string', description: '文档完整路径（如 前端/2026-12-28/说明.md），需配合 projectId' },
         version: { type: 'number', description: '版本号（仅版本文档）' },
-        projectId: { type: 'string', description: '项目组 ID（用于区分文件夹与文档）' },
+        projectId: { type: 'string', description: '项目组 ID（按 path 读取或区分文件夹与文档时传入）' },
+        offset: { type: 'number', description: '字符偏移量（默认 0）' },
+        limit: { type: 'number', description: '本次最多返回字符数（默认 20000，最大 100000）' },
+        maxChars: { type: 'number', description: 'limit 的别名' },
+        startLine: { type: 'number', description: '起始行号（从 1 开始）' },
+        endLine: { type: 'number', description: '结束行号（含）' },
+        section: { type: 'string', description: '按 Markdown 标题关键词定位章节' },
+        mode: { type: 'string', enum: ['auto', 'text', 'raw'], description: 'HTML 读取模式：auto/text=纯文本（默认），raw=源码' },
+        raw: { type: 'boolean', description: 'true 时返回原始 HTML 源码' },
         team: teamProperty
       },
-      required: ['documentId']
+      required: []
     }
   },
   {
@@ -161,6 +176,7 @@ export const compactTools: Tool[] = [
           description: '图书馆文档父级类型'
         },
         parentId: { type: 'string', description: '父级 ID' },
+        folderPath: { type: 'string', description: '可选：按完整目录路径定位目标文件夹（如 前端/2026-12-28）' },
         metadata: { type: 'object', description: '图书馆文档元数据' },
         useRoleFolder: { type: 'boolean', description: '未指定位置时是否使用角色同名目录' },
         filePath: { type: 'string', description: '传此字段时改为上传本地文件（upload_file）' },
@@ -227,7 +243,7 @@ export const compactTools: Tool[] = [
 ];
 
 /** compact 配置只暴露 8 个核心工具；full 配置额外暴露全部旧工具；调用时旧工具名始终可用。 */
-compactTools.push(gteamBotInboxTool, gteamPollBotEventsTool);
+compactTools.push(gteamBotInboxTool, gteamPollBotEventsTool, gteamDoctorTool);
 
 export function buildToolsForProfile(legacyTools: Tool[], profile: McpProfile): Tool[] {
   if (profile === 'full') {

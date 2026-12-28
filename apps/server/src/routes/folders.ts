@@ -5,7 +5,7 @@ import { authenticateToken } from './auth';
 import { asString, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectFolder } from '../serialize';
-import { cascadeDeleteFolder, normalizeFolderName, resolveFolderParent } from '../folders';
+import { cascadeDeleteFolder, computeFolderPaths, normalizeFolderName, normalizePathSegments, resolveFolderParent } from '../folders';
 import { broadcastEvent } from '../websocket';
 import { canManageOwnedResource } from '../resourceOwnership';
 
@@ -60,16 +60,28 @@ router.get('/:projectId/folders', async (req, res) => {
     const parentType = asString(req.query.parentType);
     const parentId = asString(req.query.parentId);
     const stage = asString(req.query.stage);
+    const pathQuery = asString(req.query.path) ?? asString(req.query.folderPath);
     const filtering = [parentType, parentId, stage].some((value) => value != null && value !== '');
 
+    const allResult = await query(
+      `SELECT * FROM folders
+       WHERE project_id = $1
+       ORDER BY created_at ASC, name ASC`,
+      [access.access.projectId]
+    );
+    const folderPaths = computeFolderPaths(allResult.rows);
+    const withPath = (row: any) => ({
+      ...mapProjectFolder(row),
+      path: folderPaths.get(String(row.id)) ?? String(row.name ?? '')
+    });
+
     if (!filtering) {
-      const result = await query(
-        `SELECT * FROM folders
-         WHERE project_id = $1
-         ORDER BY created_at ASC, name ASC`,
-        [access.access.projectId]
-      );
-      return res.json({ success: true, data: result.rows.map(mapProjectFolder) });
+      let mapped = allResult.rows.map(withPath);
+      if (pathQuery && pathQuery.trim()) {
+        const wanted = normalizePathSegments(pathQuery).join('/');
+        mapped = mapped.filter((item) => item.path === wanted || item.path.startsWith(`${wanted}/`));
+      }
+      return res.json({ success: true, data: mapped });
     }
 
     const parent = await resolveFolderParent(
@@ -89,7 +101,12 @@ router.get('/:projectId/folders', async (req, res) => {
        ORDER BY created_at ASC, name ASC`,
       [access.access.projectId, parent.parent.parentType, parent.parent.parentId, parent.parent.stage]
     );
-    res.json({ success: true, data: result.rows.map(mapProjectFolder) });
+    let mapped = result.rows.map(withPath);
+    if (pathQuery && pathQuery.trim()) {
+      const wanted = normalizePathSegments(pathQuery).join('/');
+      mapped = mapped.filter((item) => item.path === wanted || item.path.startsWith(`${wanted}/`));
+    }
+    res.json({ success: true, data: mapped });
   } catch (error) {
     console.error('列出文件夹错误:', error);
     res.status(500).json({ success: false, error: '列出文件夹失败' });

@@ -298,7 +298,7 @@ test('list_folders 调用 GET /api/projects/:projectId/folders', async () => {
     return { data: { success: true, data: [{ id: 'f1', name: '资料' }] } };
   });
   const result = await listFolders(api as any, { projectId: 'project-1' });
-  assert.deepEqual(result, { success: true, data: [{ id: 'f1', name: '资料' }] });
+  assert.deepEqual(result, { success: true, data: [{ id: 'f1', name: '资料', path: '资料' }] });
   assert.equal(calls.length, 1);
 });
 

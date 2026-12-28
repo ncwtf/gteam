@@ -257,3 +257,95 @@ export async function deleteFoldersUnderRequirement(db: Queryable, requirementId
   );
   await removeStoredFiles(removed.rows.map((row) => row.storage_path));
 }
+
+export interface FolderPathNode {
+  id: string;
+  name: string;
+  parentType?: string | null;
+  parent_type?: string | null;
+  parentId?: string | null;
+  parent_id?: string | null;
+  stage?: string | null;
+}
+
+export function normalizePathSegments(raw: string): string[] {
+  return String(raw ?? '')
+    .split(/[\\/]/)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0);
+}
+
+/**
+ * 计算项目组内全部文件夹的完整路径（以 `/` 分隔，如 `前端/2026-12-28`、`全局/后端/2026-12-28`）。
+ * 带环路保护，避免异常数据死循环。
+ */
+export function computeFolderPaths(folders: FolderPathNode[]): Map<string, string> {
+  const byId = new Map<string, FolderPathNode>();
+  for (const folder of folders) {
+    if (folder?.id) byId.set(String(folder.id), folder);
+  }
+  const cache = new Map<string, string>();
+  const resolve = (id: string, visiting: Set<string>): string => {
+    const cached = cache.get(id);
+    if (cached !== undefined) return cached;
+    const node = byId.get(id);
+    if (!node) return '';
+    const name = String(node.name ?? '').trim();
+    const pType = node.parentType ?? node.parent_type ?? 'project';
+    const pId = node.parentId ?? node.parent_id ?? null;
+    let full = name;
+    if (pType === 'folder' && pId && byId.has(String(pId)) && !visiting.has(String(pId))) {
+      visiting.add(id);
+      const parentPath = resolve(String(pId), visiting);
+      visiting.delete(id);
+      full = parentPath ? `${parentPath}/${name}` : name;
+    } else if (pType === 'global') {
+      full = `全局/${name}`;
+    } else if (pType === 'stage' && node.stage) {
+      full = `${String(node.stage).trim()}/${name}`;
+    }
+    cache.set(id, full);
+    return full;
+  };
+  for (const id of byId.keys()) {
+    resolve(id, new Set());
+  }
+  return cache;
+}
+
+/** 计算单篇图书馆文档的完整路径（如 `前端/2026-12-28/接口说明.md`、`全局/产品.md`）。 */
+export function computeDocumentPath(
+  doc: {
+    title?: string | null;
+    fileName?: string | null;
+    file_name?: string | null;
+    parentType?: string | null;
+    parent_type?: string | null;
+    parentId?: string | null;
+    parent_id?: string | null;
+    stage?: string | null;
+    parentStage?: string | null;
+    parent_stage?: string | null;
+  },
+  folderPaths: Map<string, string>
+): { path: string; folderPath: string | null } {
+  const leaf = String(doc.title ?? doc.fileName ?? doc.file_name ?? '').trim() || '未命名文档';
+  const pType = doc.parentType ?? doc.parent_type ?? null;
+  const pId = doc.parentId ?? doc.parent_id ?? null;
+  const stage = doc.stage ?? doc.parentStage ?? doc.parent_stage ?? null;
+  if (pType === 'folder' && pId) {
+    const folderPath = folderPaths.get(String(pId)) ?? null;
+    return {
+      path: folderPath ? `${folderPath}/${leaf}` : leaf,
+      folderPath
+    };
+  }
+  if (pType === 'global') {
+    return { path: `全局/${leaf}`, folderPath: '全局' };
+  }
+  if (pType === 'stage' && stage) {
+    const s = String(stage).trim();
+    return { path: s ? `${s}/${leaf}` : leaf, folderPath: s || null };
+  }
+  return { path: leaf, folderPath: null };
+}

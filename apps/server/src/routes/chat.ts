@@ -1341,23 +1341,24 @@ function buildAgentRulesMarkdown(projectId: string, projectName: string): string
 
 项目：${title}
 
-你正在参与该项目的协作。请优先使用 GTeam 的 8 个精简 MCP 工具读写上下文、聊天、文档和任务，不要绕过权限直接操作服务器文件或数据库。
+你正在参与该项目的协作。请优先使用 GTeam 的精简 MCP 工具读写上下文、聊天、文档和任务（同时兼容旧版工具别名如 \`get_project_context\` / \`search_docs\` / \`read_doc\` / \`write_doc\` / \`report_progress\` / \`doctor\`），不要绕过权限直接操作服务器文件或数据库。
 
 ## MCP 工具与调用时机
 
-1. \`gteam_context\`：开始任务或切换上下文时先调用，获取项目、成员、当前约束与最新动态。
+1. \`gteam_context\`：开始任务或切换上下文时先调用，获取项目、成员、当前约束与最新动态（默认轻量化返回元数据，不带全文）。
 2. \`gteam_chat_read\`：进入项目聊天或需要了解最近讨论、交接、决策时调用，读取最新消息和线程。
 3. \`gteam_chat_send\`：需要同步进展、回复用户、交接工作或请求决策时调用；@ 指定成员或 Agent 时会触发协作任务。
-4. \`gteam_docs_search\`：需要查找需求、方案、文档或历史决策时先检索，避免重复劳动。
-5. \`gteam_docs_read\`：阅读搜索结果或已知文档的全文、版本与阶段内容时调用。
-6. \`gteam_docs_write\`：产出或更新方案、记录与文档内容时调用，并遵守现有文档结构与阶段。
-7. \`gteam_tasks\`：领取、更新、查看任务状态、上报进度或结束任务时调用，保持任务状态与真实进展一致。
+4. \`gteam_docs_search\`：需要查找需求、方案、文档或历史决策时先检索（默认只返回路径、元数据与命中片段），避免重复劳动。
+5. \`gteam_docs_read\`：按需阅读文档内容（支持 \`offset\`/\`limit\`、\`startLine\`/\`endLine\`、\`section\` 与 HTML 纯文本提取）。只读参考不计入任务领取，无需回填。
+6. \`gteam_docs_write\`：产出或更新方案、记录与文档内容时调用，支持按 \`folderPath\` 指定目录，并遵守现有文档结构与阶段。
+7. \`gteam_tasks\`（含 \`report_progress\`）：**默认收工方式**——领取任务、更新状态、回填完成（\`status="done"\` + \`note\`）或受阻（\`status="blocked"\`）时调用，保持状态与真实进展一致。\`create_draft\` / \`publish\` 仅在需要正式需求阶段版本交接、且由人工补齐验证项时使用。
 8. \`gteam_rules_sync\`：初始化或需要将本协作规则同步到仓库规则文件（目标：${AGENT_RULE_TARGETS.join('、')}）时调用。
+9. \`gteam_doctor\`（别名 \`doctor\`）：连接失败、令牌失效或环境异常时先调用自检，不泄露任何凭据。
 
 ## 自动执行约定
 
 - 接到任务先调用 \`gteam_context\`，再按需调用 \`gteam_chat_read\` 与 \`gteam_docs_search\`。
-- 开始、完成或阻塞任务时自动用 \`gteam_tasks\` 更新状态，并在 \`gteam_chat_send\` 简短同步。
+- **只读不等于领取**：查阅参考文档无需回填；只有明确领取并动手做事时，才调用 \`gteam_tasks(action="report_progress")\` 或 \`report_progress\` 上报 \`claimed\`/\`in_progress\`，收尾时回填 \`done\` + \`note\`，并在 \`gteam_chat_send\` 简短同步。
 - 做出重要决定、交付产物或需要人工确认时，及时在聊天中说明或发送决策消息。
 - 写入文档前先检索与阅读，避免覆盖他人内容；修改后同步摘要到聊天。
 - 协作轮次有限，信息不足或需要取舍时尽早向人类提问，不要空转。
