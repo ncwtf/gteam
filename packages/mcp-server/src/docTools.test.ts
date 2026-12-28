@@ -40,9 +40,13 @@ test('search_docs 默认同时搜版本文档和图书馆文档，并返回匹�
   });
   const result = await searchDocs(api, { projectId: 'p1', query: '登录' });
   assert.equal(result.source, 'all');
-  assert.deepEqual((result as any).versioned, [{ id: 'v1', title: '版本登录' }]);
-  assert.deepEqual((result as any).library, [{ id: 'l1', title: '图书馆登录', partition: 'shared' }]);
-  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '登录资料' }]);
+  assert.equal((result as any).versioned[0].id, 'v1');
+  assert.equal((result as any).versioned[0].title, '版本登录');
+  assert.equal((result as any).versioned[0].path, '版本登录');
+  assert.equal((result as any).library[0].id, 'l1');
+  assert.equal((result as any).library[0].title, '图书馆登录');
+  assert.equal((result as any).library[0].partition, 'shared');
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '登录资料', path: '登录资料' }]);
   assert.equal(calls.length, 3);
   assert.equal(calls.filter((c) => c.url.includes('/docs')).length, 1);
   assert.equal(calls.filter((c) => c.url.includes('/api/documents?')).length, 1);
@@ -58,7 +62,7 @@ test('search_docs 无关键词时列出可见材料与全部文件夹', async ()
   const result = await searchDocs(api, { projectId: 'p1' });
   assert.equal(result.source, 'all');
   assert.equal(result.query, null);
-  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '资料' }]);
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '资料', path: '资料' }]);
   assert.equal(calls.length, 3);
   const docsCall = calls.find((c) => c.url.includes('/docs'));
   const libraryCall = calls.find((c) => c.url.includes('/api/documents?'));
@@ -77,7 +81,7 @@ test('search_docs 指定 partition 时只搜图书馆并带上分区，仍返回
   });
   const result = await searchDocs(api, { projectId: 'p1', query: '笔记', partition: 'personal' });
   assert.equal(result.source, 'library');
-  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '笔记夹' }]);
+  assert.deepEqual((result as any).folders, [{ id: 'f1', name: '笔记夹', path: '笔记夹' }]);
   assert.equal(calls.length, 2);
   const libraryCall = calls.find((c) => c.url.includes('/api/documents?'));
   assert.ok(libraryCall);
@@ -161,8 +165,11 @@ test('list_global_docs 同时返回版本全局文档和图书馆 global 材料'
     return { data: { data: [{ id: 'l1', parentType: 'global', title: '功能说明' }] } };
   });
   const result = await listGlobalDocs(api, { projectId: 'p1' });
-  assert.deepEqual(result.versioned, [{ id: 'v1' }]);
-  assert.deepEqual(result.library, [{ id: 'l1', parentType: 'global', title: '功能说明' }]);
+  assert.equal((result.versioned[0] as any).id, 'v1');
+  assert.equal((result.library[0] as any).id, 'l1');
+  assert.equal((result.library[0] as any).parentType, 'global');
+  assert.equal((result.library[0] as any).title, '功能说明');
+  assert.equal((result.library[0] as any).path, '全局/功能说明');
   assert.equal(calls.length, 2);
   assert.match(calls[1].url, /parentType=global/);
 });

@@ -1,26 +1,32 @@
 <!-- gteam-rules -->
 
-# gteam 阅读和发布
+# gteam 协作与收工规则
 
-当前仓库登记在一个 gteam 项目组里。已完成的文档在服务器上，不在本仓库里。
+当前仓库登记在一个 gteam 项目组里。团队共享文档与任务在服务器上，不在本仓库里。
 
-首次接入：
+## 工具集说明
 
-1. 用 `register_project_repo` 把当前仓库登记到项目组（从本地 git remote 读取，https/ssh 归一化后比对）。
-2. 用 `ensure_repo_rules` 预览将改哪些文件，把摘要问用户是否允许；用户同意后再用 `apply_repo_rules` 写入本段规则。不必先 `create_draft`，也不必先建需求。
+- 推荐使用精简工具：`gteam_context`、`gteam_chat_read`、`gteam_chat_send`、`gteam_docs_search`、`gteam_docs_read`、`gteam_docs_write`、`gteam_tasks`、`gteam_rules_sync`、`gteam_doctor`。
+- 旧版工具别名（`get_project_context`、`search_docs`、`read_doc`、`write_doc`、`list_folders`、`list_my_todos`、`report_progress`、`doctor` 等）始终保持兼容。
 
-开工时：
+## 首次接入
 
-1. 用 MCP 读取这个需求上一阶段的最新已完成文档。
-2. 读取项目组的全局文档。
-3. 用 `list_my_todos` 看点名到本角色的待办。
+1. 若连接或鉴权异常，先用 `gteam_doctor`（别名 `doctor`）自检本机环境与团队登录态（绝不把 Token 写入配置或仓库）。
+2. 用 `register_project_repo` 把当前仓库登记到项目组（从本地 git remote 读取）。
+3. 用 `ensure_repo_rules` 预览将改哪些文件，经用户同意后再用 `apply_repo_rules`（或 `gteam_rules_sync`）同步规则。
 
-收工时：
+## 开工时（只读不计入领取）
 
-1. 用 `create_draft` 生成交接草稿。它会带上 git diff 和这次会话的摘要。`create_draft` 只做交接，不是写规则的前提。
-2. 请人补上「没验证什么」和「需要确认的点」。这两项不能空。
-3. 用 `publish` 发布。发布后的版本不能再改。
+1. 用 `gteam_context` / `gteam_docs_search`（或 `get_project_context` / `search_docs`）查看项目元数据与目录路径，再按需用 `gteam_docs_read` / `read_doc` 分段读取相关文档。
+2. 用 `list_my_todos` 查看本角色待办。
+3. **只读参考资料不会触发「待回填」**；只有明确决定领取并开始执行某任务时，才调用 `report_progress(status="claimed" 或 "in_progress")`（或 `gteam_tasks(action="report_progress")`）。
 
-不要阅读别人的草稿。默认只读已完成版本。
+## 默认收工（每次完成任务必须做）
+
+1. 调用 `report_progress`（或 `gteam_tasks(action="report_progress")`）写入 `status="done"` 与 `note`（做了什么、提交号、改了哪些文件）；若受阻则写 `status="blocked"` 与原因。
+2. 如需在项目群聊同步，调用 `gteam_chat_send` 简短说明结果。
+3. 可选的**正式版本交接**（仅在需求阶段需要不可变版本归档且由人补全「没验证什么」「需要确认的点」时使用）：再用 `create_draft` 生成交接草稿、请人补齐后 `publish`。日常开发与整改无需走 `create_draft` / `publish`。
+
+不要阅读别人的未发布草稿。默认只读已完成版本与项目共享文档。
 
 <!-- /gteam-rules -->

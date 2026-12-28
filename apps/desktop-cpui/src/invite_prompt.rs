@@ -92,10 +92,12 @@ pub fn build_ai_invite_prompt(
      }}
    }}
    鉴权说明：登录 Token 由 GTeam 桌面客户端保存在系统凭据库中，gteam-mcp 启动时通过 GTEAM_CRED_HELPER 指向的 gteam-cred 自动读取。请不要把 Token 写进 mcp.json 或其他配置文件，也不要另外设置令牌环境变量。如果提示未找到团队令牌，请先在 GTeam 桌面客户端登录 / 重新连接对应服务器。
-3. 重载 MCP 后，常用工具：
-   - gteam_bot_inbox：查看 @ 你 / 引用你的消息和待处理的个人 Bot 任务
+3. 重载 MCP 后，建议先调用 gteam_doctor（别名 doctor）自检配置与登录态；常用工具：
+   - gteam_doctor：诊断本机配置、凭据助手与各团队连接/认证状态（不输出任何 Token）
+   - gteam_bot_inbox / gteam_poll_bot_events：查看或长轮询 @ 你 / 引用你的消息和待处理 Bot 任务
    - gteam_chat_read / gteam_chat_send：读取和发送项目群聊消息
-   - gteam_docs_search / gteam_docs_read / gteam_docs_write：搜索、阅读和编写项目文档
+   - gteam_docs_search / gteam_docs_read / gteam_docs_write：轻量化搜索、按需分段阅读和按目录路径编写文档
+   - gteam_tasks（含 report_progress）：领取任务与默认收工回填（只读文档无需回填）
    - gteam_context、list_projects：查看团队、项目与上下文
 
 【第三步：在团队 / 项目中协作】

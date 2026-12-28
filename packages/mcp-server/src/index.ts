@@ -47,6 +47,8 @@ import {
   listGlobalDocsTool,
   listProjectLibraryDocs,
   readDoc as readDocRequest,
+  summarizeDocumentItem,
+  type ReadDocArgs,
   readDocTool,
   searchDocs as searchDocsRequest,
   searchDocsTool,
@@ -70,11 +72,15 @@ import {
   buildBackfillHint,
   reportProgress,
   reportProgressTool,
-  watchItem,
+  shouldAttachBackfillRule,
   withBackfillRule,
   type ReportProgressArgs
 } from './progressTools.js';
+import { buildFolderPathMap, fetchProjectFoldersWithPaths } from './folderPath.js';
+import { classifyTeamError, formatTeamToolError, type TeamErrorInfo } from './teamErrors.js';
+import { runGteamDoctor } from './doctorTools.js';
 import {
+  COMPACT_TOOL_NAMES,
   buildToolsForProfile,
   gteamChatRead,
   gteamChatSend,
@@ -378,7 +384,9 @@ export class GteamMCPServer {
       return {
         tools: this.toolsForProfile(resolveMcpProfile()).map((tool) => ({
           ...tool,
-          description: withBackfillRule(tool.description ?? '')
+          description: shouldAttachBackfillRule(tool.name)
+            ? withBackfillRule(tool.description ?? '')
+            : (tool.description ?? '')
         }))
       };
     });
@@ -390,6 +398,8 @@ export class GteamMCPServer {
         await this.refreshIfConfigChanged();
         if (
           name !== 'list_teams' &&
+          name !== 'gteam_doctor' &&
+          name !== 'doctor' &&
           name !== 'get_shared_task_list' &&
           name !== 'set_shared_task_item'
         ) {
@@ -397,7 +407,11 @@ export class GteamMCPServer {
         }
         switch (name) {
           case 'list_teams':
-            return await this.listTeams();
+            return await this.listTeams((args ?? {}) as any);
+
+          case 'gteam_doctor':
+          case 'doctor':
+            return await this.doctor((args ?? {}) as any);
           
           case 'list_projects':
             return await this.listProjects(args as any);
@@ -491,12 +505,21 @@ export class GteamMCPServer {
 
           case 'gteam_context': {
             const a = (args ?? {}) as any;
-            const { api } = this.getApiClient(a.team);
             const configuredTeams = this.config.teams.map((t) => ({
               serverUrl: t.serverUrl,
               teamName: t.teamName || 'Unknown',
               isDefault: t.serverUrl === this.config.defaultTeam || t.teamName === this.config.defaultTeam
             }));
+            if (!a.projectId && !a.team && this.config.teams.length > 1) {
+              const multi = await this.queryProjectsAcrossTeams();
+              return this.textResult({
+                teams: configuredTeams,
+                projects: multi.projects,
+                teamResults: multi.teamResults,
+                ...(multi.teamErrors.length > 0 ? { teamErrors: multi.teamErrors } : {})
+              });
+            }
+            const { api } = this.getApiClient(a.team);
             return this.textResult(await gteamContext(api, a, configuredTeams));
           }
 
@@ -528,7 +551,7 @@ export class GteamMCPServer {
           case 'gteam_docs_search': {
             const a = (args ?? {}) as any;
             if (a.scope === 'global' || a.global === true) {
-              return await this.listGlobalDocs({ projectId: a.projectId, team: a.team });
+              return await this.listGlobalDocs({ projectId: a.projectId, includeContent: a.includeContent, team: a.team });
             }
             return await this.searchDocs(a);
           }
@@ -557,11 +580,21 @@ export class GteamMCPServer {
             throw new Error(`未知工具: ${name}`);
         }
       } catch (error: unknown) {
+        let targetTeam: TeamConfig | undefined;
+        try {
+          const teamArg = typeof (args as any)?.team === 'string' ? (args as any).team : undefined;
+          targetTeam = this.getApiClient(teamArg).teamConfig;
+        } catch {
+          targetTeam = undefined;
+        }
+        const otherTeams = this.config.teams
+          .filter((t) => !targetTeam || t.serverUrl !== targetTeam.serverUrl)
+          .map((t) => t.teamName || t.serverUrl);
         return {
           content: [
             {
               type: 'text',
-              text: restErrorMessage(error)
+              text: formatTeamToolError(error, targetTeam, otherTeams)
             }
           ],
           isError: true
@@ -602,29 +635,36 @@ export class GteamMCPServer {
     return [
       {
         name: 'list_teams',
-        description: '列出所有已连接的团队',
+        description: '列出所有已连接的团队；传 checkAuth=true 时并行检查各团队登录态（单个团队令牌失效不影响返回其他团队）',
         inputSchema: {
           type: 'object',
-          properties: {},
+          properties: {
+            checkAuth: { type: 'boolean', description: '可选：是否探测每个团队的登录有效性（默认 false）' }
+          },
           required: []
         }
       },
       {
         name: 'list_projects',
-        description: '列出指定团队的所有项目',
+        description: '列出团队项目。未指定 team 且已连接多个团队时，默认并行汇总全部健康团队的项目，并在 teamErrors 中返回失效团队的结构化错误，不因单个团队失效中断查询。',
         inputSchema: {
           type: 'object',
-          properties: teamParam,
+          properties: {
+            ...teamParam,
+            allTeams: { type: 'boolean', description: '是否跨全部已连接团队汇总（多团队且未指定 team 时默认 true）' }
+          },
           required: []
         }
       },
       {
         name: 'get_project_context',
-        description: '获取项目的完整上下文：项目信息、版本文档、图书馆可见文档、需求列表',
+        description: '轻量化获取项目上下文：项目信息、目录树（含完整 path）、版本文档与图书馆文档元数据摘要、需求列表。默认不返回全文（正文请用 read_doc 按需读取）。',
         inputSchema: {
           type: 'object',
           properties: {
             projectId: { type: 'string', description: '项目 ID' },
+            includeContent: { type: 'boolean', description: '是否附带截断正文（默认 false）' },
+            limit: { type: 'number', description: '每类文档最多返回条数（默认 50，最大 200）' },
             ...teamParam
           },
           required: ['projectId']
@@ -999,66 +1039,157 @@ export class GteamMCPServer {
 
   // ========== 工具实现 ==========
 
-  private async listTeams() {
-    const teams = this.config.teams.map((team) => ({
+  private async doctor(args: { team?: string }) {
+    const profile = resolveMcpProfile();
+    const tools = this.toolsForProfile(profile);
+    const report = await runGteamDoctor({
+      teams: this.config.teams,
+      defaultTeam: this.config.defaultTeam,
+      getApiClient: (teamId) => this.getApiClient(teamId),
+      targetTeam: args?.team,
+      mcpVersion: '0.6.9',
+      profile,
+      toolCount: tools.length,
+      compactToolNames: COMPACT_TOOL_NAMES
+    });
+    return this.textResult(report);
+  }
+
+  private async listTeams(args?: { checkAuth?: boolean }) {
+    const baseTeams = this.config.teams.map((team) => ({
       serverUrl: team.serverUrl,
       teamName: team.teamName || 'Unknown',
       isDefault: team.serverUrl === this.config.defaultTeam || team.teamName === this.config.defaultTeam
     }));
 
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(teams, null, 2)
+    if (!args?.checkAuth) {
+      return this.textResult(baseTeams);
+    }
+
+    const allTeamNames = this.config.teams.map((t) => t.teamName || t.serverUrl);
+    const teamErrors: TeamErrorInfo[] = [];
+    const checked = await Promise.all(
+      this.config.teams.map(async (team) => {
+        const teamName = team.teamName || 'Unknown';
+        const isDefault = team.serverUrl === this.config.defaultTeam || team.teamName === this.config.defaultTeam;
+        try {
+          const { api } = this.getApiClient(team.serverUrl);
+          await api.get('/api/auth/me');
+          return { serverUrl: team.serverUrl, teamName, isDefault, status: 'ok' as const };
+        } catch (error) {
+          const info = classifyTeamError(error, team, allTeamNames);
+          teamErrors.push(info);
+          return { serverUrl: team.serverUrl, teamName, isDefault, status: 'error' as const, error: info };
         }
-      ]
-    };
+      })
+    );
+    return this.textResult({ teams: checked, teamErrors });
   }
 
-  private async listProjects(args: { team?: string }) {
-    const { api, teamConfig } = this.getApiClient(args.team);
+  private async queryProjectsAcrossTeams() {
+    const allTeamNames = this.config.teams.map((t) => t.teamName || t.serverUrl);
+    const settled = await Promise.allSettled(
+      this.config.teams.map(async (team) => {
+        const { api } = this.getApiClient(team.serverUrl);
+        const response = await api.get('/api/projects');
+        const projects = Array.isArray(response.data?.data) ? response.data.data : [];
+        return {
+          teamName: team.teamName || team.serverUrl,
+          serverUrl: team.serverUrl,
+          projects: projects.map((p: any) => ({ ...p, teamName: team.teamName || team.serverUrl, serverUrl: team.serverUrl }))
+        };
+      })
+    );
+
+    const projects: unknown[] = [];
+    const teamResults: Array<{ teamName: string; serverUrl: string; ok: boolean; projectCount: number }> = [];
+    const teamErrors: TeamErrorInfo[] = [];
+
+    settled.forEach((entry, idx) => {
+      const team = this.config.teams[idx];
+      if (entry.status === 'fulfilled') {
+        projects.push(...entry.value.projects);
+        teamResults.push({
+          teamName: entry.value.teamName,
+          serverUrl: entry.value.serverUrl,
+          ok: true,
+          projectCount: entry.value.projects.length
+        });
+      } else {
+        const info = classifyTeamError(entry.reason, team, allTeamNames);
+        teamErrors.push(info);
+        teamResults.push({
+          teamName: info.teamName,
+          serverUrl: info.serverUrl,
+          ok: false,
+          projectCount: 0
+        });
+      }
+    });
+
+    return { projects, teamResults, teamErrors };
+  }
+
+  private async listProjects(args: { team?: string; allTeams?: boolean }) {
+    const useAll = !args?.team && (args?.allTeams === true || (this.config.teams.length > 1 && args?.allTeams !== false));
+    if (useAll) {
+      const multi = await this.queryProjectsAcrossTeams();
+      const defaultTeam = this.config.teams.find(
+        (t) => t.serverUrl === this.config.defaultTeam || t.teamName === this.config.defaultTeam
+      ) || this.config.teams[0];
+      return this.textResult({
+        team: defaultTeam?.teamName || defaultTeam?.serverUrl || null,
+        projects: multi.projects,
+        teamResults: multi.teamResults,
+        ...(multi.teamErrors.length > 0 ? { teamErrors: multi.teamErrors } : {})
+      });
+    }
+
+    const { api, teamConfig } = this.getApiClient(args?.team);
     const response = await api.get('/api/projects');
-    
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            team: teamConfig.teamName || teamConfig.serverUrl,
-            projects: response.data.data
-          }, null, 2)
-        }
-      ]
-    };
+    return this.textResult({
+      team: teamConfig.teamName || teamConfig.serverUrl,
+      projects: response.data.data
+    });
   }
 
-  private async getProjectContext(args: { projectId: string; team?: string }) {
+  private async getProjectContext(args: { projectId: string; team?: string; includeContent?: boolean; limit?: number }) {
     const { api, teamConfig } = this.getApiClient(args.team);
+    const includeContent = args.includeContent === true;
+    const limit = Math.max(1, Math.min(200, Math.floor(Number(args.limit) || 50)));
 
-    const [project, docs, library, requirements] = await Promise.all([
+    const [project, docs, library, requirements, folders] = await Promise.all([
       api.get(`/api/projects/${args.projectId}`),
-      api.get(`/api/projects/${args.projectId}/docs?scope=all`),
-      listProjectLibraryDocs(api, { projectId: args.projectId }),
-      api.get(`/api/projects/${args.projectId}/requirements`)
+      api.get(`/api/projects/${args.projectId}/docs?scope=all&includeContent=${includeContent ? 'true' : 'false'}`),
+      listProjectLibraryDocs(api, { projectId: args.projectId, includeContent }),
+      api.get(`/api/projects/${args.projectId}/requirements`),
+      fetchProjectFoldersWithPaths(api, args.projectId).catch(() => [])
     ]);
+
+    const folderPaths = buildFolderPathMap(folders);
+    const rawVersioned = Array.isArray(docs.data?.data) ? (docs.data.data as Record<string, unknown>[]) : [];
+    const summarizedVersioned = rawVersioned
+      .slice(0, limit)
+      .map((doc) => summarizeDocumentItem(doc, folderPaths, { includeContent, source: 'versioned' }));
+    const rawLibrary = Array.isArray(library) ? library : [];
+    const summarizedLibrary = rawLibrary.slice(0, limit);
 
     const context = {
       team: teamConfig.teamName || teamConfig.serverUrl,
       project: project.data.data,
-      documents: docs.data.data,
-      libraryDocuments: library,
-      requirements: requirements.data.data
+      folders,
+      documents: summarizedVersioned,
+      documentsTotal: rawVersioned.length,
+      libraryDocuments: summarizedLibrary,
+      libraryDocumentsTotal: rawLibrary.length,
+      requirements: requirements.data.data,
+      includeContent,
+      note: includeContent
+        ? '已按请求附带截断正文；完整分段阅读请用 read_doc / gteam_docs_read。'
+        : '默认轻量化模式仅返回文档元数据、完整 path 与摘要；如需正文请调用 read_doc / gteam_docs_read 按需读取。'
     };
 
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(context, null, 2)
-        }
-      ]
-    };
+    return this.textResult(context);
   }
 
   private async searchDocs(args: { projectId: string; query?: string; partition?: string; team?: string }) {
@@ -1077,28 +1208,10 @@ export class GteamMCPServer {
     };
   }
 
-  private async readDoc(args: { documentId: string; version?: number; team?: string; projectId?: string }) {
-    const { api, teamConfig } = this.getApiClient(args.team);
+  private async readDoc(args: ReadDocArgs & { team?: string }) {
+    const { api } = this.getApiClient(args.team);
     const result = await readDocRequest(api, args);
-    const document = (result as { document?: Record<string, unknown> }).document ?? {};
-    const watched = await watchItem(api, args.documentId, 'document', teamConfig.agentName);
-    return this.withHint(this.textResult(result), {
-      itemType: 'document',
-      itemId: args.documentId,
-      title: typeof document.title === 'string' ? document.title : undefined,
-      team: args.team,
-      markdown: typeof document.content === 'string' ? document.content : typeof document.body === 'string' ? document.body : undefined
-    }, watched);
-  }
-
-  /** 读条目的结果末尾追加回填提示（第二段文本） */
-  private withHint(
-    result: { content: Array<{ type: string; text: string }> },
-    hint: Parameters<typeof buildBackfillHint>[0],
-    watched: boolean
-  ) {
-    const text = buildBackfillHint(hint) + (watched ? '\n（已登记：回填前桌面端会显示「待回填」。）' : '');
-    return { ...result, content: [...result.content, { type: 'text', text }] };
+    return this.textResult(result);
   }
 
   private async reportProgressTool(args: ReportProgressArgs) {
@@ -1106,7 +1219,7 @@ export class GteamMCPServer {
     return this.textResult(await reportProgress(api, args, { agentName: teamConfig.agentName }));
   }
 
-  private async listGlobalDocs(args: { projectId: string; team?: string }) {
+  private async listGlobalDocs(args: { projectId: string; includeContent?: boolean; team?: string }) {
     const { api } = this.getApiClient(args.team);
     return this.textResult(await listGlobalDocsRequest(api, args));
   }
@@ -1119,22 +1232,38 @@ export class GteamMCPServer {
     return this.textResult(response.data.data);
   }
 
-  private async listMyTodos(args: { projectId: string; team?: string }) {
+  private async listMyTodos(args: { projectId?: string; team?: string; allTeams?: boolean }) {
+    if (args.allTeams === true || (!args.projectId && !args.team && this.config.teams.length > 1)) {
+      const multi = await this.queryProjectsAcrossTeams();
+      const todos: unknown[] = [];
+      const teamErrors = [...multi.teamErrors];
+      const allTeamNames = this.config.teams.map((t) => t.teamName || t.serverUrl);
+      await Promise.all(
+        (multi.projects as Array<any>).map(async (proj) => {
+          try {
+            const { api } = this.getApiClient(proj.serverUrl);
+            const res = await api.get(`/api/projects/${proj.id}/todos`);
+            const items = Array.isArray(res.data?.data) ? res.data.data : [];
+            for (const item of items) {
+              todos.push({ ...item, projectId: proj.id, projectName: proj.name, teamName: proj.teamName });
+            }
+          } catch (error) {
+            const team = this.config.teams.find((t) => t.serverUrl === proj.serverUrl);
+            if (team && !teamErrors.some((e) => e.serverUrl === team.serverUrl)) {
+              teamErrors.push(classifyTeamError(error, team, allTeamNames));
+            }
+          }
+        })
+      );
+      return this.textResult({
+        todos,
+        ...(teamErrors.length > 0 ? { teamErrors } : {})
+      });
+    }
+    if (!args.projectId) throw new Error('缺少项目组 ID（跨团队查询请传 allTeams=true）');
     const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/projects/${args.projectId}/todos`);
-    const result = this.textResult(response.data.data);
-    const todos: Array<Record<string, unknown>> = Array.isArray(response.data.data) ? response.data.data : [];
-    const examples = todos
-      .map((todo) => String(todo.requirementId ?? todo.requirement_id ?? ''))
-      .filter((id, index, all) => id && all.indexOf(id) === index)
-      .slice(0, 5)
-      .map((id) => `- report_progress ${JSON.stringify({ itemId: id, itemType: 'requirement', status: 'in_progress', note: '<准备做什么>', ...(args.team ? { team: args.team } : {}) })}`);
-    const text = [
-      '---',
-      '【回填提示】领了其中哪一项，就对它所属的需求调用 report_progress（开工 in_progress，收尾 done + note）。',
-      ...examples
-    ].join('\n');
-    return { ...result, content: [...result.content, { type: 'text', text }] };
+    return this.textResult(response.data.data);
   }
 
   private async getMyRole(args: { teamId?: string; team?: string }) {
@@ -1265,8 +1394,8 @@ export class GteamMCPServer {
 
   private async writeDoc(args: any) {
     const { api } = this.getApiClient(args.team);
-    // 新建图书馆文档且没指定位置：默认放进与自己角色同名的目录
-    if (args?.partition && !args?.documentId) {
+    // 新建图书馆文档且没指定位置（未传 parentType/parentId/folderPath）：默认放进与自己角色同名的目录
+    if (args?.partition && !args?.documentId && !args?.folderPath) {
       const { parent, placement } = await defaultParentForRole(api, args);
       const result = await writeDocRequest(api, { ...args, ...parent });
       return this.textResult(placement ? { ...result, placement } : result);
@@ -1280,9 +1409,15 @@ export class GteamMCPServer {
     parentType?: string;
     parentId?: string;
     stage?: string;
+    folderPath?: string;
+    parentPath?: string;
     team?: string;
   }) {
     const { api } = this.getApiClient(args.team);
+    if (args.folderPath || args.parentPath) {
+      const result = await createFolder(api, args);
+      return toolTextResult(result);
+    }
     const { parent, placement } = await defaultParentForRole(api, args as any, { folderName: args.name });
     const result = await createFolder(api, { ...args, ...parent });
     return toolTextResult(placement ? { ...result, placement } : result);
@@ -1318,6 +1453,8 @@ export class GteamMCPServer {
     parentType?: string;
     parentId?: string;
     stage?: string;
+    folderPath?: string;
+    parentPath?: string;
     title?: string;
     fileName?: string;
     mimeType?: string;
@@ -1326,6 +1463,10 @@ export class GteamMCPServer {
     team?: string;
   }) {
     const { api } = this.getApiClient(args.team);
+    if (args.folderPath || args.parentPath) {
+      const result = await uploadFile(api, args);
+      return toolTextResult(result);
+    }
     const { parent, placement } = await defaultParentForRole(api, args as any);
     const result = await uploadFile(api, { ...args, ...parent });
     return toolTextResult(placement ? { ...(result as any), placement } : result);
@@ -1350,23 +1491,10 @@ export class GteamMCPServer {
   }
 
   private async getRequirement(args: { requirementId: string; team?: string }) {
-    const { api, teamConfig } = this.getApiClient(args.team);
+    const { api } = this.getApiClient(args.team);
     const response = await api.get(`/api/requirements/${args.requirementId}`);
     const data = response.data.data ?? {};
-    const watched = await watchItem(api, args.requirementId, 'requirement', teamConfig.agentName);
-    return this.withHint({
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(data, null, 2)
-        }
-      ]
-    }, {
-      itemType: 'requirement',
-      itemId: args.requirementId,
-      title: typeof data.title === 'string' ? data.title : undefined,
-      team: args.team
-    }, watched);
+    return this.textResult(data);
   }
 
   private async postIssue(args: any) {
@@ -1446,26 +1574,7 @@ export class GteamMCPServer {
       fallbackBaseUrl = undefined;
     }
     const data = await getSharedTaskListRequest(args, fallbackBaseUrl);
-    const result = toolTextResult(data);
-    const documentId = typeof data?.documentId === 'string' ? data.documentId : null;
-    if (!documentId) return result;
-    // 分享链接指向本机已配置的团队服务器时，才能用成员令牌登记/回填
-    const shareOrigin =
-      extractShareOrigin(String(args.url ?? '')) ?? extractShareOrigin(String(args.token ?? '')) ?? safeOrigin(fallbackBaseUrl ?? '');
-    const team = shareOrigin ? this.config.teams.find((t) => safeOrigin(t.serverUrl) === shareOrigin) : undefined;
-    let watched = false;
-    if (team) {
-      const api = this.apiClients.get(team.serverUrl);
-      if (api) watched = await watchItem(api, documentId, 'document', team.agentName);
-    }
-    return this.withHint(result, {
-      itemType: 'document',
-      itemId: documentId,
-      title: typeof data?.title === 'string' ? data.title : undefined,
-      team: team ? (team.teamName || team.serverUrl) : undefined,
-      markdown: typeof data?.markdown === 'string' ? data.markdown : undefined,
-      shareOnly: !team || !watched
-    }, watched);
+    return toolTextResult(data);
   }
 
   private async setSharedTaskItem(args: {

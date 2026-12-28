@@ -11,6 +11,7 @@ import { syncStageTodoLabels } from '../stageTodos';
 import { abandonStaleDrafts } from '../drafts';
 import { currentDraft, latestCompleted, maySeeUnpublished } from '../publishStatus';
 import { syncFoldersForStageChange } from '../folders';
+import { buildContentSummary, buildSearchSnippet } from '../docSummary';
 import { buildRoleInitialPrompt, normalizeRolePromptRole } from '../rolePrompt';
 import { mapSyncDocumentNode, mapSyncFolderNode } from '../syncTree';
 
@@ -300,6 +301,8 @@ router.get('/:projectId/docs', async (req, res) => {
     const stage = asString(req.query.stage);
     const includeDrafts = asString(req.query.includeDrafts) === '1';
     const q = asString(req.query.q)?.trim() ?? '';
+    const includeContentRaw = (asString(req.query.includeContent) ?? asString(req.query.include_content) ?? '').trim().toLowerCase();
+    const includeContent = !['false', '0', 'no'].includes(includeContentRaw);
     if (scope !== 'global' && scope !== 'requirement' && scope !== 'all') {
       return res.status(400).json({ success: false, error: '缺少必要字段' });
     }
@@ -377,7 +380,26 @@ router.get('/:projectId/docs', async (req, res) => {
         }
         if (!haystacks.some((text) => text.includes(needle))) continue;
       }
-      data.push(mapVersionedDocument(row, completed, showDraft ? draft : undefined));
+      const mappedDoc: any = mapVersionedDocument(row, completed, showDraft ? draft : undefined);
+      const docPath = row.requirement_id
+        ? `${row.stage ? String(row.stage).trim() : '需求'}/${row.title}`
+        : `全局/${row.title}`;
+      const activeVersion = completed ?? (showDraft ? draft : null);
+      const rawBody = String(activeVersion?.body ?? '');
+      const summaryText = q
+        ? buildSearchSnippet(rawBody || String(activeVersion?.summary ?? ''), q)
+        : (activeVersion?.summary ? String(activeVersion.summary) : buildContentSummary(rawBody));
+      if (!includeContent) {
+        if (mappedDoc.version) mappedDoc.version = { ...mappedDoc.version, body: null };
+        if (mappedDoc.draft) mappedDoc.draft = { ...mappedDoc.draft, body: null };
+      }
+      data.push({
+        ...mappedDoc,
+        path: docPath,
+        charCount: rawBody.length,
+        summary: summaryText,
+        ...(q ? { snippet: summaryText } : {})
+      });
     }
     res.json({ success: true, data });
   } catch (error) {
