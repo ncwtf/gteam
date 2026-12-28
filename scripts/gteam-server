@@ -157,6 +157,15 @@ db_container() {
   docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter "label=com.docker.compose.service=$DB_SERVICE" | head -n1
 }
 
+# systemd 部署的工作树归运行用户所有，Git 和构建使用同一身份。
+source_git() {
+  if [[ "$MODE" == systemd ]]; then
+    run_as_app git -C "$APP_DIR" "$@"
+  else
+    git -C "$SOURCE_DIR" "$@"
+  fi
+}
+
 # ---------- 当前版本 ----------
 health_json() { curl -sk -m 8 "$HEALTH_URL" 2>/dev/null || true; }
 json_field() { printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1; }
@@ -175,7 +184,7 @@ current_commit() {
     if [[ -z "$c" ]]; then c="$(json_field "$(health_json)" commit)"; fi
     printf '%s' "$c"
   else
-    git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || true
+    source_git rev-parse HEAD 2>/dev/null || true
   fi
 }
 
@@ -188,7 +197,7 @@ current_image() {
 describe_commit() {
   local c="$1"
   [[ -n "$c" && -d "$SOURCE_DIR/.git" ]] || return 0
-  git -C "$SOURCE_DIR" describe --tags --exact-match "$c" 2>/dev/null || git -C "$SOURCE_DIR" describe --tags "$c" 2>/dev/null || true
+  source_git describe --tags --exact-match "$c" 2>/dev/null || source_git describe --tags "$c" 2>/dev/null || true
 }
 
 # ---------- 源码 ----------
@@ -202,7 +211,7 @@ ensure_source() {
     git clone --quiet "$GIT_REMOTE" "$SOURCE_DIR"
   fi
   local dirty
-  dirty="$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=no | grep -v ' .dockerignore$' || true)"
+  dirty="$(source_git status --porcelain --untracked-files=no | grep -v ' .dockerignore$' || true)"
   [[ -z "$dirty" ]] || warn "源码目录有本地修改，切换版本时会被覆盖：$SOURCE_DIR"
 }
 
@@ -210,7 +219,7 @@ fetch_source() {
   log "获取远端更新（$GIT_REMOTE）"
   local i
   for i in 1 2 3; do
-    if git -C "$SOURCE_DIR" fetch --quiet --tags --force "$GIT_REMOTE" '+refs/heads/*:refs/remotes/origin/*' 2>/dev/null; then return 0; fi
+    if source_git fetch --quiet --tags --force "$GIT_REMOTE" '+refs/heads/*:refs/remotes/origin/*' 2>/dev/null; then return 0; fi
     warn "git fetch 失败（第 $i 次），稍后重试"
     sleep 5
   done
@@ -218,13 +227,13 @@ fetch_source() {
 }
 
 latest_formal_tag() {
-  git -C "$SOURCE_DIR" tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1
+  source_git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1
 }
 
 resolve_ref() {
   local ref="$1" c
-  c="$(git -C "$SOURCE_DIR" rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"
-  [[ -n "$c" ]] || c="$(git -C "$SOURCE_DIR" rev-parse -q --verify "origin/$ref^{commit}" 2>/dev/null || true)"
+  c="$(source_git rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"
+  [[ -n "$c" ]] || c="$(source_git rev-parse -q --verify "origin/$ref^{commit}" 2>/dev/null || true)"
   [[ -n "$c" ]] || die "找不到版本：$ref"
   printf '%s' "$c"
 }
@@ -308,8 +317,8 @@ health_commit_matches() {
 build_target() {
   # $1 = commit, 输出镜像名（docker）
   local commit="$1" short tag
-  short="$(git -C "$SOURCE_DIR" rev-parse --short=7 "$commit")"
-  git -C "$SOURCE_DIR" checkout --quiet --detach --force "$commit"
+  short="$(source_git rev-parse --short=7 "$commit")"
+  source_git checkout --quiet --detach --force "$commit" || return 1
   if [[ "$MODE" == systemd ]]; then
     log "安装依赖并构建（$short）"
     ( cd "$APP_DIR" && run_as_app "$PNPM" install --frozen-lockfile --filter "@gteam/server..." && run_as_app "$PNPM" --filter "@gteam/server..." build ) || return 1
@@ -317,7 +326,7 @@ build_target() {
     return 0
   fi
   local desc
-  desc="$(git -C "$SOURCE_DIR" describe --tags --exact-match "$commit" 2>/dev/null || echo "$short")"
+  desc="$(source_git describe --tags --exact-match "$commit" 2>/dev/null || echo "$short")"
   tag="$IMAGE_REPO:${desc}-${short}"
   if docker image inspect "$tag" >/dev/null 2>&1 && [[ "${REUSE_IMAGE:-1}" == 1 ]]; then
     log "已有构建好的镜像 $tag，直接使用" >&2
@@ -491,7 +500,7 @@ cmd_update() {
   done
   init_paths; lock
   ensure_source
-  if [[ $dry -eq 0 ]]; then fetch_source; else git -C "$SOURCE_DIR" fetch --quiet --tags "$GIT_REMOTE" 2>/dev/null || warn "git fetch 失败，使用本地已有标签"; fi
+  if [[ $dry -eq 0 ]]; then fetch_source; else source_git fetch --quiet --tags "$GIT_REMOTE" 2>/dev/null || warn "git fetch 失败，使用本地已有标签"; fi
   if [[ -z "$ref" ]]; then
     ref="$(latest_formal_tag)"
     [[ -n "$ref" ]] || die "没有找到正式版标签（vX.Y.Z）"
@@ -528,7 +537,7 @@ cmd_update() {
   else
     if ! build_target "$target"; then
       warn "构建失败，恢复到升级前代码 ${cur:0:7}"
-      git -C "$APP_DIR" checkout --quiet --detach --force "$cur" || true
+      source_git checkout --quiet --detach --force "$cur" || true
       ( cd "$APP_DIR" && run_as_app "$PNPM" install --frozen-lockfile --filter "@gteam/server..." && run_as_app "$PNPM" --filter "@gteam/server..." build ) || true
       die "构建失败，已恢复升级前代码（备份：$backup）"
     fi
@@ -577,7 +586,7 @@ rollback_to() {
     switch_docker "$image" || true
   else
     [[ -n "$commit" ]] || return 1
-    git -C "$APP_DIR" checkout --quiet --detach --force "$commit" || return 1
+    source_git checkout --quiet --detach --force "$commit" || return 1
     ( cd "$APP_DIR" && run_as_app "$PNPM" install --frozen-lockfile --filter "@gteam/server..." && run_as_app "$PNPM" --filter "@gteam/server..." build ) || return 1
     restart_systemd || true
   fi

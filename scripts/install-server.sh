@@ -83,8 +83,7 @@ if ! command -v node >/dev/null || [[ "$(node -p 'process.versions.node.split(".
   apt-get install -y -qq nodejs >/dev/null
 fi
 if ! command -v pnpm >/dev/null; then
-  corepack enable >/dev/null 2>&1 || npm install -g corepack >/dev/null
-  corepack prepare pnpm@8.15.0 --activate >/dev/null 2>&1 || npm install -g pnpm@8.15.0 >/dev/null
+  npm install -g pnpm@8.15.0 >/dev/null
 fi
 log "node $(node -v)，pnpm $(pnpm -v)"
 
@@ -97,19 +96,20 @@ systemctl enable --now postgresql >/dev/null 2>&1 || true
 id "$RUN_USER" >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin "$RUN_USER"
 
 log "2/8 准备源码 $APP_DIR"
+app_git() { sudo -u "$RUN_USER" -H git -C "$APP_DIR" "$@"; }
 if [[ -d "$APP_DIR/.git" ]]; then
-  git -C "$APP_DIR" fetch --quiet --tags origin
+  app_git fetch --quiet --tags origin
 else
   if [[ -e "$APP_DIR" && -n "$(ls -A "$APP_DIR" 2>/dev/null)" ]]; then die "$APP_DIR 已存在且不是 git 仓库，请换一个 --dir"; fi
-  git clone --quiet "$REPO_URL" "$APP_DIR"
-  git -C "$APP_DIR" fetch --quiet --tags origin
+  install -d -o "$RUN_USER" -g "$RUN_USER" "$APP_DIR"
+  app_git clone --quiet "$REPO_URL" .
 fi
 if [[ -z "$REF" ]]; then
-  REF="$(git -C "$APP_DIR" tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+  REF="$(app_git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
   [[ -n "$REF" ]] || REF="origin/main"
 fi
-git -C "$APP_DIR" checkout --quiet --detach "$REF"
-log "版本：$REF（$(git -C "$APP_DIR" rev-parse --short=7 HEAD)）"
+app_git checkout --quiet --detach "$REF"
+log "版本：$REF（$(app_git rev-parse --short=7 HEAD)）"
 
 log "3/8 数据库"
 ENV_FILE="$APP_DIR/.env"
