@@ -147,7 +147,7 @@ export class GteamMCPServer {
     this.server = new Server(
       {
         name: 'gteam-multi',
-        version: '0.6.8'
+        version: '0.6.9'
       },
       {
         capabilities: {

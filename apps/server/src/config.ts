@@ -63,7 +63,7 @@ export function getServerVersion(): string {
   } catch {
     // 打包或测试路径异常时使用兜底版本号
   }
-  cachedServerVersion = '0.6.8';
+  cachedServerVersion = '0.6.9';
   return cachedServerVersion;
 }
 
