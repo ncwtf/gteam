@@ -454,6 +454,8 @@ export interface Invite {
 
 // ============ 个人 Bot、静默反应与 #话题 (v0.6.2) ============
 
+export type BotDisplayIdentityMode = 'bot' | 'account';
+
 export type BotTaskDecisionStatus =
   | 'pending_claim'
   | 'in_progress'

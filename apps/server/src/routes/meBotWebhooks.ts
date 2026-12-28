@@ -9,7 +9,13 @@ import {
   sendTestOutgoingWebhook,
   validateWebhookUrl
 } from '../outgoingWebhooks';
-import { personalBotHandleForName } from '../personalBots';
+import {
+  normalizeBotDisplayIdentityMode,
+  parseBotDisplayIdentityMode,
+  personalBotHandleForName
+} from '../personalBots';
+import { avatarUrlForUser } from '../avatars';
+import { broadcastUserUpdated } from '../userEvents';
 import { authenticateToken } from './auth';
 import { resolvePublicBaseUrl } from '../mcp/oauth';
 import { revokeMcpEventSubscription } from '../mcp/events';
@@ -19,9 +25,14 @@ router.use(authenticateToken);
 
 async function resolveMyPersonalBot(userId: string) {
   const [userRes, seatRes] = await Promise.all([
-    query('SELECT id, name, email FROM users WHERE id = $1', [userId]),
     query(
-      `SELECT handle, display_name
+      `SELECT id, name, email, avatar_storage_key, avatar_updated_at,
+              COALESCE(bot_display_identity_mode, 'bot') AS bot_display_identity_mode
+       FROM users WHERE id = $1`,
+      [userId]
+    ),
+    query(
+      `SELECT handle, display_name, COALESCE(display_identity_mode, 'bot') AS display_identity_mode
        FROM project_agent_seats
        WHERE owner_user_id = $1 AND is_personal_bot = TRUE
        ORDER BY updated_at DESC NULLS LAST, created_at ASC
@@ -34,13 +45,64 @@ async function resolveMyPersonalBot(userId: string) {
   const fallbackHandle = personalBotHandleForName(user?.name || user?.email || 'member');
   const handle = String(seat?.handle || fallbackHandle).trim() || fallbackHandle;
   const displayName = String(seat?.display_name || handle).trim() || handle;
+  const displayIdentityMode = normalizeBotDisplayIdentityMode(
+    user?.bot_display_identity_mode ?? seat?.display_identity_mode
+  );
+  const ownerAvatarUrl = user
+    ? avatarUrlForUser(user.id, user.avatar_storage_key, user.avatar_updated_at)
+    : null;
   return {
     handle,
     displayName,
+    displayIdentityMode,
     ownerUserId: userId,
-    ownerName: String(user?.name || user?.email || '')
+    ownerName: String(user?.name || user?.email || ''),
+    ownerAvatarUrl
   };
 }
+
+// PUT /api/me/personal-bot/identity
+router.put('/personal-bot/identity', async (req: any, res) => {
+  try {
+    const userId = String(req.user?.userId || '').trim();
+    if (!userId) return res.status(401).json({ success: false, error: '未认证' });
+
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const rawMode =
+      body.displayIdentityMode ??
+      body.display_identity_mode ??
+      body.useBoundAccountIdentity ??
+      body.use_bound_account_identity;
+    const mode = parseBotDisplayIdentityMode(rawMode);
+    if (!mode) {
+      return res.status(400).json({
+        success: false,
+        error: 'displayIdentityMode 无效，仅支持 bot 或 account'
+      });
+    }
+
+    await query(
+      `UPDATE users
+       SET bot_display_identity_mode = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [mode, userId]
+    );
+    await query(
+      `UPDATE project_agent_seats
+       SET display_identity_mode = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE owner_user_id = $2 AND is_personal_bot = TRUE`,
+      [mode, userId]
+    );
+
+    await broadcastUserUpdated(userId, 'personal_bot');
+    const personalBot = await resolveMyPersonalBot(userId);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ success: true, data: personalBot });
+  } catch (error) {
+    console.error('更新个人 Bot 显示身份模式失败:', error);
+    return res.status(500).json({ success: false, error: '更新个人 Bot 显示身份模式失败' });
+  }
+});
 
 // GET /api/me/bot-webhooks
 router.get('/bot-webhooks', async (req: any, res) => {

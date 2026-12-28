@@ -54,6 +54,7 @@ export interface ChatWebhookDispatchInput {
   parentBotSeatId?: string | null;
   parentBotOwnerUserId?: string | null;
   parentBotHandle?: string | null;
+  mentionedBotOwnerUserIds?: string[];
   createdAt: string;
 }
 
@@ -389,7 +390,7 @@ export function doesMessageMentionTargetUser(
         if (targetType === 'personal_bot') {
           if (label && (label === botHandleNorm || label === derivedBotHandle)) return true;
           if (
-            kind === 'agent' &&
+            (kind === 'agent' || kind === 'agent_seat') &&
             candidates.some((v) => typeof v === 'string' && v.trim().toLowerCase() === targetId)
           ) {
             return true;
@@ -507,14 +508,19 @@ export async function dispatchChatOutgoingWebhooks(
         : null);
 
     const matchedEvents: OutgoingWebhookEvent[] = [];
+    const mentionedByResolvedSeat =
+      targetType === 'personal_bot' &&
+      Array.isArray(input.mentionedBotOwnerUserIds) &&
+      input.mentionedBotOwnerUserIds.some((uid) => String(uid) === targetUserId);
     if (
       events.includes('chat.mention') &&
-      doesMessageMentionTargetUser(
-        { id: targetUserId, name: row.target_user_name, email: row.target_user_email, botHandle },
-        input.mentions,
-        input.content,
-        targetType
-      )
+      (mentionedByResolvedSeat ||
+        doesMessageMentionTargetUser(
+          { id: targetUserId, name: row.target_user_name, email: row.target_user_email, botHandle },
+          input.mentions,
+          input.content,
+          targetType
+        ))
     ) {
       matchedEvents.push('chat.mention');
     }

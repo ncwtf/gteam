@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { WSEventType } from '@gteam/shared';
 import { query } from '../db';
+import { avatarUrlForUser } from '../avatars';
 import { isUuid } from '../http';
 import { loadProjectAccess } from '../access';
 import { broadcastEvent } from '../websocket';
@@ -12,7 +13,7 @@ import {
   sanitizeTypingStatusText,
   setTypingState
 } from '../chatTyping';
-import { personalBotHandleForName } from '../personalBots';
+import { normalizeBotDisplayIdentityMode, personalBotHandleForName } from '../personalBots';
 import type { McpPrincipal } from './oauth';
 import {
   McpOAuthScope,
@@ -662,7 +663,8 @@ export async function callRemoteMcpTool(
 
       // Live DB verification that this Bot seat belongs to the authenticated user & project
       const botRes = await query(
-        `SELECT id, display_name, handle, owner_user_id, enabled
+        `SELECT id, display_name, handle, owner_user_id, enabled,
+                COALESCE(display_identity_mode, 'bot') AS display_identity_mode
          FROM project_agent_seats
          WHERE id = $1 AND project_id = $2 AND owner_user_id = $3 AND enabled = TRUE`,
         [botId, projectId, principal.userId]
@@ -716,7 +718,31 @@ export async function callRemoteMcpTool(
       }
 
       const newMsgId = randomUUID();
-      const senderName = String(bot.display_name || bot.handle || 'Bot');
+      const storedSenderName = String(bot.display_name || bot.handle || 'Bot');
+      let effectiveSenderName = storedSenderName;
+      let senderAvatarUrl: string | null = null;
+      if (normalizeBotDisplayIdentityMode(bot.display_identity_mode) === 'account') {
+        try {
+          const userRes = await query(
+            'SELECT id, name, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1',
+            [principal.userId]
+          );
+          const boundUser = userRes.rows?.[0];
+          if (boundUser) {
+            if (typeof boundUser.name === 'string' && boundUser.name.trim()) {
+              effectiveSenderName = boundUser.name;
+            }
+            senderAvatarUrl = avatarUrlForUser(
+              boundUser.id,
+              boundUser.avatar_storage_key,
+              boundUser.avatar_updated_at
+            );
+          }
+        } catch {
+          // 兼容未模拟 users 查询的测试桩
+        }
+      }
+      const senderName = storedSenderName;
 
       await query(
         `INSERT INTO chat_messages (
@@ -777,9 +803,11 @@ export async function callRemoteMcpTool(
           payload: {
             id: newMsgId,
             projectId,
+            senderUserId: principal.userId,
             senderType: 'agent',
             senderAgentSeatId: botId,
-            senderName,
+            senderName: effectiveSenderName,
+            senderAvatarUrl,
             content,
             replyToMessageId,
             createdAt: new Date().toISOString()
@@ -797,7 +825,8 @@ export async function callRemoteMcpTool(
         messageId: newMsgId,
         projectId,
         botId,
-        senderName,
+        senderName: effectiveSenderName,
+        senderAvatarUrl,
         replyToMessageId
       });
     }

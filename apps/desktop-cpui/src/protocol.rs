@@ -1233,16 +1233,30 @@ pub struct AgentSeat {
     pub owner_name: Option<String>,
     #[serde(default)]
     pub owner_email: Option<String>,
+    #[serde(default, alias = "owner_avatar_url")]
+    pub owner_avatar_url: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub is_personal_bot: bool,
     #[serde(default)]
     #[allow(dead_code)]
     pub handle: String,
+    #[serde(default = "default_bot_identity_mode", alias = "display_identity_mode")]
+    pub display_identity_mode: String,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+}
+
+fn default_bot_identity_mode() -> String {
+    "bot".to_string()
+}
+
+impl AgentSeat {
+    pub fn uses_bound_account_identity(&self) -> bool {
+        self.is_personal_bot && self.display_identity_mode.trim().eq_ignore_ascii_case("account")
+    }
 }
 
 fn default_true() -> bool {
@@ -1511,10 +1525,20 @@ pub struct PersonalBotSummary {
     pub handle: String,
     #[serde(default, alias = "display_name", deserialize_with = "null_to_default")]
     pub display_name: String,
+    #[serde(default = "default_bot_identity_mode", alias = "display_identity_mode", deserialize_with = "null_to_default")]
+    pub display_identity_mode: String,
     #[serde(default, alias = "owner_user_id", deserialize_with = "null_to_default")]
     pub owner_user_id: String,
     #[serde(default, alias = "owner_name", deserialize_with = "null_to_default")]
     pub owner_name: String,
+    #[serde(default, alias = "owner_avatar_url")]
+    pub owner_avatar_url: Option<String>,
+}
+
+impl PersonalBotSummary {
+    pub fn uses_bound_account_identity(&self) -> bool {
+        self.display_identity_mode.trim().eq_ignore_ascii_case("account")
+    }
 }
 
 /// A project option a personal Bot Webhook rule can be scoped to.
@@ -2751,6 +2775,8 @@ pub struct UserUpdatedPersonalBot {
     pub handle: String,
     #[serde(default, alias = "display_name")]
     pub display_name: String,
+    #[serde(default, alias = "display_identity_mode")]
+    pub display_identity_mode: Option<String>,
 }
 
 /// Payload of the realtime user:updated event (nickname / avatar / personal bot changes).
