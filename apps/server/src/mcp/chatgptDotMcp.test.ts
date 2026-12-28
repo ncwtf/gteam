@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -470,7 +471,8 @@ import {
   signStandardWebhook,
   validateCallbackUrl,
   validateSigningSecret,
-  verifyStandardWebhookSignature
+  verifyStandardWebhookSignature,
+  resolveEventsHttpsProxy
 } from './webhookTransport';
 import {
   JSONRPC_CALLBACK_ENDPOINT_ERROR,
@@ -1182,5 +1184,202 @@ describe('ChatGPT Dot Remote MCP, OAuth 2.0, MCP Events & Anti-SSRF', () => {
     });
     expect(unsubOk.json.result).toEqual({});
     expect(mockState.subscriptions.get(sub1.json.result.id).enabled).toBe(false);
+  });
+
+  test('/mcp diagnostics log method, param key names and error codes without leaking secrets', async () => {
+    const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const callbackUrl = 'https://receiver.example.com/cb/secret-path?token=callback-secret-value';
+    try {
+      const { accessToken } = await runOAuthFlow();
+      const headers = { Authorization: `Bearer ${accessToken}` };
+
+      const init = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers,
+        body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }
+      });
+      expect(init.status).toBe(200);
+
+      const note = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers,
+        body: { jsonrpc: '2.0', method: 'notifications/initialized' }
+      });
+      expect(note.status).toBe(202);
+
+      const missing = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers,
+        body: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { arguments: { secretArg: 'tool-secret-value' } } }
+      });
+      expect(missing.json.error.code).toBe(-32602);
+
+      mockPostFn.mockImplementationOnce(async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({ challenge: 'wrong-challenge' })
+      }));
+      const badSub = await httpRequest(baseUrl, '/mcp', {
+        method: 'POST',
+        headers,
+        body: {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'events/subscribe',
+          params: {
+            name: 'chat.mention',
+            arguments: { projectId: PROJ_1, botId: BOT_A1 },
+            delivery: { mode: 'webhook', url: callbackUrl, secret: validSecret }
+          }
+        }
+      });
+      expect(badSub.json.error.code).toBe(JSONRPC_CALLBACK_ENDPOINT_ERROR);
+
+      const joined = [...infoSpy.mock.calls, ...warnSpy.mock.calls]
+        .map((args) => args.map(String).join(' '))
+        .join('\n');
+      expect(joined).toContain('[mcp-remote]');
+      expect(joined).toContain('"method":"initialize"');
+      expect(joined).toContain('"method":"notifications/initialized"');
+      expect(joined).toContain('"notification":true');
+      expect(joined).toContain('"method":"tools/call"');
+      expect(joined).toContain('"errorCode":-32602');
+      expect(joined).toContain('"argumentKeys":["secretArg"]');
+      expect(joined).toContain('"method":"events/subscribe"');
+      expect(joined).toContain('"errorCode":-32015');
+      expect(joined).toContain('"deliveryKeys":["mode","url","secret"]');
+      expect(joined).toContain('"callbackHost":"receiver.example.com"');
+      expect(joined).toContain('[mcp-events] callback verification');
+      expect(joined).toContain('"reason":"challenge_failed"');
+
+      expect(joined).not.toContain(accessToken);
+      expect(joined).not.toContain(validSecret);
+      expect(joined).not.toContain('tool-secret-value');
+      expect(joined).not.toContain('callback-secret-value');
+      expect(joined).not.toContain('/cb/secret-path');
+      expect(joined).not.toContain(callbackUrl);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('safeHttpsPost uses HTTP CONNECT proxy and still blocks private callback targets', async () => {
+    const savedDedicated = process.env.MCP_EVENTS_HTTPS_PROXY;
+    const savedFallback = process.env.HTTPS_PROXY;
+    process.env.MCP_EVENTS_HTTPS_PROXY = 'http://dedicated.example:8080';
+    process.env.HTTPS_PROXY = 'http://fallback.example:8080';
+    expect(resolveEventsHttpsProxy()).toBe('http://dedicated.example:8080');
+    delete process.env.MCP_EVENTS_HTTPS_PROXY;
+    expect(resolveEventsHttpsProxy()).toBe('http://fallback.example:8080');
+    expect(resolveEventsHttpsProxy('')).toBe('');
+    if (savedDedicated === undefined) delete process.env.MCP_EVENTS_HTTPS_PROXY;
+    else process.env.MCP_EVENTS_HTTPS_PROXY = savedDedicated;
+    if (savedFallback === undefined) delete process.env.HTTPS_PROXY;
+    else process.env.HTTPS_PROXY = savedFallback;
+
+    const connects: Array<{ url?: string; auth?: string }> = [];
+    const proxy = http.createServer();
+    const proxySockets: net.Socket[] = [];
+    proxy.on('connection', (sock) => proxySockets.push(sock));
+    proxy.on('connect', (req, socket) => {
+      connects.push({ url: req.url, auth: req.headers['proxy-authorization'] as string | undefined });
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.end();
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', () => resolve()));
+    const port = (proxy.address() as net.AddressInfo).port;
+    try {
+      await expect(
+        safeHttpsPost({
+          url: 'https://receiver.example.com/cb/secret-path?token=callback-secret-value',
+          body: Buffer.from('{}'),
+          headers: {},
+          proxyUrl: `http://proxy-user:proxy-pass@127.0.0.1:${port}`,
+          timeoutMs: 3000,
+          lookupFn: async () => [{ address: '93.184.216.34', family: 4 }]
+        })
+      ).rejects.toMatchObject({ reason: 'network_error' });
+      expect(connects).toHaveLength(1);
+      expect(connects[0].url).toBe('receiver.example.com:443');
+      expect(connects[0].auth).toBe('Basic ' + Buffer.from('proxy-user:proxy-pass').toString('base64'));
+    } finally {
+      for (const sock of proxySockets) sock.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+
+    const rejecting = http.createServer();
+    const rejectingSockets: net.Socket[] = [];
+    rejecting.on('connection', (sock) => rejectingSockets.push(sock));
+    rejecting.on('connect', (_req, socket) => {
+      socket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      socket.end();
+    });
+    await new Promise<void>((resolve) => rejecting.listen(0, '127.0.0.1', () => resolve()));
+    const rejectPort = (rejecting.address() as net.AddressInfo).port;
+    try {
+      try {
+        await safeHttpsPost({
+          url: 'https://receiver.example.com/cb',
+          body: Buffer.from('{}'),
+          headers: {},
+          proxyUrl: `http://proxy-user:proxy-pass@127.0.0.1:${rejectPort}`,
+          timeoutMs: 3000,
+          lookupFn: async () => [{ address: '93.184.216.34', family: 4 }]
+        });
+        throw new Error('expected proxy rejection');
+      } catch (err: any) {
+        expect(err.reason).toBe('proxy_error');
+        expect(String(err.message || '')).not.toContain('proxy-pass');
+        expect(String(err.message || '')).not.toContain('proxy-user');
+      }
+    } finally {
+      for (const sock of rejectingSockets) sock.destroy();
+      await new Promise<void>((resolve) => rejecting.close(() => resolve()));
+    }
+
+    let connectCount = 0;
+    const guard = http.createServer();
+    const guardSockets: net.Socket[] = [];
+    guard.on('connection', (sock) => guardSockets.push(sock));
+    guard.on('connect', (_req, socket) => {
+      connectCount += 1;
+      socket.end();
+    });
+    await new Promise<void>((resolve) => guard.listen(0, '127.0.0.1', () => resolve()));
+    const guardPort = (guard.address() as net.AddressInfo).port;
+    const proxyUrl = `http://127.0.0.1:${guardPort}`;
+    try {
+      await expect(
+        safeHttpsPost({
+          url: 'https://127.0.0.1/cb',
+          body: Buffer.from('{}'),
+          headers: {},
+          proxyUrl
+        })
+      ).rejects.toMatchObject({ reason: 'ssrf_blocked' });
+      await expect(
+        safeHttpsPost({
+          url: 'https://hooks.example.com/cb',
+          body: Buffer.from('{}'),
+          headers: {},
+          proxyUrl,
+          lookupFn: async () => [{ address: '10.0.0.8', family: 4 }]
+        })
+      ).rejects.toMatchObject({ reason: 'ssrf_blocked' });
+      await expect(
+        safeHttpsPost({
+          url: 'http://receiver.example.com/cb',
+          body: Buffer.from('{}'),
+          headers: {},
+          proxyUrl
+        })
+      ).rejects.toMatchObject({ reason: 'invalid_url' });
+      expect(connectCount).toBe(0);
+    } finally {
+      for (const sock of guardSockets) sock.destroy();
+      await new Promise<void>((resolve) => guard.close(() => resolve()));
+    }
   });
 });

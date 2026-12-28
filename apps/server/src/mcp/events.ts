@@ -13,7 +13,9 @@ import {
   safeHttpsPost,
   signStandardWebhook,
   validateCallbackUrl,
-  validateSigningSecret
+  validateSigningSecret,
+  callbackHostname,
+  isEventsHttpsProxyConfigured
 } from './webhookTransport';
 
 export const MCP_EVENT_NAMES = ['chat.mention', 'chat.reply', 'bot_task.created'] as const;
@@ -203,6 +205,13 @@ export interface EventsTransportDeps {
   skipVerificationCache?: boolean;
 }
 
+
+function logMcpEvents(level: 'info' | 'warn', event: string, payload: Record<string, unknown>): void {
+  const line = `[mcp-events] ${event} ${JSON.stringify(payload)}`;
+  if (level === 'warn') console.warn(line);
+  else console.info(line);
+}
+
 export async function verifyCallbackEndpoint(params: {
   subscriptionId: string;
   callbackUrl: string;
@@ -210,6 +219,9 @@ export async function verifyCallbackEndpoint(params: {
   postFn?: SafeHttpsPostFn;
 }): Promise<void> {
   const post = params.postFn ?? safeHttpsPost;
+  const startedAt = Date.now();
+  const callbackHost = callbackHostname(params.callbackUrl);
+  const viaProxy = isEventsHttpsProxyConfigured();
   const challenge = randomBytes(24).toString('base64url');
   const webhookId = `msg_verification_${randomUUID()}`;
   const timestampSec = Math.floor(Date.now() / 1000);
@@ -235,6 +247,16 @@ export async function verifyCallbackEndpoint(params: {
       }
     });
   } catch (err) {
+    const reason = err instanceof WebhookTransportError ? err.reason : 'network_error';
+    const httpStatus = err instanceof WebhookTransportError ? err.statusCode : undefined;
+    logMcpEvents('warn', 'callback verification', {
+      status: 'error',
+      callbackHost,
+      durationMs: Date.now() - startedAt,
+      reason,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      viaProxy
+    });
     if (err instanceof WebhookTransportError) {
       throw new McpJsonRpcError(JSONRPC_CALLBACK_ENDPOINT_ERROR, 'CallbackEndpointError', {
         reason: err.reason,
@@ -248,6 +270,14 @@ export async function verifyCallbackEndpoint(params: {
   }
 
   if (resp.status < 200 || resp.status >= 300) {
+    logMcpEvents('warn', 'callback verification', {
+      status: 'error',
+      callbackHost,
+      durationMs: Date.now() - startedAt,
+      reason: 'http_error',
+      httpStatus: resp.status,
+      viaProxy
+    });
     throw new McpJsonRpcError(JSONRPC_CALLBACK_ENDPOINT_ERROR, 'CallbackEndpointError', {
       reason: 'http_error',
       status: resp.status
@@ -258,6 +288,14 @@ export async function verifyCallbackEndpoint(params: {
   try {
     parsed = JSON.parse(resp.body);
   } catch {
+    logMcpEvents('warn', 'callback verification', {
+      status: 'error',
+      callbackHost,
+      durationMs: Date.now() - startedAt,
+      reason: 'challenge_failed',
+      httpStatus: resp.status,
+      viaProxy
+    });
     throw new McpJsonRpcError(JSONRPC_CALLBACK_ENDPOINT_ERROR, 'CallbackEndpointError', {
       reason: 'challenge_failed',
       message: 'Callback response was not valid JSON'
@@ -268,11 +306,28 @@ export async function verifyCallbackEndpoint(params: {
   const expectedBuf = Buffer.from(challenge, 'utf8');
   const actualBuf = Buffer.from(echoed, 'utf8');
   if (expectedBuf.byteLength !== actualBuf.byteLength || !timingSafeEqual(expectedBuf, actualBuf)) {
+    logMcpEvents('warn', 'callback verification', {
+      status: 'error',
+      callbackHost,
+      durationMs: Date.now() - startedAt,
+      reason: 'challenge_failed',
+      httpStatus: resp.status,
+      viaProxy
+    });
     throw new McpJsonRpcError(JSONRPC_CALLBACK_ENDPOINT_ERROR, 'CallbackEndpointError', {
       reason: 'challenge_failed',
       message: 'Callback echoed an invalid challenge'
     });
   }
+
+  logMcpEvents('info', 'callback verification', {
+    status: 'ok',
+    callbackHost,
+    durationMs: Date.now() - startedAt,
+    reason: null,
+    httpStatus: resp.status,
+    viaProxy
+  });
 }
 
 export async function handleEventsSubscribe(
@@ -727,6 +782,9 @@ export async function deliverMcpEventRow(
 
   const attemptCount = Number(row.attempt_count || 0) + 1;
   const post = postFn ?? safeHttpsPost;
+  const deliveryStartedAt = Date.now();
+  const deliveryCallbackHost = callbackHostname(String(row.callback_url));
+  const deliveryViaProxy = isEventsHttpsProxyConfigured();
 
   let httpStatus: number | null = null;
   let safeError: string | null = null;
@@ -745,6 +803,14 @@ export async function deliverMcpEventRow(
     });
     httpStatus = resp.status;
     if (resp.status >= 200 && resp.status < 300) {
+      logMcpEvents('info', 'callback delivery', {
+        status: 'ok',
+        callbackHost: deliveryCallbackHost,
+        durationMs: Date.now() - deliveryStartedAt,
+        reason: null,
+        httpStatus,
+        viaProxy: deliveryViaProxy
+      });
       await query(
         `UPDATE mcp_event_deliveries
          SET status = 'delivered', attempt_count = $2, last_http_status = $3,
@@ -761,6 +827,14 @@ export async function deliverMcpEventRow(
       return { status: 'delivered', httpStatus };
     }
     safeError = `http_${resp.status}`;
+    logMcpEvents('warn', 'callback delivery', {
+      status: 'error',
+      callbackHost: deliveryCallbackHost,
+      durationMs: Date.now() - deliveryStartedAt,
+      reason: safeError,
+      httpStatus,
+      viaProxy: deliveryViaProxy
+    });
   } catch (err) {
     if (err instanceof WebhookTransportError) {
       safeError = err.reason;
@@ -768,6 +842,14 @@ export async function deliverMcpEventRow(
     } else {
       safeError = 'network_error';
     }
+    logMcpEvents('warn', 'callback delivery', {
+      status: 'error',
+      callbackHost: deliveryCallbackHost,
+      durationMs: Date.now() - deliveryStartedAt,
+      reason: safeError,
+      ...(httpStatus !== null ? { httpStatus } : {}),
+      viaProxy: deliveryViaProxy
+    });
   }
 
   // Non-retryable statuses per MCP Events spec: 410 Gone, 413 Payload Too Large, and SSRF/invalid URL

@@ -1,6 +1,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import dns from 'node:dns';
+import http from 'node:http';
 import https from 'node:https';
+import tls from 'node:tls';
 import net from 'node:net';
 
 export const MAX_WEBHOOK_PAYLOAD_BYTES = 256 * 1024; // 256 KiB (MCP Events spec cap)
@@ -14,7 +16,8 @@ export type WebhookTransportErrorReason =
   | 'payload_too_large'
   | 'timeout'
   | 'dns_error'
-  | 'network_error';
+  | 'network_error'
+  | 'proxy_error';
 
 export class WebhookTransportError extends Error {
   readonly reason: WebhookTransportErrorReason;
@@ -41,6 +44,12 @@ export interface SafeHttpsPostRequest {
   headers: Record<string, string>;
   timeoutMs?: number;
   lookupFn?: DnsLookupFn;
+  /**
+   * Optional outbound HTTP(S) proxy URL for tests or callers.
+   * When omitted, reads MCP_EVENTS_HTTPS_PROXY, then HTTPS_PROXY.
+   * Empty string forces a direct connection.
+   */
+  proxyUrl?: string;
 }
 
 export interface SafeHttpsPostResponse {
@@ -338,6 +347,273 @@ const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
   return res.map((r) => ({ address: r.address, family: r.family }));
 };
 
+
+/**
+ * Resolve the optional MCP Events outbound proxy.
+ * Explicit proxyUrl (including empty string) wins over environment variables.
+ */
+export function resolveEventsHttpsProxy(explicit?: string): string {
+  if (typeof explicit === 'string') return explicit.trim();
+  return process.env.MCP_EVENTS_HTTPS_PROXY?.trim() || process.env.HTTPS_PROXY?.trim() || '';
+}
+
+export function isEventsHttpsProxyConfigured(explicit?: string): boolean {
+  return Boolean(resolveEventsHttpsProxy(explicit));
+}
+
+export function callbackHostname(raw: string): string | null {
+  try {
+    const host = new URL(raw).hostname;
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseEventsProxyUrl(raw: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new WebhookTransportError('proxy_error', 'MCP events HTTPS proxy URL is invalid');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new WebhookTransportError('proxy_error', 'MCP events HTTPS proxy must use http:// or https://');
+  }
+  if (!parsed.hostname) {
+    throw new WebhookTransportError('proxy_error', 'MCP events HTTPS proxy URL is missing hostname');
+  }
+  return parsed;
+}
+
+function proxyAuthorizationHeader(proxy: URL): string | undefined {
+  if (!proxy.username && !proxy.password) return undefined;
+  const user = decodeURIComponent(proxy.username);
+  const pass = decodeURIComponent(proxy.password);
+  return 'Basic ' + Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
+}
+
+function connectTargetAuthority(hostname: string, port: number): string {
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  const host = bare.includes(':') ? `[${bare}]` : bare;
+  return `${host}:${port}`;
+}
+
+function openProxyConnectTunnel(proxy: URL, targetHost: string, targetPort: number, timeoutMs: number): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const authority = connectTargetAuthority(targetHost, targetPort);
+    const headers: Record<string, string> = { Host: authority };
+    const auth = proxyAuthorizationHeader(proxy);
+    if (auth) headers['Proxy-Authorization'] = auth;
+
+    const proxyHost = proxy.hostname.replace(/^\[|\]$/g, '');
+    const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
+    const transport = proxy.protocol === 'https:' ? https : http;
+
+    let settled = false;
+    const fail = (err: WebhookTransportError) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const ok = (socket: net.Socket) => {
+      if (settled) return;
+      settled = true;
+      resolve(socket);
+    };
+
+    const req = transport.request({
+      hostname: proxyHost,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: authority,
+      headers,
+      timeout: timeoutMs,
+      ...(proxy.protocol === 'https:'
+        ? { servername: net.isIP(proxyHost) ? undefined : proxyHost, rejectUnauthorized: true }
+        : {})
+    });
+
+    req.on('connect', (res, socket, head) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        fail(
+          new WebhookTransportError(
+            'proxy_error',
+            `HTTPS proxy CONNECT failed (HTTP ${res.statusCode ?? 0})`,
+            res.statusCode
+          )
+        );
+        return;
+      }
+      if (head && head.length) socket.unshift(head);
+      ok(socket);
+    });
+
+    // Some proxies answer CONNECT failures as a normal HTTP response.
+    req.on('response', (res) => {
+      res.resume();
+      fail(
+        new WebhookTransportError(
+          'proxy_error',
+          `HTTPS proxy rejected CONNECT (HTTP ${res.statusCode ?? 0})`,
+          res.statusCode
+        )
+      );
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      fail(new WebhookTransportError('timeout', 'HTTPS proxy connection timed out'));
+    });
+
+    req.on('error', () => {
+      fail(new WebhookTransportError('proxy_error', 'HTTPS proxy connection failed'));
+    });
+
+    req.end();
+  });
+}
+
+function upgradeTunnelTls(socket: net.Socket, servername: string, timeoutMs: number): Promise<tls.TLSSocket> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const tlsSocket = tls.connect({
+      socket,
+      servername: net.isIP(servername) ? undefined : servername,
+      rejectUnauthorized: true,
+      ALPNProtocols: ['http/1.1']
+    });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      tlsSocket.destroy();
+      socket.destroy();
+      reject(new WebhookTransportError('timeout', 'Webhook TLS handshake via proxy timed out'));
+    }, timeoutMs);
+
+    tlsSocket.once('secureConnect', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(tlsSocket);
+    });
+    tlsSocket.once('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      tlsSocket.destroy();
+      socket.destroy();
+      reject(new WebhookTransportError('network_error', 'Webhook TLS handshake via proxy failed'));
+    });
+  });
+}
+
+async function postHttpsViaProxy(
+  req: SafeHttpsPostRequest,
+  parsed: URL,
+  bareHost: string,
+  proxyRaw: string
+): Promise<SafeHttpsPostResponse> {
+  const proxy = parseEventsProxyUrl(proxyRaw);
+  const timeoutMs = req.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
+  const port = parsed.port ? Number(parsed.port) : 443;
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => Math.max(1, deadline - Date.now());
+
+  const tunnel = await openProxyConnectTunnel(proxy, bareHost, port, remaining());
+  let tlsSocket: tls.TLSSocket;
+  try {
+    tlsSocket = await upgradeTunnelTls(tunnel, bareHost, remaining());
+  } catch (err) {
+    tunnel.destroy();
+    throw err;
+  }
+
+  return await new Promise<SafeHttpsPostResponse>((resolve, reject) => {
+    let settled = false;
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      tlsSocket.destroy();
+      reject(err);
+    };
+    const finishOk = (resp: SafeHttpsPostResponse) => {
+      if (settled) return;
+      settled = true;
+      resolve(resp);
+    };
+
+    const requestHeaders: Record<string, string | number> = {
+      ...req.headers,
+      Host: parsed.host,
+      'Content-Length': req.body.byteLength
+    };
+
+    const httpReq = http.request(
+      {
+        hostname: bareHost,
+        port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        headers: requestHeaders,
+        timeout: remaining(),
+        createConnection: () => tlsSocket
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finishError(
+            new WebhookTransportError(
+              'redirect_blocked',
+              `Webhook redirects are not allowed (HTTP ${status})`,
+              status
+            )
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        res.on('data', (chunk: Buffer) => {
+          if (totalBytes < MAX_WEBHOOK_RESPONSE_BYTES) {
+            const slice = chunk.subarray(0, MAX_WEBHOOK_RESPONSE_BYTES - totalBytes);
+            chunks.push(slice);
+            totalBytes += slice.byteLength;
+          }
+        });
+        res.on('end', () => {
+          finishOk({
+            status,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8')
+          });
+        });
+        res.on('error', () => {
+          finishError(new WebhookTransportError('network_error', 'Error reading webhook response'));
+        });
+      }
+    );
+
+    httpReq.on('timeout', () => {
+      httpReq.destroy();
+      finishError(new WebhookTransportError('timeout', 'Webhook request timed out'));
+    });
+
+    httpReq.on('error', (err) => {
+      if (err instanceof WebhookTransportError) {
+        finishError(err);
+      } else {
+        finishError(new WebhookTransportError('network_error', 'Webhook connection failed'));
+      }
+    });
+
+    httpReq.write(req.body);
+    httpReq.end();
+  });
+}
+
 /**
  * Strict Anti-SSRF HTTPS POST client:
  * - HTTPS only, no credentials/fragments
@@ -385,6 +661,12 @@ export async function safeHttpsPost(req: SafeHttpsPostRequest): Promise<SafeHttp
         'Callback hostname resolved to a non-public IP address'
       );
     }
+  }
+
+  const proxyRaw = resolveEventsHttpsProxy(req.proxyUrl);
+  if (proxyRaw) {
+    // Target URL + DNS anti-SSRF checks above still apply before any proxy tunnel is opened.
+    return await postHttpsViaProxy(req, parsed, bareHost, proxyRaw);
   }
 
   const pinned = resolved[0];

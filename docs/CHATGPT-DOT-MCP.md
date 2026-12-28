@@ -56,6 +56,15 @@ DATABASE_URL=postgresql://gteam:gteam@postgres:5432/gteam
 
 > 说明：`PUBLIC_BASE_URL` 也可在管理后台「系统参数 → 对外访问地址」中配置。`signing_secret` 使用基于 `JWT_SECRET` 派生的 AES-256-GCM 密钥加密落库。
 
+可选：若服务器无法直接访问 ChatGPT 的事件回调地址，可为 MCP Events 的回调验证与事件推送单独配置出站 HTTPS 代理：
+
+```env
+# 优先使用 MCP_EVENTS_HTTPS_PROXY；未设置时回退到 HTTPS_PROXY。留空则直连。
+MCP_EVENTS_HTTPS_PROXY=http://proxy.example.com:8080
+```
+
+代理只影响服务端主动发出的事件回调。目标回调仍必须是公网 `https://` 地址，私网、回环和云元数据地址仍会被拒绝；经代理转发时仍校验证书与目标主机名。代理地址里的用户名和密码不会写入日志。
+
 ### Nginx 反向代理示例
 
 ```nginx
