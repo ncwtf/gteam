@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from 'crypto';
 import express, { Router } from 'express';
 import multer from 'multer';
 import { DOCUMENT_KINDS, DocumentPartition, FolderParentType, MAX_UPLOAD_BYTES, WSEventType } from '@gteam/shared';
-import { query } from '../db';
+import { getClient, query } from '../db';
 import { authenticateToken } from './auth';
 import { mapDocument } from '../serialize';
 import { computeDocumentPath, computeFolderPaths, normalizePathSegments } from '../folders';
@@ -37,12 +37,14 @@ import {
   uploadSessionLimitError
 } from '../files';
 import { normalizeDocumentMetadata } from '../testFeedback';
+import { editDocument } from '../documentEdits';
 import {
   canAccessDocumentThroughShare,
   loadLiveItemShare,
   shareTokenFromRequest
 } from '../shareAccess';
 import {
+  PreparedUpload,
   SessionRecord,
   assembleSession,
   createStoredSession,
@@ -277,7 +279,7 @@ router.get('/', async (req, res) => {
     }
 
     const selectCols = !includeContent && !q
-      ? `d.id, d.project_id, d.title, ''::text AS content, SUBSTRING(d.content, 1, 800) AS content_preview, LENGTH(d.content) AS content_length, d.partition, d.owner_id, d.metadata, d.created_at, d.updated_at, d.kind, d.parent_type, d.parent_id, d.parent_stage, d.file_name, d.mime_type, d.file_size, d.storage_path, d.author_id`
+      ? `d.id, d.project_id, d.title, d.revision, ''::text AS content, SUBSTRING(d.content, 1, 800) AS content_preview, LENGTH(d.content) AS content_length, d.partition, d.owner_id, d.metadata, d.created_at, d.updated_at, d.kind, d.parent_type, d.parent_id, d.parent_stage, d.file_name, d.mime_type, d.file_size, d.storage_path, d.author_id`
       : 'd.*';
     let queryText = `
       SELECT DISTINCT ${selectCols}
@@ -608,7 +610,11 @@ async function handleUpload(req: any, res: any) {
       }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
-    if (parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
+    const replaceDocumentId = req.body.replaceDocumentId;
+    if (replaceDocumentId !== undefined && !isUuid(replaceDocumentId)) {
+      return res.status(400).json({ success: false, error: '替代文件 ID 无效' });
+    }
+    if (!replaceDocumentId && parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
       return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
     }
 
@@ -616,36 +622,16 @@ async function handleUpload(req: any, res: any) {
     stored = await saveUpload(access.access.projectId, documentId, file.buffer);
     let result;
     try {
-      result = await query(
-        `INSERT INTO documents (
-           id, project_id, title, content, partition, owner_id, metadata,
-           kind, parent_type, parent_id, parent_stage,
-           file_name, mime_type, file_size, storage_path
-         ) VALUES (
-           $1, $2, $3, NULL, $4, $5, $6,
-           'file', $7, $8, $9,
-           $10, $11, $12, $13
-         )
-         RETURNING *`,
-        [
-          documentId,
-          access.access.projectId,
-          normalized.title,
-          partition,
-          userId,
-          metadata.value,
-          parent.parent?.parentType ?? null,
-          parent.parent?.parentId ?? null,
-          parent.parent?.stage ?? null,
-          fileName,
-          mime,
-          file.buffer.length,
-          stored
-        ]
-      );
+      result = await insertUploadedFile({
+        projectId: access.access.projectId, ownerId: userId, replaceDocumentId,
+        title: normalized.title, partition, metadata: metadata.value,
+        parentType: parent.parent?.parentType ?? null, parentId: parent.parent?.parentId ?? null,
+        stage: parent.parent?.stage ?? null, fileName, mimeType: mime, size: file.buffer.length
+      }, documentId, stored);
     } catch (error) {
       await removeStoredFiles([stored]).catch(() => undefined);
       stored = null;
+      if (error instanceof ReplacementConflict) return res.status(409).json({ success: false, error: error.message });
       throw error;
     }
     const document = mapDocument(result.rows[0]);
@@ -705,7 +691,8 @@ router.post('/:id/extract', async (req, res) => {
   }
 });
 
-// 更新文档
+router.post('/:id/edits', editDocument);
+
 router.put('/:id', async (req, res) => {
   try {
     const userId = (req as any).user.userId;
@@ -987,11 +974,16 @@ async function createUploadSessionRoute(req: any, res: any) {
       }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
-    if (parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
+    const replaceDocumentId = req.body.replaceDocumentId;
+    if (replaceDocumentId !== undefined && !isUuid(replaceDocumentId)) {
+      return res.status(400).json({ success: false, error: '替代文件 ID 无效' });
+    }
+    if (!replaceDocumentId && parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
       return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
     }
 
     const session = await createStoredSession({
+      replaceDocumentId,
       projectId: access.access.projectId,
       ownerId: userId,
       parentType: parent.parent?.parentType ?? null,
@@ -1017,6 +1009,9 @@ async function getUploadSessionRoute(req: any, res: any) {
   try {
     const userId = req.user.userId;
     const result = await useSession(String(req.params.id), async (session) => {
+      if (session.replaceDocumentId && session.ownerId !== userId) {
+        return { ok: false as const, status: 403, error: '仅上传者可操作替代会话' };
+      }
       const access = await loadProjectAccess(userId, session.projectId);
       if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
       return { ok: true as const, view: await presentSession(session) };
@@ -1033,6 +1028,9 @@ async function putUploadChunkRoute(req: any, res: any) {
   try {
     const userId = req.user.userId;
     const result = await useSession(String(req.params.id), async (session) => {
+      if (session.replaceDocumentId && session.ownerId !== userId) {
+        return { ok: false as const, status: 403, error: '仅上传者可操作替代会话' };
+      }
       const access = await loadProjectAccess(userId, session.projectId);
       if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
       if (session.status === 'completed') return { ok: false as const, status: 409, error: '上传已完成' };
@@ -1050,9 +1048,16 @@ async function putUploadChunkRoute(req: any, res: any) {
   }
 }
 
-async function insertUploadedFile(session: SessionRecord, documentId: string, relative: string) {
-  return query(
-    `INSERT INTO documents (
+type UploadedFile = Omit<PreparedUpload, 'checksum' | 'checksumAlgorithm'>;
+
+class ReplacementConflict extends Error {
+  constructor() {
+    super('只能替代本人在同一位置、同一分区上传的同名文件，请确认旧文件 ID 仍有效');
+  }
+}
+
+async function insertUploadedFile(session: UploadedFile, documentId: string, relative: string) {
+  const sql = `INSERT INTO documents (
        id, project_id, title, content, partition, owner_id, metadata,
        kind, parent_type, parent_id, parent_stage,
        file_name, mime_type, file_size, storage_path
@@ -1061,29 +1066,62 @@ async function insertUploadedFile(session: SessionRecord, documentId: string, re
        'file', $7, $8, $9,
        $10, $11, $12, $13
      )
-     RETURNING *`,
-    [
-      documentId,
-      session.projectId,
-      session.title,
-      session.partition,
-      session.ownerId,
-      session.metadata,
-      session.parentType,
-      session.parentId,
-      session.stage,
-      session.fileName,
-      session.mimeType,
-      session.size,
-      relative
-    ]
-  );
+     RETURNING *`;
+  const values = [
+    documentId,
+    session.projectId,
+    session.title,
+    session.partition,
+    session.ownerId,
+    session.metadata,
+    session.parentType,
+    session.parentId,
+    session.stage,
+    session.fileName,
+    session.mimeType,
+    session.size,
+    relative
+  ];
+  if (!session.replaceDocumentId) return query(sql, values);
+
+  // 显式替代才归档旧文件。修改标题和插入新文件同事务，旧链接仍指向原字节。
+  const client = await getClient();
+  let archived, inserted;
+  try {
+    await client.query('BEGIN');
+    archived = (await client.query(
+      `UPDATE documents
+       SET title = left(title, 450) || ' [已替代 ' || id::text || ']',
+           metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('supersededBy', $10::text),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id=$1 AND project_id=$2 AND owner_id=$3 AND kind='file' AND author_id IS NULL
+         AND title=$4 AND file_name=$5 AND partition=$6
+         AND parent_type IS NOT DISTINCT FROM $7 AND parent_id IS NOT DISTINCT FROM $8
+         AND parent_stage IS NOT DISTINCT FROM $9 RETURNING *`,
+      [session.replaceDocumentId, session.projectId, session.ownerId, session.title, session.fileName,
+        session.partition, session.parentType, session.parentId, session.stage, documentId]
+    )).rows[0];
+    if (!archived) throw new ReplacementConflict();
+    inserted = await client.query(sql, values);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  await emitDocumentEvent(session.projectId, WSEventType.DocumentUpdated, mapDocument(archived), session.ownerId)
+    .catch(error => console.error('广播旧版文件更新失败', error));
+  return inserted;
 }
 
 async function completeUploadSessionRoute(req: any, res: any) {
   try {
     const userId = req.user.userId;
     const result = await useSession(String(req.params.id), async (session) => {
+      if (session.replaceDocumentId && session.ownerId !== userId) {
+        return { ok: false as const, status: 403, error: '仅上传者可操作替代会话' };
+      }
       const access = await loadProjectAccess(userId, session.projectId);
       if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
       if (session.status === 'completed') {
@@ -1105,7 +1143,7 @@ async function completeUploadSessionRoute(req: any, res: any) {
           relative = null;
           return { ok: false as const, status: 400, error: '校验和不匹配' };
         }
-        if (parent && await documentTitleTaken({ query }, session.projectId, parent, session.title)) {
+        if (!session.replaceDocumentId && parent && await documentTitleTaken({ query }, session.projectId, parent, session.title)) {
           await discardAssembled(relative);
           relative = null;
           return { ok: false as const, status: 409, error: '同一位置已有同名文档' };
@@ -1120,6 +1158,7 @@ async function completeUploadSessionRoute(req: any, res: any) {
         return { ok: true as const, row: inserted.rows[0], created: true };
       } catch (error: any) {
         await discardAssembled(relative);
+        if (error instanceof ReplacementConflict) return { ok: false as const, status: 409, error: error.message };
         if (error?.code === '23505') {
           return { ok: false as const, status: 409, error: '同一位置已有同名文档' };
         }
@@ -1142,6 +1181,9 @@ async function deleteUploadSessionRoute(req: any, res: any) {
   try {
     const userId = req.user.userId;
     const result = await useSession(String(req.params.id), async (session) => {
+      if (session.replaceDocumentId && session.ownerId !== userId) {
+        return { ok: false as const, status: 403, error: '仅上传者可操作替代会话' };
+      }
       const access = await loadProjectAccess(userId, session.projectId);
       if (!access.ok) return { ok: false as const, status: access.status, error: access.error };
       if (session.status === 'completed') return { ok: false as const, status: 409, error: '上传已完成' };

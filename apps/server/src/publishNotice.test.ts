@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { WebSocketServer, WebSocket } from 'ws';
 import { WSEventType } from '@gteam/shared';
 import { emitPublishNotice, PublishNotice } from './inbox';
-import { broadcastEvent, setupWebSocket } from './websocket';
+import { broadcastEvent, closeAllWebSockets, setupWebSocket } from './websocket';
 
 jest.mock('./db', () => ({
   query: jest.fn(async (text: string) => {
@@ -75,6 +75,7 @@ describe('发布提醒不发给作者本人', () => {
 
   afterAll(async () => {
     if (!server) return;
+    await closeAllWebSockets();
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   });
 

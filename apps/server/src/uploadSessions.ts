@@ -12,6 +12,7 @@ import {
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface SessionRecord {
+  replaceDocumentId?: string;
   id: string;
   projectId: string;
   ownerId: string;
@@ -57,6 +58,7 @@ export interface SessionView {
 }
 
 export interface PreparedUpload {
+  replaceDocumentId?: string;
   projectId: string;
   ownerId: string;
   parentType: string | null;
@@ -214,6 +216,7 @@ export async function createStoredSession(input: PreparedUpload): Promise<Sessio
       stage: input.stage,
       partition: input.partition,
       title: input.title,
+      replaceDocumentId: input.replaceDocumentId,
       fileName: input.fileName,
       mimeType: input.mimeType,
       size: input.size,

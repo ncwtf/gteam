@@ -3,6 +3,9 @@
 // 避免误写开发库。每次运行用随机后缀建自己的团队/项目，结束时清理。
 import http from 'http';
 import { randomUUID } from 'crypto';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 
@@ -29,6 +32,8 @@ describeDb('回填（真实 PostgreSQL）', () => {
   let ownerToken = '';
   let memberToken = '';
   let outsiderToken = '';
+  let uploadDir: string;
+  const previousDataDir = process.env.GTEAM_DATA_DIR;
 
   const api = async (method: string, path: string, token: string, body?: unknown) => {
     const res = await fetch(base + path, {
@@ -62,6 +67,8 @@ describeDb('回填（真实 PostgreSQL）', () => {
   };
 
   beforeAll(async () => {
+    uploadDir = await mkdtemp(join(tmpdir(), 'gteam-doc-edits-'));
+    process.env.GTEAM_DATA_DIR = uploadDir;
     const db = await import('./db');
     query = db.query;
     pool = db.default;
@@ -96,6 +103,9 @@ describeDb('回填（真实 PostgreSQL）', () => {
       await query('DELETE FROM users WHERE id = ANY($1::uuid[])', [[ids.owner, ids.member, ids.outsider]]).catch(() => undefined);
     }
     if (pool) await pool.end();
+    if (previousDataDir === undefined) delete process.env.GTEAM_DATA_DIR;
+    else process.env.GTEAM_DATA_DIR = previousDataDir;
+    if (uploadDir) await rm(uploadDir, { recursive: true, force: true });
   });
 
   test('30 路并发回填：包括往「AI 进度回填」日志文档自己的行号里回填，不死锁、不丢、不重复', async () => {
@@ -262,6 +272,80 @@ describeDb('回填（真实 PostgreSQL）', () => {
     expect(hidden.status).toBe(404);
     expect(hidden.body).toEqual(missing.body);
     expect((await query('SELECT id FROM item_progress WHERE item_id = $1', [body.itemId])).rows).toHaveLength(0);
+  });
+
+  test('增量编辑串行校验版本，重试去重，旧客户端和行回填也使原版本失效', async () => {
+    const id = await createDoc('增量修改', '- [ ] 任务\n');
+    const path = '/api/documents/' + id;
+    const read = async () => (await api('GET', path, ownerToken)).body.data;
+    const edit = (body: object, token = ownerToken) => api('POST', path + '/edits', token, body);
+    const first = { action: 'append', revision: (await read()).revision, idempotencyKey: randomUUID(), content: '文字' };
+    expect((await edit(first, outsiderToken)).status).toBe(403);
+    const results = await Promise.all([edit(first), edit(first)]);
+    expect(results.map(r => r.status)).toEqual([200, 200]);
+    expect(results.map(r => r.body.data.replayed).sort()).toEqual([false, true]);
+    expect((await read()).content).toBe('- [ ] 任务\n文字');
+    expect((await edit({ ...first, content: '冲突' })).status).toBe(409);
+    const patch = { action: 'patch', revision: (await read()).revision, oldText: '文字', content: '$&新文字' };
+    const concurrent = await Promise.all([1, 2].map(() => edit({ ...patch, idempotencyKey: randomUUID() })));
+    expect(concurrent.map(r => r.status).sort()).toEqual([200, 409]);
+    expect((await read()).content).toBe('- [ ] 任务\n$&新文字');
+    const stale = { ...first, idempotencyKey: randomUUID(), revision: (await read()).revision };
+    expect((await api('PUT', path, ownerToken, { content: '- [ ] 任务\n重复重复' })).status).toBe(200);
+    expect((await edit(stale)).status).toBe(409);
+    const revision = (await read()).revision;
+    expect((await edit({ ...patch, revision, oldText: '重复', idempotencyKey: randomUUID() })).status).toBe(409);
+    const report = await api('POST', '/api/progress', ownerToken, {
+      itemId: id, line: 0, lineText: '任务', status: 'done', note: '完成', clientKey: randomUUID()
+    });
+    expect(report.status).toBe(200);
+    expect((await edit({ ...stale, revision })).status).toBe(409);
+    expect((await read()).content).toContain('回填号');
+    expect((await edit(first)).body.data.replayed).toBe(true);
+  });
+
+  test('普通及分片替代上传保留旧链接，拒绝错误目标和并发重复替换', async () => {
+    const fileName = 'report.sql';
+    const upload = async (value: string, replaceDocumentId?: string, token = ownerToken) => {
+      const form = new FormData();
+      form.append('file', new Blob([value]), fileName);
+      form.append('projectId', ids.project);
+      form.append('parentType', 'project');
+      if (replaceDocumentId) form.append('replaceDocumentId', replaceDocumentId);
+      const response = await fetch(base + '/api/documents/upload', {
+        method: 'POST', body: form, headers: { authorization: 'Bearer ' + token }
+      });
+      return { status: response.status, data: ((await response.json()) as any).data };
+    };
+    const first = await upload('SELECT 1');
+    expect(first.status).toBe(200);
+    expect(first.data.mimeType).toBe('text/plain');
+    expect((await upload('SELECT 2')).status).toBe(409);
+    expect((await upload('SELECT 2', first.data.id, memberToken)).status).toBe(409);
+    const attempts = await Promise.all([upload('SELECT 2', first.data.id), upload('SELECT 2', first.data.id)]);
+    expect(attempts.map(r => r.status).sort()).toEqual([200, 409]);
+    const second = attempts.find(r => r.status === 200)!.data;
+    const root = '/api/documents/upload-sessions';
+    const session = await api('POST', root, ownerToken, {
+      projectId: ids.project, parentType: 'project', fileName, size: 8, replaceDocumentId: second.id
+    });
+    expect(session.status).toBe(200);
+    const path = root + '/' + session.body.data.sessionId;
+    const chunk = await fetch(base + path + '/chunks/0', {
+      method: 'PUT', body: 'SELECT 3', headers: { 'content-type': 'application/octet-stream', authorization: 'Bearer ' + ownerToken }
+    });
+    expect(chunk.status).toBe(200);
+    const third = await api('POST', path + '/complete', ownerToken);
+    expect(third.status).toBe(200);
+    expect(third.body.data.title).toBe(fileName);
+    for (const [index, doc] of [first.data, second, third.body.data].entries()) {
+      const bytes = await fetch(base + doc.contentUrl, { headers: { authorization: 'Bearer ' + ownerToken } });
+      expect(await bytes.text()).toBe('SELECT ' + (index + 1));
+    }
+    const old = await api('GET', '/api/documents/' + first.data.id, ownerToken);
+    expect(old.body.data.metadata.supersededBy).toBe(second.id);
+    const found = await api('GET', '/api/documents?projectId=' + ids.project + '&q=SELECT%203', ownerToken);
+    expect(found.body.data.map((doc: any) => doc.id)).toContain(third.body.data.id);
   });
 
   test('非项目成员不能往别人项目回填', async () => {

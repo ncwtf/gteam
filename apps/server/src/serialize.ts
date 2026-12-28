@@ -141,6 +141,7 @@ export function mapDocument(row: any) {
     projectId: row.projectId ?? row.project_id,
     title: row.title,
     content: row.content ?? '',
+    revision: row.revision,
     partition: row.partition,
     ownerId: row.ownerId ?? row.owner_id,
     metadata: parseJson(row.metadata),

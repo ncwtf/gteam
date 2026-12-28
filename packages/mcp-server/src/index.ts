@@ -153,7 +153,7 @@ export class GteamMCPServer {
     this.server = new Server(
       {
         name: 'gteam-multi',
-        version: '0.6.9'
+        version: '0.6.10'
       },
       {
         capabilities: {
@@ -452,6 +452,10 @@ export class GteamMCPServer {
           case 'write_doc':
             return await this.writeDoc(args as any);
 
+          case 'append_doc':
+          case 'patch_doc':
+            return await this.editDoc({ ...args, action: name === 'append_doc' ? 'append' : 'patch' });
+
           case 'create_folder':
             return await this.createFolder(args as any);
 
@@ -561,6 +565,7 @@ export class GteamMCPServer {
 
           case 'gteam_docs_write': {
             const a = (args ?? {}) as any;
+            if (a.action !== undefined) return await this.editDoc(a);
             if (typeof a.filePath === 'string' && a.filePath.trim()) {
               return await this.uploadFile(a);
             }
@@ -807,6 +812,24 @@ export class GteamMCPServer {
           required: []
         }
       },
+      ...['append_doc', 'patch_doc'].map((name): Tool => ({
+        name,
+        description: name === 'append_doc'
+          ? '向图书馆文本文档末尾原样追加 content，换行请显式传入。冲突时重读。'
+          : '把图书馆文档中唯一匹配的 oldText 替换为 content。冲突时重读。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            documentId: { type: 'string' }, projectId: { type: 'string' },
+            revision: { type: 'integer', minimum: 1, description: '读取文档得到的版本号' },
+            idempotencyKey: { type: 'string', description: '每次操作使用不同的 UUID，重试使用原值' },
+            content: { type: 'string' },
+            ...(name === 'patch_doc' ? { oldText: { type: 'string', minLength: 1 } } : {}),
+            ...teamParam
+          },
+          required: ['documentId', 'revision', 'idempotencyKey', 'content', ...(name === 'patch_doc' ? ['oldText'] : [])]
+        }
+      })),
       {
         name: writeDocTool.name,
         description: writeDocTool.description,
@@ -1049,7 +1072,7 @@ export class GteamMCPServer {
       defaultTeam: this.config.defaultTeam,
       getApiClient: (teamId) => this.getApiClient(teamId),
       targetTeam: args?.team,
-      mcpVersion: '0.6.9',
+      mcpVersion: '0.6.10',
       profile,
       toolCount: tools.length,
       compactToolNames: COMPACT_TOOL_NAMES
@@ -1408,6 +1431,16 @@ export class GteamMCPServer {
     const { api } = this.getApiClient(args.team);
     const response = await api.get('/api/notifications');
     return this.textResult(response.data.data);
+  }
+
+  private async editDoc(args: any) {
+    const { documentId, projectId, action, revision, idempotencyKey, content, oldText } = args;
+    if (!documentId || !['append', 'patch'].includes(action) || args.filePath) throw new Error('增量编辑需要文本文档 ID 和 append 或 patch');
+    const { api } = this.getApiClient(args.team);
+    const result = await api.post(`/api/documents/${encodeURIComponent(documentId)}/edits`, {
+      action, projectId, revision, idempotencyKey, content, oldText
+    });
+    return this.textResult(result.data.data);
   }
 
   private async writeDoc(args: any) {

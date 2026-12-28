@@ -303,6 +303,7 @@ export function summarizeDocumentItem(
 
   const out: Record<string, unknown> = {
     id: doc.id,
+    ...(doc.revision != null ? { revision: doc.revision } : {}),
     title: doc.title ?? doc.fileName ?? null,
     path: docPath,
     folderPath,

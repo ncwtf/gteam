@@ -29,6 +29,7 @@ export type CreateFolderArgs = ParentFields & {
 };
 
 export type UploadFileArgs = ParentFields & {
+  replaceDocumentId?: string;
   projectId: string;
   filePath?: string;
   title?: string;
@@ -103,6 +104,7 @@ export const uploadFileTool = {
     useRoleFolder: { type: 'boolean', description: '默认 true：未指定位置时放进与自己工作角色同名的目录；false 则放项目组根目录' },
     projectId: { type: 'string', description: '项目组 ID' },
     filePath: { type: 'string', description: '本机文件路径' },
+    replaceDocumentId: { type: 'string', description: '显式替代同一位置、同分区、本人上传的同名文件，保留旧版和旧链接' },
     parentType: {
       type: 'string',
       enum: ['project', 'global', 'requirement', 'stage', 'folder'],
@@ -191,6 +193,12 @@ export function guessUploadMimeType(fileName: string, explicit?: string): string
     txt: 'text/plain',
     csv: 'text/csv',
     json: 'application/json',
+    sql: 'text/plain',
+    log: 'text/plain',
+    ini: 'text/plain',
+    yaml: 'text/plain',
+    yml: 'text/plain',
+    toml: 'text/plain',
     html: 'text/html',
     htm: 'text/html',
     css: 'text/css',
@@ -334,6 +342,7 @@ async function uploadDirect(api: AxiosInstance, args: UploadFileArgs, file: Loca
   form.append('projectId', args.projectId);
   form.append('filename', fileName);
   form.append('fileName', fileName);
+  if (args.replaceDocumentId) form.append('replaceDocumentId', args.replaceDocumentId);
   if (hasText(args.title)) form.append('title', String(args.title));
   if (mimeType) form.append('mimeType', mimeType);
   if (hasText(args.partition)) form.append('partition', String(args.partition));
@@ -362,6 +371,7 @@ async function uploadSession(
     ...parentPayload(args)
   };
   if (hasText(args.title)) body.title = args.title;
+  if (args.replaceDocumentId) body.replaceDocumentId = args.replaceDocumentId;
   const mimeType = guessUploadMimeType(fileName, hasText(args.mimeType) ? String(args.mimeType) : file.mimeType);
   if (mimeType) body.mimeType = mimeType;
   if (hasText(args.partition)) body.partition = args.partition;

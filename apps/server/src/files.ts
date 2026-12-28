@@ -113,6 +113,10 @@ EXT_MIME.md = 'text/markdown';
 EXT_MIME.markdown = 'text/markdown';
 EXT_MIME.csv = 'text/csv';
 EXT_MIME.json = 'application/json';
+EXT_MIME.sql = 'text/plain';
+// 保持 XML 下载时的附件隔离，不向浏览器提供可执行的 XML MIME。
+EXT_MIME.xml = 'text/plain';
+for (const ext of ['log', 'ini', 'toml', 'yaml', 'yml']) EXT_MIME[ext] = 'text/plain';
 EXT_MIME.txt = 'text/plain';
 EXT_MIME.doc = 'application/msword';
 EXT_MIME.xls = 'application/vnd.ms-excel';

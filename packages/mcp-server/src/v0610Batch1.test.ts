@@ -426,7 +426,7 @@ test('Item D: 统一收工规则 + gteam_doctor(别名 doctor) 诊断多团队�
     const missingReport = await runGteamDoctor({
       teams: [{ serverUrl: healthyMock.url, token: '', teamName: '无令牌团队' }],
       getApiClient: () => ({ api: healthyMock.api, teamConfig: { serverUrl: healthyMock.url, token: '' } }),
-      mcpVersion: '0.6.9',
+      mcpVersion: '0.6.10',
       profile: 'compact',
       toolCount: 11,
       compactToolNames: ['gteam_doctor']
@@ -464,6 +464,35 @@ test('空待办保留原数组并附角色提示，兼容精简入口、跨团�
     assert.equal(old.content.length, 1);
     assert.deepEqual(JSON.parse(old.content[0].text), []);
     assert.ok(mock.seen.every(req => req.method === 'GET'));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('增量编辑通过专用接口传递版本和幂等键，冲突时不退回整篇覆盖', async () => {
+  const mock = await startHttpMock(req => {
+    if (req.url !== '/api/documents/d1/edits') return { status: 404 };
+    if (req.body.revision !== 3) return { status: 409, body: { error: '版本冲突，请重读' } };
+    return { body: { data: { revision: 4 } } };
+  });
+  try {
+    const server = new GteamMCPServer({
+      teams: [{ serverUrl: mock.url, token: 'tok', teamName: '团队' }], defaultTeam: mock.url
+    });
+    const args = { documentId: 'd1', revision: 3, idempotencyKey: 'k1', content: '新增' };
+    const result = await callMcpTool(server, 'append_doc', args);
+    assert.equal(JSON.parse(result.content[0].text).revision, 4);
+    assert.equal(mock.seen[0].body.action, 'append');
+    assert.equal(mock.seen[0].body.idempotencyKey, 'k1');
+    for (const tool of ['patch_doc', 'gteam_docs_write']) {
+      const conflict = await callMcpTool(server, tool, {
+        ...args, projectId: 'p1', revision: 2, action: 'patch', oldText: '原文'
+      });
+      assert.equal(conflict.isError, true);
+      assert.match(conflict.content[0].text, /版本冲突/);
+    }
+    assert.equal(mock.seen.length, 3);
+    assert.ok(mock.seen.every(req => req.method === 'POST' && req.url.endsWith('/edits')));
   } finally {
     await mock.close();
   }

@@ -154,7 +154,7 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_docs_write',
     description:
-      '自动调用：产出或更新方案、记录与文档内容时调用；写 Markdown 正文用 write_doc 逻辑，传 filePath 时走 upload_file 上传本地文件。写入前请先检索与阅读，避免覆盖他人内容。',
+      '写文档或上传 filePath。增量修改图书馆文本时指定 action=append 或 patch，并传 documentId、revision、idempotencyKey 和 content。patch 还需唯一匹配的 oldText。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -162,6 +162,11 @@ export const compactTools: Tool[] = [
         title: { type: 'string', description: '文档标题' },
         content: { type: 'string', description: 'Markdown 正文' },
         documentId: { type: 'string', description: '更新已有文档时传入' },
+        action: { type: 'string', enum: ['append', 'patch'], description: '追加原样文本或替换唯一片段，省略时按普通写入处理' },
+        revision: { type: 'integer', minimum: 1, description: '增量编辑时必填，来自最近读取的文档' },
+        idempotencyKey: { type: 'string', description: '增量编辑时必填，同一操作重试保持不变' },
+        oldText: { type: 'string', description: 'patch 要替换的唯一原文' },
+        replaceDocumentId: { type: 'string', description: '上传时明确指定待替代的本人同名文件 ID，旧文件保留' },
         partition: {
           type: 'string',
           enum: ['personal', 'shared', 'collaborative'],
