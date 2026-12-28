@@ -102,6 +102,7 @@
 - <code>gteam-server update</code> / <code>rollback</code> / <code>backup</code> 日常升级、回滚与备份
 - 可选定时自动升级
 - 详见 [服务端安装、升级与自动升级指南](./deploy/SERVER_INSTALL.md)
+
 ## 架构
 
 ```
