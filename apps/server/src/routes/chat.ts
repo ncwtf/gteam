@@ -29,6 +29,7 @@ import {
   upsertBotMessageReaction
 } from '../personalBots';
 import { dispatchBotTaskCreatedWebhooks, dispatchChatOutgoingWebhooks } from '../outgoingWebhooks';
+import { recordBotEvent } from '../botEvents';
 import { contentDisposition, filenameFromPart } from '../files';
 import {
   MAX_CHAT_VIDEO_BYTES,
@@ -306,11 +307,13 @@ function formatChatMessage(
 
   const replyToId = row.reply_to_message_id ?? row.replyToMessageId ?? null;
   const parent = replyToId ? parentById.get(String(replyToId)) : null;
+  const parentSeatId = parent ? (parent.sender_agent_seat_id ?? parent.senderAgentSeatId ?? null) : null;
   const replyTo = parent
     ? {
         id: String(parent.id),
         senderName: String(parent.sender_name ?? parent.senderName ?? ''),
         senderType: String(parent.sender_type ?? parent.senderType ?? 'user'),
+        ...(parentSeatId ? { senderAgentSeatId: String(parentSeatId) } : {}),
         excerpt: excerptOf(parent.content),
         hasAttachments: parseJsonArray(parent.attachments_json ?? parent.attachments).length > 0
       }
@@ -364,7 +367,7 @@ async function presentMessages(rows: any[], projectId: string) {
   const parentById = new Map<string, any>();
   if (parentIds.length > 0) {
     const parents = await query(
-      `SELECT id, sender_name, sender_type, content, attachments_json
+      `SELECT id, sender_name, sender_type, sender_agent_seat_id, content, attachments_json
        FROM chat_messages
        WHERE id = ANY($1::uuid[]) AND project_id = $2`,
       [parentIds, projectId]
@@ -671,7 +674,7 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       replyToMessageId = replyRaw;
     }
 
-    const asAgentSeatRaw = field(broad, 'asAgentSeatId', 'as_agent_seat_id');
+    const asAgentSeatRaw = field(broad, 'asAgentSeatId', 'as_agent_seat_id', 'botId', 'bot_id');
     let asAgentSeatId: string | null = null;
     if (asAgentSeatRaw !== undefined && asAgentSeatRaw !== null && asAgentSeatRaw !== '') {
       if (typeof asAgentSeatRaw !== 'string' || !isUuid(asAgentSeatRaw)) {
@@ -679,6 +682,21 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       }
       asAgentSeatId = asAgentSeatRaw;
     }
+    const botHandleRaw = field(broad, 'botHandle', 'bot_handle');
+    const botHandleParam =
+      typeof botHandleRaw === 'string' && botHandleRaw.trim() ? botHandleRaw.trim() : null;
+    const asBotRaw = field(broad, 'asBot', 'as_bot');
+    const asBot = asBotRaw === true || asBotRaw === 'true' || asBotRaw === 1;
+
+    const taskIdRaw = field(broad, 'taskId', 'task_id');
+    let contextTaskId: string | null = null;
+    if (taskIdRaw !== undefined && taskIdRaw !== null && taskIdRaw !== '') {
+      if (typeof taskIdRaw !== 'string' || !isUuid(taskIdRaw)) {
+        return res.status(400).json({ success: false, error: 'taskId 无效' });
+      }
+      contextTaskId = taskIdRaw;
+    }
+
     const runnerTaskIdRaw = field(broad, 'runnerTaskId', 'runner_task_id');
     let runnerTaskId: string | null = null;
     if (runnerTaskIdRaw !== undefined && runnerTaskIdRaw !== null && runnerTaskIdRaw !== '') {
@@ -738,8 +756,9 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
     let rootThreadId: string;
     let round: number;
 
-    if (asAgentSeatId || runnerTaskId) {
+    if (asAgentSeatId || runnerTaskId || contextTaskId || asBot || botHandleParam) {
       let seatId = asAgentSeatId;
+      let contextTaskRow: any = null;
       if (!seatId && runnerTaskId) {
         const taskLookup = await query(
           'SELECT * FROM agent_runner_tasks WHERE id = $1 AND project_id = $2',
@@ -753,16 +772,49 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
           });
         }
         seatId = String(taskLookup.rows[0].seat_id ?? '');
-      }
-      if (!seatId || !isUuid(seatId)) {
-        return res.status(400).json({ success: false, error: 'asAgentSeatId 无效' });
+      } else if (!seatId && contextTaskId) {
+        const taskLookup = await query(
+          'SELECT * FROM agent_runner_tasks WHERE id = $1 AND project_id = $2',
+          [contextTaskId, projectId]
+        );
+        contextTaskRow = taskLookup.rows?.[0] || null;
+        if (!contextTaskRow) {
+          return res.status(404).json({ success: false, error: '任务不存在' });
+        }
+        if (String(contextTaskRow.owner_user_id ?? contextTaskRow.ownerUserId ?? '') !== userId) {
+          return res.status(403).json({ success: false, error: '无权以该任务的 Bot 席位发言' });
+        }
+        seatId = String(contextTaskRow.seat_id ?? '');
       }
 
-      const seatResult = await query(
-        'SELECT * FROM project_agent_seats WHERE id = $1 AND project_id = $2',
-        [seatId, projectId]
-      );
-      seatRow = seatResult.rows?.[0] || null;
+      if (seatId) {
+        if (!isUuid(seatId)) {
+          return res.status(400).json({ success: false, error: 'asAgentSeatId 无效' });
+        }
+        const seatResult = await query(
+          'SELECT * FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+          [seatId, projectId]
+        );
+        seatRow = seatResult.rows?.[0] || null;
+      } else {
+        await ensureProjectPersonalBots(projectId, access.teamId);
+        const mySeatsRes = await query(
+          'SELECT * FROM project_agent_seats WHERE project_id = $1 AND owner_user_id = $2 ORDER BY created_at ASC',
+          [projectId, userId]
+        );
+        const mySeats = mySeatsRes.rows || [];
+        if (botHandleParam) {
+          const want = normalizeMentionLabel(botHandleParam);
+          seatRow =
+            mySeats.find((s: any) => {
+              const h = normalizeMentionLabel(String(s.handle ?? ''));
+              const d = normalizeMentionLabel(String(s.display_name ?? s.displayName ?? ''));
+              return (h && h === want) || (d && d === want);
+            }) || null;
+        } else {
+          seatRow = mySeats[0] || null;
+        }
+      }
       if (!seatRow) {
         return res.status(404).json({ success: false, error: 'Agent 席位不存在' });
       }
@@ -791,16 +843,19 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       }
 
       senderType = 'agent';
-      senderName = String(seatRow.display_name ?? seatRow.displayName ?? '');
+      senderName = String(
+        seatRow.display_name ?? seatRow.displayName ?? seatRow.handle ?? ''
+      );
       senderAgentSeatId = String(seatRow.id);
+      const effectiveTask = taskRow || contextTaskRow;
       rootThreadId = String(
-        (taskRow?.root_thread_id ?? taskRow?.rootThreadId) ||
+        (effectiveTask?.root_thread_id ?? effectiveTask?.rootThreadId) ||
           (parentRow?.root_thread_id ?? parentRow?.rootThreadId) ||
           parentRow?.id ||
           newMsgId
       );
-      round = taskRow
-        ? Number(taskRow.round ?? 1)
+      round = effectiveTask
+        ? Number(effectiveTask.round ?? 1)
         : Number(parentRow?.round ?? 0);
     } else {
       const userResult = await query(
@@ -899,6 +954,44 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       emitTaskUpdated(projectId, access.teamId, taskRow);
     }
 
+    const parentAgentSeatId =
+      parentRow &&
+      String(parentRow.sender_type ?? parentRow.senderType ?? '').toLowerCase() === 'agent' &&
+      (parentRow.sender_agent_seat_id ?? parentRow.senderAgentSeatId)
+        ? String(parentRow.sender_agent_seat_id ?? parentRow.senderAgentSeatId)
+        : null;
+
+    // 任务派发与引用路由：显式 @Agent、handoff，或引用回复了 Bot 发出的消息时，查找项目 Bot 席位。
+    const hasAgentMention = mentions.some((mention) => !isNonAgentMention(mention));
+    const needsSeatLookup =
+      messageKind === 'handoff' ||
+      hasAgentMention ||
+      content.includes('@') ||
+      Boolean(parentAgentSeatId);
+
+    let activeSeats: any[] = [];
+    let mentionedSeats: any[] = [];
+    let repliedBotSeat: any = null;
+    if (needsSeatLookup) {
+      await ensureProjectPersonalBots(projectId, access.teamId);
+      const seatsResult = await query(
+        `SELECT * FROM project_agent_seats
+         WHERE project_id = $1 AND enabled = TRUE
+         ORDER BY created_at ASC`,
+        [projectId]
+      );
+      activeSeats = seatsResult.rows || [];
+      mentionedSeats = resolveTargetSeats(activeSeats, mentions, content);
+      if (parentAgentSeatId) {
+        repliedBotSeat =
+          activeSeats.find((s: any) => String(s.id) === parentAgentSeatId) || null;
+      }
+    }
+
+    const messageCreatedAtIso = newRow.created_at
+      ? new Date(newRow.created_at).toISOString()
+      : new Date().toISOString();
+
     // 异步触发 Outgoing Webhook（不阻塞群聊发消息主链路）
     void dispatchChatOutgoingWebhooks({
       projectId,
@@ -911,27 +1004,80 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       mentions,
       replyToMessageId: parentRow ? String(parentRow.id) : null,
       parentMessage: parentRow || null,
-      createdAt: newRow.created_at ? new Date(newRow.created_at).toISOString() : new Date().toISOString()
+      parentBotSeatId: repliedBotSeat ? String(repliedBotSeat.id) : parentAgentSeatId,
+      parentBotOwnerUserId: repliedBotSeat
+        ? String(repliedBotSeat.owner_user_id ?? repliedBotSeat.ownerUserId ?? '')
+        : null,
+      parentBotHandle: repliedBotSeat
+        ? String(
+            repliedBotSeat.handle ||
+              personalBotHandleForName(String(repliedBotSeat.display_name || 'bot'))
+          )
+        : null,
+      createdAt: messageCreatedAtIso
     }).catch((err) => {
       console.error('触发 Outgoing Webhook 异常:', err);
     });
 
-    // 任务派发与防循环：只有显式 @Agent（kind=agent 的提及或正文 @标签）
-    // 或 handoff 才创建任务；普通闲聊/仅提及成员不产生任何任务。
-    const hasAgentMention = mentions.some((mention) => !isNonAgentMention(mention));
-    const needsSeatLookup =
-      messageKind === 'handoff' ||
-      hasAgentMention ||
-      content.includes('@');
-    if (needsSeatLookup) {
-      await ensureProjectPersonalBots(projectId, access.teamId);
-      const seatsResult = await query(
-        `SELECT * FROM project_agent_seats
-         WHERE project_id = $1 AND enabled = TRUE
-         ORDER BY created_at ASC`,
-        [projectId]
+    // 为本地仅连 MCP 的个人 Bot 记录轻量拉取/长轮询事件（chat.mention / chat.reply）
+    for (const mSeat of mentionedSeats) {
+      const mSeatId = String(mSeat.id);
+      if (senderAgentSeatId && senderAgentSeatId === mSeatId) continue;
+      const mOwnerId = String(mSeat.owner_user_id ?? mSeat.ownerUserId ?? '');
+      if (!mOwnerId) continue;
+      const mHandle = String(
+        mSeat.handle || personalBotHandleForName(String(mSeat.display_name || 'bot'))
       );
-      const targetSeats = resolveTargetSeats(seatsResult.rows || [], mentions, content);
+      void recordBotEvent({
+        eventType: 'chat.mention',
+        ownerUserId: mOwnerId,
+        teamId: access.teamId,
+        projectId,
+        seatId: mSeatId,
+        botHandle: mHandle,
+        messageId: String(newRow.id),
+        replyToMessageId: parentRow ? String(parentRow.id) : null,
+        senderUserId: userId,
+        senderName,
+        senderType,
+        content
+      });
+    }
+    if (repliedBotSeat) {
+      const rSeatId = String(repliedBotSeat.id);
+      if (!(senderAgentSeatId && senderAgentSeatId === rSeatId)) {
+        const rOwnerId = String(repliedBotSeat.owner_user_id ?? repliedBotSeat.ownerUserId ?? '');
+        if (rOwnerId) {
+          const rHandle = String(
+            repliedBotSeat.handle ||
+              personalBotHandleForName(String(repliedBotSeat.display_name || 'bot'))
+          );
+          void recordBotEvent({
+            eventType: 'chat.reply',
+            ownerUserId: rOwnerId,
+            teamId: access.teamId,
+            projectId,
+            seatId: rSeatId,
+            botHandle: rHandle,
+            messageId: String(newRow.id),
+            replyToMessageId: parentRow ? String(parentRow.id) : null,
+            senderUserId: userId,
+            senderName,
+            senderType,
+            content
+          });
+        }
+      }
+    }
+
+    if (needsSeatLookup) {
+      const targetSeats: any[] = [...mentionedSeats];
+      if (
+        repliedBotSeat &&
+        !targetSeats.some((s: any) => String(s.id) === String(repliedBotSeat.id))
+      ) {
+        targetSeats.push(repliedBotSeat);
+      }
       const max = getRunnerMaxRounds();
       for (const targetSeat of targetSeats) {
         const targetSeatId = String(targetSeat.id);
@@ -1060,6 +1206,21 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
             : new Date().toISOString()
         }).catch((err) => {
           console.error('触发 bot_task.created Webhook 异常:', err);
+        });
+        void recordBotEvent({
+          eventType: 'bot_task.created',
+          ownerUserId: targetOwnerId,
+          teamId: access.teamId,
+          projectId,
+          seatId: targetSeatId,
+          botHandle: targetBotHandle,
+          messageId: String(newRow.id),
+          replyToMessageId: parentRow ? String(parentRow.id) : null,
+          taskId: String(currentTask.id),
+          senderUserId: userId,
+          senderName,
+          senderType,
+          content
         });
 
         if (runnerIsOnline(targetOwnerId, projectId)) {
@@ -2003,8 +2164,52 @@ router.post('/:projectId/runner-tasks/:taskId/complete', requireProjectAccess, a
       });
     }
 
+    const publishToChatRaw = field(req.body, 'publishToChat', 'publish_to_chat');
+    const shouldPublishToChat =
+      publishToChatRaw === true || publishToChatRaw === 'true' || publishToChatRaw === 1;
+    let publishedMessage: any = null;
+    if (shouldPublishToChat && resultMarkdown.trim()) {
+      const msgId = randomUUID();
+      const inserted = await query(
+        `INSERT INTO chat_messages (
+           id, project_id, team_id, sender_user_id, sender_type, sender_agent_seat_id,
+           sender_name, content, message_kind, reply_to_message_id, mentions_json,
+           attachments_json, root_thread_id, round
+         ) VALUES (
+           $1, $2, $3, $4, 'agent', $5, $6, $7, 'artifact', $8, '[]'::jsonb, '[]'::jsonb, $9, $10
+         ) RETURNING *`,
+        [
+          msgId,
+          projectId,
+          access.teamId,
+          userId,
+          String(updatedRow.seat_id),
+          seatLabel,
+          resultMarkdown.trim(),
+          updatedRow.trigger_message_id,
+          updatedRow.root_thread_id || updatedRow.trigger_message_id,
+          Number(updatedRow.round ?? 1)
+        ]
+      );
+      const msgRow = inserted.rows?.[0];
+      if (msgRow) {
+        publishedMessage = formatChatMessage(msgRow, projectId, new Map(), new Map(), new Map());
+        safeBroadcast({
+          type: WSEventType.ChatMessageCreated,
+          teamId: access.teamId,
+          projectId,
+          payload: publishedMessage,
+          timestamp: new Date()
+        });
+      }
+    }
+
     emitTaskUpdated(projectId, access.teamId, updatedRow);
-    res.json({ success: true, data: mapRunnerTask(updatedRow) });
+    const taskData = mapRunnerTask(updatedRow);
+    res.json({
+      success: true,
+      data: publishedMessage ? { ...taskData, publishedMessage } : taskData
+    });
   } catch (error) {
     console.error('提交个人 Bot 任务产出错误:', error);
     res.status(500).json({ success: false, error: '提交任务产出失败' });
@@ -2062,9 +2267,26 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
       if (!replyText) {
         return res.status(400).json({ success: false, error: '无可发布到群聊的产出内容' });
       }
-      const userRes = await query('SELECT id, name, email, avatar_storage_key, avatar_updated_at FROM users WHERE id = $1', [userId]);
-      const u = userRes.rows?.[0];
-      const senderName = String(u?.name || u?.email || '成员');
+      const seatRes = updatedRow.seat_id
+        ? await query(
+            'SELECT id, display_name, handle FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+            [updatedRow.seat_id, projectId]
+          ).catch(() => ({ rows: [] }))
+        : { rows: [] };
+      const seatRow = seatRes.rows?.[0] || null;
+      let fallbackBotName = '';
+      if (!seatRow) {
+        const userRes = await query(
+          'SELECT id, name, email FROM users WHERE id = $1',
+          [userId]
+        ).catch(() => ({ rows: [] }));
+        const u = userRes.rows?.[0];
+        fallbackBotName = personalBotHandleForName(u?.name || u?.email, userId);
+      }
+      const botSeatId = seatRow ? String(seatRow.id) : (updatedRow.seat_id ? String(updatedRow.seat_id) : null);
+      const botSenderName = String(
+        seatRow?.display_name || seatRow?.handle || fallbackBotName || 'Bot'
+      );
       const msgId = randomUUID();
       const inserted = await query(
         `INSERT INTO chat_messages (
@@ -2072,24 +2294,38 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
            sender_name, content, message_kind, reply_to_message_id, mentions_json,
            attachments_json, root_thread_id, round
          ) VALUES (
-           $1, $2, $3, $4, 'user', NULL, $5, $6, 'artifact', $7, '[]'::jsonb, '[]'::jsonb, $8, 0
+           $1, $2, $3, $4, 'agent', $5, $6, $7, 'artifact', $8, '[]'::jsonb, '[]'::jsonb, $9, $10
          ) RETURNING *`,
         [
           msgId,
           projectId,
           access.teamId,
           userId,
-          senderName,
+          botSeatId,
+          botSenderName,
           replyText,
           updatedRow.trigger_message_id,
-          updatedRow.root_thread_id || updatedRow.trigger_message_id
+          updatedRow.root_thread_id || updatedRow.trigger_message_id,
+          Number(updatedRow.round ?? 1)
         ]
       );
       const msgRow = inserted.rows?.[0];
       if (msgRow) {
-        const userMap = new Map<string, any>();
-        if (u) userMap.set(String(u.id), u);
-        publishedMessage = formatChatMessage(msgRow, projectId, new Map(), new Map(), userMap);
+        const parentMap = new Map<string, any>();
+        if (updatedRow.trigger_message_id) {
+          try {
+            const trigRes = await query(
+              'SELECT id, sender_name, sender_type, sender_agent_seat_id, content, attachments_json FROM chat_messages WHERE id = $1 AND project_id = $2',
+              [updatedRow.trigger_message_id, projectId]
+            );
+            if (trigRes.rows?.[0]) {
+              parentMap.set(String(trigRes.rows[0].id), trigRes.rows[0]);
+            }
+          } catch {
+            // 兼容旧单测 mock
+          }
+        }
+        publishedMessage = formatChatMessage(msgRow, projectId, parentMap, new Map(), new Map());
         safeBroadcast({
           type: WSEventType.ChatMessageCreated,
           teamId: access.teamId,

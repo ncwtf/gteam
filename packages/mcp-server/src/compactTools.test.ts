@@ -84,7 +84,7 @@ test('profile: 默认 compact 只暴露 8 个 gteam_* 工具', () => {
 
   const tools = compactTools.map((tool) => tool.name);
   assert.deepEqual(tools, [...COMPACT_TOOL_NAMES]);
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 10);
   assert.ok(tools.every((name) => name.startsWith('gteam_')));
 
   const server = makeServer('http://127.0.0.1:1');
@@ -110,14 +110,14 @@ test('profile: full 同时包含 8 个 compact 工具和 legacy 工具', () => {
     assert.ok(names.includes(legacy), `缺少 legacy 工具 ${legacy}`);
   }
   assert.equal(new Set(names).size, names.length);
-  assert.ok(names.length > 9);
+  assert.ok(names.length > 10);
 
   const built = buildToolsForProfile(
     [{ name: 'legacy_tool', description: 'x', inputSchema: { type: 'object', properties: {} } }],
     'full'
   );
   assert.ok(built.some((tool) => tool.name === 'legacy_tool'));
-  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, 9);
+  assert.equal(built.filter((tool) => tool.name.startsWith('gteam_')).length, 10);
 });
 
 test('gteam_context: 无 projectId 列出 teams/projects；有 projectId 拉取上下文/角色/席位/规则摘要', async () => {
@@ -440,5 +440,32 @@ test('gteam_rules_sync: 非 git 仓库不创建 exclude，不跟随 .git 符号�
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('gteam_chat_send: 支持传递 asBot / botId / botHandle / taskId 以 Bot 身份发送', async () => {
+  const mock = await startMock(() => ({
+    success: true,
+    data: { id: 'msg-bot-1', senderType: 'agent', senderName: 'Bob_bot' }
+  }));
+  try {
+    const res = await gteamChatSend(mock.api, {
+      projectId: 'p1',
+      content: '已处理完毕',
+      replyToMessageId: 'm0',
+      asBot: true,
+      botId: 'seat-1',
+      botHandle: 'Bob_bot',
+      taskId: 'task-1'
+    });
+    assert.equal(res.senderType, 'agent');
+    assert.equal(mock.seen.length, 1);
+    assert.equal(mock.seen[0].url, '/api/projects/p1/chat/messages');
+    assert.equal(mock.seen[0].body.asBot, true);
+    assert.equal(mock.seen[0].body.botId, 'seat-1');
+    assert.equal(mock.seen[0].body.botHandle, 'Bob_bot');
+    assert.equal(mock.seen[0].body.taskId, 'task-1');
+  } finally {
+    await mock.close();
   }
 });

@@ -7,6 +7,7 @@ import {
   buildWsUrl,
   formatClaudeChannelNotification,
   gteamBotInbox,
+  gteamPollBotEvents,
   isChannelModeEnabled
 } from './botInboxTools.js';
 
@@ -159,4 +160,63 @@ test('BotTaskChannelBridge real WS handshake, payload dispatch, cross-user filte
   assert.equal(channelNotes[0].params.meta.task_id, 'task-b-1');
   assert.equal(channelNotes[0].params.meta.topics, '发版');
   assert.deepEqual(resourceUpdates, [BOT_TASKS_RESOURCE_URI]);
+});
+
+test('gteam_poll_bot_events 支持游标、过滤参数、waitSeconds 转 waitMs 及长超时设置', async () => {
+  const calls: Array<{ url: string; params: any; timeout: number }> = [];
+  const api: any = {
+    async get(url: string, opts?: any) {
+      calls.push({ url, params: opts?.params, timeout: opts?.timeout });
+      return {
+        data: {
+          success: true,
+          data: {
+            events: [
+              { id: 12, cursor: '12', eventType: 'chat.reply', botHandle: 'Bob_bot', content: '继续追问' }
+            ],
+            nextCursor: '12',
+            hasMore: false
+          }
+        }
+      };
+    }
+  };
+
+  const res = await gteamPollBotEvents(api, {
+    cursor: '10',
+    botHandle: 'Bob_bot',
+    projectId: 'proj-1',
+    limit: 50,
+    waitSeconds: 20
+  });
+  assert.equal(res.nextCursor, '12');
+  assert.equal(res.events.length, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, '/api/bots/events');
+  assert.deepEqual(calls[0].params, {
+    since: '10',
+    botHandle: 'Bob_bot',
+    projectId: 'proj-1',
+    limit: 50,
+    waitMs: 20000
+  });
+  assert.ok(calls[0].timeout >= 30000);
+
+  // waitMs 上限收敛到 25000
+  await gteamPollBotEvents(api, { since: '12', waitMs: 99999 });
+  assert.equal(calls[1].params.waitMs, 25000);
+  assert.ok(calls[1].timeout >= 35000);
+});
+
+test('gteam_bot_inbox complete 支持 publishToChat 透传', async () => {
+  const { api, calls } = createMockApi();
+  await gteamBotInbox(api, {
+    action: 'complete',
+    projectId: 'proj-1',
+    taskId: 'task-1',
+    resultMarkdown: '产出正文',
+    publishToChat: true
+  });
+  assert.equal(calls[0].url, '/api/projects/proj-1/runner-tasks/task-1/complete');
+  assert.equal(calls[0].payload.publishToChat, true);
 });

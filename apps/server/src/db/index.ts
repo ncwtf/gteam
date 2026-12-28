@@ -103,6 +103,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261225_008_project_folder_owner_and_permissions',
     description: 'Add projects.owner_id and folders.owner_id (creator ownership), plus reserved access_mode columns and resource_permissions table for future fine-grained grants'
+  },
+  {
+    version: '20261228_009_bot_events',
+    description: 'Add bot_events table for lightweight pull/long-poll delivery of personal bot mention, reply and task events'
   }
 ];
 
@@ -926,6 +930,34 @@ export const initDatabase = async () => {
         ON outgoing_webhooks(target_type, target_user_id, enabled);
       CREATE INDEX IF NOT EXISTS idx_outgoing_webhooks_project
         ON outgoing_webhooks(project_id);
+    `);
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS bot_events (
+        id BIGSERIAL PRIMARY KEY,
+        event_uid UUID NOT NULL DEFAULT gen_random_uuid(),
+        event_type VARCHAR(40) NOT NULL,
+        owner_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        seat_id UUID REFERENCES project_agent_seats(id) ON DELETE SET NULL,
+        bot_handle VARCHAR(128),
+        message_id UUID REFERENCES chat_messages(id) ON DELETE CASCADE,
+        reply_to_message_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+        task_id UUID REFERENCES agent_runner_tasks(id) ON DELETE SET NULL,
+        sender_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        sender_name VARCHAR(120) NOT NULL DEFAULT '',
+        sender_type VARCHAR(16) NOT NULL DEFAULT 'user',
+        content TEXT NOT NULL DEFAULT '',
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_events_owner_id
+        ON bot_events(owner_user_id, id);
+      CREATE INDEX IF NOT EXISTS idx_bot_events_owner_seat_id
+        ON bot_events(owner_user_id, seat_id, id);
+      CREATE INDEX IF NOT EXISTS idx_bot_events_created_at
+        ON bot_events(created_at);
     `);
 
 

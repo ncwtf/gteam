@@ -331,7 +331,7 @@ function installFakeDb() {
     // 批量取回复父消息
     if (
       text.startsWith(
-        'SELECT id, sender_name, sender_type, content, attachments_json FROM chat_messages WHERE id = ANY($1::uuid[]) AND project_id = $2'
+        'SELECT id, sender_name, sender_type, sender_agent_seat_id, content, attachments_json FROM chat_messages WHERE id = ANY($1::uuid[]) AND project_id = $2'
       )
     ) {
       const ids: string[] = params[0] || [];

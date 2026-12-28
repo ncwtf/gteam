@@ -51,6 +51,9 @@ export interface ChatWebhookDispatchInput {
   mentions: any[];
   replyToMessageId: string | null;
   parentMessage: any | null;
+  parentBotSeatId?: string | null;
+  parentBotOwnerUserId?: string | null;
+  parentBotHandle?: string | null;
   createdAt: string;
 }
 
@@ -454,11 +457,22 @@ export async function dispatchChatOutgoingWebhooks(
   if (rows.length === 0) return 0;
 
   const parentSenderId = input.parentMessage
-    ? String(input.parentMessage.sender_user_id ?? input.parentMessage.senderUserId ?? '')
+    ? String(
+        input.parentMessage.sender_user_id ??
+          input.parentMessage.senderUserId ??
+          input.parentBotOwnerUserId ??
+          ''
+      )
     : '';
   const parentSenderType = input.parentMessage
     ? String(input.parentMessage.sender_type ?? input.parentMessage.senderType ?? 'user').toLowerCase()
     : 'user';
+  const parentSeatId = input.parentBotSeatId
+    ? String(input.parentBotSeatId)
+    : input.parentMessage
+      ? String(input.parentMessage.sender_agent_seat_id ?? input.parentMessage.senderAgentSeatId ?? '')
+      : '';
+  const parentIsBotMessage = parentSenderType === 'agent' || Boolean(parentSeatId);
 
   const jobs: Promise<void>[] = [];
 
@@ -504,9 +518,23 @@ export async function dispatchChatOutgoingWebhooks(
     ) {
       matchedEvents.push('chat.mention');
     }
-    if (events.includes('chat.reply') && parentSenderId && parentSenderId === targetUserId) {
-      if (targetType === 'user' || parentSenderType === 'agent') {
+    const effectiveReplyOwnerId =
+      targetType === 'personal_bot' && input.parentBotOwnerUserId
+        ? String(input.parentBotOwnerUserId)
+        : parentSenderId;
+    if (events.includes('chat.reply') && effectiveReplyOwnerId && effectiveReplyOwnerId === targetUserId) {
+      if (targetType === 'user') {
         matchedEvents.push('chat.reply');
+      } else if (parentIsBotMessage) {
+        const configuredHandle = String(row.target_bot_handle || '').trim().toLowerCase();
+        const actualParentHandle = String(
+          input.parentBotHandle || input.parentMessage?.sender_name || input.parentMessage?.senderName || ''
+        )
+          .trim()
+          .toLowerCase();
+        if (!configuredHandle || !actualParentHandle || configuredHandle === actualParentHandle) {
+          matchedEvents.push('chat.reply');
+        }
       }
     }
 
