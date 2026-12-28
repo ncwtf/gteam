@@ -95,7 +95,7 @@ describe('config 安全基线与运行配置', () => {
         db: 'ok',
         version: '0.6.9',
         commit: 'abc1234',
-        capabilities: { progress: true, shares: true, ws: true }
+        capabilities: { progress: true, shares: true, ws: true, remoteMcp: true, mcpEvents: true }
       })
     );
 

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { query } from './db';
 import { isUuid } from './http';
+import { enqueueMcpEventsForBotEvent } from './mcp/events';
 
 export type BotEventType = 'chat.mention' | 'chat.reply' | 'bot_task.created';
 
@@ -185,6 +186,7 @@ export async function recordBotEvent(input: RecordBotEventInput): Promise<BotEve
     const record = mapBotEventRow(row);
     emitter.emit(channelForOwner(record.ownerUserId), record);
     maybePruneOldBotEvents();
+    void enqueueMcpEventsForBotEvent(record).catch(() => {});
     return record;
   } catch (err) {
     if (!String((err as any)?.message || '').includes('未模拟的 SQL')) {

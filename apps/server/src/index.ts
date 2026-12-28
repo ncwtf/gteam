@@ -17,13 +17,18 @@ import { setupRoutes } from './routes';
 import { sweepExpiredUploadSessions } from './uploadSessions';
 import { closeAllWebSockets, setupWebSocket } from './websocket';
 import { sweepBackfillReminders } from './progress';
+import mcpOAuthRoutes from './routes/mcpOAuth';
+import mcpRemoteRoutes from './routes/mcpRemote';
+import { processPendingMcpDeliveries } from './mcp/events';
 
 dotenv.config();
 
 export const SERVER_CAPABILITIES = {
   progress: true,
   shares: true,
-  ws: true
+  ws: true,
+  remoteMcp: true,
+  mcpEvents: true
 } as const;
 
 export interface HealthCheckDeps {
@@ -84,6 +89,10 @@ export function createApp(options?: { env?: NodeJS.ProcessEnv; healthDeps?: Heal
   };
   app.get('/health', handleHealth);
   app.get('/api/health', handleHealth);
+
+  // Remote MCP OAuth 2.0 discovery/endpoints & Streamable HTTP /mcp
+  app.use('/', mcpOAuthRoutes);
+  app.use('/mcp', mcpRemoteRoutes);
 
   setupRoutes(app);
 
@@ -155,6 +164,15 @@ async function start() {
     );
     backfillTimer.unref();
     timers.push(backfillTimer);
+
+    // 启动恢复并定时重试待投递的 MCP Events Webhook（不阻塞启动与群聊主链路）
+    const sweepMcpDeliveries = () => {
+      processPendingMcpDeliveries().catch((error) => console.error('MCP 事件投递重试失败:', error));
+    };
+    sweepMcpDeliveries();
+    const mcpDeliveryTimer = setInterval(sweepMcpDeliveries, 10_000);
+    mcpDeliveryTimer.unref();
+    timers.push(mcpDeliveryTimer);
 
     // Setup WebSocket
     setupWebSocket(wss);

@@ -11,6 +11,8 @@ import {
 } from '../outgoingWebhooks';
 import { personalBotHandleForName } from '../personalBots';
 import { authenticateToken } from './auth';
+import { resolvePublicBaseUrl } from '../mcp/oauth';
+import { revokeMcpEventSubscription } from '../mcp/events';
 
 const router = Router();
 router.use(authenticateToken);
@@ -327,6 +329,86 @@ router.post('/bot-webhooks/:webhookId/test', async (req: any, res) => {
   } catch (error) {
     console.error('测试个人 Bot Webhook 推送失败:', error);
     return res.status(500).json({ success: false, error: '测试推送失败' });
+  }
+});
+
+
+// GET /api/me/mcp-events — 当前用户的 ChatGPT Dot / MCP Events 接入信息与订阅列表
+router.get('/mcp-events', async (req: any, res) => {
+  try {
+    const userId = String(req.user?.userId || '').trim();
+    if (!userId) return res.status(401).json({ success: false, error: '未认证' });
+    const baseUrl = await resolvePublicBaseUrl(req);
+    const isHttps = baseUrl.startsWith('https://');
+    const subsRes = await query(
+      `SELECT s.subscription_id, s.project_id, s.bot_id, s.channel_id, s.event_name,
+              s.callback_url, s.refresh_before, s.expires_at, s.enabled,
+              s.last_status, s.last_error, s.last_delivered_at, s.created_at,
+              p.name AS project_name, b.display_name AS bot_display_name, b.handle AS bot_handle
+       FROM mcp_event_subscriptions s
+       LEFT JOIN projects p ON p.id = s.project_id
+       LEFT JOIN project_agent_seats b ON b.id = s.bot_id
+       WHERE s.principal_id = $1
+       ORDER BY s.updated_at DESC
+       LIMIT 100`,
+      [userId]
+    ).catch(() => ({ rows: [] }));
+
+    return res.json({
+      success: true,
+      data: {
+        mcpUrl: isHttps ? `${baseUrl}/mcp` : null,
+        isHttps,
+        subscriptions: (subsRes.rows || []).map((r: any) => {
+          let callbackHost = '';
+          try {
+            callbackHost = new URL(String(r.callback_url)).host;
+          } catch {
+            callbackHost = String(r.callback_url || '');
+          }
+          return {
+            subscriptionId: String(r.subscription_id),
+            projectId: String(r.project_id),
+            projectName: r.project_name ? String(r.project_name) : null,
+            botId: String(r.bot_id),
+            botHandle: r.bot_handle ? String(r.bot_handle) : null,
+            botDisplayName: r.bot_display_name ? String(r.bot_display_name) : null,
+            channelId: r.channel_id ? String(r.channel_id) : null,
+            eventName: String(r.event_name),
+            callbackHost,
+            enabled: Boolean(r.enabled),
+            refreshBefore: r.refresh_before ? new Date(r.refresh_before).toISOString() : null,
+            expiresAt: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+            lastStatus: r.last_status !== null && r.last_status !== undefined ? Number(r.last_status) : null,
+            lastError: r.last_error ? String(r.last_error) : null,
+            lastDeliveredAt: r.last_delivered_at ? new Date(r.last_delivered_at).toISOString() : null,
+            createdAt: r.created_at ? new Date(r.created_at).toISOString() : null
+          };
+        })
+      }
+    });
+  } catch (err) {
+    console.error('获取个人 MCP Events 失败:', err);
+    return res.status(500).json({ success: false, error: '获取个人 MCP Events 失败' });
+  }
+});
+
+// POST /api/me/mcp-events/subscriptions/:subscriptionId/revoke — 用户撤销自己的订阅
+router.post('/mcp-events/subscriptions/:subscriptionId/revoke', async (req: any, res) => {
+  try {
+    const userId = String(req.user?.userId || '').trim();
+    if (!userId) return res.status(401).json({ success: false, error: '未认证' });
+    const subscriptionId = String(req.params.subscriptionId || '').trim();
+    if (!subscriptionId) return res.status(400).json({ success: false, error: '订阅 ID 不能为空' });
+    const revoked = await revokeMcpEventSubscription(subscriptionId, {
+      ownerUserId: userId,
+      reason: 'revoked_by_user'
+    });
+    if (!revoked) return res.status(404).json({ success: false, error: '未找到对应订阅或无权操作' });
+    return res.json({ success: true, data: { subscriptionId, revoked: true } });
+  } catch (err) {
+    console.error('撤销个人 MCP Events 订阅失败:', err);
+    return res.status(500).json({ success: false, error: '撤销订阅失败' });
   }
 });
 
