@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useStore } from '../store';
+import { formatBeijingClock } from '../lib/beijingTime';
 import { WSEventType } from '@gteam/shared';
 
 function FloatingWindow() {
@@ -19,12 +20,15 @@ function FloatingWindow() {
 
   const getEventLabel = (type: WSEventType) => {
     const labels: Record<WSEventType, string> = {
-      [WSEventType.ProjectCreated]: '📁 新项目',
-      [WSEventType.ProjectUpdated]: '📁 项目更新',
-      [WSEventType.ProjectDeleted]: '🗑️ 项目删除',
+      [WSEventType.ProjectCreated]: '📁 新项目组',
+      [WSEventType.ProjectUpdated]: '📁 项目组更新',
+      [WSEventType.ProjectDeleted]: '🗑️ 项目组删除',
       [WSEventType.DocumentCreated]: '📄 新文档',
       [WSEventType.DocumentUpdated]: '📝 文档更新',
       [WSEventType.DocumentDeleted]: '🗑️ 文档删除',
+      [WSEventType.FolderCreated]: '📁 新文件夹',
+      [WSEventType.FolderUpdated]: '📁 文件夹更新',
+      [WSEventType.FolderDeleted]: '🗑️ 文件夹删除',
       [WSEventType.RequirementCreated]: '✅ 新需求',
       [WSEventType.RequirementUpdated]: '📋 需求更新',
       [WSEventType.RequirementStatusChanged]: '🔄 需求状态变更',
@@ -34,8 +38,20 @@ function FloatingWindow() {
       [WSEventType.IssueUpdated]: '📌 问题更新',
       [WSEventType.IssueReplied]: '💬 问题回复',
       [WSEventType.IssueDeleted]: '🗑️ 问题删除',
+      [WSEventType.TeamUpdated]: '团队信息更新',
       [WSEventType.UserJoined]: '👋 成员加入',
-      [WSEventType.UserLeft]: '👋 成员离开'
+      [WSEventType.UserLeft]: '👋 成员离开',
+      [WSEventType.UserUpdated]: '👤 成员资料更新',
+      [WSEventType.DocumentPublished]: '📄 文档已发布',
+      [WSEventType.NotificationCreated]: '🔔 新提醒',
+      [WSEventType.ProgressUpdated]: '📝 AI 进度回填',
+      [WSEventType.ChatMessageCreated]: '💬 群聊新消息',
+      [WSEventType.AgentSeatPresence]: '🤖 AI 席位在线状态',
+      [WSEventType.RunnerTaskUpdated]: '⚙️ Runner 任务更新',
+      [WSEventType.RunnerTaskAssigned]: '⚙️ Runner 任务分配',
+      [WSEventType.RunnerCancel]: '⛔ Runner 任务取消',
+      [WSEventType.ChatReactionUpdated]: '👀 群聊消息反应',
+      [WSEventType.RunnerTaskDispatch]: '🤖 个人 Bot 任务派发'
     };
     return labels[type] || type;
   };
@@ -153,7 +169,7 @@ function FloatingWindow() {
                     {notification.payload?.title || notification.payload?.name || ''}
                   </div>
                   <div className="notification-time">
-                    {new Date(notification.timestamp).toLocaleTimeString('zh-CN')}
+                    {formatBeijingClock(notification.timestamp)}
                   </div>
                 </div>
               );

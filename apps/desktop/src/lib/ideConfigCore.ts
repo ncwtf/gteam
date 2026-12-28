@@ -9,6 +9,11 @@ export interface McpTeam {
   serverUrl: string;
   token: string;
   teamName: string;
+  /** 令牌在系统凭据库里的备用查找地址，例如 WSL 把 qkk.local 改成 IP 之后的原地址。 */
+  credentialUrl?: string;
+  /** 已登记 AI 成员，供 MCP 签发 AI 令牌并上报代理动态（不是密钥）。 */
+  agentId?: string;
+  agentName?: string;
 }
 
 export interface McpLaunch {
@@ -42,6 +47,19 @@ const CODEBUDDY_RELATIVE = [
   ['.codebuddy.json'],
 ] as const;
 
+/**
+ * Windows 的 canonicalize 会给路径加 verbatim 前缀（\\?\C:\...）。写进 IDE 配置的 command / GTEAM_CRED_HELPER
+ * 必须是普通盘符路径。Rust 侧已处理，这里再兜一层（旧版本命令或测试注入的路径）。非 Windows 路径原样返回。
+ */
+export function stripVerbatimPrefix(value: string): string {
+  const unc = /^\\\\\?\\UNC\\/i;
+  if (unc.test(value)) return `\\\\${value.replace(unc, '')}`;
+  const drive = /^\\\\\?\\([A-Za-z]:[\\/])/;
+  const match = drive.exec(value);
+  if (match) return value.slice(4);
+  return value;
+}
+
 export function joinHome(home: string, os: DesktopOs, ...parts: string[]): string {
   const sep = os === 'windows' ? '\\' : '/';
   return [home.replace(/[\\/]+$/, ''), ...parts].join(sep);
@@ -65,7 +83,7 @@ export function ideTargets(os: DesktopOs, home: string): IdeTarget[] {
     {
       id: 'claude-code',
       name: 'Claude Code',
-      description: '用户级配置 ~/.claude.json 的 mcpServers，对所有项目生效',
+      description: '用户级配置 ~/.claude.json 的 mcpServers，对所有代码目录生效',
       paths: [joinHome(home, os, '.claude.json')],
     },
     {
@@ -86,12 +104,21 @@ export function ideTargets(os: DesktopOs, home: string): IdeTarget[] {
 export function teamsForMcp(
   connections: TeamConnection[],
   activeConnectionId: string | null,
+  agentChoices?: Record<string, { agentId?: string; agentName?: string }> | null,
 ): { teams: McpTeam[]; defaultTeam: string } {
-  const teams = connections.map((connection) => ({
-    serverUrl: connection.serverUrl.replace(/\/+$/, ''),
-    token: connection.token,
-    teamName: connection.teamName || '',
-  }));
+  const teams = connections.map((connection) => {
+    const choice = agentChoices?.[connection.id];
+    const agentId = String(choice?.agentId ?? '').trim();
+    const agentName = String(choice?.agentName ?? '').trim();
+    const team: McpTeam = {
+      serverUrl: connection.serverUrl.replace(/\/+$/, ''),
+      token: connection.token,
+      teamName: connection.teamName || '',
+    };
+    if (agentId) team.agentId = agentId;
+    if (agentName) team.agentName = agentName;
+    return team;
+  });
   const active =
     connections.find((connection) => connection.id === activeConnectionId) ??
     connections.find((connection) => connection.isActive) ??
@@ -102,14 +129,48 @@ export function teamsForMcp(
   };
 }
 
-export function mcpEntry(launch: McpLaunch, teams: McpTeam[], defaultTeam: string): McpServerEntry {
+export function publicMcpTeams(teams: McpTeam[]): Array<{
+  serverUrl: string;
+  teamName: string;
+  credentialUrl?: string;
+  agentId?: string;
+  agentName?: string;
+}> {
+  return teams.map((team) => {
+    const serverUrl = team.serverUrl.replace(/\/+$/, '');
+    const credentialUrl = (team.credentialUrl || '').replace(/\/+$/, '');
+    const row: {
+      serverUrl: string;
+      teamName: string;
+      credentialUrl?: string;
+      agentId?: string;
+      agentName?: string;
+    } = {
+      serverUrl,
+      teamName: team.teamName || '',
+    };
+    if (credentialUrl && credentialUrl !== serverUrl) row.credentialUrl = credentialUrl;
+    if (team.agentId?.trim()) row.agentId = team.agentId.trim();
+    if (team.agentName?.trim()) row.agentName = team.agentName.trim();
+    return row;
+  });
+}
+
+export function mcpEntry(
+  launch: McpLaunch,
+  teams: McpTeam[],
+  defaultTeam: string,
+  options?: { credHelper?: string },
+): McpServerEntry {
+  const env: Record<string, string> = {
+    GTEAM_TEAMS: JSON.stringify(publicMcpTeams(teams)),
+    GTEAM_DEFAULT_TEAM: defaultTeam,
+  };
+  if (options?.credHelper) env.GTEAM_CRED_HELPER = options.credHelper;
   return {
     command: launch.command,
     args: [...launch.args],
-    env: {
-      GTEAM_TEAMS: JSON.stringify(teams),
-      GTEAM_DEFAULT_TEAM: defaultTeam,
-    },
+    env,
   };
 }
 
@@ -157,11 +218,12 @@ export function normalizeEntry(value: unknown): McpServerEntry | null {
   };
 }
 
-function teamKey(team: { serverUrl?: string; token?: string; teamName?: string }): string {
+function teamKey(team: { serverUrl?: string; teamName?: string; agentId?: string; agentName?: string }): string {
   return JSON.stringify({
     serverUrl: String(team.serverUrl ?? '').replace(/\/+$/, ''),
-    token: String(team.token ?? ''),
     teamName: String(team.teamName ?? ''),
+    agentId: String(team.agentId ?? '').trim(),
+    agentName: String(team.agentName ?? '').trim(),
   });
 }
 
@@ -190,6 +252,8 @@ export function entryStatus(
 ): IdeConfigStatus {
   if (!entry) return 'unconfigured';
   const paths = commandPaths(entry);
+  // 0.3.0 / 0.3.1 在 Windows 上写进了带 verbatim 前缀（\\?\C:\...）的命令，需要重新写入
+  if (paths.some((filePath) => stripVerbatimPrefix(filePath) !== filePath)) return 'needs_repair';
   if (paths.some((filePath) => !pathExists(filePath))) return 'needs_repair';
   if (!teamsMatch(entry, expected)) return 'needs_repair';
   return 'configured';
@@ -375,6 +439,7 @@ export function renderGteamToml(entry: McpServerEntry): string {
     '[mcp_servers.gteam.env]',
     `GTEAM_TEAMS = ${tomlString(entry.env.GTEAM_TEAMS ?? '')}`,
     `GTEAM_DEFAULT_TEAM = ${tomlString(entry.env.GTEAM_DEFAULT_TEAM ?? '')}`,
+    ...(entry.env.GTEAM_CRED_HELPER ? [`GTEAM_CRED_HELPER = ${tomlString(entry.env.GTEAM_CRED_HELPER)}`] : []),
     '',
   ].join('\n');
 }

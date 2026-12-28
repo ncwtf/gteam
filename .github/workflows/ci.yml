@@ -106,7 +106,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
           cache: 'pnpm'
       
       - name: Install dependencies
@@ -126,7 +126,13 @@ jobs:
   build-desktop:
     name: Build Desktop App
     needs: [changes]
-    if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || needs.changes.outputs.desktop != 'false')
+    # 推 v* tag（预发布 vX.Y.Z-beta.N 和正式版 v0.6.5 这类）都不打旧版 Tauri apps/desktop：
+    # v0.6.x 发布的是新版原生客户端 apps/desktop-cpui，旧版 macOS 打包曾被 hosted runner 取消，产物也会混进 Release 附件。
+    # 旧版只在 PR / main 上做 Linux 构建，手动触发时仍按原样打四端。
+    if: >-
+      always() && !cancelled() &&
+      !startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'workflow_dispatch' || needs.changes.outputs.desktop != 'false')
     strategy:
       fail-fast: false
       # PRs and pushes to main build Linux only.
@@ -147,7 +153,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
           cache: 'pnpm'
       
       - name: Install Rust
@@ -174,70 +180,529 @@ jobs:
       - name: Build packages
         run: pnpm build
 
-      - name: Set next patch version
-        if: github.event_name == 'workflow_dispatch'
+      # 手动触发：版本 = 最新 vX.Y.Z tag 的下一个补丁号；推 v* tag：版本 = 这个 tag。
+      # 源码里已经是目标版本就直接通过；只有版本字段真的找不到才失败。逻辑和测试见 .github/scripts/set-version.*
+      - name: Set release version
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
           git fetch --tags --force
-          node -e '
-          const fs = require("fs");
-          const { execSync } = require("child_process");
-          const tags = execSync("git tag -l", { encoding: "utf8" })
-            .split(/\r?\n/)
-            .map((tag) => tag.trim())
-            .filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
-          if (tags.length === 0) {
-            console.error("No vX.Y.Z tag found");
-            process.exit(1);
-          }
-          const parse = (tag) => tag.slice(1).split(".").map(Number);
-          tags.sort((a, b) => {
-            const pa = parse(a);
-            const pb = parse(b);
-            for (let i = 0; i < 3; i += 1) {
-              if (pa[i] !== pb[i]) return pa[i] - pb[i];
-            }
-            return 0;
-          });
-          const latest = tags[tags.length - 1];
-          const [major, minor, patch] = parse(latest);
-          const version = major + "." + minor + "." + (patch + 1);
-          console.log("Next version v" + version + " (from " + latest + ")");
-          const setJsonVersion = (path) => {
-            const text = fs.readFileSync(path, "utf8");
-            const updated = text.replace(/"version": "[^"]+"/, "\"version\": \"" + version + "\"");
-            if (updated === text) {
-              console.error("version field not found in " + path);
-              process.exit(1);
-            }
-            fs.writeFileSync(path, updated);
-          };
-          setJsonVersion("apps/desktop/package.json");
-          setJsonVersion("apps/desktop/src-tauri/tauri.conf.json");
-          const cargoPath = "apps/desktop/src-tauri/Cargo.toml";
-          const cargo = fs.readFileSync(cargoPath, "utf8");
-          const updatedCargo = cargo.replace(/^version = "[^"]+"/m, "version = \"" + version + "\"");
-          if (updatedCargo === cargo) {
-            console.error("version field not found in Cargo.toml");
-            process.exit(1);
-          }
-          fs.writeFileSync(cargoPath, updatedCargo);
-          '
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node .github/scripts/set-version.mjs --tag "${GITHUB_REF_NAME}"
+          else
+            node .github/scripts/set-version.mjs
+          fi
       
+      # 正式版：bundle all（和以前完全一致）。
       - name: Build desktop app
+        if: >-
+          !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') && matrix.platform != 'macos-latest')
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           cd apps/desktop
           pnpm tauri build --target ${{ matrix.target }}
-      
+
+      # 预发布（v0.6.0-beta.1 这类 tag）：版本号里的 beta.1 不是纯数字，WiX 的 MSI 不接受、rpm 的版本字段也不接受连字符，
+      # 所以 Windows 只出 NSIS 安装包，Linux 只出 deb + AppImage；macOS 的 app/dmg 不受影响，走上面的步骤。
+      # 故意不指定 shell：Windows 上要用默认的 pwsh（bundle-mcp-sidecar 靠系统自带 bsdtar 解 zip）。
+      - name: Build desktop app (pre-release bundles)
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-') && matrix.platform != 'macos-latest'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          cd apps/desktop
+          pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.platform == 'windows-latest' && 'nsis' || 'deb,appimage' }}
+
+      # macOS 包由 Tauri 在打包时 ad-hoc 签名（tauri.conf.json bundle.macOS.signingIdentity = "-"），
+      # 更新包 .app.tar.gz 和它的 .sig 都在签名之后生成。这里确认签名真的在、而且进了压缩包，
+      # 没有就让构建失败，避免发出没签名的包。不要在产物上再本地重签：压缩包变了 .sig 就失效。
+      - name: Verify macOS ad-hoc signature and updater bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          app="$bundle/macos/gteam.app"
+          test -d "$app/Contents/_CodeSignature" || { echo "gteam.app 没有 Contents/_CodeSignature，未签名" >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          tarball="$bundle/macos/gteam.app.tar.gz"
+          test -f "$tarball" && test -f "$tarball.sig" || { echo "缺少 gteam.app.tar.gz 或它的 .sig（createUpdaterArtifacts 没生效？）" >&2; exit 1; }
+          tar -tzf "$tarball" | grep -q 'Contents/_CodeSignature/CodeResources' || { echo "更新包里没有签名信息" >&2; exit 1; }
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: gteam-${{ matrix.platform }}-${{ matrix.target }}
           path: |
             apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/
+
+  rust-test:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          shared-key: rust-test-linux
+
+      - name: Install dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      # binaries/ 不入库；tauri-build 要求 externalBin 和 resources 指向的文件存在。
+      # 单测不运行这些程序，用占位文件即可，不必安装 Node/pnpm 去打包 sidecar。
+      - name: Prepare sidecar placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=apps/desktop/src-tauri/binaries
+          mkdir -p "$dir"
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          for f in "gteam-mcp-$triple" gteam-mcp-x86_64-unknown-linux-gnu; do
+            [ -e "$dir/$f" ] || printf '#!/bin/sh\n' > "$dir/$f"
+          done
+
+      - name: cargo test
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  # PR 阶段只在 Linux 打包，Windows / macOS 的条件编译代码原本要到发版时才首次编译。
+  # 这里只做 cargo check，提前发现 #[cfg(windows)] / #[cfg(target_os = "macos")] 的编译错误。
+  rust-check-platforms:
+    name: Rust check (${{ matrix.name }})
+    # 推 v* tag（预发布和正式版）只发新版 GTeam 客户端，跳过旧版 apps/desktop 的 Windows / macOS cargo check（macOS runner 曾因容量不足被取消）。
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          shared-key: rust-check-${{ matrix.target }}
+
+      - name: Prepare sidecar placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=apps/desktop/src-tauri/binaries
+          mkdir -p "$dir"
+          ext=""
+          case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
+          for f in "gteam-mcp-${{ matrix.target }}$ext" gteam-mcp-x86_64-unknown-linux-gnu; do
+            [ -e "$dir/$f" ] || printf '#!/bin/sh\n' > "$dir/$f"
+          done
+
+      - name: cargo check
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --target ${{ matrix.target }}
+
+  # ---------------------------------------------------------------------------
+  # v0.6 CPUI 原生客户端（apps/desktop-cpui，独立 Cargo workspace，GPL-3.0-or-later）
+  # ---------------------------------------------------------------------------
+  cpui-test:
+    name: CPUI tests (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-test-linux
+
+      # cpui / winit / arboard / rfd 在 Linux 上依赖 fontconfig、xkbcommon、wayland、xcb、x11 的开发包（多数是运行期 dlopen，编译期有些 -sys crate 需要 pkg-config）。
+      - name: Install system dependencies (Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-dev
+
+      - name: cargo test
+        run: cargo test --locked --manifest-path apps/desktop-cpui/Cargo.toml
+
+  # Windows / macOS 的条件编译代码（#[cfg(windows)] / #[cfg(target_os = "macos")]）原本要到发版才首次编译，这里提前 cargo check。
+  cpui-check-platforms:
+    name: CPUI check (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-check-${{ matrix.target }}
+
+      - name: cargo check
+        run: cargo check --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
+
+  # 新版 GTeam 原生客户端（apps/desktop-cpui）三端打包（Linux x86_64 / Windows x86_64 / macOS x86_64 + aarch64）。只在手动触发和推 v* tag 时跑。
+  # 产物文件名统一 GTeam-<版本>-<系统>-<架构>.(tar.gz|zip)，Windows 另出 NSIS 安装包 GTeam-<版本>-x64-setup.exe，随 Publish Release 作为附件上传。
+  #   - Windows 压缩包和安装包必带 Windows 版 gteam-mcp.exe、Linux 版 gteam-mcp（gteam-mcp-x86_64-unknown-linux-gnu，给 WSL 用，和旧桌面端同源构建）与凭据助手 gteam-cred.exe。
+  #   - macOS 的 GTeam.app/Contents/MacOS 与 Linux tar.gz 同时带 gteam-mcp 与 gteam-cred。
+  #   - macOS 打成 GTeam.app（CFBundleIdentifier com.gteam.desktop），对整个 .app 做 ad-hoc 签名并 codesign --verify --deep --strict 通过后才打 zip。
+  build-cpui:
+    name: Build CPUI (${{ matrix.name }})
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-x86_64
+            platform: macos-latest
+            target: x86_64-apple-darwin
+          - name: macos-aarch64
+            platform: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-cpui -> target
+          shared-key: cpui-build-${{ matrix.target }}
+
+      - name: Install system dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-dev
+
+      # 版本号规则与旧桌面端一致：推 v* tag 用 tag 本身，手动触发用最新正式版 +1。同时改 apps/desktop-cpui/Cargo.toml 和 Cargo.lock。
+      - name: Set release version
+        shell: bash
+        run: |
+          git fetch --tags --force
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node .github/scripts/set-version.mjs --tag "${GITHUB_REF_NAME}"
+          else
+            node .github/scripts/set-version.mjs
+          fi
+          cpui_version="$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop-cpui/Cargo.toml | head -n 1)"
+          test -n "$cpui_version"
+          echo "CPUI_VERSION=$cpui_version" >> "$GITHUB_ENV"
+          echo "CPUI version: $cpui_version"
+
+      - name: Build CPUI (release)
+        run: cargo build --release --locked --manifest-path apps/desktop-cpui/Cargo.toml --target ${{ matrix.target }}
+
+      # Windows 硬性要求：压缩包里必须带 Linux 版 gteam-mcp（WSL 里的 Agent 用）。
+      # 构建方式与旧桌面端 beforeBuildCommand 相同：scripts/ensure-wsl-linux-sidecar.mjs（内部用 TAURI_ENV_TARGET_TRIPLE=x86_64-unknown-linux-gnu 调 bundle-mcp-sidecar.mjs）。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8.15.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      # macOS / Linux：构建本平台的 gteam-mcp（Node SEA sidecar）与 gteam-cred（凭据助手）。
+      # gteam-cred 用独立的 tools/gteam-cred crate（只依赖 keyring，源码与旧桌面端 apps/desktop/src-tauri/src/bin/gteam-cred.rs 同一份），
+      # 避免通过 Tauri crate 构建时在 Linux 上额外依赖 webkit2gtk 等开发包；secret-service 走纯 Rust 的 zbus，不需要 libdbus/libsecret 开发包。
+      - name: Build gteam-mcp and gteam-cred (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @gteam/shared build
+          pnpm --filter @gteam/mcp-server build
+          node scripts/bundle-mcp-sidecar.mjs
+          mcp="apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}"
+          test -f "$mcp" || { echo "缺少 $mcp" >&2; exit 1; }
+          test "$(wc -c < "$mcp")" -gt 1000000 || { echo "gteam-mcp 体积异常（占位文件？）" >&2; exit 1; }
+          cargo build --release --locked --manifest-path tools/gteam-cred/Cargo.toml --target ${{ matrix.target }}
+          cred="tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred"
+          test -s "$cred" || { echo "缺少 $cred" >&2; exit 1; }
+          ls -l "$mcp" "$cred"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
+          mkdir -p "gteam-dist/$name"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "gteam-dist/$name/gteam"
+          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "gteam-dist/$name/gteam-mcp"
+          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "gteam-dist/$name/gteam-cred"
+          chmod +x "gteam-dist/$name/gteam-mcp" "gteam-dist/$name/gteam-cred"
+          cp apps/desktop-cpui/LICENSE apps/desktop-cpui/README.md "gteam-dist/$name/"
+          tar -C gteam-dist -czf "gteam-dist/$name.tar.gz" "$name"
+          # 校验：tar.gz 里必须有 gteam、gteam-mcp、gteam-cred，且 sidecar 不是占位文件
+          listing="$(tar -tzvf "gteam-dist/$name.tar.gz")"
+          echo "$listing"
+          for f in gteam gteam-mcp gteam-cred; do
+            echo "$listing" | awk '{print $NF}' | grep -qx "$name/$f" || { echo "tar.gz 里缺少 $f" >&2; exit 1; }
+          done
+          for f in gteam-mcp gteam-cred; do
+            size="$(tar -xzOf "gteam-dist/$name.tar.gz" "$name/$f" | wc -c)"
+            test "$size" -gt 200000 || { echo "$f 体积异常：$size" >&2; exit 1; }
+          done
+          rm -rf "gteam-dist/$name"
+          ls -l gteam-dist
+
+
+      # 用 pwsh 而不是 bash：bundle-mcp-sidecar 靠 PATH 里的 tar 解 zip，Git Bash 的 GNU tar 解不了 D:\ 路径，要用 Windows 自带的 bsdtar。
+      - name: Build Linux gteam-mcp sidecar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install 失败' }
+          pnpm --filter @gteam/shared build
+          if ($LASTEXITCODE -ne 0) { throw '@gteam/shared 构建失败' }
+          pnpm --filter @gteam/mcp-server build
+          if ($LASTEXITCODE -ne 0) { throw '@gteam/mcp-server 构建失败' }
+          node scripts/ensure-wsl-linux-sidecar.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Linux gteam-mcp 构建失败' }
+          # Windows 版 gteam-mcp（Windows 宿主默认构建 x86_64-pc-windows-msvc），装到 gteam.exe 旁边，MCP 模板里的 `gteam-mcp` 命令可直接用。
+          node scripts/bundle-mcp-sidecar.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Windows gteam-mcp 构建失败' }
+          $winMcp = 'apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe'
+          if (-not (Test-Path $winMcp)) { throw ('缺少 ' + $winMcp) }
+          $winSize = (Get-Item $winMcp).Length
+          Write-Host ('gteam-mcp-x86_64-pc-windows-msvc.exe: ' + $winSize + ' bytes')
+          if ($winSize -le 1000000) { throw 'Windows gteam-mcp 体积异常（占位文件？）' }
+          $mcp = 'apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu'
+          if (-not (Test-Path $mcp)) { throw ('缺少 ' + $mcp) }
+          $size = (Get-Item $mcp).Length
+          Write-Host ('gteam-mcp-x86_64-unknown-linux-gnu: ' + $size + ' bytes')
+          if ($size -le 1000000) { throw 'Linux gteam-mcp 体积异常（占位文件？）' }
+          # 凭据助手 gteam-cred.exe：gteam-mcp 通过它读取系统凭据库里的团队令牌。
+          cargo build --release --locked --manifest-path tools/gteam-cred/Cargo.toml --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw 'gteam-cred.exe 构建失败' }
+          $cred = "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe"
+          if (-not (Test-Path $cred)) { throw ('缺少 ' + $cred) }
+          $credSize = (Get-Item $cred).Length
+          Write-Host ('gteam-cred.exe: ' + $credSize + ' bytes')
+          if ($credSize -le 100000) { throw 'gteam-cred.exe 体积异常' }
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam.exe"
+          if (-not (Test-Path $exe)) { throw ('缺少 ' + $exe) }
+          $name = "GTeam-${env:CPUI_VERSION}-${{ matrix.name }}"
+          $stage = "gteam-dist/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage 'gteam.exe')
+          Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $stage
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" (Join-Path $stage 'gteam-mcp.exe')
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" $stage
+          Copy-Item "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe" (Join-Path $stage 'gteam-cred.exe')
+          $zip = "gteam-dist/$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Remove-Item -Recurse -Force $stage
+          # 校验：压缩包里必须有 gteam.exe、Windows gteam-mcp.exe 和 Linux gteam-mcp
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          $entries = $archive.Entries | ForEach-Object { $_.FullName }
+          $archive.Dispose()
+          $entries
+          if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam.exe' })) { throw 'zip 里缺少 gteam.exe' }
+          if (-not ($entries | Where-Object { (Split-Path $_ -Leaf) -eq 'gteam-mcp.exe' })) { throw 'zip 里缺少 Windows 版 gteam-mcp.exe' }
+          if (-not ($entries | Where-Object { $_ -like '*gteam-mcp-x86_64-unknown-linux-gnu' })) { throw 'zip 里缺少 Linux 版 gteam-mcp' }
+          $credEntry = $null
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          $credEntry = $archive.Entries | Where-Object { (Split-Path $_.FullName -Leaf) -eq 'gteam-cred.exe' } | Select-Object -First 1
+          $credLen = if ($credEntry) { $credEntry.Length } else { 0 }
+          $archive.Dispose()
+          if (-not $credEntry) { throw 'zip 里缺少 gteam-cred.exe' }
+          if ($credLen -le 100000) { throw ('zip 里的 gteam-cred.exe 体积异常：' + $credLen) }
+
+      # NSIS 安装包：apps/desktop-cpui/installer/gteam-setup.nsi 以脚本所在目录为基准找
+      #   gteam.exe / LICENSE / README.md / binaries\gteam-mcp-x86_64-pc-windows-msvc.exe / binaries\gteam-mcp-x86_64-unknown-linux-gnu
+      # 兼容从 0.3.8 覆盖升级（同一 %LOCALAPPDATA%\gteam 目录、先结束旧进程、保留 keyring 凭据）。
+      - name: Build NSIS installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'apps/desktop-cpui/installer'
+          New-Item -ItemType Directory -Force -Path "$dir/binaries", 'gteam-dist' | Out-Null
+          Copy-Item "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam.exe" "$dir/gteam.exe" -Force
+          Copy-Item "apps/desktop-cpui/LICENSE", "apps/desktop-cpui/README.md" $dir -Force
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" "$dir/binaries/gteam-mcp-x86_64-pc-windows-msvc.exe" -Force
+          Copy-Item "apps/desktop/src-tauri/binaries/gteam-mcp-x86_64-unknown-linux-gnu" "$dir/binaries/gteam-mcp-x86_64-unknown-linux-gnu" -Force
+          Copy-Item "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred.exe" "$dir/gteam-cred.exe" -Force
+          if ((Get-Item "$dir/gteam-cred.exe").Length -le 100000) { throw '安装包暂存目录里的 gteam-cred.exe 体积异常' }
+
+          # 安装包里的版本信息跟随本次发布版本（脚本里写死的是 0.6.0-beta.2）。
+          $v = $env:CPUI_VERSION
+          if (-not $v) { throw 'CPUI_VERSION 为空' }
+          $base = ($v -split '-')[0]
+          $nsi = "$dir/gteam-setup.nsi"
+          $text = [System.IO.File]::ReadAllText((Resolve-Path $nsi).Path)
+          $text = $text -replace 'VIProductVersion "[^"]*"', ('VIProductVersion "' + $base + '.0"')
+          $text = $text -replace '(VIAddVersionKey "(?:FileVersion|ProductVersion)" )"[^"]*"', ('${1}"' + $v + '"')
+          $text = $text -replace '("(?:Version|DisplayVersion)") "[^"]*"', ('${1} "' + $v + '"')
+          [System.IO.File]::WriteAllText((Resolve-Path $nsi).Path, $text, (New-Object System.Text.UTF8Encoding($false)))
+          Select-String -Path $nsi -Pattern 'Version' | ForEach-Object { $_.Line.Trim() }
+          if (-not (Select-String -Path $nsi -Pattern ('DisplayVersion" "' + [regex]::Escape($v) + '"') -Quiet)) { throw '安装脚本版本号替换失败' }
+
+          $makensis = $null
+          $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+          if ($cmd) { $makensis = $cmd.Source }
+          else {
+            foreach ($c in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if ($c -and (Test-Path $c)) { $makensis = $c; break }
+            }
+          }
+          if (-not $makensis) {
+            Write-Host 'makensis 不在 PATH，尝试 choco install nsis'
+            choco install nsis -y --no-progress
+            $c = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            if (Test-Path $c) { $makensis = $c }
+          }
+          if (-not $makensis) { throw '找不到 makensis' }
+          Write-Host ('makensis: ' + $makensis)
+          & $makensis /V4 $nsi | Tee-Object -Variable nsisLog
+          if ($LASTEXITCODE -ne 0) { throw ('makensis 失败，退出码 ' + $LASTEXITCODE) }
+          # 脚本用 !if /FileExists 可选打包 sidecar，缺文件不会报错，所以按编译日志核对确实打进去了。
+          $log = ($nsisLog | Out-String)
+          if ($log -notmatch 'gteam-mcp-x86_64-pc-windows-msvc\.exe"->"gteam-mcp\.exe"') { throw 'NSIS 安装包里没有 Windows 版 gteam-mcp' }
+          if ($log -notmatch 'File: "gteam-mcp-x86_64-unknown-linux-gnu"') { throw 'NSIS 安装包里没有 Linux WSL 版 gteam-mcp' }
+          if ($log -notmatch 'File: "gteam\.exe"') { throw 'NSIS 安装包里没有 gteam.exe' }
+          if ($log -notmatch 'File: "gteam-cred\.exe"') { throw 'NSIS 安装包里没有 gteam-cred.exe' }
+          $built = "$dir/gteam-setup.exe"
+          if (-not (Test-Path $built)) { throw ('没有生成 ' + $built) }
+          $out = "gteam-dist/GTeam-${v}-x64-setup.exe"
+          Move-Item $built $out -Force
+          if ((Get-Item $out).Length -le 1000000) { throw 'NSIS 安装包体积异常' }
+          Get-ChildItem gteam-dist
+
+      - name: Package and ad-hoc sign (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="GTeam-${CPUI_VERSION}-${{ matrix.name }}"
+          app="GTeam.app"
+          rm -rf "$app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "apps/desktop-cpui/target/${{ matrix.target }}/release/gteam" "$app/Contents/MacOS/gteam"
+          cp "apps/desktop/src-tauri/binaries/gteam-mcp-${{ matrix.target }}" "$app/Contents/MacOS/gteam-mcp"
+          cp "tools/gteam-cred/target/${{ matrix.target }}/release/gteam-cred" "$app/Contents/MacOS/gteam-cred"
+          chmod +x "$app/Contents/MacOS/gteam" "$app/Contents/MacOS/gteam-mcp" "$app/Contents/MacOS/gteam-cred"
+          cp apps/desktop/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cp apps/desktop-cpui/LICENSE "$app/Contents/Resources/LICENSE"
+          # CFBundleVersion 需要是纯数字点分格式，预发布后缀只放进 CFBundleShortVersionString
+          base_version="${CPUI_VERSION%%-*}"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>GTeam</string>
+            <key>CFBundleDisplayName</key><string>GTeam</string>
+            <key>CFBundleIdentifier</key><string>com.gteam.desktop</string>
+            <key>CFBundleExecutable</key><string>gteam</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${CPUI_VERSION}</string>
+            <key>CFBundleVersion</key><string>$base_version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+
+          # ad-hoc 签名整个 .app，然后严格校验；任何一步失败都让构建失败，避免发出没签名的包。
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          test -d "$app/Contents/_CodeSignature"
+          # sidecar 也必须已签名且非空
+          for f in gteam-mcp gteam-cred; do
+            test -s "$app/Contents/MacOS/$f" || { echo "GTeam.app 里缺少 $f" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "$app/Contents/MacOS/$f"
+          done
+
+          mkdir -p gteam-dist
+          ditto -c -k --keepParent "$app" "gteam-dist/$name.zip"
+          # 校验 zip 解开后签名仍然完好（ditto 保留扩展属性和符号链接）
+          rm -rf verify-unzip && mkdir verify-unzip
+          ditto -x -k "gteam-dist/$name.zip" verify-unzip
+          codesign --verify --deep --strict --verbose=2 "verify-unzip/$app"
+          for f in gteam gteam-mcp gteam-cred; do
+            test -s "verify-unzip/$app/Contents/MacOS/$f" || { echo "zip 解开后缺少 $f" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "verify-unzip/$app/Contents/MacOS/$f"
+          done
+          rm -rf verify-unzip
+          ls -l gteam-dist
+
+      - name: Upload GTeam artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gteam-native-${{ matrix.name }}
+          path: gteam-dist/GTeam-*
+          if-no-files-found: error
 
   docker-server:
     name: Docker server image
@@ -248,12 +713,31 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build server image
-        run: docker build -f apps/server/Dockerfile .
+        run: docker build -t gteam-server:ci -f apps/server/Dockerfile .
+
+      # 最小冒烟：镜像存在、入口命令与工作目录正确、入口文件存在且能被 node 解析。不需要 registry 凭据和数据库。
+      - name: Smoke check server image
+        run: bash scripts/docker-server-smoke.sh gteam-server:ci
 
   release:
     name: Publish Release
-    if: success() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [test, build-desktop]
+    # build-desktop 依赖 changes（Detect changed paths），而 changes 在推 v* tag 和手动触发时会被跳过。
+    # GitHub 会把「上游被跳过」沿 needs 链传递：即使 build-desktop 用 always() 正常跑完，
+    # 下游的 Publish Release 仍会被跳过（v0.3.6 就是这样没自动发布）。
+    # 所以这里用 always() 打破跳过传递，同时逐个检查依赖任务的结果必须是 success，
+    # 任何构建 / 测试失败或取消都不会发布。
+    # 推 v* tag（预发布和正式版）会故意跳过旧版 build-desktop，所以它允许是 skipped；其余依赖必须 success。
+    # 新版 GTeam 三端打包 build-cpui 在任何情况下都必须 success。
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.test.result == 'success' &&
+      (needs.build-desktop.result == 'success' ||
+        (needs.build-desktop.result == 'skipped' && startsWith(github.ref, 'refs/tags/v'))) &&
+      needs.cpui-test.result == 'success' &&
+      needs.build-cpui.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [test, build-desktop, cpui-test, build-cpui]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -297,42 +781,123 @@ jobs:
             echo "Creating ${tag} from ${latest}"
           fi
 
-          # 上一个正式版。新建的 tag 还不在列表里，已有 tag 的重跑则排除自己。
-          previous=$(git tag -l | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | grep -Fxv "$tag" | tail -n 1 || true)
+          # 发布通道（.github/scripts/release-channel.mjs）：
+          #   稳定版 vX.Y.Z：生成并上传 latest.json，常规 Release；
+          #   预发布（vX.Y.Z-beta.N 等）：绝不生成、不上传 latest.json，Release 标记 --prerelease，
+          #   这样稳定版客户端（读 releases/latest/download/latest.json）不会被推到 beta。
+          git tag -l > /tmp/all-tags.txt
+          node .github/scripts/release-channel.mjs --tag "$tag" --tags-file /tmp/all-tags.txt --github-output /tmp/relplan.env
+          # shellcheck disable=SC1091
+          source /tmp/relplan.env
+          echo "channel=${channel} is_prerelease=${is_prerelease} include_latest_json=${include_latest_json} previous=${previous_tag}"
+          # 预发布显式 --latest=false，保证 v0.3.8 继续是 Latest；稳定版保持 gh 默认行为。
+          gh_latest_flag=""
+          if [ "${is_prerelease}" = "true" ]; then
+            gh_latest_flag="--latest=false"
+          fi
+
+          # 上一个对比基线：稳定版是上一个正式版；首个 beta 对比最新正式版，之后 beta 对比上一个同通道 beta。新建的 tag 还不在列表里，已有 tag 的重跑则排除自己。
+          previous="${previous_tag}"
           node .github/scripts/release-notes.mjs \
             --previous "$previous" \
             --tag "$tag" \
             --repo "${GITHUB_REPOSITORY}" \
             --out release-notes.txt
 
-          node .github/scripts/release-updater.mjs stage \
-            --dist dist \
-            --out release-assets \
-            --manifest updater-platforms.json
-
           shopt -s nullglob
-          files=(release-assets/*)
+          # 新版 GTeam 原生客户端产物先单独挪出来，避免 Windows NSIS 安装包（*-setup.exe）被旧版更新包整理脚本当成 Tauri 更新包。
+          mkdir -p native-assets release-assets
+          for f in dist/gteam-native-*/*; do
+            cp "$f" native-assets/
+          done
+          rm -rf dist/gteam-native-*
+
+          files=()
+          # 推 v* tag 时旧版 build-desktop 已跳过，没有任何旧版 Tauri 产物；手动触发仍会打旧版。
+          legacy_assets=0
+          for d in dist/gteam-*; do
+            case "$d" in dist/gteam-native-*) ;; *) if [ -d "$d" ]; then legacy_assets=1; fi ;; esac
+          done
+          if [ "${is_prerelease}" = "true" ] || [ "$legacy_assets" -eq 0 ]; then
+            # 只发新版 GTeam 客户端（apps/desktop-cpui），不带旧版 Tauri 安装包，也不生成旧版更新用的 latest.json。
+            # 正式版 tag（如 v0.6.5）仍是常规 Release（不带 --prerelease）。
+            echo "$tag: publishing native GTeam assets only (legacy Tauri assets present: $legacy_assets)"
+            include_latest_json=false
+          else
+            node .github/scripts/release-updater.mjs stage \
+              --dist dist \
+              --out release-assets \
+              --manifest updater-platforms.json
+            files=(release-assets/*)
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "no release assets" >&2
+              exit 1
+            fi
+          fi
+
+          # 新版 GTeam 三端包 + Windows NSIS 安装包，缺任何一个都不发布。
+          for suffix in linux-x86_64.tar.gz windows-x86_64.zip windows-x86_64-setup.exe macos-x86_64.zip macos-aarch64.zip; do
+            case "$suffix" in
+              windows-x86_64-setup.exe) matches=(native-assets/GTeam-*-x64-setup.exe) ;;
+              *) matches=(native-assets/GTeam-*-$suffix) ;;
+            esac
+            if [ ${#matches[@]} -ne 1 ]; then
+              echo "expected exactly one GTeam asset for $suffix, found ${#matches[@]}" >&2
+              ls -l native-assets >&2 || true
+              exit 1
+            fi
+            files+=("${matches[0]}")
+          done
           if [ ${#files[@]} -eq 0 ]; then
             echo "no release assets" >&2
             exit 1
           fi
+          printf 'release asset: %s\n' "${files[@]}"
+
+          if [ "${include_latest_json}" = "true" ]; then
+            # latest.json 必须在发布之前生成并验过签名：客户端读的是「最新 Release」里的 latest.json，
+            # 先发布、后补 latest.json，中间失败就会留下一个没有 latest.json 的最新版（所有客户端都「无法检查更新」）。
+            node .github/scripts/release-updater.mjs latest \
+              --manifest updater-platforms.json \
+              --version "${tag#v}" \
+              --notes-file release-notes.txt \
+              --tag "$tag" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --out latest.json
+            node .github/scripts/verify-updater.mjs \
+              --latest latest.json \
+              --assets release-assets \
+              --config apps/desktop/src-tauri/tauri.conf.json \
+              --version "${tag#v}"
+            files+=(latest.json)
+          else
+            echo "Pre-release $tag: skipping latest.json (stable update channel stays untouched)"
+            rm -f latest.json
+          fi
+
+          # 最后一道防线：预发布的附件里绝不能出现 latest.json。
+          if [ "${is_prerelease}" = "true" ]; then
+            for f in "${files[@]}"; do
+              if [ "$(basename "$f")" = "latest.json" ]; then
+                echo "pre-release must not ship latest.json" >&2
+                exit 1
+              fi
+            done
+          fi
 
           if gh release view "$tag" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" -R "${GITHUB_REPOSITORY}" --clobber
+            if [ "${is_prerelease}" = "true" ]; then
+              gh release edit "$tag" -R "${GITHUB_REPOSITORY}" --prerelease --latest=false
+              # 以前误传过的 latest.json 也一并删掉
+              gh release delete-asset "$tag" latest.json -R "${GITHUB_REPOSITORY}" -y 2>/dev/null || true
+            fi
           else
+            # gh_release_flags：预发布为 --prerelease，稳定版为空（故意不加引号，让它在为空时消失）
+            # shellcheck disable=SC2086
             gh release create "$tag" "${files[@]}" \
               -R "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
-              --title "gteam ${tag}" \
-              --notes-file release-notes.txt
+              --title "GTeam ${tag}" \
+              --notes-file release-notes.txt               ${gh_release_flags} ${gh_latest_flag}
           fi
-
-          gh release view "$tag" -R "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' > release-notes.txt
-          node .github/scripts/release-updater.mjs latest \
-            --manifest updater-platforms.json \
-            --version "${tag#v}" \
-            --notes-file release-notes.txt \
-            --tag "$tag" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --out latest.json
-          gh release upload "$tag" latest.json -R "${GITHUB_REPOSITORY}" --clobber

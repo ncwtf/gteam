@@ -71,7 +71,7 @@ function DocumentsView() {
   if (!activeConnection) return <div className="loading">加载中...</div>;
 
   if (!bucket?.projectsLoaded && !bucket?.projectsError) {
-    return <div className="loading">加载项目...</div>;
+    return <div className="loading">加载项目组...</div>;
   }
 
   if (bucket?.projectsError && projects.length === 0) {
@@ -88,7 +88,7 @@ function DocumentsView() {
       <div>
         <div className="header"><h1>文档</h1></div>
         <div className="card">
-          <p style={{ color: 'var(--text-secondary)' }}>请先创建一个项目</p>
+          <p style={{ color: 'var(--text-secondary)' }}>请先创建一个项目组</p>
         </div>
       </div>
     );

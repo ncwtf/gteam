@@ -1,5 +1,6 @@
 /**
- * 把后台监听到的提交同步到对应团队。没有需求 ID 时不同步。
+ * 把后台监听到的提交同步到对应团队。
+ * 没有需求 ID 时仍会上报，由服务端挂到项目组。
  * 这里发出去的内容只有仓库地址、分支和提交信息，不包含访问令牌。
  */
 
@@ -38,7 +39,7 @@ async function resolveToken(connection: TeamConnection): Promise<string> {
 
 async function postProgress(event: GitProgressEvent): Promise<boolean> {
   const requirementId = event.requirementId?.trim();
-  if (!requirementId) return true;
+  const projectId = event.projectId?.trim();
 
   const connection = useStore.getState().connections.find((item) => item.id === event.connectionId);
   if (!connection) return false;
@@ -52,7 +53,8 @@ async function postProgress(event: GitProgressEvent): Promise<boolean> {
   if (!posted.has(key)) {
     try {
       await createApiClient({ ...connection, token }).post('/api/git/progress', {
-        requirementId,
+        ...(requirementId ? { requirementId } : {}),
+        ...(projectId ? { projectId } : {}),
         branch: event.branch,
         repoPath: event.repoPath,
         commitHash: event.commitHash,
@@ -60,9 +62,11 @@ async function postProgress(event: GitProgressEvent): Promise<boolean> {
       });
       posted.add(key);
     } catch (error) {
-      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
-      const message = status === 400 || status === 404
-        ? '同步失败：需求 ID 不存在或无权访问。可以在列表里修改。'
+      const serverError = axios.isAxiosError(error) && typeof error.response?.data?.error === 'string'
+        ? error.response.data.error
+        : '';
+      const message = serverError
+        ? `同步失败：${serverError}`
         : '提交已记录在本机，但同步到团队失败。请检查网络和登录状态。';
       await setGitSyncError(event.repoId, message).catch(() => undefined);
       return false;

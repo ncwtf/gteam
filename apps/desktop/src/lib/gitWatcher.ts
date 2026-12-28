@@ -18,6 +18,7 @@ export interface GitMonitor {
   branch?: string | null;
   currentBranch?: string | null;
   requirementId?: string | null;
+  projectId?: string | null;
   hasAccessToken: boolean;
   status: MonitorStatus;
   statusMessage?: string | null;
@@ -43,6 +44,7 @@ export interface GitProgressEvent {
   author: string;
   timestamp: number;
   requirementId?: string | null;
+  projectId?: string | null;
 }
 
 export interface GitMonitorStatusEvent {
@@ -60,6 +62,7 @@ export interface AddGitMonitorInput {
   followBranch: boolean;
   branch?: string | null;
   requirementId?: string | null;
+  projectId?: string | null;
   accessToken?: string | null;
 }
 
@@ -68,6 +71,7 @@ export interface UpdateGitMonitorInput {
   followBranch: boolean;
   branch?: string | null;
   requirementId?: string | null;
+  projectId?: string | null;
   accessToken?: string | null;
   clearAccessToken?: boolean;
 }

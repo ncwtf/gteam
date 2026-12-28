@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    macOS App Transport Security（ATS）：
+    - 只开 NSAllowsLocalNetworking：允许 http 连接局域网/本机（IP 地址、localhost、.local、无点主机名），
+      便于内网 http://IP:端口 部署。
+    - 不加 NSAllowsArbitraryLoads：macOS 10.12+ 上只要有 NSAllowsLocalNetworking，ArbitraryLoads 会被忽略，
+      写了也不生效，反而误导。公网域名一律走 https（例如 https://s5.qikangkang.com:18443）；
+      http 域名连不上时客户端会提示改用 https。
+    Tauri 2 会把本文件合并进打包后的 Info.plist。
+  -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+</dict>
+</plist>

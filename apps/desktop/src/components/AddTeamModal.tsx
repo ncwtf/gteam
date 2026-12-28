@@ -3,7 +3,9 @@ import axios from 'axios';
 import { normalizeServerUrl, parseInviteTarget, TeamConnection } from '@gteam/shared';
 import { useStore } from '../store';
 import { getConnectionError } from '../lib/apiError';
+import { appendHttpHint } from '../lib/connectionCheck';
 import { rememberToken } from '../lib/session';
+import ForgotPasswordForm from './ForgotPasswordForm';
 
 interface AddTeamModalProps {
   onClose: () => void;
@@ -15,12 +17,19 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
   const [password, setPassword] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
-  const [mode, setMode] = useState<'login' | 'invite' | 'setup'>('login');
+  const [mode, setMode] = useState<'login' | 'invite' | 'setup' | 'reset'>('login');
   const [teamName, setTeamName] = useState('');
   const [userName, setUserName] = useState('');
 
   const { addConnection } = useStore();
+
+  const switchMode = (next: 'login' | 'invite' | 'setup' | 'reset') => {
+    setMode(next);
+    setError('');
+    setNotice('');
+  };
 
   const finishConnection = async (connection: TeamConnection) => {
     const warning = await rememberToken(connection.serverUrl, connection.token);
@@ -32,6 +41,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const normalizedUrl = normalizeServerUrl(serverUrl);
@@ -60,7 +70,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         setError(response.data.error || '创建失败');
       }
     } catch (err: unknown) {
-      setError(getConnectionError(err, '无法连接服务器，请检查地址和端口'));
+      setError(appendHttpHint(getConnectionError(err, '无法连接服务器，请检查地址和端口'), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -69,6 +79,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
 
     try {
@@ -106,7 +117,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         isAdmin: Boolean(team.isAdmin)
       });
     } catch (err: unknown) {
-      setError(getConnectionError(err));
+      setError(appendHttpHint(getConnectionError(err), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -115,6 +126,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
   const handleInviteJoin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
 
     try {
@@ -156,7 +168,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         isAdmin: Boolean(isAdmin)
       });
     } catch (err: unknown) {
-      setError(getConnectionError(err));
+      setError(appendHttpHint(getConnectionError(err), serverUrl, err));
     } finally {
       setLoading(false);
     }
@@ -185,32 +197,52 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
         overflow: 'auto'
       }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
-          <h2 style={{ margin: 0 }}>添加团队</h2>
-          <button onClick={onClose} style={{ fontSize: '24px', border: 'none', background: 'none', cursor: 'pointer' }}>×</button>
+          <h2 style={{ margin: 0 }}>{mode === 'reset' ? '重置密码' : '添加团队'}</h2>
+          <button type="button" onClick={onClose} style={{ fontSize: '24px', border: 'none', background: 'none', cursor: 'pointer' }}>×</button>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px', marginBottom: '24px' }}>
+        <div style={{ display: 'flex', gap: '8px', marginBottom: '24px', flexWrap: 'wrap' }}>
           <button
-            className={mode === 'login' ? 'btn' : 'btn btn-secondary'}
-            onClick={() => { setMode('login'); setError(''); }}
+            type="button"
+            className={mode === 'login' || mode === 'reset' ? 'btn' : 'btn btn-secondary'}
+            onClick={() => switchMode('login')}
           >
             已有账号登录
           </button>
           <button
+            type="button"
             className={mode === 'invite' ? 'btn' : 'btn btn-secondary'}
-            onClick={() => { setMode('invite'); setError(''); }}
+            onClick={() => switchMode('invite')}
           >
             使用邀请码
           </button>
           <button
+            type="button"
             className={mode === 'setup' ? 'btn' : 'btn btn-secondary'}
-            onClick={() => { setMode('setup'); setError(''); }}
+            onClick={() => switchMode('setup')}
           >
             新服务器创建团队
           </button>
         </div>
 
         {error && <div className="error">{error}</div>}
+        {notice && (
+          <div
+            role="status"
+            style={{
+              marginBottom: '16px',
+              padding: '10px 12px',
+              borderRadius: '8px',
+              backgroundColor: '#ecfdf5',
+              color: '#065f46',
+              border: '1px solid #a7f3d0',
+              fontSize: '13px',
+              lineHeight: 1.5
+            }}
+          >
+            {notice}
+          </div>
+        )}
 
         {mode === 'setup' ? (
           <form onSubmit={handleSetup}>
@@ -241,6 +273,25 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
               {loading ? '创建中...' : '创建团队'}
             </button>
           </form>
+        ) : mode === 'reset' ? (
+          <ForgotPasswordForm
+            initialServerUrl={serverUrl}
+            initialEmail={email}
+            idPrefix="add-team-reset"
+            onBack={({ serverUrl: url, email: mail }) => {
+              setServerUrl(url);
+              setEmail(mail);
+              switchMode('login');
+            }}
+            onSuccess={({ serverUrl: url, email: mail }) => {
+              setServerUrl(url);
+              setEmail(mail);
+              setPassword('');
+              setMode('login');
+              setError('');
+              setNotice('密码已重置，请使用新密码登录。');
+            }}
+          />
         ) : mode === 'login' ? (
           <form onSubmit={handleLogin}>
             <div className="form-group">
@@ -253,7 +304,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 required
               />
             </div>
-            
+
             <div className="form-group">
               <label>邮箱</label>
               <input
@@ -263,17 +314,34 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 required
               />
             </div>
-            
+
             <div className="form-group">
-              <label>密码</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label style={{ marginBottom: 0 }}>密码</label>
+                <button
+                  type="button"
+                  onClick={() => switchMode('reset')}
+                  style={{
+                    border: 'none',
+                    background: 'none',
+                    color: 'var(--primary-color, #2563eb)',
+                    fontSize: '12px',
+                    cursor: 'pointer',
+                    padding: 0
+                  }}
+                >
+                  忘记密码？
+                </button>
+              </div>
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
+                style={{ marginTop: '6px' }}
               />
             </div>
-            
+
             <button type="submit" className="btn" disabled={loading} style={{ width: '100%' }}>
               {loading ? '连接中...' : '连接团队'}
             </button>
@@ -293,7 +361,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 支持 gteam:// 深链接
               </small>
             </div>
-            
+
             <div className="form-group">
               <label>邀请码（如果链接未包含）</label>
               <input
@@ -303,7 +371,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 placeholder="abc123"
               />
             </div>
-            
+
             <div className="form-group">
               <label>邮箱（用于注册）</label>
               <input
@@ -313,7 +381,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 required
               />
             </div>
-            
+
             <div className="form-group">
               <label>设置密码</label>
               <input
@@ -323,7 +391,7 @@ function AddTeamModal({ onClose }: AddTeamModalProps) {
                 required
               />
             </div>
-            
+
             <button type="submit" className="btn" disabled={loading} style={{ width: '100%' }}>
               {loading ? '加入中...' : '加入团队'}
             </button>

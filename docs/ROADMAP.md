@@ -1,4 +1,4 @@
-# gteam (God Team) 开发路线图
+# GTeam 开发路线图
 
 当前要做的范围和顺序见 [SPEC.md](./SPEC.md) 的「实现顺序」。下面的版本清单是历史记录，不要拿它覆盖 SPEC。
 

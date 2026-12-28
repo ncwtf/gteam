@@ -2,7 +2,7 @@ import http from 'http';
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import { query } from '../db';
+import { getClient, query } from '../db';
 import { setupRoutes } from './index';
 
 jest.mock('../db', () => ({
@@ -16,6 +16,7 @@ jest.mock('../websocket', () => ({
 }));
 
 const mockQuery = query as jest.MockedFunction<typeof query>;
+const mockGetClient = getClient as jest.MockedFunction<typeof getClient>;
 
 const USER = 'user-1';
 const TEAM = '22222222-2222-4222-8222-222222222222';
@@ -111,6 +112,16 @@ interface Scenario {
 let scenario: Scenario = {};
 
 function installScenario(next: Scenario = {}) {
+  mockGetClient.mockImplementation(async () => ({
+    query: (sql: string, params?: any[]) => {
+      const normalized = String(sql).trim().toUpperCase();
+      if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
+        return Promise.resolve({ rows: [] } as any);
+      }
+      return mockQuery(sql, params);
+    },
+    release: jest.fn()
+  }) as any);
   scenario = {
     admin: true,
     member: true,
@@ -125,9 +136,19 @@ function installScenario(next: Scenario = {}) {
 
   mockQuery.mockImplementation(async (sql: string, params?: any[]) => {
     const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.includes('revoked_tokens')) return { rows: [] };
+  if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
 
     if (text.includes('SELECT is_admin FROM team_members')) {
       return { rows: scenario.admin ? [{ is_admin: true }] : [] } as any;
+    }
+    if (text.includes('SELECT user_id FROM team_members WHERE team_id')) {
+      // admin=false 且未显式 member=true 时视为非成员
+      const isMember = Boolean(scenario.admin) || scenario.member === true;
+      return { rows: isMember ? [{ user_id: USER }] : [] } as any;
+    }
+    if (text.includes('SELECT email FROM users')) {
+      return { rows: [{ email: 'user@example.com' }] } as any;
     }
     if (text.includes('SELECT p.*, tm.is_admin')) {
       if (scenario.member === false || scenario.project == null) return { rows: [] } as any;
@@ -177,6 +198,12 @@ function installScenario(next: Scenario = {}) {
     }
     if (text.includes('UPDATE documents SET')) {
       return { rows: [documentRow({ title: params?.[0] })] } as any;
+    }
+    if (text.includes('DELETE FROM item_shares')) {
+      return { rows: [], rowCount: 0 } as any;
+    }
+    if (text.includes('DELETE FROM document_task_list_shares')) {
+      return { rows: [], rowCount: 0 } as any;
     }
     if (text.includes('DELETE FROM documents')) {
       return { rows: scenario.document ? [{ project_id: PROJECT }] : [] } as any;
@@ -251,8 +278,10 @@ function installScenario(next: Scenario = {}) {
       return { rows: scenario.team ? [scenario.team] : [] } as any;
     }
     if (text.includes('SELECT name FROM teams')) {
-      return { rows: [{ name: 'God Team' }] } as any;
+      return { rows: [{ name: 'GTeam 测试团队' }] } as any;
     }
+
+    if (text.includes('folders')) return { rows: [] } as any;
 
     throw new Error(`未模拟的 SQL: ${text}`);
   });
@@ -333,12 +362,19 @@ describe('项目路由', () => {
     expect(res.body.error).toContain('缺少');
   });
 
-  it('非管理员不能创建项目', async () => {
-    installScenario({ admin: false });
+  it('非成员不能创建项目', async () => {
+    installScenario({ admin: false, member: false });
     const res = await call('POST', '/api/projects', { teamId: TEAM, name: '新项目' }, token);
     expect(res.status).toBe(403);
-    expect(res.body.error).toContain('管理员');
+    expect(res.body.error).toContain('成员');
     expect(mockQuery.mock.calls.some((item) => String(item[0]).includes('INSERT INTO projects'))).toBe(false);
+  });
+
+  it('普通成员（非管理员）可以创建项目', async () => {
+    installScenario({ admin: false, member: true });
+    const res = await call('POST', '/api/projects', { teamId: TEAM, name: '成员项目' }, token);
+    expect(res.status).toBe(200);
+    expect(res.body.data.name).toBe('成员项目');
   });
 
   it('管理员创建项目并返回驼峰字段', async () => {
@@ -499,7 +535,7 @@ describe('团队信息与邀请', () => {
       team: {
         id: TEAM,
         organization_id: null,
-        name: 'God Team',
+        name: 'GTeam 测试团队',
         description: null,
         created_at: new Date('2024-01-01T00:00:00.000Z'),
         updated_at: new Date('2024-01-01T00:00:00.000Z'),
@@ -511,7 +547,7 @@ describe('团队信息与邀请', () => {
     expect(res.status).toBe(200);
     expect(res.body.data).toMatchObject({
       id: TEAM,
-      name: 'God Team',
+      name: 'GTeam 测试团队',
       isAdmin: true,
       role: '管理员'
     });

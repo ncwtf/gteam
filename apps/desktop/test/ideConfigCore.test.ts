@@ -48,6 +48,23 @@ const expected: ExpectedMcpConfig = { launch, teams: teams.teams, defaultTeam: t
 const present = () => true;
 const missingScript = (filePath: string) => !filePath.includes('dist\\cli.js') && !filePath.includes('dist/cli.js');
 
+
+test('mcp.json 里的团队列表不含令牌，旧配置带令牌仍算匹配', () => {
+  const teams = JSON.parse(entry.env.GTEAM_TEAMS);
+  assert.equal(teams[0].serverUrl, 'http://192.168.1.200:3000');
+  assert.equal(teams[0].teamName, 'qkk.local');
+  assert.equal(Object.prototype.hasOwnProperty.call(teams[0], 'token'), false);
+  assert.equal(JSON.stringify(entry.env).includes('token'), false);
+  const legacy = {
+    ...entry,
+    env: {
+      ...entry.env,
+      GTEAM_TEAMS: JSON.stringify(expected.teams),
+    },
+  };
+  assert.equal(entryStatus(legacy, expected, present), 'configured');
+});
+
 test('config paths follow each IDE on macOS, Windows, and Linux', () => {
   const mac = Object.fromEntries(ideTargets('macos', '/Users/hunter').map((ide) => [ide.id, ide.paths]));
   const win = Object.fromEntries(ideTargets('windows', 'C:\\Users\\hunter').map((ide) => [ide.id, ide.paths]));
@@ -248,3 +265,56 @@ test('default team follows the active connection', () => {
   assert.equal(picked.defaultTeam, 'two');
   assert.equal(picked.teams[1].serverUrl, 'http://two');
 });
+
+test('mcpEntry 可写入 GTEAM_CRED_HELPER，公开列表可带 credentialUrl', () => {
+  const withHelper = mcpEntry(
+    launch,
+    [{ serverUrl: 'http://192.168.1.200:3000', token: 'secret', teamName: 'qkk', credentialUrl: 'http://qkk.local:3000' }],
+    'qkk',
+    { credHelper: 'C:\\Program Files\\gteam\\gteam-cred.exe' },
+  );
+  assert.equal(withHelper.env.GTEAM_CRED_HELPER, 'C:\\Program Files\\gteam\\gteam-cred.exe');
+  assert.equal(Object.prototype.hasOwnProperty.call(withHelper.env, 'GTEAM_CREDENTIALS_FILE'), false);
+  const teams = JSON.parse(withHelper.env.GTEAM_TEAMS);
+  assert.equal(teams[0].credentialUrl, 'http://qkk.local:3000');
+  assert.equal(Object.prototype.hasOwnProperty.call(teams[0], 'token'), false);
+  assert.equal(JSON.stringify(withHelper.env).includes('secret'), false);
+});
+
+test('teamsForMcp 会带上选择的 AI，公开配置不含令牌', () => {
+  const picked = teamsForMcp(
+    [
+      connection({ id: '1', serverUrl: 'http://192.168.1.200:3000', teamName: 'qkk', token: 'secret', isActive: true }),
+      connection({ id: '2', serverUrl: 'http://example:3000', teamName: 'other', token: 'other-secret' }),
+    ],
+    '1',
+    { '1': { agentId: 'agent-1', agentName: 'Cursor' } },
+  );
+  assert.equal(picked.teams[0].agentId, 'agent-1');
+  assert.equal(picked.teams[0].agentName, 'Cursor');
+  assert.equal(picked.teams[1].agentId, undefined);
+  const env = mcpEntry(launch, picked.teams, picked.defaultTeam).env;
+  const published = JSON.parse(env.GTEAM_TEAMS);
+  assert.equal(published[0].agentId, 'agent-1');
+  assert.equal(published[0].agentName, 'Cursor');
+  assert.equal(Object.prototype.hasOwnProperty.call(published[0], 'token'), false);
+  assert.equal(JSON.stringify(env).includes('secret'), false);
+});
+
+test('已写入的 MCP 配置在 AI 选择变化后需要修复', () => {
+  const withoutAgent = teamsForMcp(
+    [connection({ id: '1', serverUrl: 'http://192.168.1.200:3000', teamName: 'qkk', token: 'a', isActive: true })],
+    '1',
+  );
+  const withAgent = teamsForMcp(
+    [connection({ id: '1', serverUrl: 'http://192.168.1.200:3000', teamName: 'qkk', token: 'a', isActive: true })],
+    '1',
+    { '1': { agentId: 'agent-1', agentName: 'Cursor' } },
+  );
+  const written = mcpEntry(launch, withoutAgent.teams, withoutAgent.defaultTeam);
+  const expected: ExpectedMcpConfig = { launch, teams: withAgent.teams, defaultTeam: withAgent.defaultTeam };
+  assert.equal(entryStatus(written, expected, present), 'needs_repair');
+  const rewritten = mcpEntry(launch, withAgent.teams, withAgent.defaultTeam);
+  assert.equal(entryStatus(rewritten, expected, present), 'configured');
+});
+

@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "preview",
+  "description": "Permissions for preview windows; cannot grant filesystem paths",
+  "windows": [
+    "preview-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-unminimize",
+    "core:window:allow-close",
+    "core:window:allow-set-title",
+    "notification:default",
+    "shell:allow-open",
+    "store:default",
+    "dialog:default",
+    "os:default",
+    "window-state:default",
+    "fs:default"
+  ]
+}

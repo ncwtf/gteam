@@ -1,4 +1,4 @@
-# gteam (God Team) 架构文档
+# GTeam 架构文档
 
 实现以 [SPEC.md](./SPEC.md) 和 `docs/diagrams/gteam-target-architecture.drawio`、`docs/diagrams/gteam-target-flow.drawio` 为准。本文其余部分描述的是较早的结构，和 SPEC 冲突时按 SPEC 做。
 
@@ -6,7 +6,7 @@
 
 ### 去中心化 + Discord 风格多团队
 
-gteam (God Team) 采用**去中心化架构**，每个团队自托管独立的服务器，没有中心化 SaaS。桌面客户端采用 **Discord 风格**，可同时连接和切换多个团队。
+GTeam 采用**去中心化架构**，每个团队自托管独立的服务器，没有中心化 SaaS。桌面客户端采用 **Discord 风格**，可同时连接和切换多个团队。
 
 ### 设计目标
 

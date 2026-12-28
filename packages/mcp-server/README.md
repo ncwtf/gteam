@@ -1,4 +1,4 @@
-# gteam (God Team) MCP Server - 多团队版本
+# gteam MCP Server - 多团队版本
 
 为 AI IDE 提供团队上下文访问能力的 MCP 服务器，**支持同时连接多个团队**。
 
@@ -57,6 +57,14 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 
 - **`list_teams`** - 列出所有已连接的团队
 
+### 工作角色
+
+- **`get_my_role`** - 查询当前账号在团队里保存的工作角色
+  - 参数: `teamId?`, `team?`
+
+- **`set_my_role`** - 设置当前账号的工作角色并保存到该账号。不能用此工具给自己开管理员权限
+  - 参数: `role`（产品、UI、后端、前端、全栈、其他）, `teamId?`, `team?`
+
 ### 项目和文档
 
 所有工具现在都接受可选的 `team` 参数（serverUrl 或 teamName），不提供则使用默认团队。
@@ -67,14 +75,38 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 - **`get_project_context`** - 获取项目完整上下文
   - 参数: `projectId`, `team?`
   
-- **`search_docs`** - 搜索文档
-  - 参数: `projectId`, `query`, `partition?`, `team?`
+- **`search_docs`** - 按当前账号权限搜索或列出文档（版本文档 + 图书馆标题/正文/文件名与文件正文；可按 partition 限定；`query` 可空；同时返回 name 匹配的 `folders`）
+  - 参数: `projectId`, `query?`, `partition?`, `team?`
   
-- **`read_doc`** - 读取文档
-  - 参数: `documentId`, `team?`
+- **`read_doc`** - 读取文档（先版本后图书馆；图书馆空 content 时尽量拉 `/content`；仍无正文返回 warning/hint，不静默只回元数据；文件夹 ID 会明确报错）
+  - 参数: `documentId`, `version?`, `projectId?`, `team?`
+
+- **`list_global_docs`** - 列出全局版本文档 + 图书馆 `parentType=global` 材料
+  - 参数: `projectId`, `team?`
   
-- **`write_doc`** - 创建/更新文档 (尊重权限)
-  - 参数: `projectId`, `title`, `content`, `partition`, `metadata?`, `team?`
+- **`write_doc`** - 按权限创建/更新 Markdown 文本文档（kind=text；带 partition 走图书馆，可传 `parentType`/`parentId`；否则写版本草稿）。本地 `.md` 文件上传并带 MIME 请用 `upload_file`
+  - 参数: `projectId`, `title`, `content?`, `partition?`, `documentId?`, `metadata?`, `parentType?`, `parentId?`, `team?`
+
+- **`create_folder`** - 创建文件夹。`parentType=global` 进全局文档区，`project`（默认）在项目组根，`folder` 挂到已有文件夹
+  - 参数: `projectId`, `name`, `parentType?`, `parentId?`, `stage?`, `team?`
+  - 调用现有 `POST /api/projects/:projectId/folders`，成功返回 `{ success: true, data }`
+
+- **`list_folders`** - 列出项目组文件夹（可过滤父级）
+  - 参数: `projectId`, `parentType?`, `parentId?`, `stage?`, `team?`
+
+- **`move_folder`** - 移动/重命名文件夹
+  - 参数: `projectId`, `folderId`, `parentType`, `parentId?`, `stage?`, `name?`, `team?`
+
+- **`create_draft`** - 交接/底稿；`requirementId`/`stage` 可省略以写项目组级草稿
+  - 参数: `projectId`, `summary`, `repoRoot`, `requirementId?`, `stage?`, `title?`, `team?`
+
+- **`upload_file`** - 把本地文件上传到项目组指定目录；**MIME 归属本工具**：未传 `mimeType` 时 `.md`/`.markdown` → `text/markdown`（避免 `application/octet-stream`）
+  - 参数: `projectId`, `filePath`, `parentType?`, `parentId?`, `stage?`, `title?`, `fileName?`, `mimeType?`, `partition?`, `metadata?`, `team?`
+  - 不超过 100MB 走现有 `POST /api/documents/upload`；大于 100MB 且不超过 1GB 走现有分片上传会话（5MB 一片，最后一片可以更短）
+
+- **`repair_document_mimes`** - 校正图书馆已入库、仍为 `application/octet-stream` 的文件 MIME（按扩展名，如 `.md` → `text/markdown`）
+  - 参数: `projectId`, `team?`
+  - 调用 `POST /api/documents/repair-mimes`
 
 ### 需求管理
 
@@ -140,10 +172,22 @@ await mcp.callTool('list_projects', {});
 
 ## 安全存储
 
-**重要**: Token 应该安全存储，建议使用：
+令牌存放在操作系统凭据库，不写进 `mcp.json`，也不再写入 `~/.gteam/mcp-credentials.json`。
 
 - macOS: Keychain
 - Windows: Credential Manager
 - Linux: Secret Service API / gnome-keyring
 
-桌面应用已集成安全存储（Tauri），MCP 配置暂时使用环境变量。
+桌面应用用同一套系统凭据库保存令牌。MCP 通过随应用安装的 `gteam-cred` 助手读取这些条目；可在 `mcp.json` 的环境变量里设置 `GTEAM_CRED_HELPER` 指向该助手。WSL 中的 Cursor 使用 Windows 助手的 `/mnt/c/...` 路径。旧配置里若仍带明文 `token`，仍然可用。
+
+## 代理动态（AI 令牌）
+
+密码登录不能给 AI 用。要对准已登记的 AI 成员并让桌面「代理动态」有数据：
+
+1. 管理员先在客户端登记 AI 成员。
+2. 配置 `GTEAM_AGENT_NAME` 或 `GTEAM_AGENT_ID`（也可写在 `GTEAM_TEAMS` 的 `agentName` / `agentId` 字段）。
+3. 用**管理员**人类令牌调用 `POST /api/agents/token` 换取短时 AI JWT（`tokenType=agent_mcp`，`scopes=docs,activity`），仅存内存。
+4. 每次工具调用用该 JWT 向 `POST /api/agents/activity` 上报心跳；也可用它按该 AI 权限搜读写文档。名单外接口会被服务端拒绝。
+
+令牌不要写入 git、mcp.json 或日志。普通成员不能签发。
+

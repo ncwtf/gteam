@@ -926,7 +926,7 @@ def build_contact_sheet(assets: dict) -> Image.Image:
     sheet = Image.new("RGBA", (W, height), (250, 250, 252, 255))
     draw = ImageDraw.Draw(sheet)
     draw.text((margin, 36), "gteam  brand asset kit", font=head_f, fill=(20, 20, 28, 255))
-    draw.text((margin, 84), "God Team  ·  Poppins Bold wordmark  ·  badge #1E1E26  ·  violet #8B5CF6 / #A78BFA",
+    draw.text((margin, 84), "GTeam  ·  Poppins Bold wordmark  ·  badge #1E1E26  ·  violet #8B5CF6 / #A78BFA",
               font=label_f, fill=(90, 90, 110, 255))
 
     y = 140
@@ -982,7 +982,7 @@ def composite_on(svg_path: Path, size: tuple[int, int], bg_hex: str, fill_ratio=
 # ---------------------------------------------------------------------------
 README = f'''# gteam brand assets
 
-Logo and identity kit for **gteam** (God Team). The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a thin violet halo. The wordmark is lowercase **gteam** set in Poppins Bold.
+Logo and identity kit for **GTeam**. The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a thin violet halo. The wordmark is lowercase **gteam** set in Poppins Bold.
 
 These files are the source of truth for the desktop app, MCP tooling, the marketing site, and print.
 

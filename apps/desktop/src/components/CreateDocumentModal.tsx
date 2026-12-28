@@ -30,10 +30,12 @@ function CreateDocumentModal({ projectId, onClose, onSuccess }: CreateDocumentMo
 
     try {
       const api = createApiClient(activeConnection);
+      const trimmedTitle = title.trim();
+      const body = content.trim() ? content : `# ${trimmedTitle}\n`;
       const response = await api.post('/api/documents', {
         projectId,
-        title,
-        content,
+        title: trimmedTitle,
+        content: body,
         partition,
         metadata: {
           projectId,

@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useStore, createApiClient } from '../store';
 import { getApiErrorMessage } from '../lib/apiError';
+import { fetchConnectedAgents, fetchProjectMembers, mergeMembersWithAgents, type TeamMemberInfo } from '../lib/teamMembers';
 
 interface CreateIssueModalProps {
   projectId: string;
@@ -15,8 +16,30 @@ function CreateIssueModal({ projectId, onClose, onSuccess }: CreateIssueModalPro
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
+  const [assignedTo, setAssignedTo] = useState('');
+  const [members, setMembers] = useState<TeamMemberInfo[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!activeConnection?.token) {
+      setMembers([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [list, agents] = await Promise.all([
+          fetchProjectMembers(activeConnection, projectId),
+          fetchConnectedAgents(activeConnection)
+        ]);
+        if (!cancelled) setMembers(mergeMembersWithAgents(list, agents.agents));
+      } catch {
+        if (!cancelled) setMembers([]);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeConnection?.id, activeConnection?.token, projectId]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,7 +55,8 @@ function CreateIssueModal({ projectId, onClose, onSuccess }: CreateIssueModalPro
         title,
         description,
         priority,
-        createdByAI: false
+        createdByAI: false,
+        ...(assignedTo ? { assignedTo } : {})
       });
       if (response.data?.success === false) {
         throw new Error(response.data.error || '创建失败');
@@ -96,6 +120,18 @@ function CreateIssueModal({ projectId, onClose, onSuccess }: CreateIssueModalPro
               <option value="medium">中</option>
               <option value="high">高</option>
               <option value="urgent">紧急</option>
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label>分给（含 AI 成员）</label>
+            <select value={assignedTo} onChange={(e) => setAssignedTo(e.target.value)}>
+              <option value="">暂不指定</option>
+              {members.filter((member) => member.canBeAssigned !== false).map((member) => (
+                <option key={member.userId} value={member.userId}>
+                  {member.name}{member.isAgent ? ' · AI' : ''}{member.role ? ` · ${member.role}` : ''}
+                </option>
+              ))}
             </select>
           </div>
 

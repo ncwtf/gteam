@@ -1,15 +1,23 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
+import { describeUpdateError, type UpdateErrorInfo } from './updateErrors';
+import { runUpdateInstall } from './updateInstall';
+import { CHECK_TIMEOUT_MS, withUpdateTimeout } from './updateTimeout';
 
 export type UpdateCheck =
   | { status: 'update'; update: Update }
   | { status: 'latest' }
-  | { status: 'unavailable' };
+  | { status: 'unavailable'; reason?: UpdateErrorInfo };
+
+export { describeUpdateError } from './updateErrors';
+export type { UpdateErrorInfo } from './updateErrors';
 
 export type UpdateProgress = {
   phase: 'downloading' | 'installing' | 'relaunching';
   percent: number | null;
+  /** 下载超过 60 秒还没完成（但还在走）：提示「较慢」 */
+  slow?: boolean;
 };
 
 export function formatVersion(version: string): string {
@@ -18,7 +26,8 @@ export function formatVersion(version: string): string {
 
 export function formatProgress(progress: UpdateProgress): string {
   if (progress.phase === 'downloading') {
-    return progress.percent === null ? '正在下载...' : `正在下载 ${progress.percent}%`;
+    const base = progress.percent === null ? '正在下载...' : `正在下载 ${progress.percent}%`;
+    return progress.slow ? `${base}（下载较慢，仍在继续；60 秒没有进度会自动放弃本次下载）` : base;
   }
   if (progress.phase === 'installing') return '正在安装...';
   return '正在重启...';
@@ -41,11 +50,12 @@ export async function getCurrentVersion(): Promise<string | null> {
 export async function checkForUpdate(): Promise<UpdateCheck> {
   if (!isDesktopApp()) return { status: 'unavailable' };
   try {
-    const update = await check();
+    const update = await withUpdateTimeout(check(), 'check', CHECK_TIMEOUT_MS);
     return update ? { status: 'update', update } : { status: 'latest' };
   } catch (error) {
-    console.warn('检查更新失败', error);
-    return { status: 'unavailable' };
+    const reason = describeUpdateError(error, 'check');
+    console.warn('检查更新失败', reason.kind, reason.detail);
+    return { status: 'unavailable', reason };
   }
 }
 
@@ -56,31 +66,8 @@ function emit(progress: UpdateProgress) {
   for (const listener of listeners) listener(progress);
 }
 
-async function runInstall(update: Update): Promise<void> {
-  let downloaded = 0;
-  let total = 0;
-  emit({ phase: 'downloading', percent: null });
-  await update.downloadAndInstall((event) => {
-    switch (event.event) {
-      case 'Started':
-        total = event.data.contentLength ?? 0;
-        downloaded = 0;
-        emit({ phase: 'downloading', percent: total > 0 ? 0 : null });
-        break;
-      case 'Progress':
-        downloaded += event.data.chunkLength;
-        emit({
-          phase: 'downloading',
-          percent: total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null,
-        });
-        break;
-      case 'Finished':
-        emit({ phase: 'installing', percent: null });
-        break;
-    }
-  });
-  emit({ phase: 'relaunching', percent: null });
-  await relaunch();
+function runInstall(update: Update): Promise<void> {
+  return runUpdateInstall(update, { emit, relaunch });
 }
 
 export function installAndRelaunch(

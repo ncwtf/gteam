@@ -9,6 +9,11 @@ import {
   tokenFromSecureRecord
 } from './legacySession';
 import { getAllTokens, removeToken } from './secureStore';
+import { homeDir } from '@tauri-apps/api/path';
+import { exists, remove } from '@tauri-apps/plugin-fs';
+import { platform } from '@tauri-apps/plugin-os';
+import { defaultMcpCredentialsPath } from './mcpCredentials';
+import type { DesktopOs } from './ideConfigCore';
 
 export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
@@ -122,9 +127,60 @@ function isMissingEntry(error: unknown): boolean {
   return deletionFailure(error) === null;
 }
 
-/** 找不到条目视为已经删除。其他失败把原因返回给界面，但不应拦住断开团队。 */
-export async function forgetToken(serverUrl: string): Promise<string | null> {
+async function revokeServerToken(serverUrl: string, token: string): Promise<void> {
+  const base = canonicalServerUrl(serverUrl);
+  await fetch(`${base}/api/auth/revoke`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+}
+
+async function deleteLegacyCredentialsFile(): Promise<void> {
+  const raw = platform();
+  const os = (raw === 'windows' || raw === 'macos' || raw === 'linux' ? raw : 'linux') as DesktopOs;
+  const filePath = defaultMcpCredentialsPath(await homeDir(), os);
+  if (!(await exists(filePath).catch(() => false))) return;
+  await remove(filePath);
+}
+
+/**
+ * 只删本机密钥链里旧地址下的令牌，不请求服务端作废。
+ * 用于「修改服务器地址」：新旧地址往往是同一台服务器（换端口、http→https、IP→域名），
+ * 若调用 forgetToken 会把刚迁移到新地址的同一个令牌在服务端作废，导致新地址立刻「认证失败」。
+ */
+export async function forgetLocalToken(serverUrl: string): Promise<string | null> {
   if (!isTauri()) return null;
+  try {
+    await deleteTeamToken(serverUrl);
+    return null;
+  } catch (error) {
+    return deletionFailure(error);
+  }
+}
+
+/** 先请求服务端作废令牌，再删密钥链和本地凭据。找不到条目视为已经删除。 */
+export async function forgetToken(serverUrl: string, token?: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  let access = (token || '').trim();
+  if (!access) {
+    try {
+      access = (await getTeamToken(serverUrl)).trim();
+    } catch {
+      access = '';
+    }
+  }
+  if (access) {
+    try {
+      await revokeServerToken(serverUrl, access);
+    } catch {
+      // 服务端还没有作废接口或暂时不可达时，仍然清掉本机凭据。
+    }
+  }
+  try {
+    await deleteLegacyCredentialsFile();
+  } catch {
+    // 凭据文件清不掉时继续删密钥链。
+  }
   try {
     await deleteTeamToken(serverUrl);
     return null;

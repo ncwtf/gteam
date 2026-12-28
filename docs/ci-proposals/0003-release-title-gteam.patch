@@ -1,0 +1,12 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 8bddce7..701f1b9 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -355,6 +355,6 @@ jobs:
+             gh release create "$tag" "${files[@]}" \
+               -R "${GITHUB_REPOSITORY}" \
+               --target "${{ github.sha }}" \
+-              --title "gteam ${tag}" \
++              --title "GTeam ${tag}" \
+               --notes-file release-notes.txt
+           fi
