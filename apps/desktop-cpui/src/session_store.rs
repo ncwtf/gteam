@@ -116,12 +116,28 @@ pub struct AppSettings {
     /// Persisted document-window folder tree width in logical pixels.
     #[serde(default)]
     pub docs_tree_width: Option<f32>,
+    /// Persisted project-docs window width in logical pixels.
+    #[serde(default)]
+    pub docs_window_width: Option<f32>,
+    /// Persisted project-docs window height in logical pixels.
+    #[serde(default)]
+    pub docs_window_height: Option<f32>,
+    /// Whether the project-docs window was last maximized.
+    #[serde(default)]
+    pub docs_window_maximized: bool,
+    /// Chat font size preset ("small", "standard", "large").
+    #[serde(default = "default_chat_font_size")]
+    pub chat_font_size: String,
     /// Non-secret saved server profiles for quick server switching (most recent first).
     #[serde(default)]
     pub saved_servers: Vec<ServerProfile>,
     /// Desktop notification trigger policy (`"mentions_and_replies"` default, or `"all_messages"`).
     #[serde(default)]
     pub notification_mode: NotificationMode,
+}
+
+fn default_chat_font_size() -> String {
+    "standard".to_string()
 }
 
 impl Default for AppSettings {
@@ -146,6 +162,10 @@ impl Default for AppSettings {
             window_height: DEFAULT_WINDOW_HEIGHT,
             main_sidebar_width: None,
             docs_tree_width: None,
+            docs_window_width: None,
+            docs_window_height: None,
+            docs_window_maximized: false,
+            chat_font_size: default_chat_font_size(),
             saved_servers: Vec::new(),
             notification_mode: NotificationMode::MentionsAndReplies,
         }
@@ -160,6 +180,28 @@ pub const MIN_WINDOW_WIDTH: f32 = 800.0;
 pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
+/// Default adaptive project-docs window content size in logical pixels.
+pub const DEFAULT_DOCS_WINDOW_WIDTH: f32 = 1160.0;
+pub const DEFAULT_DOCS_WINDOW_HEIGHT: f32 = 760.0;
+/// Safe bounds for persisted project-docs window geometry.
+pub const MIN_DOCS_WINDOW_WIDTH: f32 = 760.0;
+pub const MIN_DOCS_WINDOW_HEIGHT: f32 = 520.0;
+
+/// Clamps project-docs window dimensions into safe logical pixel bounds.
+pub fn clamp_docs_window_size(width: f32, height: f32) -> (f32, f32) {
+    let w = if width.is_finite() && width > 0.0 {
+        width.clamp(MIN_DOCS_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+    } else {
+        DEFAULT_DOCS_WINDOW_WIDTH
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        height.clamp(MIN_DOCS_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+    } else {
+        DEFAULT_DOCS_WINDOW_HEIGHT
+    };
+    (w, h)
+}
 
 /// Default width of the main-window project list sidebar.
 pub const DEFAULT_MAIN_SIDEBAR_WIDTH: f32 = 236.0;
@@ -254,6 +296,18 @@ impl AppSettings {
             DOCS_TREE_MIN_WIDTH,
             DOCS_TREE_MAX_WIDTH,
         ));
+    }
+
+    /// Persisted project-docs window size (clamped), falling back to an adaptive default.
+    pub fn effective_docs_window_size(&self) -> (f32, f32) {
+        match (self.docs_window_width, self.docs_window_height) {
+            (Some(w), Some(h)) => clamp_docs_window_size(w, h),
+            _ => {
+                let fallback_w = (self.window_width * 0.96).max(DEFAULT_DOCS_WINDOW_WIDTH);
+                let fallback_h = (self.window_height * 0.96).max(DEFAULT_DOCS_WINDOW_HEIGHT);
+                clamp_docs_window_size(fallback_w, fallback_h)
+            }
+        }
     }
 
     /// Inserts or updates a saved server profile and moves it to the front (MRU order).
@@ -809,6 +863,10 @@ mod tests {
             "window_height",
             "main_sidebar_width",
             "docs_tree_width",
+            "docs_window_width",
+            "docs_window_height",
+            "docs_window_maximized",
+            "chat_font_size",
             "saved_servers",
             "notification_mode",
         ];
@@ -955,5 +1013,34 @@ mod tests {
         assert!(json.contains(r#""notification_mode":"all_messages""#));
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.notification_mode, NotificationMode::AllMessages);
+    }
+
+    #[test]
+    fn docs_window_geometry_and_chat_font_size_persist_cleanly() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.chat_font_size, "standard");
+        assert!(!settings.docs_window_maximized);
+        assert_eq!(
+            settings.effective_docs_window_size(),
+            (DEFAULT_DOCS_WINDOW_WIDTH, DEFAULT_DOCS_WINDOW_HEIGHT)
+        );
+
+        settings.docs_window_width = Some(1320.0);
+        settings.docs_window_height = Some(840.0);
+        settings.docs_window_maximized = true;
+        settings.chat_font_size = "large".to_string();
+        settings.set_docs_tree_width(310.0);
+
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let restored: AppSettings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.effective_docs_window_size(), (1320.0, 840.0));
+        assert!(restored.docs_window_maximized);
+        assert_eq!(restored.chat_font_size, "large");
+        assert_eq!(restored.docs_tree_width, Some(310.0));
+
+        assert_eq!(
+            clamp_docs_window_size(200.0, 9999.0),
+            (MIN_DOCS_WINDOW_WIDTH, MAX_WINDOW_HEIGHT)
+        );
     }
 }

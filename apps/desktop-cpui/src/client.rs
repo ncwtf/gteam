@@ -219,6 +219,20 @@ pub enum ClientCommand {
         document_id: String,
         title: String,
     },
+    /// Moves a project folder (`PATCH /api/projects/:projectId/folders/:folderId`).
+    MoveFolder {
+        project_id: String,
+        folder_id: String,
+        parent_type: String,
+        parent_id: Option<String>,
+    },
+    /// Moves a document (`PUT /api/documents/:id` with `{ parentType, parentId, stage }`).
+    MoveDocument {
+        project_id: String,
+        document_id: String,
+        parent_type: String,
+        parent_id: Option<String>,
+    },
     /// Deletes a document (`DELETE /api/documents/:id`).
     DeleteDocument {
         project_id: String,
@@ -2078,6 +2092,67 @@ async fn rename_document(
     title: &str,
 ) -> Result<ProjectDocument, String> {
     let body = json!({ "title": title });
+    let url = api_url(
+        &state.server_url,
+        &format!("/api/documents/{}", percent_encode_segment(document_id)),
+    );
+    api_request::<ProjectDocument>(
+        http,
+        reqwest::Method::PUT,
+        &url,
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn move_folder(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    project_id: &str,
+    folder_id: &str,
+    parent_type: &str,
+    parent_id: Option<&str>,
+) -> Result<ProjectFolder, String> {
+    let body = json!({
+        "parentType": parent_type,
+        "parentId": parent_id,
+        "stage": serde_json::Value::Null,
+    });
+    let url = api_url(
+        &state.server_url,
+        &format!(
+            "/api/projects/{}/folders/{}",
+            percent_encode_segment(project_id),
+            percent_encode_segment(folder_id)
+        ),
+    );
+    api_request::<ProjectFolder>(
+        http,
+        reqwest::Method::PATCH,
+        &url,
+        Some(&state.token),
+        Some(&body),
+        Some(auth),
+    )
+    .await
+}
+
+async fn move_document(
+    http: &reqwest::Client,
+    state: &AuthState,
+    auth: &AuthContext,
+    document_id: &str,
+    parent_type: &str,
+    parent_id: Option<&str>,
+) -> Result<ProjectDocument, String> {
+    let body = json!({
+        "parentType": parent_type,
+        "parentId": parent_id,
+        "stage": serde_json::Value::Null,
+    });
     let url = api_url(
         &state.server_url,
         &format!("/api/documents/{}", percent_encode_segment(document_id)),
@@ -4453,6 +4528,60 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                     sink.emit(ClientEvent::DocumentUpdated(document));
                 }
                 Err(error) => sink.emit(ClientEvent::Error(format!("重命名文档失败：{error}"))),
+            }
+        }
+        ClientCommand::MoveFolder {
+            project_id,
+            folder_id,
+            parent_type,
+            parent_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            match move_folder(
+                &shared.http,
+                &state,
+                &auth,
+                &project_id,
+                &folder_id,
+                &parent_type,
+                parent_id.as_deref(),
+            )
+            .await
+            {
+                Ok(folder) => sink.emit(ClientEvent::FolderUpdated(folder)),
+                Err(error) => sink.emit(ClientEvent::Error(format!("移动目录失败：{error}"))),
+            }
+        }
+        ClientCommand::MoveDocument {
+            project_id,
+            document_id,
+            parent_type,
+            parent_id,
+        } => {
+            let Some(state) = auth.current() else {
+                sink.emit(ClientEvent::Error("尚未登录".into()));
+                return;
+            };
+            match move_document(
+                &shared.http,
+                &state,
+                &auth,
+                &document_id,
+                &parent_type,
+                parent_id.as_deref(),
+            )
+            .await
+            {
+                Ok(mut document) => {
+                    if document.project_id.trim().is_empty() {
+                        document.project_id = project_id;
+                    }
+                    sink.emit(ClientEvent::DocumentUpdated(document));
+                }
+                Err(error) => sink.emit(ClientEvent::Error(format!("移动文档失败：{error}"))),
             }
         }
         ClientCommand::UploadProjectDocFiles {

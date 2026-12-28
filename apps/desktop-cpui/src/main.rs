@@ -2,6 +2,7 @@
 //! GTeam native desktop client.
 
 mod chat_markdown;
+mod docs_ux;
 mod cli_adapter;
 mod client;
 mod project_doc_upload;
@@ -681,6 +682,13 @@ struct MemberRowData {
 }
 
 /// State for a secondary project-document window (`project-doc-<doc_id>`).
+#[derive(Debug, Clone)]
+struct DocsTreeDragState {
+    item: docs_ux::DocMoveItem,
+    start_pos: (f32, f32),
+    active: bool,
+}
+
 struct ExtraDocWindowState {
     doc_id: String,
     document: ProjectDocument,
@@ -1368,6 +1376,13 @@ struct GTeamApp {
     docs_rename_input: String,
     docs_rename_error: Option<String>,
     docs_delete_target: Option<DocsManageTarget>,
+    docs_move_target: Option<docs_ux::DocMoveItem>,
+    docs_drag_state: Option<DocsTreeDragState>,
+    docs_window_applied_maximized: bool,
+    last_docs_window_size: (f32, f32),
+    last_docs_window_size_save_ms: u64,
+    expanded_chat_messages: HashSet<String>,
+    bot_tasks_project_scope: docs_ux::AcceptanceProjectScope,
     /// Block index currently expanded for in-place live editing (WYSIWYG Markdown view).
     docs_live_editing_block: Option<usize>,
     /// Exact byte range `(start, end)` in `docs_content_text` owned by `docs_editor_buffer`.
@@ -1683,6 +1698,13 @@ impl GTeamApp {
             docs_rename_input: String::new(),
             docs_rename_error: None,
             docs_delete_target: None,
+            docs_move_target: None,
+            docs_drag_state: None,
+            docs_window_applied_maximized: false,
+            last_docs_window_size: (0.0, 0.0),
+            last_docs_window_size_save_ms: 0,
+            expanded_chat_messages: HashSet::new(),
+            bot_tasks_project_scope: docs_ux::AcceptanceProjectScope::AllProjects,
             docs_live_editing_block: None,
             docs_live_editing_range: None,
             docs_editor_buffer: String::new(),
@@ -3614,19 +3636,37 @@ impl GTeamApp {
                 }
             }
             ClientEvent::FolderUpdated(folder) => {
+                let mut parent_changed = false;
                 if let Some(existing) = self
                     .doc_folders
                     .iter_mut()
                     .find(|existing| existing.id == folder.id)
                 {
+                    parent_changed = existing.parent_type != folder.parent_type
+                        || existing.parent_id != folder.parent_id;
                     *existing = folder.clone();
                 } else {
                     self.doc_folders.push(folder.clone());
                 }
-                self.docs_status = Some(sanitize_user_feedback(&format!(
-                    "已重命名文件夹：{}",
-                    folder.name
-                )));
+                if parent_changed {
+                    if let Some(pid) = docs_ux::folder_parent_folder_id(&folder) {
+                        self.expanded_folders.insert(pid.to_string());
+                    }
+                    let target_label = docs_ux::format_target_dir_label(
+                        &self.current_project_name_for_docs(),
+                        docs_ux::folder_parent_folder_id(&folder),
+                        &self.doc_folders,
+                    );
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "已移动目录「{}」到「{}」",
+                        folder.name, target_label
+                    )));
+                } else {
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "已重命名文件夹：{}",
+                        folder.name
+                    )));
+                }
             }
             ClientEvent::FolderDeleted {
                 project_id,
@@ -3681,11 +3721,14 @@ impl GTeamApp {
                 }
             }
             ClientEvent::DocumentUpdated(document) => {
+                let mut parent_changed = false;
                 if let Some(existing) = self
                     .doc_documents
                     .iter_mut()
                     .find(|existing| existing.id == document.id)
                 {
+                    parent_changed = existing.parent_type != document.parent_type
+                        || existing.parent_id != document.parent_id;
                     let previous_content = existing.content.clone();
                     *existing = document.clone();
                     if existing.content.is_empty() && !previous_content.is_empty() {
@@ -3698,14 +3741,31 @@ impl GTeamApp {
                     && current.id == document.id
                 {
                     current.title = document.title.clone();
+                    current.parent_type = document.parent_type.clone();
+                    current.parent_id = document.parent_id.clone();
                     if !document.updated_at.is_empty() {
                         current.updated_at = document.updated_at.clone();
                     }
                 }
-                self.docs_status = Some(sanitize_user_feedback(&format!(
-                    "已重命名文档：{}",
-                    document.title
-                )));
+                if parent_changed {
+                    if let Some(pid) = docs_ux::document_parent_folder_id(&document) {
+                        self.expanded_folders.insert(pid.to_string());
+                    }
+                    let target_label = docs_ux::format_target_dir_label(
+                        &self.current_project_name_for_docs(),
+                        docs_ux::document_parent_folder_id(&document),
+                        &self.doc_folders,
+                    );
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "已移动文档「{}」到「{}」",
+                        document.title, target_label
+                    )));
+                } else {
+                    self.docs_status = Some(sanitize_user_feedback(&format!(
+                        "已重命名文档：{}",
+                        document.title
+                    )));
+                }
             }
             ClientEvent::DocumentDeleted {
                 project_id,
@@ -4280,9 +4340,22 @@ impl GTeamApp {
             .icon(self.logo.clone())
     }
 
+    fn current_project_name_for_docs(&self) -> String {
+        self.selected_project
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|project| project.id == id))
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "当前项目".to_string())
+    }
+
     fn docs_window_options(&self) -> Options {
+        let (width, height) = self.settings.effective_docs_window_size();
         Options::new("GTeam · 项目文档")
-            .size(1040.0, 720.0)
+            .size(width, height)
+            .min_size(
+                session_store::MIN_DOCS_WINDOW_WIDTH,
+                session_store::MIN_DOCS_WINDOW_HEIGHT,
+            )
             .icon(self.logo.clone())
     }
 
@@ -4327,6 +4400,8 @@ impl GTeamApp {
         self.docs_rename_input.clear();
         self.docs_rename_error = None;
         self.docs_delete_target = None;
+        self.docs_move_target = None;
+        self.docs_drag_state = None;
         self.reset_docs_selection();
     }
 
@@ -10063,12 +10138,36 @@ impl GTeamApp {
         let feedback = self.bot_tasks_feedback.clone();
         let busy = self.bot_task_busy.clone();
         let projects = self.projects.clone();
-        let tasks: Vec<PersonalBotTask> = self
-            .bot_tasks
+        let mut project_scope = self.bot_tasks_project_scope;
+        let selected_project_id = self.selected_project.clone();
+        let selected_project_name = selected_project_id
+            .as_deref()
+            .and_then(|pid| projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "未选择项目".to_string());
+        let scoped_tasks: Vec<PersonalBotTask> = docs_ux::filter_tasks_by_project_scope(
+            &self.bot_tasks,
+            project_scope,
+            selected_project_id.as_deref(),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let tasks: Vec<PersonalBotTask> = scoped_tasks
             .iter()
             .filter(|task| filter.matches(task))
             .cloned()
             .collect();
+        let group_decisions_count = self
+            .decision_messages
+            .iter()
+            .filter(|m| DecisionFilter::Decisions.matches(m))
+            .count();
+        let group_artifacts_count = self
+            .decision_messages
+            .iter()
+            .filter(|m| DecisionFilter::Artifacts.matches(m))
+            .count();
         let mut task_inputs = std::mem::take(&mut self.bot_task_result_inputs);
         let mut refresh_clicked = false;
         let mut dismiss_feedback = false;
@@ -10090,14 +10189,50 @@ impl GTeamApp {
                 .w_fill()
                 .items_center()
                 .justify_between()
+                .gap(8)
                 .children(|ui| {
-                    ui.heading("待我拍板 / 产出");
                     ui.row().items_center().gap(8).children(|ui| {
-                        ui.segmented(&mut filter).children(|group| {
-                            for option in BotTaskFilter::ALL {
-                                group.item(option, option.label());
+                        ui.heading("待我拍板 / 产出");
+                        let scope_badge = match project_scope {
+                            docs_ux::AcceptanceProjectScope::AllProjects => {
+                                "范围：全部项目".to_string()
                             }
-                        });
+                            docs_ux::AcceptanceProjectScope::CurrentProject => {
+                                format!("范围：当前项目（{selected_project_name}）")
+                            }
+                        };
+                        ui.badge(scope_badge);
+                    });
+                    ui.row().items_center().gap(6).children(|ui| {
+                        let all_active =
+                            project_scope == docs_ux::AcceptanceProjectScope::AllProjects;
+                        let all_clicked = if all_active {
+                            ui.button("全部项目").primary().small().clicked()
+                        } else {
+                            ui.button("全部项目").outline().small().clicked()
+                        };
+                        if all_clicked {
+                            project_scope = docs_ux::AcceptanceProjectScope::AllProjects;
+                        }
+                        let cur_label = format!("当前项目（{selected_project_name}）");
+                        let cur_active =
+                            project_scope == docs_ux::AcceptanceProjectScope::CurrentProject;
+                        let cur_clicked = if cur_active {
+                            ui.button(cur_label)
+                                .primary()
+                                .small()
+                                .disabled(selected_project_id.is_none())
+                                .clicked()
+                        } else {
+                            ui.button(cur_label)
+                                .outline()
+                                .small()
+                                .disabled(selected_project_id.is_none())
+                                .clicked()
+                        };
+                        if cur_clicked {
+                            project_scope = docs_ux::AcceptanceProjectScope::CurrentProject;
+                        }
                         if ui
                             .button("刷新")
                             .small()
@@ -10108,6 +10243,29 @@ impl GTeamApp {
                             refresh_clicked = true;
                         }
                     });
+                });
+            ui.row()
+                .w_fill()
+                .items_center()
+                .gap(6)
+                .children(|ui| {
+                    for option in BotTaskFilter::ALL {
+                        let count = match option {
+                            BotTaskFilter::GroupDecisions => group_decisions_count,
+                            BotTaskFilter::GroupArtifacts => group_artifacts_count,
+                            _ => scoped_tasks.iter().filter(|t| option.matches(t)).count(),
+                        };
+                        let label = format!("{} ({count})", option.label());
+                        let is_active = filter == option;
+                        let clicked = if is_active {
+                            ui.button(label).primary().small().clicked()
+                        } else {
+                            ui.button(label).outline().small().clicked()
+                        };
+                        if clicked {
+                            filter = option;
+                        }
+                    }
                 });
 
             if let Some((message, is_error)) = &feedback {
@@ -10152,8 +10310,52 @@ impl GTeamApp {
             if !showing_group_stream {
                 ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
                     if tasks.is_empty() {
-                        ui.text("暂无符合条件的任务。可点击「刷新」同步最新队列。")
-                            .muted();
+                        ui.column()
+                            .w_fill()
+                            .items_center()
+                            .justify_center()
+                            .py(48)
+                            .gap(10)
+                            .children(|ui| {
+                                let scope_hint = match project_scope {
+                                    docs_ux::AcceptanceProjectScope::AllProjects => {
+                                        "当前筛选条件下暂无任务（范围：全部项目）".to_string()
+                                    }
+                                    docs_ux::AcceptanceProjectScope::CurrentProject => format!(
+                                        "当前项目「{selected_project_name}」在此状态下暂无任务"
+                                    ),
+                                };
+                                ui.text(format!("暂无「{}」任务", filter.label()))
+                                    .font_semibold();
+                                ui.text(scope_hint).text_sm().muted();
+                                ui.row().items_center().gap(8).children(|ui| {
+                                    if filter != BotTaskFilter::All
+                                        && ui.button("查看全部").primary().small().clicked()
+                                    {
+                                        filter = BotTaskFilter::All;
+                                    }
+                                    if project_scope
+                                        == docs_ux::AcceptanceProjectScope::CurrentProject
+                                        && ui
+                                            .button("切换到全部项目")
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        project_scope =
+                                            docs_ux::AcceptanceProjectScope::AllProjects;
+                                    }
+                                    if ui
+                                        .button("刷新")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::Refresh)
+                                        .clicked()
+                                    {
+                                        refresh_clicked = true;
+                                    }
+                                });
+                            });
                     }
                 for task in &tasks {
                     let task_id = bot_task_key(task);
@@ -10456,6 +10658,7 @@ impl GTeamApp {
 
         self.bot_task_result_inputs = task_inputs;
         let filter_changed = filter != self.bot_tasks_filter;
+        self.bot_tasks_project_scope = project_scope;
         if filter_changed {
             self.bot_tasks_filter = filter;
         }
@@ -10771,6 +10974,24 @@ impl GTeamApp {
                             }
                             _ => "# 话题筛选".to_string(),
                         };
+                        let mut current_font_size =
+                            docs_ux::ChatFontSize::from_setting(&self.settings.chat_font_size);
+                        ui.row().items_center().gap(2).children(|ui| {
+                            ui.text("字号").text_sm().muted();
+                            for preset in docs_ux::ChatFontSize::ALL {
+                                let active = preset == current_font_size;
+                                let btn = if active {
+                                    ui.button(preset.label()).primary().small()
+                                } else {
+                                    ui.button(preset.label()).ghost().small()
+                                };
+                                if btn.tooltip(format!("群聊字号：{}", preset.label())).clicked() {
+                                    current_font_size = preset;
+                                    self.settings.chat_font_size = preset.as_setting().to_string();
+                                    self.save_settings();
+                                }
+                            }
+                        });
                         let topic_filter_button = ui
                             .button(topic_filter_label)
                             .small()
@@ -10954,6 +11175,10 @@ impl GTeamApp {
                 }
             }
 
+            let chat_font_size =
+                docs_ux::ChatFontSize::from_setting(&self.settings.chat_font_size);
+            let chat_col_w = docs_ux::chat_column_width((ui.available_width() - 28.0).max(320.0));
+            let mut toggle_expand_message: Option<String> = None;
             let (_, scroll_response) = ui
                 .scroll()
                 .w_fill()
@@ -10963,6 +11188,8 @@ impl GTeamApp {
                 .pr(18)
                 .stick_to_end()
                 .children_with_response(|ui| {
+                    ui.row().w_fill().justify_center().children(|ui| {
+                        ui.column().w(chat_col_w).gap(10).children(|ui| {
                     if messages_has_more {
                         ui.row().w_fill().justify_center().children(|ui| {
                             if ui
@@ -11039,6 +11266,21 @@ impl GTeamApp {
                             .highlighted_message
                             .as_ref()
                             .is_some_and(|(id, until)| id == &message.id && *until > now);
+                        let is_long = docs_ux::is_long_chat_message(&message.content);
+                        let is_expanded = self.expanded_chat_messages.contains(&message.id);
+                        let collapsed_md = if is_long && !is_expanded {
+                            let preview_text = docs_ux::collapsed_message_preview(
+                                &message.content,
+                                docs_ux::COLLAPSED_PREVIEW_MAX_LINES,
+                                docs_ux::COLLAPSED_PREVIEW_MAX_CHARS,
+                            );
+                            Some(chat_markdown::parse_chat_markdown(&preview_text))
+                        } else {
+                            None
+                        };
+                        let effective_md = collapsed_md
+                            .as_ref()
+                            .or_else(|| markdown_blocks[index].as_deref());
                         let (card, bubble_hovered, bubble_rect) = chat_message_bubble(
                             ui,
                             message,
@@ -11048,12 +11290,19 @@ impl GTeamApp {
                             &self.attachment_bitmap_errors,
                             &self.attachment_open_errors,
                             &self.media_downloading,
-                            markdown_blocks[index].as_deref(),
+                            effective_md,
                             &self_mention_names,
                             avatar_bitmap,
                             highlight_mention,
                             highlighted,
+                            chat_col_w,
+                            chat_font_size,
+                            is_long,
+                            is_expanded,
                         );
+                        if card.toggle_expand {
+                            toggle_expand_message = Some(message.id.clone());
+                        }
                         frame_message_rects.insert(message.id.clone(), bubble_rect);
                         if bubble_hovered {
                             next_hovered_chat_message = Some(message.id.clone());
@@ -11097,7 +11346,14 @@ impl GTeamApp {
                     }
                     self.hovered_chat_message_id = next_hovered_chat_message;
                     self.chat_message_rects = frame_message_rects;
+                        });
+                    });
                 });
+            if let Some(msg_id) = toggle_expand_message {
+                if !self.expanded_chat_messages.remove(&msg_id) {
+                    self.expanded_chat_messages.insert(msg_id);
+                }
+            }
 
                 // Floating hover action bar: drawn as an overlay so hovering never changes
                 // the message row height. It sits in the blank margin beside the bubble
@@ -11399,10 +11655,10 @@ impl GTeamApp {
                         .gap(6)
                         .children(|ui| {
                             if ui
-                                .button("📎 文件")
+                                .button("📎 上传文件")
                                 .outline()
                                 .small()
-                                .tooltip("选择本地文件并上传")
+                                .tooltip("上传本地文件到当前群聊")
                                 .clicked()
                             {
                                 pick_attachment_file = true;
@@ -11903,11 +12159,36 @@ impl GTeamApp {
         let mut open_bot_task_id: Option<String> = None;
         let mut topic_filter_click: Option<String> = None;
 
-        let _ = (&mut filter, &mut refresh);
+        let _ = &mut filter;
         ui.column().w_fill().h_fill().gap(8).children(|ui| {
             ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
                 if messages.is_empty() {
-                    ui.text("暂无符合条件的消息。").muted();
+                    ui.column()
+                        .w_fill()
+                        .items_center()
+                        .justify_center()
+                        .py(48)
+                        .gap(10)
+                        .children(|ui| {
+                            ui.text("暂无符合条件的群内记录").font_semibold();
+                            ui.text("可切换「查看全部」或点击「刷新」同步最新消息。")
+                                .text_sm()
+                                .muted();
+                            ui.row().items_center().gap(8).children(|ui| {
+                                if ui.button("查看全部").primary().small().clicked() {
+                                    self.bot_tasks_filter = BotTaskFilter::All;
+                                }
+                                if ui
+                                    .button("刷新")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Refresh)
+                                    .clicked()
+                                {
+                                    refresh = true;
+                                }
+                            });
+                        });
                 }
                 for (index, message) in messages.iter().enumerate() {
                     let card = message_card(
@@ -13189,6 +13470,11 @@ impl GTeamApp {
         let doc_image_gallery_total = doc_image_gallery.len().max(1);
         let media_kind = self.docs_media_kind.or_else(|| current.and_then(document_media_kind));
         let window_size = ui.window_size();
+        let is_maximized = ui.window_maximized();
+        let apply_initial_maximized = !self.docs_window_applied_maximized;
+        if apply_initial_maximized && self.settings.docs_window_maximized {
+            ui.set_window_maximized(true);
+        }
         let mut docs_tree_width = self.docs_tree_width;
         let mut docs_tree_drag = self.docs_tree_drag;
         let mut persist_docs_tree = false;
@@ -13237,6 +13523,9 @@ impl GTeamApp {
         let mut select_folder: Option<String> = None;
         let mut toggle_folder: Option<String> = None;
         let mut copy_text: Option<String> = None;
+        let mut copy_doc_path: Option<String> = None;
+        let mut open_move_dialog: Option<docs_ux::DocMoveItem> = None;
+        let mut execute_move: Option<(docs_ux::DocMoveItem, Option<String>)> = None;
         let mut copy_all = false;
         let mut copy_area = false;
         let mut open_system = false;
@@ -13308,15 +13597,30 @@ impl GTeamApp {
                     {
                         pick_upload_target = Some(upload_target_folder.clone());
                     }
-                    if current.is_some()
-                        && ui
+                    if let Some(active_doc) = current {
+                        if ui
+                            .button("复制文档路径")
+                            .outline()
+                            .small()
+                            .icon(IconName::Copy)
+                            .tooltip("复制项目名与文档完整路径，便于分享")
+                            .clicked()
+                        {
+                            copy_doc_path = Some(docs_ux::format_document_full_path(
+                                &project_name,
+                                active_doc,
+                                &folders,
+                            ));
+                        }
+                        if ui
                             .button("引用到群聊")
                             .outline()
                             .small()
                             .icon(IconName::Quote)
                             .clicked()
-                    {
-                        quote_doc = true;
+                        {
+                            quote_doc = true;
+                        }
                     }
                 });
             if let Some(status) = &docs_status {
@@ -13363,6 +13667,58 @@ impl GTeamApp {
                                         Some((DocsCreateMode::Folder, selected_folder.clone()));
                                 }
                             });
+                        let pointer_pos = ui.pointer();
+                        let input_pressed = ui.input().pressed;
+                        let input_down = ui.input().down;
+                        let input_released = ui.input().released;
+                        let mut drag_state = self.docs_drag_state.clone();
+                        if let Some(state) = drag_state.as_mut() {
+                            if input_down {
+                                if !state.active
+                                    && let Some((px, py)) = pointer_pos
+                                {
+                                    let dx = px - state.start_pos.0;
+                                    let dy = py - state.start_pos.1;
+                                    if (dx * dx + dy * dy).sqrt()
+                                        >= docs_ux::DOCS_DRAG_THRESHOLD_PX
+                                    {
+                                        state.active = true;
+                                    }
+                                }
+                            }
+                        }
+                        let active_drag_item = drag_state
+                            .as_ref()
+                            .filter(|s| s.active)
+                            .map(|s| s.item.clone());
+                        let mut drag_drop_target: Option<(Option<String>, String, docs_ux::MoveValidation)> = None;
+
+                        if let Some(dragging_item) = active_drag_item.as_ref() {
+                            let root_validation =
+                                docs_ux::validate_move(dragging_item, None, &folders);
+                            let (_, root_resp) = ui
+                                .row()
+                                .w_fill()
+                                .items_center()
+                                .justify_center()
+                                .px(8)
+                                .py(6)
+                                .rounded_md()
+                                .bg(theme.accent.alpha(0.10))
+                                .border(1, theme.accent.alpha(0.55))
+                                .hover(|style| style.bg(theme.accent.alpha(0.24)))
+                                .children_with_response(|ui| {
+                                    ui.text("拖放到此处 → 项目根目录")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(theme.accent);
+                                });
+                            if root_resp.hovered() {
+                                drag_drop_target =
+                                    Some((None, "项目根目录".to_string(), root_validation));
+                            }
+                        }
+
                         let (_, tree_area) = ui
                             .scroll()
                             .w_fill()
@@ -13389,6 +13745,14 @@ impl GTeamApp {
                                                 == Some(folder.id.as_str());
                                             let (folder_icon, folder_color, _) =
                                                 doc_tree_icon_spec(true, *is_expanded, "");
+                                            let mut inline_new_doc = false;
+                                            let drop_check = active_drag_item.as_ref().map(|item| {
+                                                docs_ux::validate_move(
+                                                    item,
+                                                    Some(&folder.id),
+                                                    &folders,
+                                                )
+                                            });
                                             let (_, resp) = ui
                                                 .row()
                                                 .w_fill()
@@ -13402,7 +13766,21 @@ impl GTeamApp {
                                                 .when(is_selected, |style| {
                                                     style.bg(theme.accent.alpha(0.18))
                                                 })
-                                                .hover(|style| style.bg(theme.muted))
+                                                .hover(|style| {
+                                                    match drop_check {
+                                                        Some(docs_ux::MoveValidation::Valid) => {
+                                                            style
+                                                                .bg(theme.accent.alpha(0.24))
+                                                                .border(1, theme.accent)
+                                                        }
+                                                        Some(docs_ux::MoveValidation::InvalidCycle) => {
+                                                            style
+                                                                .bg(theme.danger.alpha(0.18))
+                                                                .border(1, theme.danger)
+                                                        }
+                                                        _ => style.bg(theme.muted),
+                                                    }
+                                                })
                                                 .children_with_response(|ui| {
                                                     let arrow = if *is_expanded {
                                                         "▾"
@@ -13417,10 +13795,48 @@ impl GTeamApp {
                                                         .text_sm()
                                                         .truncate();
                                                     ui.spacer();
+                                                    if ui
+                                                        .button("+")
+                                                        .ghost()
+                                                        .small()
+                                                        .tooltip("在此目录新建文档")
+                                                        .clicked()
+                                                    {
+                                                        inline_new_doc = true;
+                                                    }
                                                 });
-                                            if resp.clicked() {
-                                                select_folder = Some(folder.id.clone());
-                                                toggle_folder = Some(folder.id.clone());
+                                            ui.tooltip(&resp, folder.name.trim());
+                                            if inline_new_doc {
+                                                create_request = Some((
+                                                    DocsCreateMode::Document,
+                                                    Some(folder.id.clone()),
+                                                ));
+                                            } else {
+                                                if input_pressed
+                                                    && resp.hovered()
+                                                    && let Some(pos) = pointer_pos
+                                                {
+                                                    drag_state = Some(DocsTreeDragState {
+                                                        item: docs_ux::DocMoveItem::from_folder(
+                                                            folder,
+                                                        ),
+                                                        start_pos: pos,
+                                                        active: false,
+                                                    });
+                                                }
+                                                if let Some(validation) = drop_check
+                                                    && resp.hovered()
+                                                {
+                                                    drag_drop_target = Some((
+                                                        Some(folder.id.clone()),
+                                                        folder.name.trim().to_string(),
+                                                        validation,
+                                                    ));
+                                                }
+                                                if resp.clicked() && active_drag_item.is_none() {
+                                                    select_folder = Some(folder.id.clone());
+                                                    toggle_folder = Some(folder.id.clone());
+                                                }
                                             }
                                             ui.context_menu(&resp).children(|ui| {
                                                 if ui
@@ -13456,6 +13872,15 @@ impl GTeamApp {
                                                     toggle_folder = Some(folder.id.clone());
                                                 }
                                                 ui.menu_separator();
+                                                if ui
+                                                    .menu_item("移动到…")
+                                                    .icon(IconName::Folder)
+                                                    .clicked()
+                                                {
+                                                    open_move_dialog = Some(
+                                                        docs_ux::DocMoveItem::from_folder(folder),
+                                                    );
+                                                }
                                                 if ui
                                                     .menu_item("重命名")
                                                     .icon(IconName::Edit)
@@ -13530,7 +13955,21 @@ impl GTeamApp {
                                                     }
                                                     ui.spacer();
                                                 });
-                                            if resp.clicked() {
+                                            ui.tooltip(&resp, doc_title(doc));
+                                            if input_pressed
+                                                && resp.hovered()
+                                                && let Some(pos) = pointer_pos
+                                            {
+                                                drag_state = Some(DocsTreeDragState {
+                                                    item: docs_ux::DocMoveItem::from_document(
+                                                        doc,
+                                                        doc_title(doc),
+                                                    ),
+                                                    start_pos: pos,
+                                                    active: false,
+                                                });
+                                            }
+                                            if resp.clicked() && active_drag_item.is_none() {
                                                 select_doc = Some(doc.clone());
                                             }
                                             ui.context_menu(&resp).children(|ui| {
@@ -13550,6 +13989,19 @@ impl GTeamApp {
                                                         Some(doc.id.clone());
                                                 }
                                                 if ui
+                                                    .menu_item("复制文档路径")
+                                                    .icon(IconName::Copy)
+                                                    .clicked()
+                                                {
+                                                    copy_doc_path = Some(
+                                                        docs_ux::format_document_full_path(
+                                                            &project_name,
+                                                            doc,
+                                                            &folders,
+                                                        ),
+                                                    );
+                                                }
+                                                if ui
                                                     .menu_item("复制名称")
                                                     .icon(IconName::Copy)
                                                     .clicked()
@@ -13564,6 +14016,18 @@ impl GTeamApp {
                                                     quote_title = Some(doc_title(doc));
                                                 }
                                                 ui.menu_separator();
+                                                if ui
+                                                    .menu_item("移动到…")
+                                                    .icon(IconName::Folder)
+                                                    .clicked()
+                                                {
+                                                    open_move_dialog = Some(
+                                                        docs_ux::DocMoveItem::from_document(
+                                                            doc,
+                                                            doc_title(doc),
+                                                        ),
+                                                    );
+                                                }
                                                 if ui
                                                     .menu_item("重命名")
                                                     .icon(IconName::Edit)
@@ -13596,6 +14060,68 @@ impl GTeamApp {
                                     }
                                 }
                             });
+                        if let Some(dragging_item) = active_drag_item.as_ref()
+                            && let Some((px, py)) = pointer_pos
+                        {
+                            let (hint_text, hint_color) = match &drag_drop_target {
+                                Some((_, name, docs_ux::MoveValidation::Valid)) => (
+                                    format!("松开移至「{name}」"),
+                                    theme.accent,
+                                ),
+                                Some((_, _, docs_ux::MoveValidation::InvalidCycle)) => (
+                                    "不能移入自身或子目录".to_string(),
+                                    theme.danger,
+                                ),
+                                Some((_, name, docs_ux::MoveValidation::NoOp)) => (
+                                    format!("已在「{name}」中"),
+                                    theme.muted_foreground,
+                                ),
+                                None => (
+                                    "拖放到目标目录或根目录".to_string(),
+                                    theme.muted_foreground,
+                                ),
+                            };
+                            ui.overlay(Place::At(px + 14.0, py + 14.0))
+                                .p(8)
+                                .bg_surface()
+                                .border(1, hint_color)
+                                .rounded_md()
+                                .shadow_lg()
+                                .children(|ui| {
+                                    ui.row().items_center().gap(6).children(|ui| {
+                                        ui.icon(if dragging_item.is_folder() {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FileText
+                                        })
+                                        .size(14.0)
+                                        .text_color(hint_color);
+                                        ui.text(dragging_item.display_name())
+                                            .text_sm()
+                                            .font_medium();
+                                    });
+                                    ui.text(hint_text).text_sm().text_color(hint_color);
+                                });
+                        }
+                        if input_released || !input_down {
+                            if let Some(dragging_item) = active_drag_item
+                                && let Some((target_id, _, validation)) = drag_drop_target
+                            {
+                                match validation {
+                                    docs_ux::MoveValidation::Valid => {
+                                        execute_move = Some((dragging_item, target_id));
+                                    }
+                                    docs_ux::MoveValidation::InvalidCycle => {
+                                        self.docs_status =
+                                            Some("不能把目录移动到自身或其子目录下".into());
+                                    }
+                                    docs_ux::MoveValidation::NoOp => {}
+                                }
+                            }
+                            drag_state = None;
+                        }
+                        self.docs_drag_state = drag_state;
+
                         ui.context_menu(&tree_area).children(|ui| {
                             if ui
                                 .menu_item("新建文档")
@@ -14469,6 +14995,39 @@ impl GTeamApp {
             self.settings.docs_tree_width = Some(docs_tree_width);
             self.save_settings();
         }
+        if apply_initial_maximized {
+            self.docs_window_applied_maximized = true;
+        }
+        if window_size.0 >= 1.0 && window_size.1 >= 1.0 {
+            self.last_docs_window_size = window_size;
+            let (clamped_w, clamped_h) =
+                session_store::clamp_docs_window_size(window_size.0, window_size.1);
+            let max_changed = self.settings.docs_window_maximized != is_maximized;
+            let size_changed = !is_maximized
+                && (self
+                    .settings
+                    .docs_window_width
+                    .is_none_or(|w| (clamped_w - w).abs() > 0.5)
+                    || self
+                        .settings
+                        .docs_window_height
+                        .is_none_or(|h| (clamped_h - h).abs() > 0.5));
+            if max_changed || size_changed {
+                let now = current_epoch_ms();
+                if max_changed
+                    || self.last_docs_window_size_save_ms == 0
+                    || now.saturating_sub(self.last_docs_window_size_save_ms) >= 400
+                {
+                    self.settings.docs_window_maximized = is_maximized;
+                    if !is_maximized {
+                        self.settings.docs_window_width = Some(clamped_w);
+                        self.settings.docs_window_height = Some(clamped_h);
+                    }
+                    self.save_settings();
+                    self.last_docs_window_size_save_ms = now;
+                }
+            }
+        }
 
         if let Some((mode, parent)) = create_request {
             self.docs_create_mode = Some(mode);
@@ -14487,6 +15046,134 @@ impl GTeamApp {
         if let Some(target) = delete_target {
             self.docs_delete_target = Some(target);
         }
+        if let Some(item) = open_move_dialog {
+            self.docs_move_target = Some(item);
+        }
+        if let Some(item) = self.docs_move_target.clone() {
+            ui.open_dialog("docs-move");
+            let current_loc = docs_ux::format_target_dir_label(
+                &project_name,
+                item.current_parent(),
+                &self.doc_folders,
+            );
+            let candidates = docs_ux::eligible_move_target_folders(&item, &self.doc_folders);
+            let mut chosen_target: Option<Option<String>> = None;
+            let mut cancel_move = false;
+            let title = if item.is_folder() {
+                format!("移动目录 · {}", item.display_name())
+            } else {
+                format!("移动文档 · {}", item.display_name())
+            };
+            ui.dialog("docs-move").title(title).children(|ui| {
+                ui.text(format!("当前位置：{current_loc}"))
+                    .text_sm()
+                    .muted();
+                ui.text("请选择目标目录：").text_sm();
+                ui.scroll().w_fill().max_h(280.0).gap(4).children(|ui| {
+                    let root_is_current = item.current_parent().is_none();
+                    let root_label = if root_is_current {
+                        "项目根目录（当前位置）"
+                    } else {
+                        "项目根目录"
+                    };
+                    if ui
+                        .button(root_label)
+                        .outline()
+                        .small()
+                        .w_fill()
+                        .disabled(root_is_current)
+                        .clicked()
+                    {
+                        chosen_target = Some(None);
+                    }
+                    for (fid, path) in &candidates {
+                        let is_current = item.current_parent() == Some(fid.as_str());
+                        let label = if is_current {
+                            format!("{path}（当前位置）")
+                        } else {
+                            path.clone()
+                        };
+                        if ui
+                            .button(label)
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .disabled(is_current)
+                            .clicked()
+                        {
+                            chosen_target = Some(Some(fid.clone()));
+                        }
+                    }
+                });
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").ghost().small().clicked() {
+                        cancel_move = true;
+                    }
+                });
+            });
+            if ui.dialog_dismissed("docs-move") {
+                cancel_move = true;
+            }
+            if cancel_move {
+                self.docs_move_target = None;
+                ui.close_dialog("docs-move");
+            } else if let Some(target_folder) = chosen_target {
+                execute_move = Some((item, target_folder));
+                self.docs_move_target = None;
+                ui.close_dialog("docs-move");
+            }
+        }
+        if let Some((item, target_folder)) = execute_move {
+            match docs_ux::validate_move(&item, target_folder.as_deref(), &self.doc_folders) {
+                docs_ux::MoveValidation::Valid => {
+                    let (parent_type, parent_id) = match target_folder.clone() {
+                        Some(fid) => ("folder".to_string(), Some(fid)),
+                        None => ("project".to_string(), None),
+                    };
+                    let target_label = docs_ux::format_target_dir_label(
+                        &project_name,
+                        target_folder.as_deref(),
+                        &self.doc_folders,
+                    );
+                    match item {
+                        docs_ux::DocMoveItem::Document { id, title, .. } => {
+                            self.send_cmd(ClientCommand::MoveDocument {
+                                project_id: project_id.clone(),
+                                document_id: id,
+                                parent_type,
+                                parent_id,
+                            });
+                            self.docs_status =
+                                Some(format!("正在移动文档「{title}」到「{target_label}」…"));
+                        }
+                        docs_ux::DocMoveItem::Folder { id, name, .. } => {
+                            self.send_cmd(ClientCommand::MoveFolder {
+                                project_id: project_id.clone(),
+                                folder_id: id,
+                                parent_type,
+                                parent_id,
+                            });
+                            self.docs_status =
+                                Some(format!("正在移动目录「{name}」到「{target_label}」…"));
+                        }
+                    }
+                }
+                docs_ux::MoveValidation::InvalidCycle => {
+                    self.docs_status = Some("不能把目录移动到自身或其子目录下".into());
+                }
+                docs_ux::MoveValidation::NoOp => {}
+            }
+        }
+        if let Some(path) = copy_doc_path {
+            match copy_text_to_clipboard(&path) {
+                Ok(()) => {
+                    self.docs_status = Some(format!("已复制文档路径：{path}"));
+                }
+                Err(error) => {
+                    self.docs_status = Some(format!("复制失败：{error}"));
+                }
+            }
+        }
 
         if let Some(mode) = self.docs_create_mode {
             ui.open_dialog("docs-create");
@@ -14494,23 +15181,17 @@ impl GTeamApp {
                 DocsCreateMode::Document => "新建文档",
                 DocsCreateMode::Folder => "新建目录",
             };
-            let parent_label = self
-                .docs_create_parent
-                .as_ref()
-                .and_then(|id| {
-                    self.doc_folders
-                        .iter()
-                        .find(|folder| &folder.id == id)
-                        .map(|folder| folder.name.clone())
-                })
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| "项目根目录".to_string());
+            let parent_label = docs_ux::format_target_dir_label(
+                &project_name,
+                self.docs_create_parent.as_deref(),
+                &self.doc_folders,
+            );
             let mut name = std::mem::take(&mut self.docs_create_name);
             let create_error = self.docs_create_error.clone();
             let mut submit = false;
             let mut cancel = false;
             let dialog_result = ui.dialog("docs-create").title(title).children(|ui| {
-                ui.text(format!("创建位置：{parent_label}"))
+                ui.text(format!("目标目录：{parent_label}"))
                     .text_sm()
                     .muted();
                 if let Some(error) = &create_error {
@@ -14981,6 +15662,7 @@ struct MessageCardResult {
     open_docs: bool,
     open_bot_task: Option<String>,
     topic_click: Option<String>,
+    toggle_expand: bool,
     /// Quoted message id to jump to (clicked reply header).
     jump_to_message: Option<String>,
 }
@@ -15001,6 +15683,7 @@ impl MessageCardResult {
             open_docs: false,
             open_bot_task: None,
             topic_click: None,
+            toggle_expand: false,
         }
     }
 }
@@ -15590,8 +16273,11 @@ fn render_chat_md_blocks(
     self_mention_names: &[String],
     message: &ChatMessage,
     result: &mut MessageCardResult,
+    font_size: docs_ux::ChatFontSize,
 ) {
     let theme = ui.theme();
+    let body_px = font_size.body_px();
+    let code_px = font_size.code_px();
     for block in blocks {
         match block {
             ChatMdBlock::Paragraph(lines) => {
@@ -15601,16 +16287,12 @@ fn render_chat_md_blocks(
                     self_mention_names,
                     message,
                     result,
-                    None,
+                    Some(body_px),
                     false,
                 );
             }
             ChatMdBlock::Heading { level, lines } => {
-                let size = match level {
-                    1 => 16.0,
-                    2 => 15.0,
-                    _ => 14.0,
-                };
+                let size = font_size.heading_px(*level);
                 render_chat_md_lines(
                     ui,
                     lines,
@@ -15622,32 +16304,47 @@ fn render_chat_md_blocks(
                 );
             }
             ChatMdBlock::Code { lang, lines } => {
+                let max_line_w = lines
+                    .iter()
+                    .map(|line| {
+                        docs_ux::estimate_text_width_px(line, code_px * 0.64, code_px * 1.15)
+                    })
+                    .fold(0.0f32, f32::max);
+                let inner_w = (max_line_w + 18.0).max((ui.available_width() - 24.0).max(200.0));
                 ui.column()
                     .w_fill()
                     .p(8)
-                    .gap(2)
+                    .gap(4)
                     .bg(theme.muted)
                     .border(1, theme.border)
                     .rounded(8)
-                    .overflow_hidden()
                     .children(|ui| {
                         if !lang.trim().is_empty() {
                             ui.text(lang.trim()).text_sm().muted();
                         }
                         if lines.is_empty() {
                             ui.text("（空代码块）").text_sm().muted();
-                        }
-                        for line in lines {
-                            let shown = if line.is_empty() {
-                                " ".to_string()
-                            } else {
-                                line.clone()
-                            };
-                            ui.text(shown)
-                                .mono()
-                                .text_sm()
-                                .selectable()
-                                .w_fill();
+                        } else {
+                            ui.scroll()
+                                .both_axes()
+                                .w_fill()
+                                .max_h(360.0)
+                                .children(|ui| {
+                                    ui.column().w(inner_w).gap(2).children(|ui| {
+                                        for line in lines {
+                                            let shown = if line.is_empty() {
+                                                " ".to_string()
+                                            } else {
+                                                line.clone()
+                                            };
+                                            ui.text(shown)
+                                                .mono()
+                                                .text_size(code_px)
+                                                .selectable()
+                                                .w(inner_w);
+                                        }
+                                    });
+                                });
                         }
                     });
             }
@@ -15684,6 +16381,7 @@ fn render_chat_md_blocks(
                                 self_mention_names,
                                 message,
                                 result,
+                                font_size,
                             );
                         });
                     });
@@ -15735,6 +16433,7 @@ fn render_chat_markdown(
     self_mention_names: &[String],
     message: &ChatMessage,
     result: &mut MessageCardResult,
+    font_size: docs_ux::ChatFontSize,
 ) {
     if content.is_empty() {
         return;
@@ -15746,9 +16445,14 @@ fn render_chat_markdown(
             self_mention_names,
             message,
             result,
+            font_size,
         ),
         None => {
-            let response = ui.text(content).selectable().response();
+            let response = ui
+                .text(content)
+                .text_size(font_size.body_px())
+                .selectable()
+                .response();
             message_context_menu(ui, &response, message, result);
         }
     }
@@ -16255,6 +16959,7 @@ fn open_attachment_preview(attachment: &ChatAttachment, result: &mut MessageCard
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_message_content(
     ui: &mut Ui<'_>,
     message: &ChatMessage,
@@ -16265,6 +16970,7 @@ fn render_message_content(
     markdown: Option<&ChatMarkdown>,
     self_mention_names: &[String],
     result: &mut MessageCardResult,
+    font_size: docs_ux::ChatFontSize,
 ) {
     let theme = ui.theme();
     if let Some(reply) = &message.reply_to {
@@ -16323,6 +17029,7 @@ fn render_message_content(
                 self_mention_names,
                 message,
                 result,
+                font_size,
             );
         }
     } else if has_content {
@@ -16333,6 +17040,7 @@ fn render_message_content(
             self_mention_names,
             message,
             result,
+            font_size,
         );
     }
     for attachment in others {
@@ -16556,6 +17264,7 @@ fn hover_action_bar_position(
 /// with an avatar and neutral surface bubble. Messages mentioning the user get a warm highlight,
 /// a left accent bar and an `@我` badge.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn chat_message_bubble(
     ui: &mut Ui<'_>,
     message: &ChatMessage,
@@ -16570,6 +17279,10 @@ fn chat_message_bubble(
     avatar_bitmap: Option<&cpui::Bitmap>,
     highlight_mention: bool,
     highlighted: bool,
+    column_width: f32,
+    font_size: docs_ux::ChatFontSize,
+    is_long_message: bool,
+    is_expanded: bool,
 ) -> (MessageCardResult, bool, cpui::Rect) {
     let theme = ui.theme();
     let is_self = is_self_message(message, self_user_id);
@@ -16578,7 +17291,7 @@ fn chat_message_bubble(
     let mut bubble_response_rect = cpui::Rect::default();
     let is_agent = message_is_agent(message);
     let sender_name = sender_display_name(message, self_user_id, self_user_name);
-    let bubble_max = (ui.available_width() * 0.62).clamp(240.0, 560.0);
+    let bubble_max = docs_ux::chat_bubble_max_width(column_width);
     let mut result = MessageCardResult::new();
     let mut render = |ui: &mut Ui<'_>| {
         ui.row()
@@ -16687,7 +17400,20 @@ fn chat_message_bubble(
                                             markdown,
                                             self_mention_names,
                                             &mut result,
+                                            font_size,
                                         );
+                                        if is_long_message {
+                                            ui.row().w_fill().justify_end().children(|ui| {
+                                                let label = if is_expanded {
+                                                    "收起"
+                                                } else {
+                                                    "展开全文"
+                                                };
+                                                if ui.button(label).ghost().small().clicked() {
+                                                    result.toggle_expand = true;
+                                                }
+                                            });
+                                        }
                                     });
                                 bubble_response_rect = bubble_response.rect();
                                 message_context_menu(ui, &bubble_response, message, &mut result);
@@ -16800,6 +17526,7 @@ fn message_card(
                 markdown,
                 self_mention_names,
                 &mut result,
+                docs_ux::ChatFontSize::Standard,
             );
             if !message.reactions.is_empty() {
                 render_reaction_pills(ui, &message.reactions, &mut result);
@@ -18880,30 +19607,62 @@ fn render_selectable_markdown(
                 }
             }
             Block::Table(_aligns, rows, _header) => {
-                ui.column()
+                let raw_rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| row.iter().map(|cell| cell.text.clone()).collect())
+                    .collect();
+                let col_widths = docs_ux::estimate_markdown_table_column_widths(&raw_rows);
+                let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
+                ui.scroll()
+                    .both_axes()
                     .w_fill()
-                    .gap(2)
                     .children(|ui| {
-                        for (row_index, row) in rows.iter().enumerate() {
-                            ui.row().gap(4).children(|ui| {
-                                for cell in row {
-                                    ui.column().w(140.0).children(|ui| {
-                                        if cell.text.trim().is_empty() {
-                                            ui.text(" ").text_sm();
-                                        } else {
-                                            render_markdown_inline(
-                                                ui,
-                                                cell,
-                                                None,
-                                                row_index == 0,
-                                                true,
-                                                link_clicks,
-                                            );
-                                        }
-                                    });
+                        ui.column()
+                            .w(total_w)
+                            .border(1, theme.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                for (row_index, row) in rows.iter().enumerate() {
+                                    let is_header = row_index == 0;
+                                    let row_bg = if is_header {
+                                        theme.muted
+                                    } else if row_index % 2 == 0 {
+                                        theme.surface
+                                    } else {
+                                        theme.muted.alpha(0.35)
+                                    };
+                                    ui.row()
+                                        .w(total_w)
+                                        .bg(row_bg)
+                                        .border(1, theme.border.alpha(0.6))
+                                        .children(|ui| {
+                                            for (col_index, cell) in row.iter().enumerate() {
+                                                let col_w = col_widths
+                                                    .get(col_index)
+                                                    .copied()
+                                                    .unwrap_or(140.0);
+                                                ui.column()
+                                                    .w(col_w)
+                                                    .px(8)
+                                                    .py(6)
+                                                    .children(|ui| {
+                                                        if cell.text.trim().is_empty() {
+                                                            ui.text(" ").text_sm();
+                                                        } else {
+                                                            render_markdown_inline(
+                                                                ui,
+                                                                cell,
+                                                                None,
+                                                                is_header,
+                                                                true,
+                                                                link_clicks,
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        });
                                 }
                             });
-                        }
                     });
             }
             Block::Math(text, _) => {
@@ -20268,6 +21027,17 @@ impl App for GTeamApp {
         if let Some(name) = extra_name {
             self.extra_doc_windows.remove(&name);
             return true;
+        }
+        if window == Window::named("project-docs") {
+            let (width, height) = self.last_docs_window_size;
+            if width >= 1.0 && height >= 1.0 && !self.settings.docs_window_maximized {
+                let (clamped_w, clamped_h) = session_store::clamp_docs_window_size(width, height);
+                self.settings.docs_window_width = Some(clamped_w);
+                self.settings.docs_window_height = Some(clamped_h);
+            }
+            self.docs_window_applied_maximized = false;
+            self.docs_drag_state = None;
+            self.save_settings();
         }
         if window == Window::MAIN {
             let (width, height) = self.last_window_size;
