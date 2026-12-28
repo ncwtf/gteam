@@ -87,6 +87,7 @@ import {
   BOT_TASKS_RESOURCE_URI,
   BotTaskChannelBridge,
   gteamBotInbox,
+  gteamPollBotEvents,
   isChannelModeEnabled
 } from './botInboxTools.js';
 
@@ -509,6 +510,13 @@ export class GteamMCPServer {
             const a = (args ?? {}) as any;
             const { api } = this.getApiClient(a.team);
             return this.textResult(await gteamBotInbox(api, a));
+          }
+
+          case 'gteam_poll_bot_events':
+          case 'poll_bot_events': {
+            const a = (args ?? {}) as any;
+            const { api } = this.getApiClient(a.team);
+            return this.textResult(await gteamPollBotEvents(api, a));
           }
 
           case 'gteam_chat_send': {

@@ -41,6 +41,10 @@ export const gteamBotInboxTool: Tool = {
         type: 'string',
         description: 'complete 时可选关联的文档 ID'
       },
+      publishToChat: {
+        type: 'boolean',
+        description: 'complete 时是否同时以个人 Bot 自身身份把产出发布到群聊（默认 false）'
+      },
       limit: {
         type: 'number',
         description: 'list/context 返回条数上限（默认 20）'
@@ -62,6 +66,7 @@ export interface GteamBotInboxArgs {
   claimedBy?: string;
   resultMarkdown?: string;
   resultDocId?: string;
+  publishToChat?: boolean;
   limit?: number;
   team?: string;
 }
@@ -102,12 +107,16 @@ export async function gteamBotInbox(
     if (!args.resultMarkdown && !args.resultDocId) {
       throw new Error('complete 需要提供 resultMarkdown 或 resultDocId');
     }
+    const body: Record<string, unknown> = {
+      resultMarkdown: args.resultMarkdown,
+      resultDocId: args.resultDocId
+    };
+    if (args.publishToChat !== undefined) {
+      body.publishToChat = args.publishToChat;
+    }
     const res = await api.post(
       `/api/projects/${encodeURIComponent(args.projectId)}/runner-tasks/${encodeURIComponent(args.taskId)}/complete`,
-      {
-        resultMarkdown: args.resultMarkdown,
-        resultDocId: args.resultDocId
-      }
+      body
     );
     return res.data?.data ?? res.data;
   }
@@ -129,6 +138,102 @@ export async function gteamBotInbox(
   }
 
   throw new Error(`不支持的 action: ${String(action)}`);
+}
+
+export const gteamPollBotEventsTool: Tool = {
+  name: 'gteam_poll_bot_events',
+  description:
+    '面向无公网端口的本地 Agent（如 Codex / Claude Code）：按游标拉取或长轮询当前账号个人 Bot 的群聊事件（chat.mention / chat.reply / bot_task.created）。无需配置 Outgoing Webhook 即可被动接收 @ 提及、引用回复和新任务。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      since: {
+        type: 'string',
+        description: '上次返回的 nextCursor（单调递增事件 ID，或 ISO 时间戳）；不传则从头拉取或获取当前游标'
+      },
+      cursor: {
+        type: 'string',
+        description: 'since 的别名，与 since 等价'
+      },
+      botId: {
+        type: 'string',
+        description: '可选：仅拉取指定个人 Bot 席位 ID 的事件'
+      },
+      botHandle: {
+        type: 'string',
+        description: '可选：仅拉取指定个人 Bot Handle（如 hunter_bot）的事件'
+      },
+      projectId: {
+        type: 'string',
+        description: '可选：仅拉取指定项目的事件'
+      },
+      limit: {
+        type: 'number',
+        description: '最多返回事件条数（1-100，默认 20）'
+      },
+      waitSeconds: {
+        type: 'number',
+        description: '可选：长轮询等待秒数（0-25，默认 0 立即返回；有新事件会立刻唤醒返回）'
+      },
+      waitMs: {
+        type: 'number',
+        description: '可选：长轮询等待毫秒数（0-25000；若同时传 waitMs 与 waitSeconds，以 waitMs 为准）'
+      },
+      team: {
+        type: 'string',
+        description: '可选：团队名称或服务器地址（多团队时指定）'
+      }
+    },
+    required: []
+  }
+};
+
+export interface GteamPollBotEventsArgs {
+  since?: string;
+  cursor?: string;
+  botId?: string;
+  botHandle?: string;
+  projectId?: string;
+  limit?: number;
+  waitSeconds?: number;
+  waitMs?: number;
+  team?: string;
+}
+
+export async function gteamPollBotEvents(
+  api: AxiosInstance,
+  args: GteamPollBotEventsArgs = {}
+): Promise<any> {
+  const params: Record<string, any> = {};
+  const sinceVal = args.since ?? args.cursor;
+  if (sinceVal !== undefined && sinceVal !== null && String(sinceVal).trim() !== '') {
+    params.since = String(sinceVal).trim();
+  }
+  if (args.botId) params.botId = args.botId;
+  if (args.botHandle) params.botHandle = args.botHandle;
+  if (args.projectId) params.projectId = args.projectId;
+  if (typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0) {
+    params.limit = Math.min(100, Math.max(1, Math.floor(args.limit)));
+  }
+  let waitMs = 0;
+  if (typeof args.waitMs === 'number' && Number.isFinite(args.waitMs) && args.waitMs > 0) {
+    waitMs = Math.min(25_000, Math.floor(args.waitMs));
+  } else if (
+    typeof args.waitSeconds === 'number' &&
+    Number.isFinite(args.waitSeconds) &&
+    args.waitSeconds > 0
+  ) {
+    waitMs = Math.min(25_000, Math.floor(args.waitSeconds * 1000));
+  }
+  if (waitMs > 0) {
+    params.waitMs = waitMs;
+  }
+
+  const res = await api.get('/api/bots/events', {
+    params,
+    timeout: Math.max(30_000, waitMs + 10_000)
+  });
+  return res.data?.data ?? res.data;
 }
 
 export function isChannelModeEnabled(

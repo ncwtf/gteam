@@ -1,4 +1,4 @@
-import { gteamBotInboxTool } from './botInboxTools.js';
+import { gteamBotInboxTool, gteamPollBotEventsTool } from './botInboxTools.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AxiosInstance } from 'axios';
@@ -22,7 +22,8 @@ export const COMPACT_TOOL_NAMES = [
   'gteam_docs_write',
   'gteam_tasks',
   'gteam_rules_sync',
-  'gteam_bot_inbox'
+  'gteam_bot_inbox',
+  'gteam_poll_bot_events'
 ] as const;
 
 export function isCompactToolName(name: string): boolean {
@@ -71,7 +72,7 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_chat_send',
     description:
-      '自动调用：需要同步进展、回复用户、交接工作、发布产物或请求决策时调用。支持回复、@ 提及、附件、消息类型；以 Agent 身份发送时传 asAgentSeatId 或 runnerTaskId。',
+      '自动调用：需要同步进展、回复用户、交接工作、发布产物或请求决策时调用。回复 @*_bot 任务或以个人 Bot 身份发言时，请传 asBot=true（或 taskId / asAgentSeatId / botId / botHandle），确保消息以 *_bot 身份发出且后续引用能继续路由回该 Bot。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -85,8 +86,12 @@ export const compactTools: Tool[] = [
           enum: ['chat', 'handoff', 'decision_needed', 'artifact'],
           description: '消息类型：chat=普通聊天，handoff=交接，decision_needed=待决策，artifact=产物'
         },
-        asAgentSeatId: { type: 'string', description: '以指定 Agent 席位身份发送' },
-        runnerTaskId: { type: 'string', description: '由 Runner 任务回写时传入任务 ID' },
+        asBot: { type: 'boolean', description: '以当前账号在该项目的个人 *_bot 身份发送' },
+        asAgentSeatId: { type: 'string', description: '以指定 Agent 席位 ID 身份发送' },
+        botId: { type: 'string', description: 'asAgentSeatId 的别名：个人 Bot 席位 ID' },
+        botHandle: { type: 'string', description: '以指定个人 Bot Handle（如 hunter_bot）身份发送' },
+        taskId: { type: 'string', description: '关联的 Bot 任务 ID（自动使用该任务的 Bot 身份发送）' },
+        runnerTaskId: { type: 'string', description: '由 Runner 任务回写完成时传入活跃任务 ID' },
         team: teamProperty
       },
       required: ['projectId']
@@ -222,7 +227,7 @@ export const compactTools: Tool[] = [
 ];
 
 /** compact 配置只暴露 8 个核心工具；full 配置额外暴露全部旧工具；调用时旧工具名始终可用。 */
-compactTools.push(gteamBotInboxTool);
+compactTools.push(gteamBotInboxTool, gteamPollBotEventsTool);
 
 export function buildToolsForProfile(legacyTools: Tool[], profile: McpProfile): Tool[] {
   if (profile === 'full') {
@@ -304,7 +309,11 @@ export interface GteamChatSendArgs extends CompactTeamArgs {
   mentions?: unknown[];
   attachmentIds?: string[];
   messageKind?: 'chat' | 'handoff' | 'decision_needed' | 'artifact';
+  asBot?: boolean;
   asAgentSeatId?: string;
+  botId?: string;
+  botHandle?: string;
+  taskId?: string;
   runnerTaskId?: string;
 }
 
@@ -320,7 +329,11 @@ export async function gteamChatSend(api: AxiosInstance, args: GteamChatSendArgs)
   if (args.mentions !== undefined) body.mentions = args.mentions;
   if (args.attachmentIds !== undefined) body.attachmentIds = args.attachmentIds;
   if (args.messageKind !== undefined) body.messageKind = args.messageKind;
+  if (args.asBot !== undefined) body.asBot = args.asBot;
   if (args.asAgentSeatId) body.asAgentSeatId = args.asAgentSeatId;
+  if (args.botId) body.botId = args.botId;
+  if (args.botHandle) body.botHandle = args.botHandle;
+  if (args.taskId) body.taskId = args.taskId;
   if (args.runnerTaskId) body.runnerTaskId = args.runnerTaskId;
   const response = await api.post(
     `/api/projects/${encodeURIComponent(args.projectId)}/chat/messages`,

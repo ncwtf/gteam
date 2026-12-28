@@ -224,17 +224,17 @@ describe('v0.6.2 HTTP 接口：#1a 个人 Bot 静默反应/认领/产出/拍板�
               project_id: params[1],
               team_id: params[2],
               sender_user_id: params[3],
-              sender_type: 'user',
-              sender_agent_seat_id: null,
-              sender_name: params[4],
-              content: params[5],
+              sender_type: 'agent',
+              sender_agent_seat_id: params[4],
+              sender_name: params[5],
+              content: params[6],
               message_kind: 'artifact',
-              reply_to_message_id: params[6],
+              reply_to_message_id: params[7],
               mentions_json: [],
               attachments_json: [],
               topics_json: [],
-              root_thread_id: params[7],
-              round: 0,
+              root_thread_id: params[8],
+              round: params[9] ?? 1,
               created_at: new Date().toISOString()
             }
           : {
@@ -521,5 +521,8 @@ describe('v0.6.2 HTTP 接口：#1a 个人 Bot 静默反应/认领/产出/拍板�
     expect(decision.status).toBe(200);
     expect(decision.body.data.task.decisionStatus).toBe('approved');
     expect(decision.body.data.publishedMessage.content).toContain('接口对齐方案');
+    expect(decision.body.data.publishedMessage.senderType).toBe('agent');
+    expect(decision.body.data.publishedMessage.senderAgentSeatId).toBe(SEAT_B);
+    expect(decision.body.data.publishedMessage.senderName).toBe('Bob_bot');
   });
 });
