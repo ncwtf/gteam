@@ -38,10 +38,19 @@
       users: document.getElementById('tab-users'),
       invites: document.getElementById('tab-invites'),
       projects: document.getElementById('tab-projects'),
-      webhooks: document.getElementById('tab-webhooks')
+      webhooks: document.getElementById('tab-webhooks'),
+      'mcp-events': document.getElementById('tab-mcp-events')
     },
     webhooksTotalBadge: document.getElementById('webhooks-total-badge'),
     webhooksTbody: document.getElementById('webhooks-tbody'),
+    reloadMcpEventsBtn: document.getElementById('reload-mcp-events-btn'),
+    mcpHttpsWarning: document.getElementById('mcp-https-warning'),
+    mcpRemoteUrl: document.getElementById('mcp-remote-url'),
+    copyMcpUrlBtn: document.getElementById('copy-mcp-url-btn'),
+    mcpSubsTotalBadge: document.getElementById('mcp-subs-total-badge'),
+    mcpTokensBadge: document.getElementById('mcp-tokens-badge'),
+    mcpSubsTbody: document.getElementById('mcp-subs-tbody'),
+    mcpDeliveriesTbody: document.getElementById('mcp-deliveries-tbody'),
     openCreateWebhookBtn: document.getElementById('open-create-webhook-btn'),
     reloadWebhooksBtn: document.getElementById('reload-webhooks-btn'),
     webhookModalBackdrop: document.getElementById('webhook-modal-backdrop'),
@@ -1308,6 +1317,129 @@
     });
   }
 
+
+  async function loadMcpEvents() {
+    const data = await apiRequest('/api/admin/mcp-events');
+    const info = data || {};
+    if (els.mcpHttpsWarning) {
+      els.mcpHttpsWarning.classList.toggle('hidden', Boolean(info.isHttps && info.mcpUrl));
+    }
+    if (els.mcpRemoteUrl) {
+      els.mcpRemoteUrl.value = info.mcpUrl || '';
+    }
+    if (els.copyMcpUrlBtn) {
+      els.copyMcpUrlBtn.disabled = !info.mcpUrl;
+    }
+    const subs = Array.isArray(info.subscriptions) ? info.subscriptions : [];
+    const deliveries = Array.isArray(info.recentDeliveries) ? info.recentDeliveries : [];
+    if (els.mcpSubsTotalBadge) els.mcpSubsTotalBadge.textContent = String(subs.length);
+    if (els.mcpTokensBadge) {
+      els.mcpTokensBadge.textContent = '活跃 OAuth Token: ' + String(info.activeOAuthTokens || 0);
+    }
+
+    if (els.mcpSubsTbody) {
+      els.mcpSubsTbody.innerHTML = '';
+      if (!subs.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 7;
+        td.className = 'hint';
+        td.textContent = '暂无 MCP Events 订阅记录';
+        tr.appendChild(td);
+        els.mcpSubsTbody.appendChild(tr);
+      } else {
+        for (const sub of subs) {
+          const tr = document.createElement('tr');
+          const cells = [
+            (sub.subscriptionId || '') + ' (' + (sub.eventName || '') + ')',
+            (sub.userName || '-') + (sub.userEmail ? ' (' + sub.userEmail + ')' : ''),
+            (sub.projectName || sub.projectId || '-') + ' / @' + (sub.botHandle || sub.botDisplayName || sub.botId || '-'),
+            sub.callbackHost || '-',
+            (sub.enabled ? '启用' : '已停用') + (sub.expiresAt ? ' · 有效期至 ' + sub.expiresAt : ''),
+            (sub.lastStatus != null ? 'HTTP ' + sub.lastStatus : '-') + (sub.lastError ? ' · ' + sub.lastError : '')
+          ];
+          for (const text of cells) {
+            const td = document.createElement('td');
+            td.textContent = text;
+            tr.appendChild(td);
+          }
+          const actionTd = document.createElement('td');
+          actionTd.className = 'col-action';
+          if (sub.enabled) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn btn-danger btn-sm';
+            btn.textContent = '撤销订阅';
+            btn.addEventListener('click', async () => {
+              if (!window.confirm('确认撤销订阅 ' + sub.subscriptionId + '？撤销后立即停止推送。')) return;
+              try {
+                await apiRequest('/api/admin/mcp-events/subscriptions/' + encodeURIComponent(sub.subscriptionId) + '/revoke', { method: 'POST' });
+                showGlobalAlert('订阅已撤销', 'success');
+                await loadMcpEvents();
+              } catch (err) {
+                showGlobalAlert((err && err.message) || '撤销失败', 'error');
+              }
+            });
+            actionTd.appendChild(btn);
+          } else {
+            actionTd.textContent = '已撤销';
+          }
+          tr.appendChild(actionTd);
+          els.mcpSubsTbody.appendChild(tr);
+        }
+      }
+    }
+
+    if (els.mcpDeliveriesTbody) {
+      els.mcpDeliveriesTbody.innerHTML = '';
+      if (!deliveries.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.className = 'hint';
+        td.textContent = '暂无投递记录';
+        tr.appendChild(td);
+        els.mcpDeliveriesTbody.appendChild(tr);
+      } else {
+        for (const d of deliveries) {
+          const tr = document.createElement('tr');
+          const cells = [
+            d.eventId || '-',
+            d.eventName || '-',
+            d.status || '-',
+            String(d.attemptCount || 0),
+            (d.lastHttpStatus != null ? 'HTTP ' + d.lastHttpStatus : '-') + (d.lastError ? ' · ' + d.lastError : ''),
+            d.deliveredAt || d.createdAt || '-'
+          ];
+          for (const text of cells) {
+            const td = document.createElement('td');
+            td.textContent = text;
+            tr.appendChild(td);
+          }
+          els.mcpDeliveriesTbody.appendChild(tr);
+        }
+      }
+    }
+  }
+
+  if (els.reloadMcpEventsBtn) {
+    els.reloadMcpEventsBtn.addEventListener('click', () => { void loadMcpEvents(); });
+  }
+  if (els.copyMcpUrlBtn) {
+    els.copyMcpUrlBtn.addEventListener('click', async () => {
+      const val = els.mcpRemoteUrl && els.mcpRemoteUrl.value;
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        showGlobalAlert('已复制远程 MCP URL', 'success');
+      } catch {
+        els.mcpRemoteUrl.select();
+        document.execCommand('copy');
+        showGlobalAlert('已复制远程 MCP URL', 'success');
+      }
+    });
+  }
+
   async function loadInvites() {
     const data = await apiRequest('/api/admin/invites');
     renderInvites(data);
@@ -1328,6 +1460,8 @@
         await loadProjects();
       } else if (state.activeTab === 'webhooks') {
         await loadWebhooks();
+      } else if (state.activeTab === 'mcp-events') {
+        await loadMcpEvents();
       }
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) return;

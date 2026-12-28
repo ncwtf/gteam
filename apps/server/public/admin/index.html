@@ -48,6 +48,7 @@
         <button type="button" class="tab-btn" data-tab="invites" role="tab" aria-selected="false">团队邀请</button>
         <button type="button" class="tab-btn" data-tab="projects" role="tab" aria-selected="false">项目组管理</button>
         <button type="button" class="tab-btn" data-tab="webhooks" role="tab" aria-selected="false">Webhook 推送</button>
+        <button type="button" class="tab-btn" data-tab="mcp-events" role="tab" aria-selected="false">ChatGPT Dot / MCP Events</button>
       </nav>
 
       <div id="global-alert" class="alert hidden" role="status"></div>
@@ -322,6 +323,89 @@
                 </tr>
               </thead>
               <tbody id="webhooks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 7: ChatGPT Dot / MCP Events -->
+      <section id="tab-mcp-events" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>ChatGPT Dot 远程 MCP 与原生事件接入</h2>
+              <p class="hint">通过标准 Streamable HTTP MCP（<code>/mcp</code>）与 OAuth 2.0 接入 ChatGPT Dot，支持 <code>chat.mention</code>、<code>chat.reply</code>、<code>bot_task.created</code> 原生 Webhook 唤醒，无需本地电脑常开。</p>
+            </div>
+            <div class="header-actions">
+              <button id="reload-mcp-events-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            </div>
+          </div>
+
+          <div id="mcp-https-warning" class="alert alert-error hidden">
+            当前服务端对外地址尚未配置为 HTTPS（请在「系统参数」设置 HTTPS 公网地址或配置 <code>PUBLIC_BASE_URL</code> 环境变量）。ChatGPT 远程 MCP 与 Webhook 回调仅支持 HTTPS。
+          </div>
+
+          <div class="form-grid" style="margin-top:12px;">
+            <div class="field field-wide">
+              <label for="mcp-remote-url">远程 MCP 端点（HTTPS）</label>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input id="mcp-remote-url" type="text" readonly placeholder="尚未配置 HTTPS 公网地址" />
+                <button id="copy-mcp-url-btn" type="button" class="btn btn-primary btn-sm">复制 MCP URL</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="hint" style="margin-top:12px;line-height:1.7;">
+            <strong>接入步骤：</strong>
+            1. 确保目标项目组已为成员生成个人 Bot 席位 →
+            2. 打开 ChatGPT 插件设置 → 添加自定义 MCP 服务器 → 填写上方真实 HTTPS MCP URL，鉴权选 OAuth →
+            3. 在弹出的 GTeam OAuth 授权页勾选要授权的项目组、个人 Bot 与最小权限 →
+            4. 安装后在 Dot 中开启指定项目与 Bot 的事件监听（<code>chat.mention</code> / <code>chat.reply</code> / <code>bot_task.created</code>）。
+            现有本地 IDE stdio MCP 配置无需更改。
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="card-header">
+            <h2>活跃 MCP Events 订阅 <span id="mcp-subs-total-badge" class="badge">0</span></h2>
+            <span id="mcp-tokens-badge" class="badge">活跃 OAuth Token: 0</span>
+          </div>
+          <p class="hint">签名密钥加密存储在服务端，永不在界面或日志中展示明文。</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>订阅 ID / 事件</th>
+                  <th>所属用户</th>
+                  <th>项目 / Bot</th>
+                  <th>回调主机</th>
+                  <th>状态与有效期</th>
+                  <th>最近投递</th>
+                  <th class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="mcp-subs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px;">
+          <div class="card-header">
+            <h2>最近事件投递日志（最近 50 条）</h2>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>事件 ID</th>
+                  <th>事件类型</th>
+                  <th>状态</th>
+                  <th>重试次数</th>
+                  <th>HTTP / 错误</th>
+                  <th>时间</th>
+                </tr>
+              </thead>
+              <tbody id="mcp-deliveries-tbody"></tbody>
             </table>
           </div>
         </div>

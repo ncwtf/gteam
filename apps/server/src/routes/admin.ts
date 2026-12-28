@@ -31,6 +31,8 @@ import {
 import { personalBotHandleForName } from '../personalBots';
 import { avatarUrlForUser, normalizeDisplayName } from '../avatars';
 import { authenticateToken, buildInvitePayload, isAgentScopedToken, resolveInviteServerUrl } from './auth';
+import { resolvePublicBaseUrl } from '../mcp/oauth';
+import { revokeMcpEventSubscription } from '../mcp/events';
 
 const router = Router();
 
@@ -1339,6 +1341,124 @@ router.post('/webhooks/:webhookId/test', async (req, res) => {
   } catch (error) {
     console.error('测试 Outgoing Webhook 推送失败:', error);
     return res.status(500).json({ success: false, error: '测试推送失败' });
+  }
+});
+
+
+// GET /api/admin/mcp-events — ChatGPT Dot / Remote MCP Events 状态与订阅列表（绝不返回密钥或 Token）
+router.get('/mcp-events', async (req, res) => {
+  try {
+    const baseUrl = await resolvePublicBaseUrl(req);
+    const isHttps = baseUrl.startsWith('https://');
+    const [subsRes, deliveriesRes, tokenCountRes] = await Promise.all([
+      query(
+        `SELECT s.subscription_id, s.principal_id, s.team_id, s.project_id, s.bot_id,
+                s.channel_id, s.event_name, s.callback_url, s.refresh_before, s.expires_at,
+                s.enabled, s.last_status, s.last_error, s.last_delivered_at, s.created_at, s.updated_at,
+                u.name AS user_name, u.email AS user_email,
+                p.name AS project_name,
+                b.display_name AS bot_display_name, b.handle AS bot_handle
+         FROM mcp_event_subscriptions s
+         LEFT JOIN users u ON u.id = s.principal_id
+         LEFT JOIN projects p ON p.id = s.project_id
+         LEFT JOIN project_agent_seats b ON b.id = s.bot_id
+         ORDER BY s.updated_at DESC
+         LIMIT 200`
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT d.id, d.event_id, d.subscription_id, d.event_name, d.project_id, d.bot_id,
+                d.status, d.attempt_count, d.last_http_status, d.last_error,
+                d.delivered_at, d.created_at
+         FROM mcp_event_deliveries d
+         ORDER BY d.created_at DESC
+         LIMIT 50`
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT COUNT(*)::int AS active_tokens
+         FROM mcp_oauth_tokens
+         WHERE revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP`
+      ).catch(() => ({ rows: [{ active_tokens: 0 }] }))
+    ]);
+
+    const subscriptions = (subsRes.rows || []).map((r: any) => {
+      let callbackHost = '';
+      try {
+        callbackHost = new URL(String(r.callback_url)).host;
+      } catch {
+        callbackHost = String(r.callback_url || '');
+      }
+      return {
+        subscriptionId: String(r.subscription_id),
+        principalId: String(r.principal_id),
+        userName: r.user_name ? String(r.user_name) : null,
+        userEmail: r.user_email ? String(r.user_email) : null,
+        projectId: String(r.project_id),
+        projectName: r.project_name ? String(r.project_name) : null,
+        botId: String(r.bot_id),
+        botHandle: r.bot_handle ? String(r.bot_handle) : null,
+        botDisplayName: r.bot_display_name ? String(r.bot_display_name) : null,
+        channelId: r.channel_id ? String(r.channel_id) : null,
+        eventName: String(r.event_name),
+        callbackHost,
+        enabled: Boolean(r.enabled),
+        refreshBefore: r.refresh_before ? new Date(r.refresh_before).toISOString() : null,
+        expiresAt: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+        lastStatus: r.last_status !== null && r.last_status !== undefined ? Number(r.last_status) : null,
+        lastError: r.last_error ? String(r.last_error) : null,
+        lastDeliveredAt: r.last_delivered_at ? new Date(r.last_delivered_at).toISOString() : null,
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : null
+      };
+    });
+
+    const recentDeliveries = (deliveriesRes.rows || []).map((d: any) => ({
+      id: String(d.id),
+      eventId: String(d.event_id),
+      subscriptionId: String(d.subscription_id),
+      eventName: String(d.event_name),
+      projectId: String(d.project_id),
+      botId: String(d.bot_id),
+      status: String(d.status),
+      attemptCount: Number(d.attempt_count || 0),
+      lastHttpStatus: d.last_http_status !== null && d.last_http_status !== undefined ? Number(d.last_http_status) : null,
+      lastError: d.last_error ? String(d.last_error) : null,
+      deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : null,
+      createdAt: d.created_at ? new Date(d.created_at).toISOString() : null
+    }));
+
+    return res.json({
+      success: true,
+      data: {
+        mcpUrl: isHttps ? `${baseUrl}/mcp` : null,
+        baseUrl,
+        isHttps,
+        protectedResourceMetadataUrl: `${baseUrl}/.well-known/oauth-protected-resource`,
+        oauthAuthorizationServerUrl: `${baseUrl}/.well-known/oauth-authorization-server`,
+        activeOAuthTokens: Number(tokenCountRes.rows?.[0]?.active_tokens || 0),
+        subscriptions,
+        recentDeliveries
+      }
+    });
+  } catch (err) {
+    console.error('获取 MCP Events 状态失败:', err);
+    return res.status(500).json({ success: false, error: '获取 MCP Events 状态失败' });
+  }
+});
+
+// POST /api/admin/mcp-events/subscriptions/:subscriptionId/revoke — 管理员一键撤销订阅
+router.post('/mcp-events/subscriptions/:subscriptionId/revoke', async (req, res) => {
+  try {
+    const subscriptionId = String(req.params.subscriptionId || '').trim();
+    if (!subscriptionId) {
+      return res.status(400).json({ success: false, error: '订阅 ID 不能为空' });
+    }
+    const revoked = await revokeMcpEventSubscription(subscriptionId, { reason: 'revoked_by_admin' });
+    if (!revoked) {
+      return res.status(404).json({ success: false, error: '未找到对应订阅' });
+    }
+    return res.json({ success: true, data: { subscriptionId, revoked: true } });
+  } catch (err) {
+    console.error('撤销 MCP Events 订阅失败:', err);
+    return res.status(500).json({ success: false, error: '撤销订阅失败' });
   }
 });
 

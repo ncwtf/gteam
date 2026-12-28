@@ -107,6 +107,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261228_009_bot_events',
     description: 'Add bot_events table for lightweight pull/long-poll delivery of personal bot mention, reply and task events'
+  },
+  {
+    version: '20261228_010_mcp_remote_and_events',
+    description: 'Add Remote MCP OAuth 2.0 tables, MCP Events subscriptions/deliveries, and reply deduplication table'
   }
 ];
 
@@ -1105,6 +1109,115 @@ export const initDatabase = async () => {
         ON resource_permissions(resource_type, resource_id);
       CREATE INDEX IF NOT EXISTS idx_resource_permissions_subject
         ON resource_permissions(subject_type, subject_id);
+    `);
+
+    // Remote Streamable HTTP MCP OAuth 2.0 & MCP Events 持久化表（无损幂等迁移）
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+        client_id VARCHAR(128) PRIMARY KEY,
+        client_secret_hash VARCHAR(128),
+        client_name VARCHAR(255) NOT NULL,
+        redirect_uris JSONB NOT NULL DEFAULT '[]'::jsonb,
+        grant_types JSONB NOT NULL DEFAULT '["authorization_code","refresh_token"]'::jsonb,
+        response_types JSONB NOT NULL DEFAULT '["code"]'::jsonb,
+        token_endpoint_auth_method VARCHAR(40) NOT NULL DEFAULT 'none',
+        scope TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+        code_hash VARCHAR(128) PRIMARY KEY,
+        client_id VARCHAR(128) NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
+        redirect_uri TEXT NOT NULL,
+        resource TEXT,
+        scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        project_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        bot_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        code_challenge VARCHAR(255) NOT NULL,
+        code_challenge_method VARCHAR(20) NOT NULL DEFAULT 'S256',
+        expires_at TIMESTAMP NOT NULL,
+        consumed_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        token_hash VARCHAR(128) NOT NULL UNIQUE,
+        refresh_token_hash VARCHAR(128) UNIQUE,
+        client_id VARCHAR(128) NOT NULL REFERENCES mcp_oauth_clients(client_id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
+        resource TEXT,
+        scopes JSONB NOT NULL DEFAULT '[]'::jsonb,
+        project_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        bot_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+        expires_at TIMESTAMP NOT NULL,
+        refresh_expires_at TIMESTAMP,
+        revoked_at TIMESTAMP,
+        last_used_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_oauth_tokens_user_id ON mcp_oauth_tokens(user_id);
+
+      CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
+        subscription_id VARCHAR(128) PRIMARY KEY,
+        principal_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        bot_id UUID NOT NULL REFERENCES project_agent_seats(id) ON DELETE CASCADE,
+        channel_id VARCHAR(128),
+        event_name VARCHAR(64) NOT NULL,
+        filter_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        callback_url TEXT NOT NULL,
+        signing_secret_enc TEXT NOT NULL,
+        previous_secret_enc TEXT,
+        secret_rotated_at TIMESTAMP,
+        refresh_before TIMESTAMP,
+        expires_at TIMESTAMP,
+        enabled BOOLEAN NOT NULL DEFAULT TRUE,
+        last_status INTEGER,
+        last_error TEXT,
+        last_delivered_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_event_subs_match
+        ON mcp_event_subscriptions(project_id, bot_id, event_name, enabled);
+      CREATE INDEX IF NOT EXISTS idx_mcp_event_subs_principal
+        ON mcp_event_subscriptions(principal_id);
+
+      CREATE TABLE IF NOT EXISTS mcp_event_deliveries (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        event_id VARCHAR(128) NOT NULL,
+        subscription_id VARCHAR(128) NOT NULL REFERENCES mcp_event_subscriptions(subscription_id) ON DELETE CASCADE,
+        event_name VARCHAR(64) NOT NULL,
+        project_id UUID NOT NULL,
+        bot_id UUID NOT NULL,
+        payload_json JSONB NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'pending',
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_http_status INTEGER,
+        last_error TEXT,
+        delivered_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (subscription_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_event_deliveries_retry
+        ON mcp_event_deliveries(status, next_retry_at);
+
+      CREATE TABLE IF NOT EXISTS mcp_event_reply_dedup (
+        subscription_id VARCHAR(128) NOT NULL,
+        event_id VARCHAR(128) NOT NULL,
+        message_id UUID,
+        project_id UUID NOT NULL,
+        bot_id UUID NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (subscription_id, event_id)
+      );
     `);
 
     // 轻量迁移版本记录表：兼容已有老库，不删表不清数据
