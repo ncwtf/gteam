@@ -152,6 +152,27 @@ curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh
 
 生产环境请更换 `JWT_SECRET`，不要把数据库端口暴露到公网，并做好备份。
 
+### 一键升级、回滚与自动升级（`gteam-server`）
+
+已部署好的服务端（Docker Compose 或 systemd 均可）可以使用 `gteam-server` 管理日常运维，详细说明见 [服务端安装、升级与自动升级指南](./deploy/SERVER_INSTALL.md)：
+
+```bash
+# 全新 Ubuntu/Debian 服务器一键安装（systemd 模式，自动装好 gteam-server）
+curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install-server.sh | sudo bash -s -- --yes
+
+# 日常查看状态、一键升级、回滚与备份
+gteam-server status
+gteam-server update                 # 升级到最新正式版（先备份库，失败自动回滚）
+gteam-server update v0.6.9          # 升级到指定版本
+gteam-server rollback               # 回滚到上次升级前
+gteam-server backup                 # 手动备份数据库
+gteam-server logs -f                # 查看日志
+
+# 按需开启定时自动升级（默认关闭）
+sudo gteam-server auto-update enable --interval daily
+gteam-server auto-update status
+```
+
 ## 构建桌面应用
 
 ```bash
@@ -193,6 +214,7 @@ pnpm lint
 - [MCP](./packages/mcp-server/README.md)
 - [路线图](./docs/ROADMAP.md)
 - [权限](./docs/PERMISSIONS.md)
+- [服务端安装、升级与自动升级](./deploy/SERVER_INSTALL.md)
 
 ## 许可证
 
