@@ -518,6 +518,7 @@ pub fn detect_gteam_mcp_binary_in(dir: &Path, mode: McpPathMode) -> String {
         McpPathMode::Native => &["gteam-mcp.exe", "gteam-mcp"],
         McpPathMode::WslLinux => &[
             "binaries/gteam-mcp-x86_64-unknown-linux-gnu",
+            "gteam-mcp-x86_64-unknown-linux-gnu",
             "gteam-mcp",
             "gteam-mcp.exe",
         ],
@@ -1128,7 +1129,10 @@ pub fn sync_stale_mcp_paths() -> McpPathSyncReport {
     let native = detect_gteam_mcp_binary(McpPathMode::Native);
     let wsl = detect_gteam_mcp_binary(McpPathMode::WslLinux);
     let home = home_dir(McpPathMode::Native);
-    sync_stale_mcp_paths_in_home(&home, &native, &wsl)
+    let report = sync_stale_mcp_paths_in_home(&home, &native, &wsl);
+    #[cfg(windows)]
+    let report = crate::wsl_cursor::sync_running(&wsl, report);
+    report
 }
 
 fn same_command_path(a: &str, b: &str) -> bool {
@@ -2039,6 +2043,13 @@ mod tests {
             native_bin.to_string_lossy()
         );
         std::fs::remove_file(&native_bin).unwrap();
+
+        let portable = dir.join("gteam-mcp-x86_64-unknown-linux-gnu");
+        std::fs::write(&portable, b"stub").unwrap();
+        assert_eq!(
+            detect_gteam_mcp_binary_in(&dir, McpPathMode::WslLinux),
+            windows_path_to_wsl(&portable.to_string_lossy())
+        );
 
         let bin_dir = dir.join("binaries");
         std::fs::create_dir_all(&bin_dir).unwrap();

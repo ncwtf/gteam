@@ -6,6 +6,83 @@ import test from 'node:test';
 import { mergeTeamsWithCredentials, publicTeams, resolveCredHelper } from './credentials.ts';
 import { normalizeGitUrl, gitUrlsEquivalent } from '@gteam/shared';
 import { readTemplate } from './specTools.ts';
+import { migrateCursorText, syncWslCursor } from './wslCursor.ts';
+
+const legacyCursor = '~/.local/share/gteam/gteam-mcp';
+const packaged = '/mnt/d/GTeam Desktop/binaries/gteam-mcp-x86_64-unknown-linux-gnu';
+function cursorFixture(command: string) {
+  const env = {
+    GTEAM_TEAMS: JSON.stringify([{ teamName: '测试团队', serverUrl: 'https://example.test', credentialUrl: 'https://example.org' }]),
+    GTEAM_DEFAULT_TEAM: '测试团队',
+    GTEAM_CRED_HELPER: '/home/test/my-helper',
+  };
+  return JSON.stringify({
+    mcpServers: {
+      other: { command: '/opt/tool', env: { KEEP: 'yes' } },
+      gteam: { command, args: ['--flag'], env, disabled: true },
+    },
+  }, null, 2).replaceAll('\n', '\r\n') + '\r\n';
+}
+
+test('WSL Cursor 只替换旧版启动路径，保留团队、凭据助手、参数、其他服务和原始格式', () => {
+  for (const command of [legacyCursor, '/home/test/.local/share/gteam/gteam-mcp', packaged.replace('/mnt/d/', '/mnt/c/')]) {
+    const original = '\uFEFF' + cursorFixture(command);
+    const result = migrateCursorText(original, '/home/test', packaged);
+    assert.equal(result, original.replace(command, packaged));
+    assert.equal(migrateCursorText(result!, '/home/test', packaged), undefined);
+  }
+});
+
+test('WSL Cursor 跳过自定义命令、其他用户及未配置 GTeam 的文件，拒绝歧义替换', () => {
+  for (const value of ['/opt/custom/gteam-mcp', '/home/other/.local/share/gteam/gteam-mcp', 'node', 'bash', 'gteam-mcp']) {
+    assert.equal(migrateCursorText(cursorFixture(value), '/home/test', packaged), undefined);
+  }
+  assert.equal(migrateCursorText('{}', '/home/test', packaged), undefined);
+  const duplicate = cursorFixture(legacyCursor).replace('/opt/tool', legacyCursor);
+  assert.throws(() => migrateCursorText(duplicate, '/home/test', packaged));
+});
+
+test('WSL Cursor 不新建配置、不跟随链接，安全替换并保留权限', { skip: process.platform !== 'linux' }, (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam-wsl-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.cursor');
+  const file = path.join(dir, 'mcp.json');
+  const original = cursorFixture(legacyCursor);
+  assert.equal(syncWslCursor(home, packaged), 'skipped');
+  assert.ok(!fs.existsSync(dir));
+  fs.mkdirSync(dir);
+  const target = path.join(home, 'other');
+  fs.writeFileSync(target, original);
+  fs.symlinkSync(target, file);
+  assert.equal(syncWslCursor(home, packaged), 'skipped');
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+  fs.unlinkSync(file);
+  fs.writeFileSync(file, '{broken', { mode: 0o600 });
+  assert.throws(() => syncWslCursor(home, packaged));
+  assert.equal(fs.readFileSync(file, 'utf8'), '{broken');
+  fs.writeFileSync(file, original);
+  assert.equal(syncWslCursor(home, packaged), 'updated');
+  const stat = fs.statSync(file);
+  assert.equal(stat.mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(file, 'utf8'), original.replace(legacyCursor, packaged));
+  assert.equal(syncWslCursor(home, packaged), 'unchanged');
+  assert.equal(fs.statSync(file).ino, stat.ino);
+  assert.deepEqual(fs.readdirSync(dir), ['mcp.json']);
+});
+
+test('WSL 已使用新版命令时，只修复失效的 Windows 凭据助手路径', { skip: process.platform !== 'linux' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gteam wsl-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const binary = path.join(root, 'binaries', path.basename(packaged));
+  const helper = path.join(root, 'gteam-cred.exe');
+  const stale = '/mnt/q/gteam-old/gteam-cred.exe';
+  const original = cursorFixture(binary).replace('/home/test/my-helper', stale);
+  assert.equal(migrateCursorText(original, '/home/test', binary), undefined);
+  fs.writeFileSync(helper, 'fixture');
+  const migrated = migrateCursorText(original, '/home/test', binary);
+  assert.equal(migrated, original.replace(stale, helper));
+  assert.equal(migrateCursorText(migrated!, '/home/test', binary), undefined);
+});
 
 test('内嵌模板不依赖磁盘上的 docs/templates', () => {
   const previous = process.cwd();
