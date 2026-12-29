@@ -163,6 +163,8 @@ export function getEventLabel(type: WSEventType): string {
     [WSEventType.NotificationCreated]: '新提醒',
     [WSEventType.ProgressUpdated]: 'AI 进度回填',
     [WSEventType.ChatMessageCreated]: '群聊新消息',
+    [WSEventType.MemberPresence]: '成员在线状态',
+    [WSEventType.BotAvatarUpdated]: 'Bot 头像已更新',
     [WSEventType.AgentSeatPresence]: 'AI 席位在线状态',
     [WSEventType.RunnerTaskUpdated]: 'Runner 任务更新',
     [WSEventType.RunnerTaskAssigned]: 'Runner 任务分配',
