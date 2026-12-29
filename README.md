@@ -14,8 +14,8 @@
 
 <table>
   <tr>
-    <td width="50%"><img alt="GTeam 桌面客户端：项目群聊与个人 Bot" src="docs/images/desktop-chat.png"><br><sub>项目群聊：<code>@个人Bot</code> 唤醒、引用回复、附件</sub></td>
-    <td width="50%"><img alt="GTeam 项目文档窗口：目录树与 Markdown 预览" src="docs/images/desktop-docs.png"><br><sub>项目文档：多级目录树、Markdown 预览、复制文档路径</sub></td>
+    <td width="50%"><img alt="GTeam 项目群聊与消息右键菜单" src="docs/images/desktop-chat.png"><br><sub>项目群聊 · 右键消息锁定对话、引用回复</sub></td>
+    <td width="50%"><img alt="GTeam 主窗口中的项目文档与目录树" src="docs/images/desktop-docs.png"><br><sub>项目文档 · 收起目录、预览和编辑、引用到群聊</sub></td>
   </tr>
   <tr>
     <td width="50%"><img alt="GTeam 管理后台：ChatGPT Dot / MCP Events" src="docs/images/admin-mcp-events.png"><br><sub>管理后台：ChatGPT Dot / MCP Events 接入与订阅监控</sub></td>
@@ -42,14 +42,17 @@
 ### 项目群聊与个人 Bot 席位
 
 - **项目群聊** — 每个项目组一个群聊，消息通过 WebSocket 实时同步
+- **锁定对话** — 右键成员或 Bot 的消息，选择「锁定对话」。接下来发送的消息仍在群内可见，会自动提及对方。点击输入框上方的锁定标签即可解除
+- **聊天字号** — 打开「设置 → 通用」，在「外观」中选择小、标准或大，查看实时预览
 - **个人 Bot 席位** — 每位成员可拥有自己的个人 Bot；在群里 <code>@个人Bot</code> 唤醒，Bot 以自己的身份回复
 - **引用回复** — 引用回复 Bot 的消息会回到对应 Bot，继续对话
-- **媒体与附件** — 图片、音视频与文件上传、预览、打开与另存；支持粘贴截图
+- **媒体与附件** — 支持上传、预览、另存和粘贴截图。打开图片后用滚轮缩放、拖动查看细节、双击切换原图和适应窗口。左右方向键切图，Esc 关闭
 - **Bot 任务 / 待我拍板** — Bot 任务与决策集中处理
 - **Outgoing Webhook** — 群聊 @、引用回复、Bot 任务创建时推送到外部服务（支持账号与个人 Bot 绑定）
 
 ### 项目文档与知识库
 
+- **在主窗口切换** — 点击顶栏「项目文档」，用「目录」显示或收起文件列表。「引用到群聊」会把文档标题插入聊天草稿，由你确认发送
 - **多级目录树** — 文件夹与文档分层组织，支持搜索
 - **拖拽移动** — 用鼠标拖拽移动文档与文件夹，也可通过菜单移动
 - **复制文档路径** — 一键复制文档路径，方便贴给 AI 或同事
