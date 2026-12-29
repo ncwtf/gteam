@@ -291,9 +291,9 @@
         sub: data.db === 'ok' ? ('延迟 ' + (data.dbLatencyMs ?? '-') + ' ms') : (data.error || '连接失败')
       },
       {
-        label: '在线 WS 连接',
+        label: '在线连接',
         value: String(data.wsConnections ?? 0),
-        sub: '实时在线客户端'
+        sub: 'WebSocket 实时连接'
       },
       {
         label: '团队 / 用户 / 文档',
@@ -309,6 +309,9 @@
     cards.forEach((item) => {
       const card = document.createElement('div');
       card.className = 'stat-card';
+      if (['正常', '已就绪'].includes(item.value)) card.dataset.health = 'good';
+      if (['降级', '异常'].includes(item.value)) card.dataset.health = 'bad';
+      if (item.value === '未配置') card.dataset.health = 'pending';
       const label = document.createElement('div');
       label.className = 'stat-label';
       label.textContent = item.label;
@@ -1473,6 +1476,11 @@
     state.activeTab = tabName;
     els.tabButtons.forEach((btn) => {
       const isActive = btn.dataset.tab === tabName;
+      if (isActive) {
+        document.getElementById('page-heading').textContent = btn.textContent.trim();
+        document.getElementById('page-summary').textContent = btn.dataset.help;
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
     });
@@ -1608,6 +1616,17 @@
   });
 
   els.tabButtons.forEach((btn) => {
+    btn.addEventListener('keydown', (event) => {
+      const keys = ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End'];
+      if (!keys.includes(event.key)) return;
+      event.preventDefault();
+      const tabs = els.tabButtons;
+      const offset = keys.indexOf(event.key) < 2 ? -1 : 1;
+      const i = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+        : (tabs.indexOf(btn) + tabs.length + offset) % tabs.length;
+      tabs[i].focus();
+      tabs[i].click();
+    });
     btn.addEventListener('click', () => {
       switchTab(btn.dataset.tab || 'status');
     });

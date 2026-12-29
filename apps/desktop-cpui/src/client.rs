@@ -492,6 +492,8 @@ pub enum ClientEvent {
         seats: Vec<AgentSeat>,
     },
     SeatUpdated(AgentSeat),
+    MemberPresence { team_id: String, users: Vec<String> },
+    BotAvatar { project_id: String, seat_id: String, url: Option<String> },
     SeatPresence {
         project_id: String,
         seat_id: Option<String>,
@@ -6157,6 +6159,19 @@ fn decode_ws_event(event: &WsServerEvent) -> Option<ClientEvent> {
                 return Some(ClientEvent::MessageCreated(message));
             }
         }
+        "member:presence" => {
+            return Some(ClientEvent::MemberPresence {
+                team_id: event.team_id.clone()?,
+                users: serde_json::from_value(event.payload.get("userIds")?.clone()).ok()?,
+            });
+        }
+        "agent_seat:avatar" => {
+            return Some(ClientEvent::BotAvatar {
+                project_id: event.project_id.clone()?,
+                seat_id: event.payload.get("seatId")?.as_str()?.to_owned(),
+                url: serde_json::from_value(event.payload.get("avatarUrl")?.clone()).ok()?,
+            });
+        }
         WS_AGENT_SEAT_PRESENCE => {
             if let Ok(payload) = event.payload_as::<AgentSeatPresencePayload>() {
                 let project_id = if payload.project_id.is_empty() {
@@ -6446,6 +6461,20 @@ mod tests {
             response_error_text(&json!({}), reqwest::StatusCode::BAD_GATEWAY),
             "请求失败（HTTP 502）"
         );
+    }
+
+    #[test]
+    fn member_and_bot_updates_preserve_team_and_project_scope() {
+        let update: WsServerEvent = serde_json::from_value(json!({
+            "type":"member:presence", "teamId":"t", "payload":{"userIds":["u"]}
+        })).unwrap();
+        assert!(matches!(decode_ws_event(&update), Some(ClientEvent::MemberPresence {team_id, users})
+            if team_id == "t" && users == ["u"]));
+        let reset: WsServerEvent = serde_json::from_value(json!({
+            "type":"agent_seat:avatar", "projectId":"p", "payload":{"seatId":"b", "avatarUrl":null}
+        })).unwrap();
+        assert!(matches!(decode_ws_event(&reset), Some(ClientEvent::BotAvatar {project_id, seat_id, url: None})
+            if project_id == "p" && seat_id == "b"));
     }
 
     #[test]

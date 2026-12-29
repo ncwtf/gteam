@@ -1,12 +1,16 @@
 # gteam Licensing
 
-GTeam uses a dual-license model based on component functionality:
+GTeam components use different licenses. Check the license in each component directory.
+
+## Native desktop application
+
+The native desktop client in [apps/desktop-cpui](./apps/desktop-cpui/) declares **GPL-3.0-or-later** in its [Cargo manifest](./apps/desktop-cpui/Cargo.toml). See its [license](./apps/desktop-cpui/LICENSE).
 
 ## Apache-2.0 Components
 
 The following components are licensed under the **Apache License 2.0**:
 
-- **Desktop Application** (`apps/desktop/` including `src-tauri/`)
+- **Legacy Tauri desktop application** (`apps/desktop/` including `src-tauri/`)
 - **MCP Server** (`packages/mcp-server/`)
 - **Shared Library** (`packages/shared/`)
 
@@ -37,5 +41,5 @@ See the root `LICENSE` file for details.
 
 ## Trademark
 
-The **gteam** name and logo are trademarks of Hunter (ncwtf) and are not licensed under Apache-2.0 or AGPL-3.0.
+The **gteam** name and logo are trademarks of Hunter (ncwtf) and are excluded from the code licenses listed above.
 Use of the gteam name and logo requires separate permission.

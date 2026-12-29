@@ -1,6 +1,6 @@
 # gteam brand assets
 
-Logo and identity kit for **GTeam**. The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a thin violet halo. The wordmark is lowercase **gteam** set in Poppins Bold.
+Logo and identity kit for **GTeam**. The mark is a circular charcoal badge with a white eight-tooth gear, a key-like connecting arm ending in a ring joint, and a violet arc with rounded ends. The wordmark is lowercase **gteam** set in Poppins Bold.
 
 These files are the source of truth for the desktop app, MCP tooling, the marketing site, and print.
 
@@ -8,11 +8,11 @@ These files are the source of truth for the desktop app, MCP tooling, the market
 
 | Token | Hex | Use |
 | --- | --- | --- |
-| Badge | `#1E1E26` | Circular icon background |
-| Badge glow | `#3F3358` → `#1E1E26` | Soft violet radial light in the lower-left of the badge |
+| Badge | `#191925` | Circular icon background |
+| Badge glow | `#48386E` → `#191925` | Soft violet radial light in the lower-left of the badge |
 | Navy | `#0B1220` | Dark canvas, wordmark on light, body text |
-| Violet | `#8B5CF6` | Halo (ends) |
-| Violet light | `#A78BFA` | Halo (center) |
+| Violet | `#9365FF` | Halo (ends) |
+| Violet light | `#D3BCFF` | Halo (center) |
 | White | `#FFFFFF` | Gear, wordmark on dark, mono-white |
 
 Do not recolor the gear or the halo independently for marketing lockups. Use the prepared on-dark / on-light files instead.
@@ -48,7 +48,7 @@ Below 24 px, use a tray icon, never a scaled-down full-color badge.
 ### Product / app
 - `app-icon/icon.png` (1024), `32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.icns`, `icon.ico` — Tauri / OS app icons. The badge is full-bleed in the square; the OS applies its own mask (squircle, etc.).
 - `svg/icon.svg` and `png/icon-{16,32,48,64,128,256,512,1024}.png` — in-app about screens, settings, notifications at larger sizes.
-- `svg/tray-white.svg`, `svg/tray-black.svg` and `png/tray-{white,black}-{16,22,32}.png` — menu-bar / system-tray template images (macOS-style: single color plus alpha, simplified 6-tooth construction, no halo, no glow). Use the white files on dark trays and the black files on light trays.
+- `svg/tray-white.svg`, `svg/tray-black.svg` and `png/tray-{white,black}-{16,22,32}.png` — menu-bar / system-tray template images (macOS-style: single color plus alpha, eight-position gear, no halo, no glow). Use the white files on dark trays and the black files on light trays.
 
 ### Web
 - `favicon.svg`, `favicon.ico`, `png/apple-touch-icon-180.png` — site favicons.
@@ -77,8 +77,9 @@ Wordmark and badge share a horizontal centerline through the x-height of `gteam`
 
 The **gteam** name and this logo are trademarks. The files in this folder are provided for use on official gteam products and communications. They are not covered by the Apache 2.0 or AGPL-3.0 licenses of the product code. Do not redraw, recolor, rotate, or add the mark to a third-party logo lockup without permission.
 
-Rebuild everything in this folder with:
+The current badge, tray icons and desktop exports are generated from the geometry in `build.mjs` and the outlined wordmarks in `svg/lockup-*.svg`. The earlier Python scripts describe the original design. Run the current exporter from the repository root with Node.js 22 or later.
 
 ```bash
-/tmp/brandvenv/bin/python /workspace/gteam-brand/build.py
+npm install --prefix brand --no-save --no-package-lock sharp@0.35.6 png-to-ico@3.0.2
+node brand/build.mjs
 ```

@@ -686,3 +686,97 @@ input:focus {
   line-height: 1.7;
   color: var(--text-muted, #475569);
 }
+
+/* The same navigation collapses to a horizontal strip on smaller screens. */
+:root {
+  --bg: #f6f7fb;
+  --text: #202037;
+  --text-muted: #626581;
+  --border: #e3e5ef;
+  --primary: #6747ce;
+  --primary-hover: #5332b7;
+  --radius: 14px;
+}
+.auth-shell {
+  background: radial-gradient(ellipse at 16% 20%, #e1ddff, transparent 56%),
+    radial-gradient(ellipse at 86% 95%, #d7e9fc, transparent 48%), #f7f7ff;
+}
+.auth-card { padding: clamp(22px, 5vw, 38px); box-shadow: 0 20px 65px #30275a16; border: 1px solid #fff; border-radius: 22px; }
+.brand-badge { display: inline-flex; align-items: center; gap: 10px; background: none; color: var(--text); padding: 0; font-size: 20px; letter-spacing: -.5px; }
+.brand-badge::before { content: ""; width: 34px; height: 34px; background: url(icon.svg) center / contain no-repeat; }
+.topbar { padding: 14px clamp(16px, 3vw, 48px); }
+.topbar-title { padding-left: 14px; margin-left: 4px; border-left: 1px solid var(--border); font-size: 14px; color: var(--text-muted); }
+.user-pill { max-width: 28vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.main-wrap {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: 0 clamp(20px, 3vw, 54px);
+  max-width: 1540px;
+  padding: 0 clamp(16px, 3vw, 48px) 52px;
+  margin: 32px auto;
+}
+.tabs {
+  grid-row: 1 / span 4;
+  align-self: start;
+  position: sticky;
+  top: 92px;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  border: none;
+  gap: 6px;
+}
+.tab-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  color: #52546b;
+  white-space: nowrap;
+  transition: background-color .14s;
+}
+.tab-btn svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tab-btn:hover { background: #ececf6; }
+.tab-btn.active { font-weight: 650; color: #5835bd; background: #e9e5ff; box-shadow: none; border-color: transparent; }
+.tab-panel, #global-alert, .page-title { min-width: 0; grid-column: 2; }
+.page-title { margin: 4px 0 24px; }
+.page-title h1 { margin: 0; font-size: 26px; letter-spacing: -.6px; }
+.page-title p { margin: 4px 0 0; color: var(--text-muted); }
+.card, .stat-card { box-shadow: 0 3px 8px #1d154904; min-width: 0; overflow-wrap: anywhere; }
+.card { padding: clamp(16px, 2vw, 28px); }
+.card-header { margin-bottom: 20px; }
+.stats-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 22px; }
+.stat-value { font-size: clamp(18px, 1.55vw, 25px); margin: 12px 0 6px; font-variant-numeric: tabular-nums; }
+.stat-card[data-health] .stat-value { display: flex; gap: 10px; align-items: center; }
+.stat-card[data-health] .stat-value::before { content: ''; width: 9px; height: 9px; border-radius: 50%; background: var(--indicator); box-shadow: 0 0 0 4px color-mix(in srgb, var(--indicator) 14%, transparent); }
+[data-health=good] { --indicator: #16af80; }
+[data-health=pending] { --indicator: #e79920; }
+[data-health=bad] { --indicator: #df4567; }
+.meta-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.meta-item dd { margin-top: 6px; font-variant-numeric: tabular-nums; }
+.data-table th { background: #f7f7fc; color: #5b5d77; }
+.data-table tbody tr:hover { background: #faf9ff; }
+.field { min-width: 0; }
+.field input, .field select { min-height: 40px; }
+:focus-visible { outline: 3px solid #9d8aef; outline-offset: 2px; }
+@media (max-width: 1180px) {
+  .stats-grid { grid-template-columns: repeat(auto-fit, minmax(166px, 1fr)); }
+}
+@media (max-width: 900px) {
+  .main-wrap { display: block; margin-top: 14px; }
+  .tabs { flex-direction: row; overflow-x: auto; position: static; scrollbar-width: thin; }
+  .tab-btn { padding: 10px 12px; flex: none; gap: 8px; }
+  .page-title { margin-bottom: 18px; }
+}
+@media (max-width: 600px) {
+  .user-pill,.topbar-title { display: none; }
+  .topbar-right { gap: 6px; }
+  .topbar { padding: 12px; }
+  .main-wrap { padding-inline: 12px; }
+  .page-title h1 { font-size: 22px; }
+  .stats-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .stat-card { padding: 14px; }
+  .stat-card:last-child { grid-column: 1 / -1; }
+  .meta-list { grid-template-columns: 1fr; }
+  .card-header { gap: 10px; }
+  .btn { white-space: normal; }
+}

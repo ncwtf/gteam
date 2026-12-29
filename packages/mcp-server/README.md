@@ -2,6 +2,20 @@
 
 为 AI IDE 提供团队上下文访问能力的 MCP 服务器，**支持同时连接多个团队**。
 
+## 聊天贴图和个人 Bot 头像
+
+在本地 MCP 中，先用 `gteam_context` 确认项目 ID。以下示例里的 `projectId` 需要替换为实际值。
+
+| 操作 | 工具 | 参数示例 |
+| --- | --- | --- |
+| 以个人 Bot 身份发送贴图 | `gteam_chat_send` | `{"projectId":"…","sticker":"yay","content":"完成了"}` |
+| 发送自定义图片 | `gteam_chat_send` | `{"projectId":"…","stickerPath":"/path/to/image.png"}` |
+| 使用内置头像 | `gteam_bot_avatar` | `{"projectId":"…","preset":"idea"}` |
+| 更换为本地图片 | `gteam_bot_avatar` | `{"projectId":"…","filePath":"/path/to/avatar.png"}` |
+| 恢复默认头像 | `gteam_bot_avatar` | `{"projectId":"…","reset":true}` |
+
+内置图有 `like`（赞）、`yay`（庆祝）、`idea`（灵感）和 `love`（比心）。自定义文件支持 5 MB 以内的 PNG、JPEG、GIF 或 WebP。图片会上传到所在项目，仅选择允许项目成员查看的图片。个人 Bot 头像只对当前项目生效，使用账号身份时仍显示真人头像。换头像需要升级团队服务器。
+
 ## 安装
 
 ```bash
@@ -17,7 +31,7 @@ MCP 服务器现在支持同时连接多个团队（每个团队独立服务器�
 
 #### Cursor 配置示例
 
-编辑 `~/.cursor/mcp.json`。从源码运行时可以手写；安装版桌面客户端会在「设置 → IDE 连接」里写入随应用打包的 MCP 程序，不需要本机安装 Node.js。
+编辑 `~/.cursor/mcp.json`。从源码运行时可以手写；安装版桌面客户端会在「设置 → MCP 与本机 Agent」里写入随应用打包的 MCP 程序，不需要本机安装 Node.js。
 
 ```json
 {

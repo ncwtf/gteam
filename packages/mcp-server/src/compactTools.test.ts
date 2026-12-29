@@ -17,6 +17,7 @@ import {
   detectSecretLikeContent,
   gteamChatRead,
   gteamChatSend,
+  gteamBotAvatar,
   gteamSetReplyingStatus,
   gteamContext,
   gteamRulesSync,
@@ -41,7 +42,7 @@ async function startMock(handler?: (req: SeenRequest) => unknown) {
       const entry: SeenRequest = {
         method: req.method || 'GET',
         url: req.url || '',
-        body: raw ? JSON.parse(raw) : undefined
+        body: req.headers['content-type']?.startsWith('multipart/form-data') ? raw : raw ? JSON.parse(raw) : undefined
       };
       seen.push(entry);
       const payload = handler
@@ -85,7 +86,7 @@ test('profile: 默认 compact 只暴露 8 个 gteam_* 工具', () => {
 
   const tools = compactTools.map((tool) => tool.name);
   assert.deepEqual(tools, [...COMPACT_TOOL_NAMES]);
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 13);
   assert.ok(tools.every((name) => name.startsWith('gteam_')));
 
   const server = makeServer('http://127.0.0.1:1');
@@ -195,6 +196,30 @@ test('gteam_chat_read: 调用 GET /api/projects/:projectId/chat/messages 并带 
     mock.seen.length = 0;
     await gteamChatRead(mock.api, { projectId: 'p1' });
     assert.equal(mock.seen[0].url, '/api/projects/p1/chat/messages');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('贴图走图片附件上传，可以单独发送，Bot 换头像不触发发言', async () => {
+  const mock = await startMock(() => ({ success: true, data: { id: 'uploaded' } }));
+  mock.api.defaults.headers.common['Content-Type'] = 'application/json';
+  try {
+    await gteamChatSend(mock.api, { projectId: 'demo', sticker: 'yay' });
+    assert.equal(mock.seen[0].url, '/api/projects/demo/chat/attachments');
+    assert.match(mock.seen[0].body, /filename="gteam-sticker-yay.png"/);
+    assert.match(mock.seen[0].body, /Content-Type: image\/png/i);
+    assert.deepEqual(mock.seen[1].body, { content: '', asBot: true, attachmentIds: ['uploaded'] });
+    await gteamBotAvatar(mock.api, { projectId: 'demo', preset: 'idea' });
+    assert.equal(mock.seen[3].method, 'PUT');
+    assert.equal(mock.seen[3].url, '/api/projects/demo/agent-seats/me/avatar');
+    assert.deepEqual(mock.seen[3].body, { attachmentId: 'uploaded' });
+    await gteamBotAvatar(mock.api, { projectId: 'demo', reset: true });
+    assert.deepEqual(mock.seen[4].body, { attachmentId: null });
+    await assert.rejects(gteamBotAvatar(mock.api, { projectId: 'demo', preset: 'love', reset: true }));
+    await assert.rejects(gteamChatSend(mock.api, { projectId: 'demo', sticker: 'like', stickerPath: 'image.jpg' }));
+    await assert.rejects(gteamChatSend(mock.api, { projectId: 'demo', sticker: 'constructor' as any }));
+    assert.equal(mock.seen.length, 5);
   } finally {
     await mock.close();
   }

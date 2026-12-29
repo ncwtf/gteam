@@ -1,6 +1,7 @@
 import { gteamBotInboxTool, gteamPollBotEventsTool } from './botInboxTools.js';
 import { gteamDoctorTool } from './doctorTools.js';
 import fs from 'node:fs';
+import stickers from './stickers.json' with { type: 'json' };
 import path from 'node:path';
 import type { AxiosInstance } from 'axios';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -18,6 +19,7 @@ export const COMPACT_TOOL_NAMES = [
   'gteam_context',
   'gteam_chat_read',
   'gteam_chat_send',
+  'gteam_bot_avatar',
   'gteam_set_replying_status',
   'gteam_docs_search',
   'gteam_docs_read',
@@ -80,7 +82,9 @@ export const compactTools: Tool[] = [
       type: 'object',
       properties: {
         projectId: { type: 'string', description: '项目 ID' },
-        content: { type: 'string', description: '消息正文（有附件时可为空）' },
+        content: { type: 'string', description: '消息正文（有附件或贴图时可为空）' },
+        sticker: { type: 'string', enum: Object.keys(stickers), description: '发送表情包：like 赞、yay 庆祝、idea 灵感、love 爱心。默认以个人 Bot 发送。' },
+        stickerPath: { type: 'string', description: '自定义表情包本地图片，与 sticker 二选一，最大 5 MB' },
         replyToMessageId: { type: 'string', description: '引用回复的消息 ID' },
         mentions: { type: 'array', description: '提及的用户或 Agent 席位' },
         attachmentIds: { type: 'array', items: { type: 'string' }, description: '已上传附件 ID 列表' },
@@ -95,6 +99,21 @@ export const compactTools: Tool[] = [
         botHandle: { type: 'string', description: '以指定个人 Bot Handle（如 hunter_bot）身份发送' },
         taskId: { type: 'string', description: '关联的 Bot 任务 ID（自动使用该任务的 Bot 身份发送）' },
         runnerTaskId: { type: 'string', description: '由 Runner 任务回写完成时传入活跃任务 ID' },
+        team: teamProperty
+      },
+      required: ['projectId']
+    }
+  },
+  {
+    name: 'gteam_bot_avatar',
+    description: '更换当前账号在指定项目的个人 Bot 头像。仅修改 Bot，不影响本人头像。绑定真人身份时显示真人头像。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        preset: { type: 'string', enum: Object.keys(stickers), description: '内置机器人头像' },
+        filePath: { type: 'string', description: '本地 PNG、JPEG、GIF 或 WebP 图片，最大 5 MB' },
+        reset: { type: 'boolean', description: '恢复默认头像。与 preset 和 filePath 三选一。' },
         team: teamProperty
       },
       required: ['projectId']
@@ -346,7 +365,55 @@ export async function gteamChatRead(api: AxiosInstance, args: GteamChatReadArgs)
   return response.data?.data ?? response.data;
 }
 
+type Sticker = keyof typeof stickers;
+
+async function uploadChatImage(api: AxiosInstance, projectId: string, preset?: Sticker, filePath?: string) {
+  if (Number(!!preset) + Number(!!filePath) !== 1) throw new Error('请选择一张图片或一个内置表情');
+  let bytes: Buffer;
+  let name: string;
+  let type: string;
+  if (preset) {
+    if (!Object.hasOwn(stickers, preset)) throw new Error('未知的表情包');
+    bytes = Buffer.from(stickers[preset], 'base64');
+    name = 'gteam-sticker-' + preset + '.png';
+    type = 'image/png';
+  } else {
+    const file = path.resolve(filePath!);
+    const stat = await fs.promises.lstat(file);
+    if (!stat.isFile() || !stat.size || stat.size > 5 * 1024 * 1024) throw new Error('请选择 5 MB 以内的图片');
+    const ext = path.extname(file).toLowerCase().slice(1);
+    if (!['png', 'jpeg', 'jpg', 'gif', 'webp'].includes(ext)) throw new Error('图片格式不支持');
+    type = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
+    name = 'gteam-sticker.' + ext;
+    bytes = await fs.promises.readFile(file);
+    const magic = bytes.subarray(0, 12).toString('hex');
+    if (!(type === 'image/png' && magic.startsWith('89504e470d0a1a0a')
+      || type === 'image/jpeg' && magic.startsWith('ffd8ff')
+      || type === 'image/gif' && /^47494638(37|39)61/.test(magic)
+      || type === 'image/webp' && /^52494646.{8}57454250/.test(magic))) throw new Error('文件与图片格式不符');
+  }
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(bytes)], { type }), name);
+  const upload = await api.post('/api/projects/' + encodeURIComponent(projectId) + '/chat/attachments', form,
+    { headers: { 'Content-Type': 'multipart/form-data' } });
+  const id = upload.data?.data?.id;
+  if (typeof id !== 'string' || !id) throw new Error('上传图片失败');
+  return id;
+}
+
+export async function gteamBotAvatar(api: AxiosInstance, args: {
+  projectId: string; preset?: Sticker; filePath?: string; reset?: boolean;
+}) {
+  if (!args.projectId) throw new Error('缺少项目 ID');
+  if (args.reset && (args.preset || args.filePath)) throw new Error('重置与更换头像不能同时执行');
+  const attachmentId = args.reset === true ? null : await uploadChatImage(api, args.projectId, args.preset, args.filePath);
+  const result = await api.put('/api/projects/' + encodeURIComponent(args.projectId) + '/agent-seats/me/avatar', { attachmentId });
+  return result.data?.data ?? result.data;
+}
+
 export interface GteamChatSendArgs extends CompactTeamArgs {
+  sticker?: Sticker;
+  stickerPath?: string;
   projectId: string;
   content?: string;
   replyToMessageId?: string;
@@ -365,13 +432,19 @@ export async function gteamChatSend(api: AxiosInstance, args: GteamChatSendArgs)
   if (!args?.projectId) throw new Error('缺少项目 ID');
   const content = typeof args.content === 'string' ? args.content : '';
   const hasAttachments = Array.isArray(args.attachmentIds) && args.attachmentIds.length > 0;
-  if (!content.trim() && !hasAttachments) {
+  const withSticker = !!(args.sticker || args.stickerPath);
+  if (!content.trim() && !hasAttachments && !withSticker) {
     throw new Error('消息内容或附件不能为空');
   }
   const body: Record<string, unknown> = { content };
   if (args.replyToMessageId) body.replyToMessageId = args.replyToMessageId;
   if (args.mentions !== undefined) body.mentions = args.mentions;
   if (args.attachmentIds !== undefined) body.attachmentIds = args.attachmentIds;
+  if (withSticker) {
+    const id = await uploadChatImage(api, args.projectId, args.sticker, args.stickerPath);
+    body.attachmentIds = [...(args.attachmentIds ?? []), id];
+    if (!args.botId && !args.asAgentSeatId && !args.botHandle && !args.taskId && !args.runnerTaskId) body.asBot = true;
+  }
   if (args.messageKind !== undefined) body.messageKind = args.messageKind;
   if (args.asBot !== undefined) body.asBot = args.asBot;
   if (args.asAgentSeatId) body.asAgentSeatId = args.asAgentSeatId;

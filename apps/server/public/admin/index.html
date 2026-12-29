@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GTeam 管理后台</title>
+  <link rel="icon" href="/admin/icon.svg" />
   <link rel="stylesheet" href="/admin/styles.css" />
 </head>
 <body>
@@ -11,7 +12,7 @@
     <div class="auth-card">
       <div class="brand-badge">GTeam</div>
       <h1 class="auth-title">服务端管理后台</h1>
-      <p class="auth-subtitle">仅限团队所有者或系统管理员登录管理 SMTP、AI 模型代理、系统参数与用户密码。</p>
+      <p class="auth-subtitle">使用团队所有者或系统管理员账号登录。</p>
       <div id="login-error" class="alert alert-error hidden" role="alert"></div>
       <form id="login-form" class="form-stack">
         <div class="field">
@@ -42,19 +43,37 @@
 
     <div class="main-wrap">
       <nav class="tabs" role="tablist" aria-label="管理模块">
-        <button type="button" class="tab-btn active" data-tab="status" role="tab" aria-selected="true">服务状态</button>
-        <button type="button" class="tab-btn" data-tab="settings" role="tab" aria-selected="false">系统参数、SMTP 与 AI 模型</button>
-        <button type="button" class="tab-btn" data-tab="users" role="tab" aria-selected="false">用户管理</button>
-        <button type="button" class="tab-btn" data-tab="invites" role="tab" aria-selected="false">团队邀请</button>
-        <button type="button" class="tab-btn" data-tab="projects" role="tab" aria-selected="false">项目组管理</button>
-        <button type="button" class="tab-btn" data-tab="webhooks" role="tab" aria-selected="false">Webhook 推送</button>
-        <button type="button" class="tab-btn" data-tab="mcp-events" role="tab" aria-selected="false">ChatGPT Dot / MCP Events</button>
+        <button type="button" id="nav-status" class="tab-btn active" data-tab="status" data-help="查看当前实例的连接、运行状况和资源用量。" role="tab" aria-selected="true" aria-controls="tab-status">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>服务状态
+        </button>
+        <button type="button" id="nav-settings" class="tab-btn" data-tab="settings" data-help="管理系统参数、SMTP 发信与 AI 模型代理。" role="tab" aria-selected="false" aria-controls="tab-settings">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h6m4 0h6M4 18h10m4 0h2M4 12h1m4 0h11M10 4h4v4h-4zM5 10h4v4H5zM14 16h4v4h-4z"/></svg>系统设置
+        </button>
+        <button type="button" id="nav-users" class="tab-btn" data-tab="users" data-help="管理用户账号、所属团队和权限。" role="tab" aria-selected="false" aria-controls="tab-users">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 21v-2a6 6 0 0 0-12 0v2m10-14a4 4 0 1 1-8 0 4 4 0 0 1 8 0m4-3a4 4 0 0 1 0 7m1 3q4 1 4 7"/></svg>用户管理
+        </button>
+        <button type="button" id="nav-invites" class="tab-btn" data-tab="invites" data-help="创建和管理用于加入团队的邀请。" role="tab" aria-selected="false" aria-controls="tab-invites">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM3 6l9 7 9-7"/></svg>团队邀请
+        </button>
+        <button type="button" id="nav-projects" class="tab-btn" data-tab="projects" data-help="查看和维护团队中的项目组。" role="tab" aria-selected="false" aria-controls="tab-projects">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z"/></svg>项目组管理
+        </button>
+        <button type="button" id="nav-webhooks" class="tab-btn" data-tab="webhooks" data-help="设置事件推送地址与通知范围。" role="tab" aria-selected="false" aria-controls="tab-webhooks">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 15l6-6m-4-2 3-3a5 5 0 0 1 7 7l-3 3m-5 3-3 3a5 5 0 0 1-7-7l3-3"/></svg>Webhook 推送
+        </button>
+        <button type="button" id="nav-mcp-events" class="tab-btn" data-tab="mcp-events" data-help="管理 ChatGPT Dot 与 MCP Events 的连接和事件。" role="tab" aria-selected="false" aria-controls="tab-mcp-events">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></svg>Dot 与 MCP
+        </button>
       </nav>
+      <div class="page-title">
+        <h1 id="page-heading">服务状态</h1>
+        <p id="page-summary">查看当前实例的连接、运行状况和资源用量。</p>
+      </div>
 
       <div id="global-alert" class="alert hidden" role="status"></div>
 
       <!-- Tab 1: 服务状态 -->
-      <section id="tab-status" class="tab-panel">
+      <section id="tab-status" role="tabpanel" aria-labelledby="nav-status" class="tab-panel">
         <div class="stats-grid" id="status-cards"></div>
         <div class="card">
           <div class="card-header">
@@ -66,7 +85,7 @@
       </section>
 
       <!-- Tab 2: 系统参数与 SMTP -->
-      <section id="tab-settings" class="tab-panel hidden">
+      <section id="tab-settings" role="tabpanel" aria-labelledby="nav-settings" class="tab-panel hidden">
         <form id="settings-form" class="card form-stack">
           <div class="card-header">
             <h2>SMTP 邮件配置</h2>
@@ -188,7 +207,7 @@
       </section>
 
       <!-- Tab 3: 用户管理 -->
-      <section id="tab-users" class="tab-panel hidden">
+      <section id="tab-users" role="tabpanel" aria-labelledby="nav-users" class="tab-panel hidden">
         <div class="card">
           <div class="card-header">
             <h2>用户列表 <span id="users-total-badge" class="badge">0</span></h2>
@@ -219,7 +238,7 @@
       </section>
 
       <!-- Tab 4: 团队邀请 -->
-      <section id="tab-invites" class="tab-panel hidden">
+      <section id="tab-invites" role="tabpanel" aria-labelledby="nav-invites" class="tab-panel hidden">
         <form id="invite-create-form" class="card form-stack">
           <div class="card-header">
             <h2>生成团队邀请码</h2>
@@ -269,7 +288,7 @@
       </section>
 
       <!-- Tab 5: 项目组管理 -->
-      <section id="tab-projects" class="tab-panel hidden">
+      <section id="tab-projects" role="tabpanel" aria-labelledby="nav-projects" class="tab-panel hidden">
         <div class="card">
           <div class="card-header">
             <h2>项目组列表 <span id="projects-total-badge" class="badge">0</span></h2>
@@ -297,7 +316,7 @@
       </section>
 
       <!-- Tab 6: Webhook 推送 -->
-      <section id="tab-webhooks" class="tab-panel hidden">
+      <section id="tab-webhooks" role="tabpanel" aria-labelledby="nav-webhooks" class="tab-panel hidden">
         <div class="card">
           <div class="card-header">
             <div>
@@ -329,7 +348,7 @@
       </section>
 
       <!-- Tab 7: ChatGPT Dot / MCP Events -->
-      <section id="tab-mcp-events" class="tab-panel hidden">
+      <section id="tab-mcp-events" role="tabpanel" aria-labelledby="nav-mcp-events" class="tab-panel hidden">
         <div class="card">
           <div class="card-header">
             <div>

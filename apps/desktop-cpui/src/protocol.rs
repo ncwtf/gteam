@@ -1207,6 +1207,8 @@ pub struct MessagesData {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSeat {
+    #[serde(default, alias = "avatar_url")]
+    pub avatar_url: Option<String>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -1254,6 +1256,14 @@ fn default_bot_identity_mode() -> String {
 }
 
 impl AgentSeat {
+    pub fn display_avatar(&self) -> Option<&str> {
+        if self.uses_bound_account_identity() {
+            self.owner_avatar_url.as_deref()
+        } else {
+            self.avatar_url.as_deref()
+        }
+    }
+
     pub fn uses_bound_account_identity(&self) -> bool {
         self.is_personal_bot && self.display_identity_mode.trim().eq_ignore_ascii_case("account")
     }
@@ -1427,7 +1437,7 @@ pub struct SendMessageRequest {
 pub struct WsServerEvent {
     #[serde(rename = "type")]
     pub event_type: String,
-    #[serde(default)]
+    #[serde(default, alias = "teamId")]
     pub team_id: Option<String>,
     #[serde(default, alias = "projectId")]
     pub project_id: Option<String>,

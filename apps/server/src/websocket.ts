@@ -563,6 +563,7 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
             ws.userId = userId;
             ws.teamIds = entry.teamIds;
             ws.send(JSON.stringify({ type: 'auth_success', userId }));
+            for (const id of entry.teamIds) broadcastMemberPresence(id);
             console.log(`用户 ${userId} 已认证`);
           } catch {
             ws.send(JSON.stringify({ type: 'auth_error', error: '认证失败' }));
@@ -600,6 +601,7 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
       cleanupRunnerForSocket(entry);
       clearTypingForSocket(entry.id);
       liveSockets.delete(id);
+      for (const teamId of entry.teamIds ?? []) broadcastMemberPresence(teamId);
       if (entry.userId) console.log(`套接字 ${id} 断开，用户 ${entry.userId}`);
     });
 
@@ -614,6 +616,20 @@ export function setupWebSocket(wss: WebSocketServer, options?: WebSocketOptions)
 function send(entry: LiveSocket, event: WSEvent) {
   if (entry.ws.readyState !== WebSocket.OPEN) return;
   entry.ws.send(JSON.stringify(event));
+}
+
+// Snapshots keep multiple windows and reconnects consistent.
+function broadcastMemberPresence(teamId: string) {
+  const users = new Set<string>();
+  for (const entry of liveSockets.values()) {
+    if (entry.userId && entry.teamIds?.has(teamId) && entry.ws.readyState === WebSocket.OPEN) {
+      users.add(entry.userId);
+    }
+  }
+  broadcastEvent({
+    teamId, type: WSEventType.MemberPresence, timestamp: new Date(),
+    payload: { userIds: [...users] }
+  });
 }
 
 export interface BroadcastOptions {
@@ -680,6 +696,7 @@ export function removeUserFromTeamSockets(userId: string, teamId: string): numbe
     entry.ws.teamIds?.delete(teamId);
     updated++;
   }
+  if (updated) broadcastMemberPresence(teamId);
   return updated;
 }
 
@@ -702,12 +719,16 @@ export async function refreshUserTeamIds(userId: string): Promise<void> {
     'SELECT DISTINCT t.id FROM teams t JOIN team_members tm ON t.id = tm.team_id WHERE tm.user_id = $1',
     [userId]
   );
+  const affected = new Set<string>();
   const nextTeams = new Set<string>(result.rows.map((row: any) => String(row.id)));
   for (const entry of liveSockets.values()) {
     if (entry.userId !== userId) continue;
+    for (const id of entry.teamIds ?? []) affected.add(id);
+    for (const id of nextTeams) affected.add(id);
     entry.teamIds = new Set(nextTeams);
     entry.ws.teamIds = entry.teamIds;
   }
+  for (const id of affected) broadcastMemberPresence(id);
 }
 
 /** 返回当前处于 OPEN 状态的在线 WebSocket 连接数。 */

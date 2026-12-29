@@ -1,318 +1,146 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/svg/lockup-horizontal-on-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="brand/svg/lockup-horizontal-on-light.svg">
-  <img alt="GTeam" src="brand/svg/lockup-horizontal-on-dark.svg" width="300">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/svg/lockup-horizontal-on-dark.svg">
+    <img alt="GTeam" src="brand/svg/lockup-horizontal-on-light.svg" width="260">
+  </picture>
+</p>
 
 # GTeam
 
-人和 AI 一起做项目的协作工具：**原生跨平台桌面客户端 + 自托管团队服务器 + 双模式 MCP**。
+**让团队成员和 AI 在同一个项目里聊天、查文档、交付任务。** GTeam 提供 Windows、macOS 和 Linux 桌面客户端。团队自己托管服务端，可以把项目资料留在自己的服务器上，并按需接入 Cursor、Claude Code、Codex 或 ChatGPT Dot。
 
-每个团队自己跑服务器，客户端可以同时连多个团队。项目群聊、个人 Bot、项目文档与知识库、需求、任务清单和 Git 进度都在团队里；Cursor、Claude Code、Codex 通过本地 stdio MCP 接入，ChatGPT Dot 通过远程 Streamable HTTP MCP 与事件推送接入。AI 按权限读写，密钥不写进仓库或配置文件。
+[下载桌面端](https://github.com/ncwtf/gteam/releases/latest) · [部署服务端](./deploy/SERVER_INSTALL.md) · [接入 MCP](./packages/mcp-server/README.md) · [贡献指南](./CONTRIBUTING.md) · [版本记录](https://github.com/ncwtf/gteam/releases)
 
-## 界面预览
+## 从一次项目协作开始
 
-<table>
-  <tr>
-    <td width="50%"><img alt="GTeam 项目群聊与消息右键菜单" src="docs/images/desktop-chat.png"><br><sub>项目群聊 · 右键消息锁定对话、引用回复</sub></td>
-    <td width="50%"><img alt="GTeam 主窗口中的项目文档与目录树" src="docs/images/desktop-docs.png"><br><sub>项目文档 · 收起目录、预览和编辑、引用到群聊</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img alt="GTeam 管理后台：ChatGPT Dot / MCP Events" src="docs/images/admin-mcp-events.png"><br><sub>管理后台：ChatGPT Dot / MCP Events 接入与订阅监控</sub></td>
-    <td width="50%"><img alt="GTeam 管理后台：项目组管理" src="docs/images/admin-projects.png"><br><sub>管理后台：项目组与主题色</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img alt="GTeam 管理后台：Outgoing Webhook 推送" src="docs/images/admin-webhooks.png"><br><sub>管理后台：面向账号与个人 Bot 的 Outgoing Webhook</sub></td>
-    <td width="50%"><img alt="GTeam 管理后台：团队邀请码" src="docs/images/admin-invites.png"><br><sub>管理后台：团队邀请码</sub></td>
-  </tr>
-</table>
+假设你需要排查一个登录问题。把复现步骤写进项目文档，在群聊中引用这份文档并 @ 同事或个人 Bot。接入的 Agent 可以按权限读文档、领取任务，完成后把修改记录和验证结果回填到项目里。下一位接手的人能从同一处查看上下文。
 
-> 截图均来自真实客户端与管理后台界面，数据为演示数据。
+| 使用场景 | 在 GTeam 里怎么做 |
+| --- | --- |
+| 与人或 Bot 连续讨论 | 右键消息锁定对话。后续消息仍发到群里，自动提及对方。 |
+| 边讨论边查资料 | 在主窗口展开项目文档，搜索、预览、编辑、下载，或把文档引用到聊天里。 |
+| 跟进任务 | 按角色查看待办、处理待拍板事项，查阅进度和关联的 Git 提交。 |
+| 管理多个团队 | 在同一客户端切换不同服务器上的团队，分别管理凭据与项目权限。 |
 
-## 核心能力
+![项目群聊和消息菜单](docs/images/desktop-chat.png)
 
-### 原生桌面客户端
+<details>
+<summary>查看项目文档与 Web 管理后台</summary>
 
-- **跨平台** — Windows / macOS / Linux 原生客户端（CPU 渲染，无需 WebView）；Windows 支持 WSL 侧 MCP
-- **系统托盘与通知** — 托盘常驻、跨平台消息通知
-- **多项目未读提醒** — 侧边栏按项目组显示未读，@我 / 回复我单独提醒
-- **多团队 / 多服务器** — 一个客户端连接多个自托管团队，快速切换
-- **快捷引用** — 消息与文档一键引用到群聊，点击引用跳转到原消息
+![主窗口内的文档树和预览](docs/images/desktop-docs.png)
 
-### 项目群聊与个人 Bot 席位
+![服务状态、连接数和运行详情](docs/images/admin-status.png)
 
-- **项目群聊** — 每个项目组一个群聊，消息通过 WebSocket 实时同步
-- **锁定对话** — 右键成员或 Bot 的消息，选择「锁定对话」。接下来发送的消息仍在群内可见，会自动提及对方。点击输入框上方的锁定标签即可解除
-- **聊天字号** — 打开「设置 → 通用」，在「外观」中选择小、标准或大，查看实时预览
-- **个人 Bot 席位** — 每位成员可拥有自己的个人 Bot；在群里 <code>@个人Bot</code> 唤醒，Bot 以自己的身份回复
-- **引用回复** — 引用回复 Bot 的消息会回到对应 Bot，继续对话
-- **媒体与附件** — 支持上传、预览、另存和粘贴截图。打开图片后用滚轮缩放、拖动查看细节、双击切换原图和适应窗口。左右方向键切图，Esc 关闭
-- **Bot 任务 / 待我拍板** — Bot 任务与决策集中处理
-- **Outgoing Webhook** — 群聊 @、引用回复、Bot 任务创建时推送到外部服务（支持账号与个人 Bot 绑定）
+截图使用演示数据。界面可能随版本变化。
 
-### 项目文档与知识库
-
-- **在主窗口切换** — 点击顶栏「项目文档」，用「目录」显示或收起文件列表。「引用到群聊」会把文档标题插入聊天草稿，由你确认发送
-- **多级目录树** — 文件夹与文档分层组织，支持搜索
-- **拖拽移动** — 用鼠标拖拽移动文档与文件夹，也可通过菜单移动
-- **复制文档路径** — 一键复制文档路径，方便贴给 AI 或同事
-- **版本与新鲜度** — 文档更新后自动刷新，避免看到陈旧内容
-- **多格式预览** — Markdown（含大纲）、代码高亮、Office、PDF、图片预览；支持上传文件、在线编辑与保存
-- **分享** — 文档/文件夹可生成时效链接（只读或读写，最长 7 天）
-
-### 双模式 MCP 接入
-
-**本地 stdio MCP（`gteam-mcp`）** — 适配 Cursor、Claude Code、Codex 等 IDE：
-
-- 轻量上下文与检索：按需搜索文档、分段读取，减少上下文占用
-- 文档路径定位、只读与写入能力分离
-- <code>gteam_doctor</code> 自检：排查配置、连接与凭据问题
-- 多团队配置与鉴权隔离，错误信息按团队区分
-- 令牌保存在系统凭据库，不进 <code>mcp.json</code>
-- Windows 客户端启动时会检查运行中的 WSL 发行版，将 Cursor 里由 GTeam 配置的旧启动路径指向随客户端安装的 Linux 版 MCP。若先开 GTeam、后开 WSL，可在「设置 → MCP 与本机 Agent」点击「一键同步本机 MCP 路径」。如果 Cursor 仍未加载工具，在对应窗口重新加载 MCP。
-
-**远程 Streamable HTTP `/mcp`** — 原生接入 ChatGPT Dot：
-
-- OAuth 2.0 授权（动态客户端注册 + PKCE），细粒度选择项目组、个人 Bot 与权限范围
-- MCP Events 订阅 <code>chat.mention</code>、<code>chat.reply</code>、<code>bot_task.created</code>
-- 事件以 Standard Webhooks 签名推送，投递链路带防 SSRF 校验
-- 仅真人消息触发事件，防止 Bot 自循环
-- 详见 [ChatGPT Dot 原生 MCP 与事件接入指南](./docs/CHATGPT-DOT-MCP.md)
-
-### Web 管理后台
-
-访问 <code>https://&lt;你的域名&gt;/admin/</code>：
-
-- 服务状态、系统参数、SMTP 与 AI 模型配置
-- 用户 / 成员管理（新建、重置密码、删除成员）
-- 团队邀请码（有效期、使用次数、复制邀请链接）
-- 项目组管理（新建、编辑、主题色、归档）
-- Outgoing Webhook 管理与测试推送
-- **ChatGPT Dot / MCP Events**：显示远程 MCP 地址与接入步骤、订阅状态、最近投递记录，支持一键撤销订阅
-
-### 项目协作
-
-- **需求与阶段** — 按阶段推进，发布已完成版本；阶段待办按角色分发
-- **任务清单 / 测试反馈** — 可放在项目组任意文件夹；支持状态、紧急程度、标签、图片；可分享链接
-- **项目组归档** — 归档后按时间排序，显示名带日期前缀
-- **仓库规则** — AI 可将仓库登记到项目组；用户在桌面「同意写入」后写入 <code>AGENTS.md</code> 等规则
-- **交接草稿** — 根据本地 diff 与摘要生成交接文档草稿
-- **Git 监控** — 跟踪本地或远程仓库提交进度
-- **代理动态** — 已登记 AI 使用受限令牌上报活动
-
-### 一键安装与升级服务端
-
-- <code>scripts/install-server.sh</code> 全新服务器一键安装
-- <code>gteam-server update</code> / <code>rollback</code> / <code>backup</code> 日常升级、回滚与备份
-- 可选定时自动升级
-- 详见 [服务端安装、升级与自动升级指南](./deploy/SERVER_INSTALL.md)
-
-## 架构
-
-```
-桌面客户端 (原生 CPUI)
-  ├── 团队 A ──► 自托管 Server A + PostgreSQL
-  ├── 团队 B ──► 自托管 Server B + PostgreSQL
-  └── MCP (gteam-mcp, stdio) ──► 按团队 JWT / AI 令牌调 REST
-
-ChatGPT Dot ──► https://<域名>/mcp (Streamable HTTP + OAuth 2.0)
-            ◄── MCP Events (Standard Webhooks 签名推送)
-
-浏览器 ──► https://<域名>/admin/ (Web 管理后台)
-```
-
-### 仓库结构
-
-```
-gteam/
-├── apps/
-│   ├── server/        # 团队后端：REST + WebSocket + 远程 /mcp + 管理后台
-│   ├── desktop-cpui/  # 原生桌面客户端
-│   └── desktop/       # 早期 Tauri + React 客户端
-├── packages/
-│   ├── shared/        # 共享类型
-│   └── mcp-server/    # 本地 stdio MCP（含 gteam-cred 凭据助手）
-├── docs/              # SPEC、接入指南与截图
-├── deploy/            # 服务端安装与升级说明
-└── scripts/           # 安装、升级与部署脚本
-```
-
-### 名词
-
-| 名称 | 含义 |
-|------|------|
-| 团队 | 一台自托管服务器上的组织空间 |
-| 项目组 | 一组群聊、文档、需求与已登记 Git 仓库（界面里的「项目」） |
-| 个人 Bot | 成员名下的 AI 席位，在群聊中以 `@xxx_bot` 被唤醒 |
-| Git 项目 | 登记在项目组下的仓库地址，不托管源码 |
-| 需求 | 按阶段推进的工作单元 |
-| 全局文档 | 属于项目组、不挂在单个需求上的文档 |
+</details>
 
 ## 快速开始
 
-### 环境
+### 加入已有团队
 
-- Node.js 18+
-- pnpm 8+
-- Rust（构建桌面端）
-- Docker + Docker Compose（推荐部署服务器）
-- PostgreSQL 16+
+1. 在 [Releases](https://github.com/ncwtf/gteam/releases/latest) 下载对应平台的桌面客户端。macOS 用户请先将应用拖入「应用程序」再启动。
+2. 从团队管理员处获取服务器地址和邀请信息，登录后选择项目组。
+3. 在群聊中发送第一条消息，或展开「项目文档」查看团队资料。日常使用桌面客户端无需单独安装 Node.js。
 
-### 安装依赖
+### 自己搭建团队服务器
+
+准备一台装有 Git、Docker 和 Docker Compose 的 Linux 主机。在本地检出源码、检查安装脚本后运行它。
 
 ```bash
-pnpm install
-pnpm build
+git clone https://github.com/ncwtf/gteam.git
+cd gteam
+bash scripts/install.sh
 ```
 
-### 本地开发
+按安装提示设置地址和端口。默认 HTTP 端口为 3000，WebSocket 端口为 3001。可在服务器上验证服务是否就绪。
 
 ```bash
-# 数据库
-docker-compose up postgres
+curl -fsS http://127.0.0.1:3000/health
+```
 
-# 后端（先复制 apps/server/.env.example → .env）
+管理后台位于服务器的 `/admin/`。团队所有者或系统管理员可以查看服务状态、管理成员和邀请、配置 SMTP、AI 模型代理及 Webhook。
+
+公网部署请配置 HTTPS、独立的 `JWT_SECRET` 和数据库密码，限制 PostgreSQL 的访问范围，并备份数据库和上传文件。详见 [安装、升级、备份与回滚](./deploy/SERVER_INSTALL.md) 和 [服务端升级说明](./docs/SERVER-UPDATE.md)。
+
+### 接入 AI 助手
+
+| 入口 | 连接方式 | 起点 |
+| --- | --- | --- |
+| Cursor、Claude Code、Codex | 本地 stdio MCP | 登录桌面端，打开「设置 → MCP 与本机 Agent」，按提示配置目标工具并重新加载 MCP。 |
+| ChatGPT Dot | 远程 Streamable HTTP | 按 [Dot 接入指南](./docs/CHATGPT-DOT-MCP.md) 配置 HTTPS、OAuth 授权与事件订阅。 |
+
+第一次使用本地 MCP，可以让 Agent 执行下面的只读检查。
+
+> 调用 gteam_doctor 检查团队连接，再用 gteam_context 列出我能访问的项目。先不要修改内容或发送消息。
+
+桌面端使用系统凭据库保存令牌。请勿把令牌写入仓库、公开日志或示例配置。使用外部 AI 服务时，注意哪些项目内容会发送给模型提供方。
+
+<details>
+<summary>Windows 上的 Cursor 连接 WSL 后找不到 GTeam 工具</summary>
+
+先确认桌面端已登录目标团队。Windows 客户端启动时会检查正在运行的 WSL 发行版，并修复 Cursor 配置里 GTeam 的旧启动路径。如果先开了客户端再启动 WSL，在「设置 → MCP 与本机 Agent」点击「一键同步本机 MCP 路径」，然后在对应的 Cursor 窗口重新加载 MCP。
+
+</details>
+
+### 版本兼容
+
+本文描述 `main` 分支。已发布功能以 [正式版说明](https://github.com/ncwtf/gteam/releases/latest) 为准。使用 v0.6.13 的成员在线状态和 Bot 独立头像时，请同时升级团队服务端。在线状态表示账号有活跃的 WebSocket 连接。个人 Bot 使用账号身份时仍显示账号头像。
+
+## 本地开发
+
+建议使用 Node.js 22、pnpm 8.15、PostgreSQL 16 和支持 Rust 2024 edition 的稳定版工具链。以下命令从仓库根目录执行。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @gteam/shared build
+docker compose up -d postgres
+cp apps/server/.env.example apps/server/.env
+# 编辑 apps/server/.env，确认数据库地址并设置本地 JWT_SECRET
 pnpm dev:server
-# HTTP :3000  WebSocket :3001
-
-# 原生桌面端
-cd apps/desktop-cpui && cargo run
 ```
 
-MCP 一般由**已安装的桌面客户端**在「设置 → IDE 连接」写入配置，使用随包的 `gteam-mcp`，本机不必再装 Node 跑 MCP。令牌只进系统凭据库。
-
-## IDE / MCP
-
-桌面端写入 IDE 配置后即可在 Cursor 等环境使用。也可用环境变量手工配置多团队（令牌仍建议走凭据库，不要把 token 写进仓库）：
-
-- `GTEAM_TEAMS`：团队列表 JSON（`serverUrl`、`teamName` 等）
-- `GTEAM_DEFAULT_TEAM`：默认团队
-- `GTEAM_AGENT_NAME` / `GTEAM_AGENT_ID`：对准已登记 AI（可选）
-- `GTEAM_CRED_HELPER`：凭据助手路径（桌面安装版会写好）
-
-常用能力包括：列项目组与文档、搜索/读写文档、创建文件夹与上传、需求与待办、交接草稿、登记仓库与写入规则、分享任务清单的查看/勾选、问题与 Git 进度等。细节见 [packages/mcp-server/README.md](./packages/mcp-server/README.md) 与 [docs/SPEC.md](./docs/SPEC.md)。
-
-### macOS：第一次打开与「无法验证」
-
-macOS 版是 ad-hoc 签名、没有 Apple 公证，所以：
-
-1. **第一次打开 GTeam** 时，系统会拦一次。请把 `gteam.app` 拖进「应用程序」，再到「系统设置 → 隐私与安全性」里点「仍要打开」，只需要允许这一次。
-2. 之后 GTeam 每次启动都会检查**自己的** `gteam.app`（只处理这一个 App，不碰其他路径），发现 `com.apple.quarantine` 隔离标记就自动移除，相当于 `xattr -dr com.apple.quarantine /Applications/gteam.app`，并在 `~/Library/Logs/com.gteam.desktop/gteam.log` 记一行结果。移除后，Codex / Cursor / Claude Code 拉起 `gteam.app/Contents/MacOS/gteam-mcp` 就不会再被 Gatekeeper 拦住。
-3. 如果自动移除失败（App 不在「应用程序」里、没有写权限、只读卷等），「设置 → IDE 连接」页会显示提示和命令（用你实际的安装路径）和「复制命令」按钮；一键配置之后如果检测到标记还在，也会警告。手动执行即可，然后重启 IDE：
+另开一个终端启动原生桌面端。Linux 的系统依赖见 [桌面端开发说明](./apps/desktop-cpui/README.md)。
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/gteam.app
+cargo run --locked --manifest-path apps/desktop-cpui/Cargo.toml
 ```
 
-没有拖进「应用程序」、直接在 dmg 或「下载」里运行时，macOS 会把 App 放到临时的只读路径运行；此时「一键配置」会拒绝写入并提示先拖进「应用程序」，避免把一个退出后就失效的路径写进配置。
-
-**安全要点**
-
-- 不要把 JWT / AI 令牌写进 git、`mcp.json` 或安装包
-- AI 令牌范围受限，不能当普通用户 WebSocket 会话使用
-- 仓库规则写入前必须经过桌面「同意写入」
-
-## 部署团队服务器
-
-### 一键安装
-
-机器需已安装 Docker、Docker Compose 和 git：
+### 验证修改
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash
-```
-
-默认装到 `/opt/gteam`（非 root 为 `~/gteam`）。可指定端口与服务器 URL：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash -s -- \
-  --yes --http-port 8080 --ws-port 8081 --server-url http://your.server:8080
-```
-
-再次运行会更新代码并重启，沿用已有 `.env`。加 `--reinstall` 可重新配置。
-
-### HTTPS（可选）
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install.sh | bash -s -- \
-  --domain team.example.com --email you@example.com
-```
-
-需保证 80/443 可达。客户端填写 `https://team.example.com`，WebSocket 使用 `wss://…/ws`。
-
-生产环境请更换 `JWT_SECRET`，不要把数据库端口暴露到公网，并做好备份。
-
-### 一键升级、回滚与自动升级（`gteam-server`）
-
-已部署好的服务端（Docker Compose 或 systemd 均可）可以使用 `gteam-server` 管理日常运维，详细说明见 [服务端安装、升级与自动升级指南](./deploy/SERVER_INSTALL.md)：
-
-```bash
-# 全新 Ubuntu/Debian 服务器一键安装（systemd 模式，自动装好 gteam-server）
-curl -fsSL https://raw.githubusercontent.com/ncwtf/gteam/main/scripts/install-server.sh | sudo bash -s -- --yes
-
-# 日常查看状态、一键升级、回滚与备份
-gteam-server status
-gteam-server update                 # 升级到最新正式版（先备份库，失败自动回滚）
-gteam-server update v0.6.9          # 升级到指定版本
-gteam-server rollback               # 回滚到上次升级前
-gteam-server backup                 # 手动备份数据库
-gteam-server logs -f                # 查看日志
-
-# 按需开启定时自动升级（默认关闭）
-sudo gteam-server auto-update enable --interval daily
-gteam-server auto-update status
-```
-
-## 构建桌面应用
-
-```bash
-cd apps/desktop-cpui
-cargo build --release
-```
-
-早期 Tauri 客户端位于 `apps/desktop/`，产物在 `apps/desktop/src-tauri/target/release/bundle/`。
-
-发布配置里开了自动更新包（`createUpdaterArtifacts`），打包时需要更新签名私钥（环境变量 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，只在 CI 里配置）。本机只想出安装包自测、没有这把私钥时：
-
-```bash
-pnpm tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
-```
-
-本机自测包不能用来发布，也不会被自动更新识别。
-
-合并到 `main` 会跑检查与 Linux 构建，**不会**自动发版。发版请在 GitHub Actions 对 `main` 手动跑 **CI**（或 `gh workflow run ci.yml --ref main`），按仓库约定生成安装包与 `latest.json`。贡献说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
-
-## 测试
-
-```bash
-pnpm test
 pnpm typecheck
-pnpm lint
+pnpm test
+cargo test --locked --manifest-path apps/desktop-cpui/Cargo.toml
 ```
 
-## 技术栈
+部分测试会创建符号链接。在 Windows 上，建议在支持符号链接的环境或 WSL 中运行 Node.js 测试。
 
-- 后端：Node.js、Express、WebSocket、PostgreSQL
-- 桌面：原生 Rust 客户端（CPUI）；早期版本为 Tauri 2 + React
-- MCP：`@modelcontextprotocol/sdk`（本地 stdio）；服务端 Streamable HTTP `/mcp` + OAuth 2.0 + MCP Events
-- 工具链：pnpm workspaces、Vite、Cargo、GitHub Actions
+### 代码与文档
 
-## 文档
+| 目录 | 用途 |
+| --- | --- |
+| [apps/desktop-cpui](./apps/desktop-cpui/) | Rust 原生客户端、聊天与文档界面 |
+| [apps/server](./apps/server/) | REST、WebSocket、远程 MCP、管理后台和 PostgreSQL 迁移 |
+| [packages/mcp-server](./packages/mcp-server/) | 本地 MCP 工具、贴图、Bot 头像和连接诊断 |
+| [packages/shared](./packages/shared/) | 共享类型和协议 |
+| [tools/gteam-cred](./tools/gteam-cred/) | 本机凭据助手 |
+| [apps/desktop](./apps/desktop/) | 早期 Tauri 客户端及部分共用打包资源 |
 
-- [开发说明 / SPEC](./docs/SPEC.md)
-- [架构](./docs/ARCHITECTURE.md)
-- [MCP](./packages/mcp-server/README.md)
-- [ChatGPT Dot 原生 MCP 与事件接入](./docs/CHATGPT-DOT-MCP.md)
-- [服务端安装、升级与自动升级](./deploy/SERVER_INSTALL.md)
-- [服务端升级说明](./docs/SERVER-UPDATE.md)
-- [路线图](./docs/ROADMAP.md)
-- [原生桌面客户端](./apps/desktop-cpui/README.md)
+进一步阅读 [架构设计](./docs/ARCHITECTURE.md)、[协作规范](./docs/SPEC.md) 和 [路线图](./docs/ROADMAP.md)。
+
+## 参与贡献
+
+欢迎通过 [Issues](https://github.com/ncwtf/gteam/issues) 提交复现步骤、预期行为和系统版本。提交截图或日志前请移除个人信息、令牌与团队私有内容。提交 Pull Request 时，请按 [贡献指南](./CONTRIBUTING.md) 写明用户能感知的变化和验证方法。
 
 ## 许可证
 
-双重许可，详见 [LICENSING.md](./LICENSING.md)：
+不同组件采用不同许可，详见 [LICENSING.md](./LICENSING.md)。
 
-- Apache-2.0：`apps/desktop/`、`packages/mcp-server/`、`packages/shared/`
-- AGPL-3.0-only：`apps/server/`（商业许可可联系 [@ncwtf](https://github.com/ncwtf)）
+| 组件 | 许可 |
+| --- | --- |
+| 原生桌面端 | [GPL-3.0-or-later](./apps/desktop-cpui/LICENSE) |
+| 团队服务端 | [AGPL-3.0-only](./apps/server/LICENSE) |
+| 早期 Tauri 客户端、本地 MCP、共享库 | [Apache-2.0](./LICENSE) |
 
-**GTeam** 名称与标志为商标，不在上述开源许可范围内。
+GTeam 名称与标志有单独的[品牌使用说明](./brand/README.md)。

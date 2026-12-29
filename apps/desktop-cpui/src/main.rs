@@ -1236,6 +1236,8 @@ struct GTeamApp {
     hovered_chat_message_id: Option<String>,
     /// Floating hover action bar rect from the previous frame (keeps it open while clicked).
     hover_action_bar_rect: Option<cpui::Rect>,
+    emoji_open: bool,
+    stickers: Vec<ChatSticker>,
     /// Bubble rects of visible chat messages from the latest frame (jump-to-quote).
     chat_message_rects: HashMap<String, cpui::Rect>,
     /// Message to scroll to (clicked quote), retried while older pages load.
@@ -1406,6 +1408,7 @@ struct GTeamApp {
 
     // Team roles / prompts / rules / updates.
     team_members: Vec<TeamMember>,
+    online_members: HashMap<String, HashSet<String>>,
     work_roles: Vec<WorkRole>,
     member_role: Option<String>,
     member_role_team_id: Option<String>,
@@ -1630,6 +1633,8 @@ impl GTeamApp {
             message_input: String::new(),
             hovered_chat_message_id: None,
             hover_action_bar_rect: None,
+            emoji_open: false,
+            stickers: Vec::new(),
             chat_message_rects: HashMap::new(),
             pending_jump_message_id: None,
             pending_jump_loading: false,
@@ -1761,6 +1766,7 @@ impl GTeamApp {
             invite_max_uses_input: "20".to_string(),
             invites_loading: false,
             team_members: Vec::new(),
+            online_members: HashMap::new(),
             work_roles: Vec::new(),
             member_role: None,
             member_role_team_id: None,
@@ -1969,6 +1975,7 @@ impl GTeamApp {
     }
 
     fn restore_project_draft(&mut self, project_id: &str) {
+        self.emoji_open = false;
         self.message_input.clear();
         self.pending_attachments.clear();
         self.pending_upload_queue.clear();
@@ -2103,9 +2110,7 @@ impl GTeamApp {
             }
         }
         for seat in &self.seats {
-            if let Some(url) = seat
-                .owner_avatar_url
-                .as_deref()
+            if let Some(url) = seat.display_avatar()
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
             {
@@ -3280,6 +3285,7 @@ impl GTeamApp {
             ClientEvent::SeatsLoaded { project_id, seats } => {
                 if self.selected_project.as_deref() == Some(project_id.as_str()) {
                     self.seats = seats;
+                    self.request_visible_avatars();
                     self.seats_loaded_project = Some(project_id.clone());
                     self.clear_stale_bot_lock(&project_id);
                 }
@@ -3290,6 +3296,25 @@ impl GTeamApp {
                         *existing = seat;
                     } else {
                         self.seats.push(seat);
+                    }
+                }
+            }
+            ClientEvent::MemberPresence { team_id, users } => {
+                self.online_members.insert(team_id, users.into_iter().collect());
+            }
+            ClientEvent::BotAvatar { project_id, seat_id, url } => {
+                if let Some(seat) = self.seats.iter_mut().find(|s| s.id == seat_id && s.project_id == project_id) {
+                    seat.avatar_url = url.clone();
+                    if !seat.uses_bound_account_identity() {
+                        for msg in self.chat_messages.iter_mut()
+                            .chain(&mut self.decision_messages)
+                            .chain(self.chat_cache.values_mut().flatten())
+                        {
+                            if msg.sender_agent_seat_id.as_deref() == Some(seat_id.as_str()) {
+                                msg.sender_avatar_url = url.clone();
+                            }
+                        }
+                        self.request_visible_avatars();
                     }
                 }
             }
@@ -4098,6 +4123,7 @@ impl GTeamApp {
                 let reconnected = now_auth && !self.docs_ws_was_authenticated;
                 self.docs_ws_was_authenticated = now_auth;
                 self.ws_status = status;
+                if !now_auth { self.online_members.clear(); }
                 if reset_task && self.active_runner_task.is_some() {
                     self.clear_active_task(None);
                 }
@@ -5271,7 +5297,12 @@ impl GTeamApp {
             .set_file_name(&filename)
             .save_file();
         if let Some(path) = picked {
-            match std::fs::write(&path, &self.docs_content_bytes) {
+            let bytes = if self.docs_dirty && self.docs_is_editable() {
+                self.docs_content_text.as_bytes()
+            } else {
+                &self.docs_content_bytes
+            };
+            match std::fs::write(&path, bytes) {
                 Ok(()) => {
                     self.docs_status = Some(format!("已保存到本地：{}", path.display()));
                 }
@@ -5592,6 +5623,7 @@ impl GTeamApp {
         self.repo_enabled = false;
         self.repo_bound = false;
         self.ws_status = WsStatus::Disconnected;
+        self.online_members.clear();
     }
 
     fn logout(&mut self) {
@@ -5823,11 +5855,7 @@ impl GTeamApp {
             } else {
                 seat.handle.trim().to_string()
             };
-            let target_avatar = if use_account {
-                seat.owner_avatar_url.clone()
-            } else {
-                None
-            };
+            let target_avatar = seat.display_avatar().map(str::to_owned);
             let apply_bot = |messages: &mut [ChatMessage]| {
                 for message in messages.iter_mut() {
                     if !message.is_agent() {
@@ -6736,6 +6764,7 @@ impl GTeamApp {
 
     /// Clears the composer only after the server confirms the message was sent.
     fn complete_message_send(&mut self) {
+        self.emoji_open = false;
         for pending in &self.pending_attachments {
             if let (Some(id), Some(bitmap)) = (&pending.attachment_id, &pending.bitmap) {
                 self.attachment_bitmaps
@@ -7595,6 +7624,7 @@ impl GTeamApp {
         }
         let members = self.team_members.clone();
         let seats = self.seats.clone();
+        let online = self.current_team_id().and_then(|id| self.online_members.get(&id));
         let mut human_rows: Vec<MemberRowData> = Vec::new();
         let mut seen_users: HashSet<String> = HashSet::new();
         for member in &members {
@@ -7633,7 +7663,7 @@ impl GTeamApp {
                 badges,
                 avatar_url: member.avatar_url.clone(),
                 is_ai: false,
-                online: None,
+                online: online.map(|users| users.contains(&member.user_id)),
                 adapter: None,
                 mention: ChatMention::user(&member.user_id, &name),
             });
@@ -7659,7 +7689,7 @@ impl GTeamApp {
                 role: seat.role_label.trim().to_string(),
                 name: name.clone(),
                 badges: Vec::new(),
-                avatar_url: None,
+                avatar_url: seat.display_avatar().map(str::to_owned),
                 is_ai: true,
                 online: Some(seat.online),
                 adapter,
@@ -11560,6 +11590,7 @@ impl GTeamApp {
         let mut clear_reply = false;
         let mut remove_attachment: Option<u64> = None;
         let mut pick_attachment_file = false;
+        let mut picked_sticker = None;
         let mut read_clipboard = false;
         let mut toggle_mention = false;
         let locked = self.conversation_lock(&project_id);
@@ -11981,16 +12012,7 @@ impl GTeamApp {
                 {
                     let viewport = scroll_response.rect();
                     let is_self = is_self_message(&hovered_message, &self.user_id);
-                    let exact = hovered_message
-                        .created_at
-                        .as_deref()
-                        .map(|created| {
-                            format_shanghai_datetime_seconds(created)
-                                .unwrap_or_else(|| created.to_string())
-                        })
-                        .unwrap_or_default();
-                    let estimated_w = 24.0 + exact.chars().count() as f32 * 7.2 + 96.0;
-                    let (bar_w, bar_h) = previous_bar_size.unwrap_or((estimated_w, 30.0));
+                    let (bar_w, bar_h) = previous_bar_size.unwrap_or((72.0, 30.0));
                     let (x, y) =
                         hover_action_bar_position(bubble, viewport, is_self, bar_w, bar_h);
                     if bubble.y + bubble.h >= viewport.y && bubble.y <= viewport.y + viewport.h {
@@ -12008,13 +12030,8 @@ impl GTeamApp {
                                     .rounded_md()
                                     .shadow_md()
                                     .children(|ui| {
-                                        if !exact.is_empty() {
-                                            ui.row().px(6).py(2).children(|ui| {
-                                                ui.text(&exact).text_sm().muted();
-                                            });
-                                        }
                                         if ui
-                                            .button("回复")
+                                            .button("").icon(IconName::Quote)
                                             .ghost()
                                             .small()
                                             .tooltip("回复 / 引用")
@@ -12023,7 +12040,8 @@ impl GTeamApp {
                                             floating_quote = Some(hovered_message.clone());
                                         }
                                         if ui
-                                            .button("复制")
+                                            .button("").icon(IconName::Copy)
+                                            .disabled(hovered_message.content.is_empty())
                                             .ghost()
                                             .small()
                                             .tooltip("复制原文")
@@ -12328,6 +12346,12 @@ impl GTeamApp {
                             {
                                 read_clipboard = true;
                             }
+                            if ui.button("表情").small().ghost().tooltip("Emoji 和贴图").clicked() {
+                                self.emoji_open = !self.emoji_open;
+                                if self.emoji_open && self.stickers.is_empty() {
+                                    self.stickers = chat_stickers();
+                                }
+                            }
                             if ui
                                 .button("@").tooltip("提及成员或 Bot，右键对方消息可锁定对话")
                                 .ghost()
@@ -12350,6 +12374,33 @@ impl GTeamApp {
                                 ui.text("Enter 发送 · Shift+Enter 换行").text_sm().muted();
                             }
                         });
+                    if self.emoji_open {
+                        for group in ["😀 😄 😂 🥹 🥰 😎 🤔 😅", "👍 👏 🙏 💪 👀 ❤️ 🎉 🚀"] {
+                            ui.row().gap(2).children(|ui| {
+                                for emoji in group.split_whitespace() {
+                                    if ui.button(emoji).small().ghost().clicked() {
+                                        self.message_input.push_str(emoji);
+                                        self.pending_focus_chat_input = true;
+                                        self.emoji_open = false;
+                                    }
+                                }
+                            });
+                        }
+                        ui.row().items_center().gap(6).children(|ui| {
+                            for (i, sticker) in self.stickers.iter().enumerate() {
+                                let (_, hit) = ui.column().p(4).rounded_md()
+                                    .hover(|s| s.bg(theme.muted))
+                                    .children_with_response(|ui| {
+                                        ui.image(&sticker.bitmap).size(52.0, 52.0).alt(sticker.label);
+                                    });
+                                ui.tooltip(&hit, sticker.label);
+                                if hit.clicked() {
+                                    picked_sticker = Some(i);
+                                    self.emoji_open = false;
+                                }
+                            }
+                        });
+                    }
                     ui.row()
                         .w_fill()
                         .items_end()
@@ -12611,6 +12662,11 @@ impl GTeamApp {
         }
         if let Some(local_id) = remove_attachment {
             self.remove_pending_attachment(local_id);
+        }
+        if let Some(i) = picked_sticker {
+            let sticker = &self.stickers[i];
+            self.start_upload_bytes(format!("gteam-sticker-{}.png", sticker.name), "image/png".into(),
+                sticker.bytes.clone(), Some(sticker.bitmap.clone()));
         }
         if pick_attachment_file {
             self.launch_native_io(|tx| native_io::spawn_pick_attachment_file(tx));
@@ -13776,7 +13832,7 @@ impl GTeamApp {
                         open_system = true;
                     }
                     if ui
-                        .button("另存为")
+                        .button("下载")
                         .outline()
                         .small()
                         .icon(IconName::Download)
@@ -13920,7 +13976,7 @@ impl GTeamApp {
                                 ui.text(format!("文件：{}", state.filename))
                                     .text_sm()
                                     .selectable();
-                                ui.text("该文件暂不支持内置预览，可用系统程序打开或另存为。")
+                                ui.text("该文件暂不支持内置预览，可用系统程序打开或下载。")
                                     .text_sm()
                                     .muted();
                                 if ui
@@ -15041,6 +15097,11 @@ impl GTeamApp {
 
                         if !loading_content && content_error.is_none() {
                             ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                if ui.button("下载").icon(IconName::Download).small().outline()
+                                    .tooltip("将当前文档保存到本地").clicked()
+                                {
+                                    save_local = true;
+                                }
                                 if matches!(
                                     preview_kind,
                                     PreviewKind::Markdown
@@ -15238,15 +15299,6 @@ impl GTeamApp {
                                                             .clicked()
                                                         {
                                                             open_media_player = true;
-                                                        }
-                                                        if ui
-                                                            .button("保存本地")
-                                                            .outline()
-                                                            .small()
-                                                            .icon(IconName::Download)
-                                                            .clicked()
-                                                        {
-                                                            save_local = true;
                                                         }
                                                     });
                                             });
@@ -17235,7 +17287,11 @@ fn render_images(
         let attachment = images[0];
         if let Some(bitmap) = bitmaps.get(&attachment.id) {
             let (bw, bh) = bitmap.size();
-            let (dw, dh) = telegram_image_box(bw, bh);
+            let (dw, dh) = if attachment.filename.starts_with("gteam-sticker-") && bw == bh {
+                (132.0, 132.0)
+            } else {
+                telegram_image_box(bw, bh)
+            };
             let (_, image_response) = ui
                 .column()
                 .w(dw)
@@ -18026,59 +18082,35 @@ fn chat_message_bubble(
                     .gap(4)
                     .when(is_self, |s| s.items_end())
                     .children(|ui| {
-                        if !is_self {
-                            ui.row()
-                                .items_center()
-                                .gap(6)
-                                .children(|ui| {
-                                    ui.text(&sender_name).text_sm().font_medium();
-                                    if highlight_mention {
-                                        ui.badge("@我").danger();
-                                    }
-                                    if is_agent {
-                                        ui.badge("AI").primary();
-                                    }
-                                    if message.message_kind == "decision_needed" {
-                                        ui.badge("待拍板").warning();
-                                    } else if message.message_kind == "artifact" {
-                                        ui.badge("产出").success();
-                                    } else if message.message_kind == "handoff" {
-                                        ui.badge("交接");
-                                    }
-                                    if message.round > 0 {
-                                        ui.badge(format!("第 {} 轮", message.round));
-                                    }
-                                });
-                        } else if is_agent
-                            || message.message_kind != "chat"
-                            || message.round > 0
-                            || highlight_mention
-                        {
-                            ui.row()
-                                .items_center()
-                                .gap(6)
-                                .children(|ui| {
-                                    if is_agent {
-                                        ui.text(&sender_name).text_sm().font_medium();
-                                    }
-                                    if highlight_mention {
-                                        ui.badge("@我").danger();
-                                    }
-                                    if is_agent {
-                                        ui.badge("AI").primary();
-                                    }
-                                    if message.message_kind == "decision_needed" {
-                                        ui.badge("待拍板").warning();
-                                    } else if message.message_kind == "artifact" {
-                                        ui.badge("产出").success();
-                                    } else if message.message_kind == "handoff" {
-                                        ui.badge("交接");
-                                    }
-                                    if message.round > 0 {
-                                        ui.badge(format!("第 {} 轮", message.round));
-                                    }
-                                });
-                        }
+                        ui.row().items_center().gap(6).children(|ui| {
+                            if !is_self || is_agent {
+                                ui.text(&sender_name).text_sm().font_medium();
+                            }
+                            if highlight_mention {
+                                ui.badge("@我").danger();
+                            }
+                            if is_agent {
+                                ui.badge("AI").primary();
+                            }
+                            match message.message_kind.as_str() {
+                                "decision_needed" => { ui.badge("待拍板").warning(); }
+                                "artifact" => { ui.badge("产出").success(); }
+                                "handoff" => { ui.badge("交接"); }
+                                _ => {}
+                            }
+                            if message.round > 0 {
+                                ui.badge(format!("第 {} 轮", message.round));
+                            }
+                            if let Some(created) = message.created_at.as_deref()
+                                && let Some(time) = format_shanghai_time(created)
+                            {
+                                let hhmm = time.rsplit(' ').next().unwrap_or(&time);
+                                let clock = ui.text(hhmm).text_size(11.0).muted().response();
+                                if let Some(full) = format_shanghai_datetime_seconds(created) {
+                                    ui.tooltip(&clock, &full);
+                                }
+                            }
+                        });
                         let bubble_bg = if highlighted {
                             theme.accent.alpha(0.28)
                         } else if highlight_mention {
@@ -19104,6 +19136,26 @@ fn resolve_message_avatar_url(
     None
 }
 
+struct ChatSticker {
+    name: &'static str,
+    label: &'static str,
+    bytes: Vec<u8>,
+    bitmap: cpui::Bitmap,
+}
+
+fn chat_stickers() -> Vec<ChatSticker> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let files: HashMap<String, String> = serde_json::from_str(include_str!(
+        "../../../packages/mcp-server/src/stickers.json"
+    )).unwrap_or_default();
+    [("like", "赞"), ("yay", "庆祝"), ("idea", "有想法"), ("love", "比心")]
+        .into_iter().filter_map(|(name, label)| {
+            let bytes = STANDARD.decode(files.get(name)?).ok()?;
+            let bitmap = preview::decode_image_bitmap(&bytes).ok()?;
+            Some(ChatSticker { name, label, bytes, bitmap })
+        }).collect()
+}
+
 fn show_avatar(
     ui: &mut Ui<'_>,
     name: String,
@@ -19176,16 +19228,14 @@ fn member_rows_section(
                                 }
                             }
                             if let Some(online) = row.online {
-                                ui.text("●")
-                                    .text_size(10.0)
+                                let dot = ui.text(if online { "●" } else { "○" })
+                                    .text_size(12.0)
                                     .text_color(if online {
                                         theme.success
                                     } else {
                                         theme.muted_foreground
-                                    });
-                                ui.text(if online { "在线" } else { "离线" })
-                                    .text_sm()
-                                    .muted();
+                                    }).response();
+                                ui.tooltip(&dot, if online { "在线" } else { "离线" });
                             }
                             if let Some(adapter) = &row.adapter {
                                 ui.text(adapter).text_sm().muted();
@@ -19330,9 +19380,9 @@ fn filtered_mention_candidates(
                     });
                 (owner_name.to_string(), avatar)
             } else if !display.is_empty() {
-                (display.to_string(), None)
+                (display.to_string(), seat.avatar_url.clone())
             } else {
-                (handle.to_string(), None)
+                (handle.to_string(), seat.avatar_url.clone())
             };
             personal_bots.push(MentionCandidate {
                 kind: MentionCandidateKind::PersonalBot,
@@ -23322,6 +23372,16 @@ mod tests {
             format_shanghai_datetime_seconds("2026-12-25T05:40:28.000Z").as_deref(),
             Some("2026-12-25 13:40:28")
         );
+    }
+
+    #[test]
+    fn built_in_stickers_decode_to_square_png_images() {
+        let stickers = chat_stickers();
+        assert_eq!(stickers.len(), 4);
+        for sticker in stickers {
+            assert_eq!(sticker.bitmap.size(), (224, 224));
+            assert!(client::validate_attachment_bytes("sticker.png", "image/png", &sticker.bytes).is_ok());
+        }
     }
 
     #[test]

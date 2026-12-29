@@ -119,6 +119,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261228_012_bot_account_identity_mode',
     description: 'Add personal bot display_identity_mode on users and project_agent_seats'
+  },
+  {
+    version: '20261229_013_bot_avatar',
+    description: 'Allow personal bot seats to reference an uploaded project image'
   }
 ];
 
@@ -839,6 +843,7 @@ export const initDatabase = async () => {
     // 个人 Bot 席位、静默反应、任务产出/拍板与 #话题（无损幂等迁移）
     await client.query(`
       ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS is_personal_bot BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS avatar_attachment_id UUID REFERENCES chat_attachments(id) ON DELETE SET NULL;
       ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS handle VARCHAR(120);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS bot_display_identity_mode VARCHAR(16) NOT NULL DEFAULT 'bot';
       ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS display_identity_mode VARCHAR(16) NOT NULL DEFAULT 'bot';
