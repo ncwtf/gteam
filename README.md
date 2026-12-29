@@ -69,6 +69,7 @@
 - <code>gteam_doctor</code> 自检：排查配置、连接与凭据问题
 - 多团队配置与鉴权隔离，错误信息按团队区分
 - 令牌保存在系统凭据库，不进 <code>mcp.json</code>
+- Windows 客户端启动时会检查运行中的 WSL 发行版，将 Cursor 里由 GTeam 配置的旧启动路径指向随客户端安装的 Linux 版 MCP。若先开 GTeam、后开 WSL，可在「设置 → MCP 与本机 Agent」点击「一键同步本机 MCP 路径」。如果 Cursor 仍未加载工具，在对应窗口重新加载 MCP。
 
 **远程 Streamable HTTP `/mcp`** — 原生接入 ChatGPT Dot：
 

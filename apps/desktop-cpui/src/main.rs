@@ -19,6 +19,8 @@ mod session_store;
 mod invite_prompt;
 mod tray;
 mod update;
+#[cfg(any(windows, test))]
+mod wsl_cursor;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1252,6 +1254,7 @@ struct GTeamApp {
     update_install_status: Option<(bool, String)>,
     quit_for_update: bool,
     mcp_sync_done: bool,
+    mcp_sync_running: bool,
 
     // Personal-bot task queue（「待我拍板 / 产出」）.
     bot_tasks: Vec<PersonalBotTask>,
@@ -1640,6 +1643,7 @@ impl GTeamApp {
             update_install_status: None,
             quit_for_update: false,
             mcp_sync_done: false,
+            mcp_sync_running: false,
             bot_tasks: Vec::new(),
             bot_tasks_filter: BotTaskFilter::All,
             bot_tasks_feedback: None,
@@ -2486,6 +2490,22 @@ impl GTeamApp {
 
     fn handle_native_io(&mut self, event: NativeIoEvent) {
         match event {
+            NativeIoEvent::McpPathsSynced { manual, report } => {
+                self.mcp_sync_running = false;
+                if let Some(notice) = report.notice() {
+                    self.status_message = Some(notice.clone());
+                    if manual && report.errors.is_empty() {
+                        self.set_settings_feedback(false, notice);
+                    }
+                } else if manual && report.errors.is_empty() {
+                    self.set_settings_feedback(false, "未发现需要同步的 GTeam MCP 路径");
+                }
+                if manual && !report.errors.is_empty() {
+                    let mut messages: Vec<_> = report.notice().into_iter().collect();
+                    messages.extend(report.errors);
+                    self.set_settings_feedback(true, messages.join("；"));
+                }
+            }
             NativeIoEvent::AttachmentFilePicked(path) => {
                 self.start_upload_from_path(&path);
             }
@@ -6072,17 +6092,25 @@ impl GTeamApp {
 
     /// Scans existing agent MCP configs and updates stale gteam-mcp command paths.
     fn sync_mcp_paths(&mut self, manual: bool) {
-        let report = onboarding::sync_stale_mcp_paths();
-        if let Some(notice) = report.notice() {
-            self.status_message = Some(notice.clone());
+        if self.mcp_sync_running {
+            return;
+        }
+        self.mcp_sync_running = true;
+        let tx = self.native_tx.clone();
+        let waker = self.waker.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("gteam-mcp-path-sync".into())
+            .spawn(move || {
+                let report = onboarding::sync_stale_mcp_paths();
+                let _ = tx.send(NativeIoEvent::McpPathsSynced { manual, report });
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            })
+        {
+            self.mcp_sync_running = false;
             if manual {
-                self.set_settings_feedback(false, notice);
-            }
-        } else if manual {
-            if report.errors.is_empty() {
-                self.set_settings_feedback(false, "本机 MCP 配置中的 GTeam 路径已是最新，无需同步");
-            } else {
-                self.set_settings_feedback(true, report.errors.join("；"));
+                self.set_settings_feedback(true, format!("无法启动 MCP 同步：{error}"));
             }
         }
     }
@@ -8708,15 +8736,19 @@ impl GTeamApp {
                     }
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         if ui
-                            .button("一键同步本机 MCP 路径")
+                            .button(if self.mcp_sync_running { "同步中…" } else { "一键同步本机 MCP 路径" })
+                            .disabled(self.mcp_sync_running)
                             .outline()
                             .small()
-                            .tooltip("把已配置过 GTeam 的 AI 工具中旧的 gteam-mcp 路径更新为当前版本，保留原有环境变量")
+                            .tooltip("更新已配置的 GTeam MCP 启动路径，保留团队设置。WSL 中也会修复失效的 GTeam 凭据助手路径。")
                             .clicked()
                         {
                             actions.sync_mcp_paths = true;
                         }
                     });
+                    #[cfg(windows)]
+                    ui.text("同时检查正在运行的 WSL 中的 Cursor。若稍后才启动 WSL，请再次点击同步。")
+                        .text_sm().muted();
                     ui.separator();
                     ui.text("本机 Agent 席位").font_semibold();
                     ui.row().w_fill().items_center().gap(8).children(|ui| {

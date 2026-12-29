@@ -65,6 +65,10 @@ pub struct MediaSpec {
 
 /// Events produced by background native I/O tasks.
 pub enum NativeIoEvent {
+    McpPathsSynced {
+        manual: bool,
+        report: crate::onboarding::McpPathSyncReport,
+    },
     AttachmentFilePicked(PathBuf),
     ClipboardImageReady {
         filename: String,

@@ -39,6 +39,7 @@ const binariesDir = path.join(tauriDir, 'binaries');
 const cacheDir = path.join(tauriDir, '.mcp-cache');
 const sourceFiles = [
   path.join(repoRoot, 'packages/mcp-server/src/cli.ts'),
+  path.join(repoRoot, 'packages/mcp-server/src/wslCursor.ts'),
   path.join(repoRoot, 'packages/mcp-server/src/index.ts'),
 ];
 
@@ -98,9 +99,10 @@ async function download(url, dest) {
   renameSync(partial, dest);
 }
 
-function extractArchive(archive, destDir) {
+function extractArchive(archive, destDir, member) {
   mkdirSync(destDir, { recursive: true });
-  const result = spawnSync('tar', ['-xf', archive, '-C', destDir], { stdio: 'inherit' });
+  // Only Node is needed. Linux npm/npx symlinks cannot always be created on Windows.
+  const result = spawnSync('tar', ['-xf', archive, '-C', destDir, member], { stdio: 'inherit' });
   if (result.status !== 0) {
     throw new Error(`解压失败: ${archive}`);
   }
@@ -115,7 +117,7 @@ async function nodeBinary(triple) {
     const url = `https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${asset.archive}`;
     await download(url, archivePath);
     rmSync(folder, { recursive: true, force: true });
-    extractArchive(archivePath, cacheDir);
+    extractArchive(archivePath, cacheDir, `${distFolderName(triple)}/${asset.binary}`);
   }
   if (!existsSync(binary)) {
     throw new Error(`Node 二进制不在预期路径: ${binary}`);
