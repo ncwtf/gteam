@@ -1474,7 +1474,7 @@ pub fn code_doc_height(doc: &CodeDoc) -> f32 {
 // Unified image preview state (document window + chat lightbox)
 // ---------------------------------------------------------------------------
 
-pub const IMAGE_ZOOM_MIN: f32 = 0.25;
+pub const IMAGE_ZOOM_MIN: f32 = 0.01;
 pub const IMAGE_ZOOM_MAX: f32 = 5.0;
 pub const IMAGE_ZOOM_STEP: f32 = 1.25;
 
@@ -1513,7 +1513,23 @@ impl ImagePreviewState {
         Self::default()
     }
 
-    /// Multiplies the zoom by `factor`, clamped to `[0.25, 5.0]`.
+    /// Keep the point under the cursor stationary as the scale changes.
+    pub fn anchor_zoom(&mut self, previous: f32, (x, y): (f32, f32)) {
+        let factor = self.zoom / previous.max(f32::EPSILON);
+        self.pan_x = x - (x - self.pan_x) * factor;
+        self.pan_y = y - (y - self.pan_y) * factor;
+        self.end_drag();
+    }
+
+    /// Center images smaller than the viewport and never pan beyond an image edge.
+    pub fn clamp_pan(&mut self, width: f32, height: f32, view_w: f32, view_h: f32) {
+        let dx = (width - view_w).max(0.0) / 2.0;
+        let dy = (height - view_h).max(0.0) / 2.0;
+        self.pan_x = self.pan_x.clamp(-dx, dx);
+        self.pan_y = self.pan_y.clamp(-dy, dy);
+    }
+
+    /// Multiplies the zoom by `factor`, clamped to `[0.01, 5.0]`.
     pub fn zoom_by_factor(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
@@ -1592,6 +1608,7 @@ impl ImagePreviewState {
         self.dragging = false;
     }
 
+    #[cfg(test)]
     pub fn zoom_percent(&self) -> u32 {
         (self.zoom * 100.0).round() as u32
     }
@@ -2952,6 +2969,18 @@ graph TD
     }
 
     #[test]
+    fn image_zoom_anchors_pointer_and_clamps_both_edges() {
+        let mut state = ImagePreviewState::new();
+        state.reset_actual_size();
+        state.anchor_zoom(0.5, (100.0, -70.0));
+        assert_eq!((state.pan_x, state.pan_y), (-100.0, 70.0));
+        state.clamp_pan(420.0, 200.0, 300.0, 300.0);
+        assert_eq!((state.pan_x, state.pan_y), (-60.0, 0.0));
+        state.clamp_pan(420.0, 200.0, 500.0, 500.0);
+        assert_eq!((state.pan_x, state.pan_y), (0.0, 0.0));
+    }
+
+    #[test]
     fn image_preview_state_handles_zoom_pan_reset_and_gallery_navigation() {
         let mut state = ImagePreviewState::new();
         assert_eq!(state.zoom, 1.0);
@@ -2973,7 +3002,7 @@ graph TD
             state.zoom_out();
         }
         assert_eq!(state.zoom, IMAGE_ZOOM_MIN);
-        assert_eq!(state.zoom_percent(), 25);
+        assert_eq!(state.zoom_percent(), 1);
 
         let before = state.zoom;
         state.zoom_by_factor(f32::NAN);

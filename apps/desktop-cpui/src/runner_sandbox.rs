@@ -1119,6 +1119,13 @@ mod tests {
         assert!(is_fs_root(Path::new("/.")));
         assert!(parse_user_path("/").is_err());
         assert!(parse_user_path("/tmp/../").is_err());
+        #[cfg(windows)]
+        {
+            assert!(parse_user_path("/tmp/gteam").is_err());
+            assert!(parse_user_path(r"C:\").is_err());
+            assert!(parse_user_path(r"C:\tmp\gteam").is_ok());
+        }
+        #[cfg(not(windows))]
         assert!(parse_user_path("/tmp/gteam").is_ok());
     }
 
