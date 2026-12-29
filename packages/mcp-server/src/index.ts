@@ -155,7 +155,7 @@ export class GteamMCPServer {
     this.server = new Server(
       {
         name: 'gteam-multi',
-        version: '0.6.12'
+        version: '0.6.13'
       },
       {
         capabilities: {
@@ -1086,7 +1086,7 @@ export class GteamMCPServer {
       defaultTeam: this.config.defaultTeam,
       getApiClient: (teamId) => this.getApiClient(teamId),
       targetTeam: args?.team,
-      mcpVersion: '0.6.12',
+      mcpVersion: '0.6.13',
       profile,
       toolCount: tools.length,
       compactToolNames: COMPACT_TOOL_NAMES
