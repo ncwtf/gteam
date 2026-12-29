@@ -2046,7 +2046,7 @@ mod tests {
         std::fs::write(&wsl_bin, b"stub").unwrap();
         assert_eq!(
             detect_gteam_mcp_binary_in(&dir, McpPathMode::WslLinux),
-            wsl_bin.to_string_lossy()
+            windows_path_to_wsl(&wsl_bin.to_string_lossy())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2075,7 +2075,12 @@ mod tests {
         for mode in [McpPathMode::Native, McpPathMode::WslLinux] {
             for client in McpClient::ALL {
                 let path = agent_config_path(client, mode);
-                assert!(path.is_absolute() || path.starts_with("."), "{client:?}: {path:?}");
+                // WSL paths can be rooted at /home even when the test itself runs on Windows.
+                let absolute = match mode {
+                    McpPathMode::Native => path.is_absolute(),
+                    McpPathMode::WslLinux => windows_path_to_wsl(&path.to_string_lossy()).starts_with('/'),
+                };
+                assert!(absolute || path.starts_with("."), "{client:?}: {path:?}");
                 if mode == McpPathMode::WslLinux {
                     let expected_path = agent_config_path_in_home(client, &home_dir(mode));
                     assert_eq!(path, expected_path);
