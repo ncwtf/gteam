@@ -5,8 +5,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // God Team / God-Team / GodTeam / Group Team / GroupTeam / gteam (God ...) / 团队之神
 const FORBIDDEN = /god[\s_-]*team|group[\s_-]*team|gteam\s*[(（]\s*(god|group)|团队之神|上帝团队/i;

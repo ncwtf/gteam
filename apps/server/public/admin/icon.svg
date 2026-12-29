@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <radialGradient id="badgeFill" cx="32%" cy="85%" r="85%">
+      <stop stop-color="#48386E"/><stop offset=".54" stop-color="#2A253F"/><stop offset="1" stop-color="#191925"/>
+    </radialGradient>
+    <linearGradient id="arc" x1="0" x2="1">
+      <stop stop-color="#9365FF" stop-opacity=".05"/><stop offset=".28" stop-color="#A07BFF"/>
+      <stop offset=".62" stop-color="#D3BCFF"/><stop offset="1" stop-color="#9164FF" stop-opacity=".15"/>
+    </linearGradient>
+  </defs>
+  <circle cx="512" cy="512" r="512" fill="url(#badgeFill)"/>
+  <path d="M117 427 A401 401 0 0 1 891 355" stroke="url(#arc)" stroke-width="26" stroke-linecap="round"/>
+  <g transform="translate(481 477)" fill="#FFFFFF">
+    <path fill-rule="evenodd" d="M0 -221 A221 221 0 1 1 0 221 A221 221 0 1 1 0 -221 M0 -143 A143 143 0 1 1 0 143 A143 143 0 1 1 0 -143"/>
+    <path transform="rotate(0)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(45)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(90)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(180)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(225)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(270)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <path transform="rotate(315)" d="M-86 -192 Q-65 -201 -62 -222 L-57 -255 Q-54 -279 -30 -279 H30 Q54 -279 57 -255 L62 -222 Q65 -201 86 -192Z"/>
+    <g transform="rotate(135)">
+      <path d="M-77 -191 Q-55 -202 -55 -230 V-335 H55 V-230 Q55 -202 77 -191Z"/>
+      <circle cy="-412" r="70" stroke="#FFFFFF" stroke-width="54" fill="none"/>
+    </g>
+    <circle r="62"/>
+  </g>
+</svg>

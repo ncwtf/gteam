@@ -172,6 +172,7 @@ export function mapAgentSeat(row: any, online?: boolean) {
     ownerName: row.owner_name ?? row.ownerName ?? null,
     ownerEmail: row.owner_email ?? row.ownerEmail ?? null,
     ownerAvatarUrl,
+    avatarUrl: row.avatar_attachment_id ? attachmentUrl(projectId, row.avatar_attachment_id) : null,
     createdAt: toIso(row.created_at ?? row.createdAt),
     updatedAt: toIso(row.updated_at ?? row.updatedAt)
   };
@@ -384,13 +385,16 @@ function formatChatMessage(
     senderUser && typeof senderUser.name === 'string' && senderUser.name.trim()
       ? senderUser.name
       : String(row.sender_name ?? row.senderName ?? '');
+  const botImage = senderType === 'agent' && !useBoundAccountIdentity
+    ? seatById.get(String(row.sender_agent_seat_id ?? row.senderAgentSeatId))?.avatar_attachment_id
+    : null;
   const senderAvatarUrl = senderUser
     ? avatarUrlForUser(
         senderUser.id,
         senderUser.avatar_storage_key ?? senderUser.avatarStorageKey,
         senderUser.avatar_updated_at ?? senderUser.avatarUpdatedAt
       )
-    : null;
+    : botImage ? attachmentUrl(projectId, botImage) : null;
 
   return {
     id: String(row.id),
@@ -471,7 +475,7 @@ async function presentMessages(rows: any[], projectId: string) {
   if (agentSeatIds.length > 0) {
     try {
       const seatsRes = await query(
-        `SELECT id, owner_user_id, is_personal_bot, COALESCE(display_identity_mode, 'bot') AS display_identity_mode, display_name, handle
+        `SELECT id, owner_user_id, is_personal_bot, COALESCE(display_identity_mode, 'bot') AS display_identity_mode, display_name, handle, avatar_attachment_id
          FROM project_agent_seats
          WHERE project_id = $1 AND id = ANY($2::uuid[])`,
         [projectId, agentSeatIds]
@@ -1829,6 +1833,40 @@ router.get('/:projectId/agent-seats', requireProjectAccess, async (req: any, res
   }
 });
 
+// Only a personal bot owned by the authenticated account can change its image.
+// Reuse the authenticated image endpoint, never accept an external avatar URL.
+router.put('/:projectId/agent-seats/me/avatar', requireProjectAccess, async (req: any, res: any) => {
+  const projectId = String(req.params.projectId);
+  const userId = String(req.user.userId);
+  const image = req.body?.attachmentId;
+  if (image !== null && (typeof image !== 'string' || !isUuid(image))) {
+    return res.status(400).json({ success: false, error: '需要图片附件 ID，或传 null 恢复默认头像' });
+  }
+  try {
+    const { teamId } = req.projectAccess;
+    await ensureProjectPersonalBots(projectId, teamId);
+    const result = await query(
+      `UPDATE project_agent_seats SET avatar_attachment_id = $3, updated_at = NOW()
+       WHERE project_id = $1 AND owner_user_id = $2 AND is_personal_bot = TRUE
+         AND ($3::uuid IS NULL OR EXISTS (
+           SELECT 1 FROM chat_attachments WHERE id = $3 AND project_id = $1
+             AND uploader_user_id = $2 AND media_kind = 'image' AND size_bytes <= 5242880
+         )) RETURNING id, avatar_attachment_id, display_identity_mode`,
+      [projectId, userId, image]
+    );
+    const seat = result.rows[0];
+    if (!seat) return res.status(403).json({ success: false, error: '需要本人在本项目上传的图片（最大 5 MB）及个人 Bot' });
+    const data = {
+      seatId: seat.id, avatarUrl: image ? attachmentUrl(projectId, image) : null,
+      displayIdentityMode: seat.display_identity_mode
+    };
+    broadcastEvent({ type: WSEventType.BotAvatarUpdated, teamId, projectId, payload: data, timestamp: new Date() });
+    return res.json({ success: true, data });
+  } catch {
+    return res.status(500).json({ success: false, error: '更新 Bot 头像失败' });
+  }
+});
+
 // PUT /api/projects/:projectId/agent-seats/me
 router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, res: any) => {
   try {
@@ -2587,7 +2625,7 @@ router.post('/:projectId/runner-tasks/:taskId/complete', requireProjectAccess, a
       return res.status(404).json({ success: false, error: '任务不存在' });
     }
 
-    const seatRes = await query('SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode FROM project_agent_seats WHERE id = $1', [updatedRow.seat_id]);
+    const seatRes = await query('SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode, avatar_attachment_id FROM project_agent_seats WHERE id = $1', [updatedRow.seat_id]);
     const seatLabel = String(seatRes.rows?.[0]?.display_name || seatRes.rows?.[0]?.handle || 'Bot');
     const updatedReactions = await upsertBotMessageReaction({
       projectId,
@@ -2734,7 +2772,7 @@ router.post('/:projectId/runner-tasks/:taskId/decision', requireProjectAccess, a
       }
       const seatRes = updatedRow.seat_id
         ? await query(
-            'SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode FROM project_agent_seats WHERE id = $1 AND project_id = $2',
+            'SELECT id, display_name, handle, COALESCE(display_identity_mode, \'bot\') AS display_identity_mode, avatar_attachment_id FROM project_agent_seats WHERE id = $1 AND project_id = $2',
             [updatedRow.seat_id, projectId]
           ).catch(() => ({ rows: [] }))
         : { rows: [] };

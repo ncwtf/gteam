@@ -83,6 +83,7 @@ import {
   COMPACT_TOOL_NAMES,
   buildToolsForProfile,
   gteamChatRead,
+  gteamBotAvatar,
   gteamChatSend,
   gteamSetReplyingStatus,
   gteamContext,
@@ -545,6 +546,11 @@ export class GteamMCPServer {
             const a = (args ?? {}) as any;
             const { api } = this.getApiClient(a.team);
             return this.textResult(await gteamPollBotEvents(api, a));
+          }
+
+          case 'gteam_bot_avatar': {
+            const a = (args ?? {}) as any;
+            return this.textResult(await gteamBotAvatar(this.getApiClient(a.team).api, a));
           }
 
           case 'gteam_chat_send': {

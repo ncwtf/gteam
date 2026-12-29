@@ -307,6 +307,22 @@ function installFakeDb() {
       return rows(row ? [row] : []);
     }
 
+    if (text.startsWith('UPDATE project_agent_seats SET avatar_attachment_id')) {
+      const [project, owner, imageId] = params;
+      const seat = Array.from(state.seats.values()).find(
+        s => s.project_id === project && s.owner_user_id === owner && s.is_personal_bot
+      );
+      const image = state.attachments.get(imageId);
+      if (!seat || imageId && (!image || image.uploader_user_id !== owner || image.project_id !== project ||
+          image.media_kind !== 'image' || image.size_bytes > 5242880)) return rows([]);
+      seat.avatar_attachment_id = imageId;
+      return rows([seat]);
+    }
+
+    if (text.includes('avatar_attachment_id FROM project_agent_seats WHERE project_id = $1 AND id = ANY')) {
+      return rows(Array.from(state.seats.values()).filter(s => s.project_id === params[0] && params[1].includes(s.id)));
+    }
+
     // POST 插入附件
     if (text.startsWith('INSERT INTO chat_attachments')) {
       const [id, projectId, teamId, uploaderUserId, filename, mimeType, mediaKind, sizeBytes, storageKey, sha256] =
@@ -884,6 +900,46 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 30));
   resetRunnerState();
   registerChatRunnerHandlers();
+});
+
+describe('成员在线状态和个人 Bot 头像', () => {
+  it('同一账号的最后一个窗口关闭后才离线，用户 ID 不重复', async () => {
+    const viewer = await connectSocket(ownerToken);
+    const snapshots = () => viewer.messages.filter(m => m.type === 'member:presence' && m.teamId === TEAM);
+    const first = await connectSocket(otherToken);
+    const second = await connectSocket(otherToken);
+    await waitFor(() => snapshots().length >= 3);
+    expect(snapshots().at(-1).payload.userIds).toEqual([OWNER, OTHER]);
+    first.ws.close();
+    await waitFor(() => snapshots().length >= 4);
+    expect(snapshots().at(-1).payload.userIds).toContain(OTHER);
+    second.ws.close();
+    await waitFor(() => snapshots().length >= 5);
+    expect(snapshots().at(-1).payload.userIds).toEqual([OWNER]);
+  });
+
+  it('个人 Bot 只接受自己的项目图片，支持头像更新、历史消息与重置', async () => {
+    const seat = seedSeat({ is_personal_bot: true, display_identity_mode: 'bot' });
+    const other = seedSeat({ is_personal_bot: true, owner_user_id: OTHER });
+    const listener = await connectSocket(otherToken);
+    const upload = await uploadAttachment(P1, ownerToken, { name: 'bot.png', type: 'image/png', bytes: PNG_BYTES });
+    const image = upload.body.data;
+    const set = (token: string, attachmentId: string | null, project = P1) =>
+      request('PUT', '/api/projects/' + project + '/agent-seats/me/avatar', { token, body: { attachmentId } });
+    expect((await set(ownerToken, 'bad')).status).toBe(400);
+    expect((await set(otherToken, image.id)).status).toBe(403);
+    expect((await set(ownerToken, image.id, P2)).status).toBe(403);
+    const saved = await set(ownerToken, image.id);
+    expect(saved.status).toBe(200);
+    expect(saved.body.data).toMatchObject({ seatId: seat.id, avatarUrl: image.url });
+    expect(other.avatar_attachment_id).toBeUndefined();
+    await waitFor(() => listener.messages.some(m => m.type === 'agent_seat:avatar' && m.payload.avatarUrl === image.url));
+    seedMessage({ sender_type: 'agent', sender_agent_seat_id: seat.id });
+    const read = async () => (await request('GET', '/api/projects/' + P1 + '/chat/messages', { token: ownerToken })).body.data.messages[0];
+    expect((await read()).senderAvatarUrl).toBe(image.url);
+    expect((await set(ownerToken, null)).status).toBe(200);
+    expect((await read()).senderAvatarUrl).toBeNull();
+  });
 });
 
 describe('项目聊天消息读取', () => {

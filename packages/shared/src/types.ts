@@ -384,6 +384,8 @@ export enum WSEventType {
   ChatMessageCreated = 'chat:message_created',
   ChatReactionUpdated = 'chat:reaction_updated',
   ChatTypingUpdated = 'chat:typing_updated',
+  MemberPresence = 'member:presence',
+  BotAvatarUpdated = 'agent_seat:avatar',
   AgentSeatPresence = 'agent_seat:presence',
   RunnerTaskUpdated = 'runner:task_updated',
   RunnerTaskAssigned = 'runner:task_assigned',

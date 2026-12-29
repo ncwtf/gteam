@@ -40,6 +40,8 @@ const cacheDir = path.join(tauriDir, '.mcp-cache');
 const sourceFiles = [
   path.join(repoRoot, 'packages/mcp-server/src/cli.ts'),
   path.join(repoRoot, 'packages/mcp-server/src/wslCursor.ts'),
+  path.join(repoRoot, 'packages/mcp-server/src/compactTools.ts'),
+  path.join(repoRoot, 'packages/mcp-server/src/stickers.json'),
   path.join(repoRoot, 'packages/mcp-server/src/index.ts'),
 ];
 
