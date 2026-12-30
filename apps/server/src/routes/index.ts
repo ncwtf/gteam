@@ -19,12 +19,16 @@ import teamMembersRoutes from './teamMembers';
 import adminRoutes from './admin';
 import aiProxyRoutes from './aiProxy';
 import chatRoutes from './chat';
+import checkpoints from './checkpoints';
+import { grantRoutes } from './memberGrants';
 import meBotTasksRoutes from './meBotTasks';
 import meBotWebhooksRoutes from './meBotWebhooks';
 import botEventsRoutes from './botEvents';
 
 export function setupRoutes(app: Express) {
   app.use('/api/auth', authRoutes);
+  app.use('/api/projects', checkpoints);
+  app.use('/api/projects', grantRoutes);
   app.use('/api/projects', projectRoutes);
   app.use('/api/projects', projectContentRoutes);
   app.use('/api/projects', folderRoutes);

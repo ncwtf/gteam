@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -37,6 +38,13 @@ use crate::protocol::{
 };
 use crate::preview;
 use crate::runner_engine::{AgentRunnerEngine, RunnerConfig, RunnerProgress, redact_secrets};
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MemberGrant {
+    pub id: String,
+    pub name: String,
+    pub permission: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
@@ -125,6 +133,11 @@ pub enum ClientCommand {
     },
     FetchAgentSeats {
         project_id: String,
+    },
+    SetDefaultBot { project_id: String, enabled: bool },
+    MemberGrants {
+        project_id: String, kind: &'static str, id: String,
+        update: Option<(String, String)>, request: u64,
     },
     UpdateSeat {
         project_id: String,
@@ -492,6 +505,7 @@ pub enum ClientEvent {
         seats: Vec<AgentSeat>,
     },
     SeatUpdated(AgentSeat),
+    GrantsLoaded { request: u64, result: Result<Vec<MemberGrant>, String> },
     MemberPresence { team_id: String, users: Vec<String> },
     BotAvatar { project_id: String, seat_id: String, url: Option<String> },
     SeatPresence {
@@ -4164,6 +4178,29 @@ async fn handle_async_command(command: ClientCommand, shared: ClientShared) {
                 filename,
                 bytes: bytes.to_vec(),
             });
+        }
+        ClientCommand::MemberGrants { project_id, kind, id, update, request } => {
+            let Some(state) = auth.current() else { return; };
+            let url = api_url(&state.server_url, &format!(
+                "/api/projects/{}/member-permissions/{}/{}",
+                percent_encode_segment(&project_id), kind, percent_encode_segment(&id)
+            ));
+            let body = update.map(|(user, permission)| json!({ "userId": user, "permission": permission }));
+            let method = if body.is_some() { reqwest::Method::PUT } else { reqwest::Method::GET };
+            let result = api_request::<Vec<MemberGrant>>(&shared.http, method, &url, Some(&state.token),
+                body.as_ref(), Some(&auth)).await.map_err(|e| e.to_string());
+            sink.emit(ClientEvent::GrantsLoaded { request, result });
+        }
+        ClientCommand::SetDefaultBot { project_id, enabled } => {
+            let Some(state) = auth.current() else { return; };
+            let url = api_url(&state.server_url, &format!(
+                "/api/projects/{}/agent-seats/me/default", percent_encode_segment(&project_id)
+            ));
+            match api_request::<AgentSeat>(&shared.http, reqwest::Method::PUT, &url,
+                Some(&state.token), Some(&json!({ "enabled": enabled })), Some(&auth)).await {
+                Ok(seat) => sink.emit(ClientEvent::SeatUpdated(seat)),
+                Err(error) => sink.emit(ClientEvent::Error(format!("更新默认 Bot 失败：{error}"))),
+            }
         }
         ClientCommand::FetchAgentSeats { project_id } => {
             let Some(state) = auth.current() else {

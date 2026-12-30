@@ -8,6 +8,7 @@ import { authenticateToken } from './auth';
 import { authorizeDocument, emitDocumentEvent, loadDocumentRow } from '../documentAccess';
 import { loadProjectAccess, sendAccessError } from '../access';
 import { documentTitleTaken, normalizeDocumentTitle } from '../documents';
+import { hasRestrictedChildren, memberPermission } from '../memberPermissions';
 import { normalizeFolderName } from '../folders';
 import { sendDocumentContent } from '../documentContent';
 import { WSEventType } from '@gteam/shared';
@@ -202,6 +203,29 @@ async function listFolderShare(share: ItemShare, shareToken: string) {
   };
 }
 
+async function authorizeSharing(user: string, kind: string, id: string, write: boolean, res: any) {
+  if (kind === 'document') {
+    return authorizeDocument(user, await loadLibraryDocument(id), 'write', res, write);
+  }
+  const folder = (await query('SELECT * FROM folders WHERE id = $1', [id])).rows[0];
+  if (!folder) {
+    res.status(404).json({ success: false, error: '文件夹不存在' });
+    return false;
+  }
+  const project = String(folder.project_id);
+  const access = await loadProjectAccess(user, project);
+  if (!access.ok) {
+    sendAccessError(res, access);
+    return false;
+  }
+  const level = await memberPermission(project, 'folder', id, user);
+  if (level === 'read' || (write && (level === 'write' || await hasRestrictedChildren(project, id, user)))) {
+    res.status(403).json({ success: false, error: '文件夹或其内容的成员权限不允许分享' });
+    return false;
+  }
+  return true;
+}
+
 router.post('/', authenticateToken, async (req, res) => {
   const userId = String((req as any).user?.userId || '');
   if (!userId) return res.status(401).json({ success: false, error: '未提供认证令牌' });
@@ -221,17 +245,7 @@ router.post('/', authenticateToken, async (req, res) => {
   if (!permission.ok) return res.status(400).json({ success: false, error: permission.error });
 
   try {
-    if (targetType === 'document') {
-      const row = await loadLibraryDocument(String(targetId));
-      if (!(await authorizeDocument(userId, row, 'write', res))) return;
-    } else {
-      const folder = await query('SELECT * FROM folders WHERE id = $1', [targetId]);
-      if (folder.rows.length === 0) {
-        return res.status(404).json({ success: false, error: '文件夹不存在' });
-      }
-      const access = await loadProjectAccess(userId, String(folder.rows[0].project_id));
-      if (!access.ok) return sendAccessError(res, access);
-    }
+    if (!await authorizeSharing(userId, targetType, String(targetId), permission.permission === 'write', res)) return;
 
     const { token, tokenHash } = mintShareToken();
     const expiresAt = new Date(Date.now() + ttl.seconds * 1000);
@@ -437,6 +451,8 @@ router.patch('/id/:shareId', authenticateToken, async (req, res) => {
     }
     const row = await loadOwnedItemShare(req, res);
     if (!row) return;
+    if ((nextPermission ?? row.permission) === 'write' &&
+        !await authorizeSharing((req as any).user.userId, row.target_type, row.target_id, true, res)) return;
     const updated = await query(
       `UPDATE item_shares
        SET permission = COALESCE($1, permission),

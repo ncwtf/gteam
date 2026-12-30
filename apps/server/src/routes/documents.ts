@@ -8,6 +8,7 @@ import { authenticateToken } from './auth';
 import { mapDocument } from '../serialize';
 import { computeDocumentPath, computeFolderPaths, normalizePathSegments } from '../folders';
 import { buildContentSummary, buildSearchSnippet, looksLikeHtml } from '../docSummary';
+import { writableParent } from '../memberPermissions';
 import { authorizeDocument, emitDocumentEvent, loadDocumentRow } from '../documentAccess';
 import { asString, buildPatch, field, isUuid } from '../http';
 import { loadProjectAccess, sendAccessError } from '../access';
@@ -515,6 +516,9 @@ router.post('/', async (req, res) => {
       }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    if (!await writableParent(access.access.projectId, parent.parent, userId)) {
+      return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+    }
     if (parent.parent && await documentTitleTaken({ query }, access.access.projectId, parent.parent, normalized.title)) {
       return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
     }
@@ -610,6 +614,9 @@ async function handleUpload(req: any, res: any) {
       }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    if (!await writableParent(access.access.projectId, parent.parent, userId)) {
+      return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+    }
     const replaceDocumentId = req.body.replaceDocumentId;
     if (replaceDocumentId !== undefined && !isUuid(replaceDocumentId)) {
       return res.status(400).json({ success: false, error: '替代文件 ID 无效' });
@@ -672,6 +679,9 @@ router.post('/:id/extract', async (req, res) => {
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
 
+    if (!await writableParent(row.project_id, parent.parent, userId)) {
+      return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+    }
     const extracted = await extractZipDocument({
       row,
       projectId: row.project_id,
@@ -702,8 +712,11 @@ router.put('/:id', async (req, res) => {
     }
 
     const existing = await loadDocumentRow(documentId);
-    if (!(await authorizeDocument(userId, existing, 'write', res))) return;
-    if ((parentKeysPresent(req.body) || field(req.body, 'partition') !== undefined) && await isProgressLogDocument(documentId)) {
+    // MCP always sends partition on library updates, even if it did not change.
+    const requestedPartition = field(req.body, 'partition');
+    const repartition = requestedPartition !== undefined && requestedPartition !== existing?.partition;
+    if (!(await authorizeDocument(userId, existing, 'write', res, repartition))) return;
+    if ((parentKeysPresent(req.body) || requestedPartition !== undefined) && await isProgressLogDocument(documentId)) {
       return res.status(403).json({ success: false, error: PROGRESS_LOG_PROTECTED_MESSAGE });
     }
 
@@ -737,7 +750,8 @@ router.put('/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: '分区无效' });
     }
 
-    let nextParent = parentFromRow(existing);
+    const previousParent = parentFromRow(existing);
+    let nextParent = previousParent;
     if (parentKeysPresent(req.body)) {
       const resolved = await resolveDocumentParent(
         { query },
@@ -750,6 +764,12 @@ router.put('/:id', async (req, res) => {
       );
       if (!resolved.ok) return res.status(resolved.status).json({ success: false, error: resolved.error });
       nextParent = resolved.parent;
+      const moved = nextParent?.parentType !== previousParent?.parentType ||
+        nextParent?.parentId !== previousParent?.parentId || nextParent?.stage !== previousParent?.stage;
+      if (moved && !await authorizeDocument(userId, existing, 'write', res, true)) return;
+      if (moved && !await writableParent(existing.project_id, nextParent, userId)) {
+        return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+      }
     }
     if (nextParent && await documentTitleTaken({ query }, existing.project_id, nextParent, nextTitle, documentId)) {
       return res.status(409).json({ success: false, error: '同一位置已有同名文档' });
@@ -974,6 +994,9 @@ async function createUploadSessionRoute(req: any, res: any) {
       }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    if (!await writableParent(access.access.projectId, parent.parent, userId)) {
+      return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+    }
     const replaceDocumentId = req.body.replaceDocumentId;
     if (replaceDocumentId !== undefined && !isUuid(replaceDocumentId)) {
       return res.status(400).json({ success: false, error: '替代文件 ID 无效' });
@@ -1132,6 +1155,10 @@ async function completeUploadSessionRoute(req: any, res: any) {
       }
 
       const parent = sessionParent(session);
+      if (!await writableParent(session.projectId, parent, userId)
+          || !await writableParent(session.projectId, parent, session.ownerId)) {
+        return { ok: false as const, status: 403, error: '目标文件夹为只读' };
+      }
       let relative: string | null = null;
       try {
         const documentId = randomUUID();

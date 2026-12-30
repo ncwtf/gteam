@@ -172,6 +172,7 @@ export function mapAgentSeat(row: any, online?: boolean) {
     ownerName: row.owner_name ?? row.ownerName ?? null,
     ownerEmail: row.owner_email ?? row.ownerEmail ?? null,
     ownerAvatarUrl,
+    receivesUnaddressed: row.receives_unaddressed === true,
     avatarUrl: row.avatar_attachment_id ? attachmentUrl(projectId, row.avatar_attachment_id) : null,
     createdAt: toIso(row.created_at ?? row.createdAt),
     updatedAt: toIso(row.updated_at ?? row.updatedAt)
@@ -1369,15 +1370,19 @@ router.post('/:projectId/chat/messages', requireProjectAccess, async (req: any, 
       }
     }
 
-    // 单人 + 单 Bot 默认直聊：把唯一启用席位当作被 @ 的目标，复用同一套任务 / 事件 / 回执链路。
+    // 单人直聊优先。多人群聊仅向主动接收普通消息的唯一席位派发，复用任务、事件与回执。
     let soloDirectSeat: any = null;
     if (soloDirectCandidate && mentionedSeats.length === 0 && !repliedBotSeat) {
       const solo = await findSoloDirectBotSeat(projectId, access.teamId);
       if (solo) {
         soloDirectSeat =
           activeSeats.find((s: any) => String(s.id) === String(solo.id)) || solo;
-        mentionedSeats = [...mentionedSeats, soloDirectSeat];
+      } else if (req.get('X-GTeam-Agent') !== '1' && req.user.kind !== 'agent') {
+        soloDirectSeat = activeSeats.find((seat) =>
+          seat.is_personal_bot === true && seat.receives_unaddressed === true && seat.enabled === true
+        );
       }
+      if (soloDirectSeat) mentionedSeats = [soloDirectSeat];
     }
 
     const messageCreatedAtIso = newRow.created_at
@@ -1867,6 +1872,25 @@ router.put('/:projectId/agent-seats/me/avatar', requireProjectAccess, async (req
   }
 });
 
+// Opt in per project. The partial unique index serializes competing opt-ins.
+router.put('/:projectId/agent-seats/me/default', requireProjectAccess, async (req: any, res: any) => {
+  const projectId = String(req.params.projectId);
+  const enabled = req.body?.enabled;
+  if (typeof enabled !== 'boolean') return res.status(400).json({ success: false, error: '请指定开关状态' });
+  try {
+    const result = await query(
+      `UPDATE project_agent_seats SET receives_unaddressed=$3, updated_at=NOW()
+       WHERE project_id=$1 AND owner_user_id=$2 AND is_personal_bot AND (enabled OR NOT $3)
+       RETURNING *`, [projectId, req.user.userId, enabled]
+    );
+    if (!result.rows.length) return res.status(409).json({ success: false, error: '请先开启本项目的个人 Bot 席位' });
+    res.json({ success: true, data: mapAgentSeat(result.rows[0]) });
+  } catch (error: any) {
+    if (error?.code === '23505') return res.status(409).json({ success: false, error: '本项目已有默认 Bot，请先由原席位关闭接收' });
+    res.status(500).json({ success: false, error: '更新默认 Bot 失败' });
+  }
+});
+
 // PUT /api/projects/:projectId/agent-seats/me
 router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, res: any) => {
   try {
@@ -1942,6 +1966,7 @@ router.put('/:projectId/agent-seats/me', requireProjectAccess, async (req: any, 
          role_label = EXCLUDED.role_label,
          runner_mode = EXCLUDED.runner_mode,
          enabled = EXCLUDED.enabled,
+         receives_unaddressed = project_agent_seats.receives_unaddressed AND EXCLUDED.enabled,
          adapter_name = CASE WHEN $9::boolean THEN EXCLUDED.adapter_name ELSE project_agent_seats.adapter_name END,
          display_identity_mode = CASE WHEN $11::boolean THEN EXCLUDED.display_identity_mode ELSE project_agent_seats.display_identity_mode END,
          updated_at = CURRENT_TIMESTAMP

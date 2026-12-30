@@ -4,6 +4,7 @@ import { query } from './db';
 import { sendPermission } from './http';
 import { loadProjectAccess, sendAccessError } from './access';
 import { PermissionChecker } from './permissions';
+import { memberPermission } from './memberPermissions';
 import { broadcastEvent } from './websocket';
 import { mapDocument } from './serialize';
 
@@ -13,20 +14,29 @@ export async function loadDocumentRow(documentId: string) {
 }
 
 /**
- * 放进目录的文档，任何项目组成员都能读写删除，和文件夹同一档。
+ * 文件夹内文档先应用成员权限，未配置时保留项目组成员原有权限。
  * 没放进目录的旧文档仍按分区权限。带 author_id 的发布文档对这个接口保持 404。
  */
 export async function authorizeDocument(
   userId: string,
   row: any,
   action: 'read' | 'write' | 'delete',
-  res: Response
+  res: Response,
+  requiresManage = false
 ): Promise<boolean> {
   if (!row) {
     res.status(404).json({ success: false, error: '文档不存在' });
     return false;
   }
-  if (row.parent_type) {
+  if (action !== 'read' && !row.author_id && row.partition !== 'personal' && row.owner_id !== userId) {
+    const level = await memberPermission(row.project_id, 'document', row.id, userId);
+    if (level) {
+      if (level === 'manage' || (level === 'write' && action === 'write' && !requiresManage)) return true;
+      res.status(403).json({ success: false, error: '成员权限不允许此操作' });
+      return false;
+    }
+  }
+  if (row.parent_type && (row.partition !== 'personal' || action === 'read')) {
     if (row.author_id) {
       res.status(404).json({ success: false, error: '文档不存在' });
       return false;

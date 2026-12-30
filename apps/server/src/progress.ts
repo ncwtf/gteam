@@ -14,6 +14,7 @@ import { getClient, query } from './db';
 import { loadProjectAccess } from './access';
 import { PermissionChecker } from './permissions';
 import { broadcastEvent, pushToUsers } from './websocket';
+import { memberPermission } from './memberPermissions';
 import { mapDocument } from './serialize';
 
 export const PROGRESS_LOG_TITLE = 'AI 进度回填';
@@ -112,6 +113,10 @@ function fromPermission(permission: { allowed: boolean; reason?: string }): Acce
 export async function checkItemAccess(userId: string, item: ResolvedItem, action: 'read' | 'write'): Promise<AccessResult> {
   if (item.itemType === 'requirement') {
     return fromPermission(await PermissionChecker.check({ userId, resourceType: 'requirement', resourceId: item.itemId, action }));
+  }
+  if (action === 'write' && !item.versioned && item.row.owner_id !== userId &&
+      await memberPermission(item.projectId, 'document', item.itemId, userId) === 'read') {
+    return { allowed: false, status: 403, error: '文档为只读' };
   }
   if (item.versioned || item.row.parent_type) {
     const access = await loadProjectAccess(userId, item.projectId);

@@ -7,6 +7,7 @@ import { loadProjectAccess, sendAccessError } from '../access';
 import { mapProjectFolder } from '../serialize';
 import { cascadeDeleteFolder, computeFolderPaths, normalizeFolderName, normalizePathSegments, resolveFolderParent } from '../folders';
 import { broadcastEvent } from '../websocket';
+import { hasRestrictedChildren, memberPermission, writableParent } from '../memberPermissions';
 import { canManageOwnedResource } from '../resourceOwnership';
 
 const router = Router();
@@ -30,13 +31,14 @@ async function emitFolderEvent(
 }
 
 
-// v0.6.6：文件夹的修改 / 删除只允许创建者（owner_id，旧数据回退 created_by）、团队管理员、团队所有者或系统管理员。
+// 管理权限可以来自所有权、管理员身份或显式授权。
 async function canManageFolder(
   req: any,
   access: { teamId: string; isAdmin: boolean },
-  folder: { owner_id?: string | null; created_by?: string | null }
+  folder: { id: string; project_id: string; owner_id?: string | null; created_by?: string | null }
 ): Promise<boolean> {
   if (access.isAdmin) return true;
+  if (await memberPermission(folder.project_id, 'folder', folder.id, userIdOf(req)) === 'manage') return true;
   return canManageOwnedResource({
     userId: userIdOf(req),
     teamId: access.teamId,
@@ -133,6 +135,9 @@ router.post('/:projectId/folders', async (req, res) => {
       { defaultToProject: true }
     );
     if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
+    if (!await writableParent(access.access.projectId, parent.parent, userIdOf(req))) {
+      return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+    }
 
     const existing = await query(
       `SELECT id FROM folders
@@ -221,6 +226,9 @@ router.patch('/:projectId/folders/:folderId', async (req, res) => {
     };
 
     if (moving) {
+      if (await hasRestrictedChildren(access.access.projectId, folderId, userIdOf(req))) {
+        return res.status(403).json({ success: false, error: '子目录或文档的权限不允许此操作' });
+      }
       const nextType = (parentTypeRaw ?? current.parent_type) as string;
       let nextParentId: unknown = parentIdRaw === undefined ? current.parent_id : parentIdRaw;
       let nextStage: unknown = stageRaw === undefined ? current.stage : stageRaw;
@@ -242,6 +250,9 @@ router.patch('/:projectId/folders/:folderId', async (req, res) => {
       );
       if (!parent.ok) return res.status(parent.status).json({ success: false, error: parent.error });
       nextParent = parent.parent;
+      if (!await writableParent(access.access.projectId, nextParent, userIdOf(req))) {
+        return res.status(403).json({ success: false, error: '目标文件夹为只读' });
+      }
 
       if (nextParent.parentType === 'folder' && nextParent.parentId) {
         if (nextParent.parentId === folderId) {
@@ -341,6 +352,9 @@ router.delete('/:projectId/folders/:folderId', async (req, res) => {
       return res.status(403).json({ success: false, error: '只有文件夹创建者、团队管理员或团队所有者可以删除' });
     }
 
+    if (await hasRestrictedChildren(access.access.projectId, folderId, userIdOf(req))) {
+      return res.status(403).json({ success: false, error: '子目录或文档的权限不允许此操作' });
+    }
     const data = await cascadeDeleteFolder({ query }, access.access.projectId, folderId);
     if (data.folderIds.length === 0) {
       return res.status(404).json({ success: false, error: '文件夹不存在' });

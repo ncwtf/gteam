@@ -18,6 +18,7 @@ import {
   gteamChatRead,
   gteamChatSend,
   gteamBotAvatar,
+  taskCheckpoint,
   gteamSetReplyingStatus,
   gteamContext,
   gteamRulesSync,
@@ -75,6 +76,25 @@ function makeTempRepo(): string {
   fs.mkdirSync(path.join(repo, '.git', 'info'), { recursive: true });
   return repo;
 }
+
+test('任务检查点保留版本、接手参数，缺少版本时拒绝发请求', async () => {
+  const mock = await startMock();
+  const projectId = 'demo';
+  const checkpointId = 'abc';
+  try {
+    await taskCheckpoint(mock.api, { action: 'checkpoints', projectId, checkpointId, history: true });
+    assert.equal(mock.seen[0].url, '/api/projects/demo/checkpoints?checkpointId=abc&history=true');
+    const snapshot = { title: '验收', next: '复查' };
+    await taskCheckpoint(mock.api, { action: 'checkpoint', projectId, snapshot, checkpointStatus: 'handoff' }, 'Agent A');
+    assert.deepEqual(mock.seen[1].body, { snapshot, status: 'handoff', agentName: 'Agent A', claim: false });
+    await taskCheckpoint(mock.api, { action: 'resume', projectId, checkpointId, revision: 3 }, 'Agent B');
+    assert.deepEqual(mock.seen[2].body, { checkpointId, revision: 3, agentName: 'Agent B', claim: true });
+    await assert.rejects(taskCheckpoint(mock.api, { action: 'resume', projectId, checkpointId }), /revision/);
+    assert.equal(mock.seen.length, 3);
+  } finally {
+    await mock.close();
+  }
+});
 
 const SAMPLE_MARKDOWN = '# GTeam 协作规则\n\n请使用 gteam_* 工具。\n';
 

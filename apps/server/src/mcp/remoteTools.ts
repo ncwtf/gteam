@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { WSEventType } from '@gteam/shared';
 import { query } from '../db';
+import { memberPermission } from '../memberPermissions';
 import { avatarUrlForUser } from '../avatars';
 import { isUuid } from '../http';
 import { loadProjectAccess } from '../access';
@@ -582,6 +583,10 @@ export async function callRemoteMcpTool(
         throw new McpJsonRpcError(JSONRPC_FORBIDDEN, 'Cannot modify another user personal document');
       }
 
+      if (doc.owner_id !== principal.userId &&
+          await memberPermission(projectId, 'document', docId, principal.userId) === 'read') {
+        throw new McpJsonRpcError(JSONRPC_FORBIDDEN, 'Document is read-only');
+      }
       const nextTitle = typeof args.title === 'string' && args.title.trim() ? args.title.trim().slice(0, 500) : String(doc.title);
       const nextContent = typeof args.content === 'string' ? args.content : String(doc.content);
 

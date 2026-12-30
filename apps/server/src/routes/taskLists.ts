@@ -483,7 +483,7 @@ router.patch('/shares/id/:shareId', authenticateToken, async (req, res) => {
         return res.status(403).json({ success: false, error: '无权修改此分享' });
       }
       const row = await loadDocumentRow(String(docRow.document_id));
-      if (!(await authorizeDocument(userId, row, 'write', res))) return;
+      if (!(await authorizeDocument(userId, row, 'write', res, true))) return;
       const updated = await query(
         `UPDATE document_task_list_shares
          SET expires_at = $1
@@ -560,7 +560,7 @@ router.patch('/shares/:token', authenticateToken, async (req, res) => {
     const docRow = docShare.rows[0] as { document_id?: string; expires_at?: Date | string } | undefined;
     if (docRow?.document_id) {
       const row = await loadDocumentRow(String(docRow.document_id));
-      if (!(await authorizeDocument(userId, row, 'write', res))) return;
+      if (!(await authorizeDocument(userId, row, 'write', res, true))) return;
       const updated = await query(
         `UPDATE document_task_list_shares
          SET expires_at = $1
@@ -629,7 +629,7 @@ router.post('/:documentId/shares', authenticateToken, async (req, res) => {
 
   try {
     const row = await loadDocumentRow(documentId);
-    if (!(await authorizeDocument(userId, row, 'write', res))) return;
+    if (!(await authorizeDocument(userId, row, 'write', res, true))) return;
     if (!isTextDocument(row)) {
       return res.status(400).json({ success: false, error: '只有文本文档可以分享为任务清单' });
     }

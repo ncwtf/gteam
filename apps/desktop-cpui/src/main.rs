@@ -118,6 +118,15 @@ enum LoginView {
     JoinInvite,
 }
 
+struct GrantsDialog {
+    kind: &'static str,
+    id: String,
+    title: String,
+    members: Vec<client::MemberGrant>,
+    loading: bool,
+    error: Option<String>,
+}
+
 /// A folder or document target for the docs tree's rename/delete dialogs.
 #[derive(Clone)]
 enum DocsManageTarget {
@@ -514,6 +523,7 @@ struct SettingsActions {
     select_role: Option<String>,
     copy: Option<(String, String)>,
     seat_toggle: Option<bool>,
+    default_bot: Option<bool>,
     pick_repo: bool,
     bind_repo: bool,
     unbind_repo: bool,
@@ -1482,6 +1492,8 @@ struct GTeamApp {
     docs_create_name: String,
     docs_create_parent: Option<String>,
     docs_create_error: Option<String>,
+    grants: Option<GrantsDialog>,
+    grants_request: u64,
     docs_rename_target: Option<DocsManageTarget>,
     docs_rename_input: String,
     docs_rename_error: Option<String>,
@@ -1827,6 +1839,8 @@ impl GTeamApp {
             docs_create_name: String::new(),
             docs_create_parent: None,
             docs_create_error: None,
+            grants: None,
+            grants_request: 0,
             docs_rename_target: None,
             docs_rename_input: String::new(),
             docs_rename_error: None,
@@ -3290,6 +3304,15 @@ impl GTeamApp {
                     self.clear_stale_bot_lock(&project_id);
                 }
             }
+            ClientEvent::GrantsLoaded { request, result } => {
+                if self.grants_request == request && let Some(panel) = self.grants.as_mut() {
+                    panel.loading = false;
+                    match result {
+                        Ok(rows) => panel.members = rows,
+                        Err(reason) => panel.error = Some(sanitize_user_feedback(&reason)),
+                    }
+                }
+            }
             ClientEvent::SeatUpdated(seat) => {
                 if self.selected_project.as_deref() == Some(seat.project_id.as_str()) {
                     if let Some(existing) = self.seats.iter_mut().find(|s| s.id == seat.id) {
@@ -4674,6 +4697,7 @@ impl GTeamApp {
     }
 
     fn reset_docs_project_state(&mut self) {
+        self.grants = None;
         self.docs_tree_hidden = false;
         self.doc_folders.clear();
         self.doc_documents.clear();
@@ -8804,6 +8828,18 @@ impl GTeamApp {
                             }
                         }
                     });
+                    if has_project && own_seat_enabled {
+                        let on = own_seat.as_ref().is_some_and(|seat| seat.receives_unaddressed);
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("接收本项目未 @ 的群消息").text_sm();
+                            ui.spacer();
+                            if ui.button(if on { "停止接收" } else { "设为默认 Bot" }).small().outline().clicked() {
+                                actions.default_bot = Some(!on);
+                            }
+                        });
+                        ui.text("多人群聊限一个默认 Bot。只接收未指定对象的普通消息，可能消耗模型额度。")
+                            .text_sm().muted();
+                    }
                     ui.separator();
                     ui.text("本地仓库绑定").font_semibold();
                     let bound_label = if bound_path.trim().is_empty() {
@@ -9135,6 +9171,10 @@ impl GTeamApp {
                     }
                 }
             }
+        }
+        if let (Some(enabled), Some(project_id)) = (actions.default_bot, self.selected_project.clone()) {
+            self.settings_feedback = None;
+            self.send_cmd(ClientCommand::SetDefaultBot { project_id, enabled });
         }
         if let Some(enabled) = actions.seat_toggle {
             self.update_seat(enabled);
@@ -14085,6 +14125,63 @@ impl GTeamApp {
             .insert(key.to_string(), state);
     }
 
+    fn request_grants(&mut self, project: &str, update: Option<(String, String)>) {
+        let Some(panel) = self.grants.as_mut() else { return; };
+        panel.loading = true;
+        panel.error = None;
+        self.grants_request = self.grants_request.wrapping_add(1);
+        let command = ClientCommand::MemberGrants {
+            project_id: project.to_string(), kind: panel.kind, id: panel.id.clone(),
+            update, request: self.grants_request,
+        };
+        self.send_cmd(command);
+    }
+
+    fn grants_dialog(&mut self, ui: &mut Ui<'_>, project: &str) {
+        let Some(panel) = self.grants.as_ref() else { return; };
+        let mut update = None;
+        let mut close = false;
+        let theme = ui.theme();
+        ui.open_dialog("member-grants");
+        ui.dialog("member-grants").title("成员权限").children(|ui| {
+            ui.text(&panel.title).font_medium().truncate();
+            ui.text("默认沿用上级目录或项目规则。管理允许移动和删除。修改立即生效，已有分享链接需单独管理。")
+                .text_sm().muted();
+            if let Some(reason) = &panel.error {
+                ui.text(reason).text_sm().text_color(theme.danger);
+            } else if panel.loading {
+                ui.text("同步中…").text_sm().muted();
+            } else if panel.members.is_empty() {
+                ui.text("暂无可调整的普通成员").text_sm().muted();
+            }
+            ui.scroll().w_fill().max_h(320.0).children(|ui| {
+                for member in &panel.members {
+                    ui.row().w_fill().items_center().gap(4).py(4).children(|ui| {
+                        ui.text(&member.name).text_sm().truncate();
+                        ui.spacer();
+                        for (key, label) in [("inherit", "默认"), ("read", "只读"), ("write", "编辑"), ("manage", "管理")] {
+                            let selected = key == member.permission;
+                            let button = ui.button(label).small().disabled(panel.loading);
+                            let clicked = if selected { button.primary().clicked() } else { button.ghost().clicked() };
+                            if clicked && !selected {
+                                update = Some((member.id.clone(), key.to_owned()));
+                            }
+                        }
+                    });
+                }
+            });
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button("关闭").outline().small().clicked() { close = true; }
+            });
+        });
+        if close || ui.dialog_dismissed("member-grants") {
+            self.grants = None;
+            ui.close_dialog("member-grants");
+        } else if update.is_some() {
+            self.request_grants(project, update);
+        }
+    }
+
     fn docs_panel_ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         if self.screen != Screen::Workspace {
@@ -14302,6 +14399,7 @@ impl GTeamApp {
         if allow_drop && !dropped_paths.is_empty() {
             upload_request = Some((upload_target_folder.clone(), dropped_paths));
         }
+        let mut grant_target = None;
         let mut rename_target: Option<DocsManageTarget> = None;
         let mut delete_target: Option<DocsManageTarget> = None;
         let mut doc_edited = false;
@@ -14656,6 +14754,9 @@ impl GTeamApp {
                                                         pick_upload_target =
                                                             Some(Some(folder.id.clone()));
                                                     }
+                                                    if ui.menu_item("成员权限").clicked() {
+                                                        grant_target = Some(("folder", folder.id.clone(), folder.name.clone()));
+                                                    }
                                                     if ui.menu_item("展开 / 折叠").clicked() {
                                                         toggle_folder = Some(folder.id.clone());
                                                     }
@@ -14775,6 +14876,11 @@ impl GTeamApp {
                                                     {
                                                         open_new_doc_window =
                                                             Some(doc.id.clone());
+                                                    }
+                                                    if ui
+                                                        .menu_item("成员权限").clicked()
+                                                    {
+                                                        grant_target = Some(("document", doc.id.clone(), doc_title(doc)));
                                                     }
                                                     if ui
                                                         .menu_item("复制文档路径")
@@ -15783,6 +15889,13 @@ impl GTeamApp {
             self.docs_create_parent = parent;
             self.docs_create_error = None;
         }
+        if let Some((kind, id, title)) = grant_target {
+            self.grants = Some(GrantsDialog {
+                kind, id, title, members: Vec::new(), loading: true, error: None,
+            });
+            self.request_grants(&project_id, None);
+        }
+        self.grants_dialog(ui, &project_id);
         if let Some(target) = rename_target {
             self.docs_rename_input = match &target {
                 DocsManageTarget::Folder(folder) => folder.name.clone(),
