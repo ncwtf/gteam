@@ -236,14 +236,14 @@ export const compactTools: Tool[] = [
   {
     name: 'gteam_tasks',
     description:
-      'action=todos 查询本角色阶段待办，空时提示相关图书馆清单。action=list 读取分享任务清单，action=set 更新任务项，action=report_progress 回填进度。任务状态变化后请及时在聊天中同步。',
+      'action=todos 查询本角色阶段待办，空时提示相关图书馆清单。action=list 读取分享任务清单，action=set 更新任务项，action=report_progress 回填进度。长任务先 checkpoints 查看未完成记录，分步 checkpoint 保存进度。中断后读取最新记录，resume 原子接手再执行下一步，勿重复已完成的副作用。',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['todos', 'list', 'set', 'report_progress'],
-          description: 'todos=查询角色待办，list=读取分享任务清单，set=设置任务项，report_progress=回填进度'
+          enum: ['todos', 'list', 'set', 'report_progress', 'checkpoints', 'checkpoint', 'resume'],
+          description: 'todos=查询角色待办，list=读取分享任务清单，set=设置任务项，report_progress=回填进度，checkpoints=查看，checkpoint=保存，resume=接手'
         },
         projectId: { type: 'string', description: '项目组 ID（查询单项目 todos 时必填）' },
         allTeams: { type: 'boolean', description: '跨团队查询角色待办（todos）' },
@@ -254,6 +254,18 @@ export const compactTools: Tool[] = [
         status: {
           type: 'string',
           description: 'set 时为待办行状态；report_progress 时为 claimed/in_progress/done/blocked/reference'
+        },
+        checkpointId: { type: 'string', description: '检查点 UUID，首次保存可省略，后续更新或接手时必填。checkpoints 不传 ID 列出未完成的项目任务。' },
+        revision: { type: 'integer', minimum: 0, description: '首次保存为 0，更新和接手必须传上次读取的 revision' },
+        history: { type: 'boolean', description: '按 ID 查历次快照，最新在前' },
+        offset: { type: 'integer', minimum: 0 },
+        agentName: { type: 'string', description: '当前执行者显示名' },
+        checkpointStatus: { type: 'string', enum: ['active','waiting_human','waiting_deploy','waiting_quota','blocked','handoff','done'], description: 'handoff 或 waiting_quota 允许项目内其他账号接手' },
+        snapshot: {
+          type: 'object', additionalProperties: false,
+          description: '项目成员可见，禁止凭据。首次需 title 和 next，后续仅传变化的字段。接手不会自动执行命令或获得新授权。',
+          properties: Object.fromEntries(['title','completed','next','evidence','risks','pendingApproval','version','recordIds']
+            .map(key => [key, { type: 'string', maxLength: key === 'title' ? 160 : 4096 }]))
         },
         itemId: { type: 'string', description: '回填用文档或需求 ID，不能用文件夹 ID（report_progress）' },
         itemType: { type: 'string', description: '回填条目类型（report_progress）' },
@@ -411,6 +423,25 @@ export async function gteamBotAvatar(api: AxiosInstance, args: {
   return result.data?.data ?? result.data;
 }
 
+export async function taskCheckpoint(api: AxiosInstance, args: Record<string, any>, defaultAgent?: string) {
+  if (!args.projectId) throw new Error('检查点需要 projectId');
+  const url = '/api/projects/' + encodeURIComponent(args.projectId) + '/checkpoints';
+  const { action, checkpointId, revision, offset, history, snapshot, checkpointStatus } = args;
+  if (action === 'checkpoints') {
+    const result = await api.get(url, { params: { checkpointId, history, offset } });
+    return result.data.data;
+  }
+  const claim = action === 'resume';
+  if ((claim || checkpointId || revision) && (!checkpointId || !Number.isInteger(revision) || revision < 0 || (claim && !revision))) {
+    throw new Error('请用 checkpoints 读取最新的 checkpointId 和 revision');
+  }
+  if (snapshot && detectSecretLikeContent(JSON.stringify(snapshot))) throw new Error('检查点中禁止写入凭据');
+  const result = await api.post(url, {
+    checkpointId, revision, claim, snapshot, status: checkpointStatus, agentName: args.agentName || defaultAgent
+  });
+  return result.data.data;
+}
+
 export interface GteamChatSendArgs extends CompactTeamArgs {
   sticker?: Sticker;
   stickerPath?: string;
@@ -454,7 +485,7 @@ export async function gteamChatSend(api: AxiosInstance, args: GteamChatSendArgs)
   if (args.runnerTaskId) body.runnerTaskId = args.runnerTaskId;
   const response = await api.post(
     `/api/projects/${encodeURIComponent(args.projectId)}/chat/messages`,
-    body
+    body, { headers: { 'X-GTeam-Agent': '1' } }
   );
   return response.data?.data ?? response.data;
 }

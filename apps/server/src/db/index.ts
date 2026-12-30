@@ -123,6 +123,10 @@ export const SCHEMA_MIGRATIONS: ReadonlyArray<{ version: string; description: st
   {
     version: '20261229_013_bot_avatar',
     description: 'Allow personal bot seats to reference an uploaded project image'
+  },
+  {
+    version: '20261230_014_project_collaboration',
+    description: 'Project default bot, immutable task checkpoints and member permissions'
   }
 ];
 
@@ -1111,7 +1115,7 @@ export const initDatabase = async () => {
 
       CREATE TABLE IF NOT EXISTS resource_permissions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('project', 'folder')),
+        resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('project', 'folder', 'document')),
         resource_id UUID NOT NULL,
         subject_type VARCHAR(20) NOT NULL DEFAULT 'user' CHECK (subject_type IN ('user', 'team')),
         subject_id UUID NOT NULL,
@@ -1256,6 +1260,64 @@ export const initDatabase = async () => {
         revision INTEGER NOT NULL,
         PRIMARY KEY (document_id, user_id, request_key)
       );
+
+      ALTER TABLE project_agent_seats ADD COLUMN IF NOT EXISTS receives_unaddressed BOOLEAN NOT NULL DEFAULT FALSE;
+      CREATE UNIQUE INDEX IF NOT EXISTS one_default_bot_per_project
+        ON project_agent_seats(project_id) WHERE receives_unaddressed;
+      CREATE TABLE IF NOT EXISTS task_checkpoints (
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        task_id UUID NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision > 0),
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        agent_name VARCHAR(80) NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('active','waiting_human','waiting_deploy','waiting_quota','blocked','handoff','done')),
+        snapshot JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY(project_id,task_id,revision)
+      );
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='resource_permissions'::regclass
+           AND conname='resource_permissions_resource_type_check' AND pg_get_constraintdef(oid) NOT LIKE '%document%') THEN
+          ALTER TABLE resource_permissions DROP CONSTRAINT resource_permissions_resource_type_check;
+          ALTER TABLE resource_permissions ADD CONSTRAINT resource_permissions_resource_type_check
+            CHECK(resource_type IN ('project','folder','document'));
+        END IF;
+      END $$;
+      -- Older databases permitted multiple levels per user. Keep the newest grant.
+      DELETE FROM resource_permissions old USING resource_permissions newer
+        WHERE old.resource_type IN ('folder','document') AND old.subject_type='user'
+          AND (old.resource_type,old.resource_id,old.subject_type,old.subject_id) =
+              (newer.resource_type,newer.resource_id,newer.subject_type,newer.subject_id)
+          AND (old.created_at,old.id) < (newer.created_at,newer.id);
+      CREATE UNIQUE INDEX IF NOT EXISTS one_user_permission_per_resource
+        ON resource_permissions(resource_type,resource_id,subject_id)
+        WHERE subject_type='user' AND resource_type IN ('folder','document');
+
+      CREATE OR REPLACE FUNCTION clear_member_overrides() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF TG_TABLE_NAME = 'team_members' THEN
+          UPDATE project_agent_seats SET receives_unaddressed=FALSE
+            WHERE team_id=OLD.team_id AND owner_user_id=OLD.user_id AND receives_unaddressed;
+          DELETE FROM resource_permissions rp WHERE rp.subject_type='user' AND rp.subject_id=OLD.user_id AND (
+            (rp.resource_type='folder' AND EXISTS (SELECT 1 FROM folders f JOIN projects p ON p.id=f.project_id
+              WHERE f.id=rp.resource_id AND p.team_id=OLD.team_id)) OR
+            (rp.resource_type='document' AND EXISTS (SELECT 1 FROM documents d JOIN projects p ON p.id=d.project_id
+              WHERE d.id=rp.resource_id AND p.team_id=OLD.team_id)));
+        ELSE
+          DELETE FROM resource_permissions WHERE resource_type=TG_ARGV[0] AND resource_id=OLD.id;
+        END IF;
+        RETURN OLD;
+      END $$;
+      DROP TRIGGER IF EXISTS clear_member_overrides ON team_members;
+      CREATE TRIGGER clear_member_overrides AFTER DELETE ON team_members
+        FOR EACH ROW EXECUTE FUNCTION clear_member_overrides();
+      DROP TRIGGER IF EXISTS clear_member_overrides ON folders;
+      CREATE TRIGGER clear_member_overrides AFTER DELETE ON folders
+        FOR EACH ROW EXECUTE FUNCTION clear_member_overrides('folder');
+      DROP TRIGGER IF EXISTS clear_member_overrides ON documents;
+      CREATE TRIGGER clear_member_overrides AFTER DELETE ON documents
+        FOR EACH ROW EXECUTE FUNCTION clear_member_overrides('document');
 
       CREATE TABLE IF NOT EXISTS schema_migrations (
         version VARCHAR(64) PRIMARY KEY,

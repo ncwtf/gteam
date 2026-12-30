@@ -21,6 +21,8 @@
 2. 用 `list_my_todos` 查看本角色待办。
 3. **只读参考资料不会触发「待回填」**；只有明确决定领取并开始执行某任务时，才调用 `report_progress(status="claimed" 或 "in_progress")`（或 `gteam_tasks(action="report_progress")`）。
 
+4. 对支持检查点的项目，长任务开始时用 gteam_tasks 的 checkpoints 查看未完成记录，接手时携带最新 checkpointId 和 revision 调用 resume。先核实证据和待授权项，每个里程碑用 checkpoint 更新进度，交接用 handoff，完结用 done。禁止记录凭据或重复执行已完成的外部操作。
+
 ## 默认收工（每次完成任务必须做）
 
 1. 调用 `report_progress`（或 `gteam_tasks(action="report_progress")`）写入 `status="done"` 与 `note`（做了什么、提交号、改了哪些文件）；若受阻则写 `status="blocked"` 与原因。

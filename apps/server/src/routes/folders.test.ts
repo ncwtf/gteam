@@ -79,6 +79,7 @@ function stamp() {
 
 async function interpret(sql: string, params: any[] = []) {
   const text = sql.replace(/\s+/g, ' ').trim();
+  if (text.startsWith('WITH RECURSIVE ancestry AS') || text.startsWith('WITH RECURSIVE protected_tree AS')) return { rows: [], rowCount: 0 };
   if (text.includes('revoked_tokens')) return { rows: [] };
   if (String(text).includes('token_valid_after')) return { rows: [{ token_valid_after: null }] };
   if (/^BEGIN/i.test(text)) {

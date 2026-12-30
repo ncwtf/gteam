@@ -1207,6 +1207,8 @@ pub struct MessagesData {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSeat {
+    #[serde(default, alias = "receives_unaddressed")]
+    pub receives_unaddressed: bool,
     #[serde(default, alias = "avatar_url")]
     pub avatar_url: Option<String>,
     #[serde(default)]
@@ -1797,6 +1799,16 @@ mod tests {
         let value: Value = serde_json::from_str(&unknown).unwrap();
         assert_eq!(value["runnerMode"], "builtin_readonly");
         assert!(value.get("adapterName").is_none());
+    }
+
+    #[test]
+    fn default_bot_requires_explicit_opt_in() {
+        for json in [r#"{"receivesUnaddressed":true}"#, r#"{"receives_unaddressed":true}"#] {
+            let seat: AgentSeat = serde_json::from_str(json).unwrap();
+            assert!(seat.receives_unaddressed);
+        }
+        let legacy: AgentSeat = serde_json::from_str(r#"{"id":"s3"}"#).unwrap();
+        assert!(!legacy.receives_unaddressed);
     }
 
     #[test]

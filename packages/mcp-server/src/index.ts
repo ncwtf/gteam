@@ -85,6 +85,7 @@ import {
   gteamChatRead,
   gteamBotAvatar,
   gteamChatSend,
+  taskCheckpoint,
   gteamSetReplyingStatus,
   gteamContext,
   gteamRulesSync,
@@ -632,6 +633,12 @@ export class GteamMCPServer {
     const rest = { ...args };
     delete rest.action;
     switch (action) {
+      case 'checkpoint':
+      case 'checkpoints':
+      case 'resume': {
+        const { api, teamConfig } = this.getApiClient(args.team as string | undefined);
+        return this.textResult(await taskCheckpoint(api, args, teamConfig.agentName));
+      }
       case 'todos':
         return await this.listMyTodos(rest as any);
       case 'list':
@@ -641,7 +648,7 @@ export class GteamMCPServer {
       case 'report_progress':
         return await this.reportProgressTool(rest as any);
       default:
-        throw new Error('gteam_tasks 的 action 必须是 todos / list / set / report_progress');
+        throw new Error('gteam_tasks 的 action 必须是 todos / list / set / report_progress / checkpoints / checkpoint / resume');
     }
   }
 

@@ -2,6 +2,20 @@
 
 为 AI IDE 提供团队上下文访问能力的 MCP 服务器，**支持同时连接多个团队**。
 
+## 交接长任务
+
+本地 MCP 和服务端都需要支持检查点。用 `gteam_tasks` 操作，每次传入同一项目的 `projectId` 和对应团队。项目成员均可查看快照和历史，请仅记录必要信息，避开密码、会话信息和密钥。
+
+| 步骤 | 其余参数示例 |
+| --- | --- |
+| 查看未完成任务 | `{"action":"checkpoints"}` |
+| 创建并准备交接 | `{"action":"checkpoint","checkpointStatus":"handoff","snapshot":{"title":"验收下载","completed":"文件下载通过","next":"复测断点续传","recordIds":"样本 42","version":"abc123","evidence":"运行 102","risks":"仅测 Windows","pendingApproval":"发布待确认"}}` |
+| 读取历史 | `{"action":"checkpoints","checkpointId":"返回的 UUID","history":true}` |
+| 接手 | `{"action":"resume","checkpointId":"返回的 UUID","revision":1}` |
+| 完成 | `{"action":"checkpoint","checkpointId":"返回的 UUID","revision":2,"checkpointStatus":"done","snapshot":{"completed":"全部通过","next":""}}` |
+
+每次更新使用最新 revision，未传的快照字段保留。其他账号只能接手 handoff、waiting_quota 或原账号已删除的记录。版本冲突时重新读取并核实负责人。接手只更新记录，执行前仍要核实授权、实际改动和外部操作结果。检查点需要主动保存，收工时仍应回填进度。
+
 ## 聊天贴图和个人 Bot 头像
 
 在本地 MCP 中，先用 `gteam_context` 确认项目 ID。以下示例里的 `projectId` 需要替换为实际值。
